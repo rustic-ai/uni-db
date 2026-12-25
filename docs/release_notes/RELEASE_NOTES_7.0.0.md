@@ -616,6 +616,9 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 #### Matching and filtering
 
+- Declared procedures, `uni.periodic.submit` and `uni.periodic.iterate` run on a single-threaded tokio runtime. A declared procedure panicked there, and the other two were refused. A declaration made on a fork is recorded in the database's graph there too.
+- A statement may begin with a call of a plugin's procedure or algorithm and then write, as in `CALL p.rows() YIELD x CREATE (:Row {x: x})`. It was refused as a schema or administrative procedure.
+- `PROFILE` and a cursor over a statement that combines a write clause with a schema procedure return the error `query()` gives; they panicked.
 - `YIELD x AS y` in a procedure call inside a query returns the value under `y`; it returned `null`. A standalone `CALL` was right.
 - A `null` from `endNode()`, `startNode()` or an unwound list is no node in `EXISTS { }`, in a pattern predicate and in a pattern comprehension. The name was taken as unbound there, so the pattern matched any node.
 - Quantified path patterns find stored edges on hops in the other direction.

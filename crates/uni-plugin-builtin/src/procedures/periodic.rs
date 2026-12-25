@@ -45,7 +45,7 @@ use datafusion::logical_expr::ColumnarValue;
 use uni_common::Value;
 use uni_common::cypher_text::quote_identifier;
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
-use uni_plugin::adapter_common::batch_builder::batch_into_stream;
+use uni_plugin::adapter_common::batch_builder::{batch_into_stream, blocking_batch_stream};
 use uni_plugin::scheduler::{CallerContext, SchedulerControl};
 use uni_plugin::traits::background::Schedule;
 use uni_plugin::traits::procedure::{
@@ -299,8 +299,8 @@ impl ProcedurePlugin for PeriodicProcPlugin {
             PeriodicProc::Schedule => schedule_invoke(&*scheduler, args),
             PeriodicProc::Cancel => cancel_invoke(&*scheduler, args),
             PeriodicProc::List => list_invoke(&*scheduler),
-            PeriodicProc::Submit => submit_invoke(&*scheduler, &caller, args),
-            PeriodicProc::Iterate => iterate_invoke(&*scheduler, &caller, args),
+            PeriodicProc::Submit => submit_invoke(scheduler, caller, args),
+            PeriodicProc::Iterate => iterate_invoke(scheduler, caller, args),
             PeriodicProc::Commit => commit_invoke(&*scheduler),
         }
     }
@@ -434,13 +434,16 @@ fn list_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchSt
 }
 
 fn submit_invoke(
-    scheduler: &dyn SchedulerControl,
-    caller: &CallerContext,
+    scheduler: Arc<dyn SchedulerControl>,
+    caller: CallerContext,
     args: &[ColumnarValue],
 ) -> Result<SendableRecordBatchStream, FnError> {
     let cypher = extract_utf8(args, 0, "cypher")?;
-    scheduler.submit_cypher(caller, &cypher)?;
-    single_bool("submitted", true)
+    let schema = bool_schema("submitted");
+    Ok(blocking_batch_stream(Arc::clone(&schema), move || {
+        scheduler.submit_cypher(&caller, &cypher)?;
+        bool_batch(schema, true)
+    }))
 }
 
 /// Default number of driver rows per batch.
@@ -756,10 +759,11 @@ fn matching_batch_statement(
 /// An invalid option is refused before anything runs. A failing driver
 /// query runs no batch. A failing batch is rolled back and stops the run;
 /// the error names it and how many batches committed before it, and those
-/// stay committed.
+/// stay committed. No batch begins after the calling statement was cancelled
+/// or ran out of time.
 fn iterate_invoke(
-    scheduler: &dyn SchedulerControl,
-    caller: &CallerContext,
+    scheduler: Arc<dyn SchedulerControl>,
+    caller: CallerContext,
     args: &[ColumnarValue],
 ) -> Result<SendableRecordBatchStream, FnError> {
     let query = extract_utf8(args, 0, "query")?;
@@ -767,9 +771,33 @@ fn iterate_invoke(
     let options_json = extract_utf8(args, 2, "options_json")?;
     let options = parse_iterate_options(&options_json)
         .map_err(|e| FnError::new(0xB38, e.to_string()).with_cause(e))?;
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("batches", DataType::Int64, false),
+        Field::new("total", DataType::Int64, false),
+    ]));
+    Ok(blocking_batch_stream(Arc::clone(&schema), move || {
+        iterate(
+            &*scheduler,
+            &caller,
+            &query,
+            &mutating_query,
+            &options,
+            schema,
+        )
+    }))
+}
 
+/// The work of [`iterate_invoke`], on a thread that may wait.
+fn iterate(
+    scheduler: &dyn SchedulerControl,
+    caller: &CallerContext,
+    query: &str,
+    mutating_query: &str,
+    options: &IterateOptions,
+    schema: SchemaRef,
+) -> Result<RecordBatch, FnError> {
     let driver = scheduler
-        .query_rows(caller, &query, &options.params)
+        .query_rows(caller, query, &options.params)
         .map_err(|e| {
             FnError::new(
                 0xB39,
@@ -784,7 +812,7 @@ fn iterate_invoke(
     let plan = BatchPlan::new(
         &driver.columns,
         &driver.rows,
-        &mutating_query,
+        mutating_query,
         scheduler.has_authz_policy(),
     );
     let batch_count = total.div_ceil(options.batch_size);
@@ -808,8 +836,9 @@ fn iterate_invoke(
         if plan.matches_elements() {
             params.insert(BATCH_ROWS_PARAM.to_owned(), plan.rows(chunk));
         }
-        scheduler
-            .submit_cypher_with_params(caller, &plan.statement, &params)
+        uni_common::statement_limits::check()
+            .map_err(|e| FnError::new(0xB3A, e.to_string()).with_cause(e))
+            .and_then(|()| scheduler.submit_cypher_with_params(caller, &plan.statement, &params))
             .map_err(|e| {
                 // A typed error reaches the caller as its own variant, which
                 // cannot say how far the run got; the log does.
@@ -837,18 +866,13 @@ fn iterate_invoke(
         committed += 1;
     }
 
-    let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("batches", DataType::Int64, false),
-        Field::new("total", DataType::Int64, false),
-    ]));
     let as_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let cols: Vec<Arc<dyn Array>> = vec![
         Arc::new(Int64Array::from(vec![as_i64(committed)])),
         Arc::new(Int64Array::from(vec![as_i64(total)])),
     ];
-    let batch = RecordBatch::try_new(schema, cols)
-        .map_err(|e| FnError::new(0xB36, format!("uni.periodic.iterate: build batch: {e}")))?;
-    Ok(batch_into_stream(batch))
+    RecordBatch::try_new(schema, cols)
+        .map_err(|e| FnError::new(0xB36, format!("uni.periodic.iterate: build batch: {e}")))
 }
 
 fn commit_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchStream, FnError> {
@@ -865,15 +889,21 @@ fn extract_utf8(args: &[ColumnarValue], idx: usize, field: &str) -> Result<Strin
 }
 
 fn single_bool(name: &str, value: bool) -> Result<SendableRecordBatchStream, FnError> {
-    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+    Ok(batch_into_stream(bool_batch(bool_schema(name), value)?))
+}
+
+fn bool_schema(name: &str) -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
         name,
         DataType::Boolean,
         false,
-    )]));
+    )]))
+}
+
+fn bool_batch(schema: SchemaRef, value: bool) -> Result<RecordBatch, FnError> {
     let arr = Arc::new(BooleanArray::from(vec![value])) as Arc<dyn Array>;
-    let batch = RecordBatch::try_new(schema, vec![arr])
-        .map_err(|e| FnError::new(0xB35, format!("uni.periodic.*: failed to build batch: {e}")))?;
-    Ok(batch_into_stream(batch))
+    RecordBatch::try_new(schema, vec![arr])
+        .map_err(|e| FnError::new(0xB35, format!("uni.periodic.*: failed to build batch: {e}")))
 }
 
 #[cfg(test)]
@@ -928,6 +958,16 @@ mod tests {
 
     fn utf8(s: &str) -> ColumnarValue {
         ColumnarValue::Scalar(ScalarValue::Utf8(Some(s.to_owned())))
+    }
+
+    /// Calls `p` and reads its rows, which is when it runs its statements.
+    async fn call(
+        p: &PeriodicProcPlugin,
+        ctx: ProcedureContext<'_>,
+        args: &[ColumnarValue],
+    ) -> Result<Vec<RecordBatch>, datafusion::error::DataFusionError> {
+        use futures::TryStreamExt;
+        p.invoke(ctx, args).expect("invoke").try_collect().await
     }
 
     fn plugin(proc: PeriodicProc, rec: Arc<RecordingScheduler>) -> PeriodicProcPlugin {
@@ -1007,17 +1047,18 @@ mod tests {
         let rec = Arc::new(RecordingScheduler::default());
         let p = plugin(PeriodicProc::Submit, rec.clone());
         let args = vec![utf8("CREATE (:Job {at: timestamp()})")];
-        let _ = p
-            .invoke(ProcedureContext::default(), &args)
-            .expect("invoke");
+        let rows = call(&p, ProcedureContext::default(), &args)
+            .await
+            .expect("submit");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let cy = rec.submitted_cyphers.lock();
         assert_eq!(cy.len(), 1);
         assert!(cy[0].contains("CREATE (:Job"));
     }
 
     /// Both procedures hand every statement they run the caller's principal.
-    #[test]
-    fn submit_and_iterate_run_as_the_caller() {
+    #[tokio::test]
+    async fn submit_and_iterate_run_as_the_caller() {
         let principal = uni_plugin::traits::connector::Principal {
             id: "alice".to_owned(),
             groups: vec![],
@@ -1028,12 +1069,13 @@ mod tests {
             PeriodicProc::Submit,
             &(rec.clone() as Arc<dyn SchedulerControl>),
         );
-        let _ = p
-            .invoke(
-                ProcedureContext::default().with_principal(&principal),
-                &[utf8("CREATE (:Job)")],
-            )
-            .expect("invoke");
+        call(
+            &p,
+            ProcedureContext::default().with_principal(&principal),
+            &[utf8("CREATE (:Job)")],
+        )
+        .await
+        .expect("submit");
         assert_eq!(*rec.callers.lock(), vec![Some("alice".to_owned())]);
 
         let it = Arc::new(IteratingScheduler {
@@ -1044,12 +1086,13 @@ mod tests {
             PeriodicProc::Iterate,
             &(it.clone() as Arc<dyn SchedulerControl>),
         );
-        let _ = p
-            .invoke(
-                ProcedureContext::default().with_principal(&principal),
-                &iterate_args(r#"{"batchSize": 2}"#),
-            )
-            .expect("invoke");
+        call(
+            &p,
+            ProcedureContext::default().with_principal(&principal),
+            &iterate_args(r#"{"batchSize": 2}"#),
+        )
+        .await
+        .expect("iterate");
         assert_eq!(
             *it.callers.lock(),
             vec![Some("alice".to_owned()); 3],
@@ -1140,12 +1183,13 @@ mod tests {
             PeriodicProc::Iterate,
             &(rec.clone() as Arc<dyn SchedulerControl>),
         );
-        let _ = p
-            .invoke(
-                ProcedureContext::default(),
-                &iterate_args(r#"{"batchSize": 2, "params": {"k": 7}}"#),
-            )
-            .expect("invoke");
+        call(
+            &p,
+            ProcedureContext::default(),
+            &iterate_args(r#"{"batchSize": 2, "params": {"k": 7}}"#),
+        )
+        .await
+        .expect("iterate");
         let queried = rec.queried.lock();
         assert_eq!(queried.len(), 1);
         assert_eq!(queried[0].0, "MATCH (n) RETURN n.id AS id");
@@ -1181,20 +1225,16 @@ mod tests {
             PeriodicProc::Iterate,
             &(rec.clone() as Arc<dyn SchedulerControl>),
         );
-        match p.invoke(
+        let message = call(
+            &p,
             ProcedureContext::default(),
             &iterate_args(r#"{"batchSize": 2}"#),
-        ) {
-            Ok(_) => panic!("a failing batch must fail the call"),
-            Err(e) => {
-                assert!(e.message.contains("batch 3 of 3"), "{}", e.message);
-                assert!(
-                    e.message.contains("after 2 batch(es) committed"),
-                    "{}",
-                    e.message
-                );
-            }
-        }
+        )
+        .await
+        .expect_err("a failing batch must fail the call")
+        .to_string();
+        assert!(message.contains("batch 3 of 3"), "{message}");
+        assert!(message.contains("after 2 batch(es) committed"), "{message}");
         assert_eq!(rec.batches.lock().len(), 2);
     }
 

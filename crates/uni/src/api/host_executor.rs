@@ -48,9 +48,10 @@ impl UniInnerCypherExecutor {
     /// transaction timeout (never more than the configured query timeout).
     /// A deadline already passed runs nothing.
     ///
-    /// `block_in_place` panics on a current-thread tokio runtime, which
-    /// `#[tokio::test]` uses by default, so that flavor is refused with a
-    /// stable `Err`.
+    /// The thread of a single-threaded runtime cannot wait for a statement,
+    /// which needs that thread, so there nothing runs and the caller is told.
+    /// The procedures and jobs that come here run on
+    /// [`uni_plugin::host::spawn_blocking`], which works on every runtime.
     fn block_on_session<T, F, Fut>(&self, caller: &CallerContext, work: F) -> Result<T, UniError>
     where
         F: FnOnce(crate::api::session::Session) -> Fut,
@@ -81,12 +82,13 @@ impl UniInnerCypherExecutor {
         };
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|e| unavailable(format!("UniInnerCypherExecutor: no tokio handle: {e}")))?;
-        if !matches!(
-            handle.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        ) {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            && !uni_plugin::host::on_blocking_thread()
+        {
             return Err(unavailable(
-                "UniInnerCypherExecutor: current-thread runtime cannot block_in_place".to_owned(),
+                "the thread of a single-threaded runtime cannot wait for a statement; the \
+                 statement did not run (call from `uni_plugin::host::spawn_blocking`)"
+                    .to_owned(),
             ));
         }
         let mut session = crate::api::session::Session::new(inner);

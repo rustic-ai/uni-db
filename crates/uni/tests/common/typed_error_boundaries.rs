@@ -18,8 +18,7 @@
 //! The inner error now travels as the source of the error that carries it,
 //! and the API takes the variant from there.
 //!
-//! The procedures run Cypher on the host through `block_in_place`, so the
-//! tests use the multi-thread runtime.
+//! `plugin::on_every_runtime` runs the procedures on both kinds of runtime.
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(typed_error_boundaries)'

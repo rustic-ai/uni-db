@@ -267,9 +267,9 @@ async fn an_unwind_under_an_aggregate_stops_at_the_deadline() -> Result<()> {
     Ok(())
 }
 
-/// A declared procedure's body runs as an inner query, inside the caller's poll
-/// and under `block_in_place`, so neither the caller's `tokio::time::timeout`
-/// nor its cancellation race can interrupt it. Its own checks must spend the
+/// A declared procedure's body runs as an inner query, inside the caller's poll,
+/// so neither the caller's `tokio::time::timeout` nor its cancellation race can
+/// interrupt it between two of its waits. Its own checks must spend the
 /// caller's budget: the inner executor used to start a fresh
 /// `query_timeout` of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

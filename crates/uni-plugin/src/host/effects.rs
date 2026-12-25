@@ -98,6 +98,16 @@ impl TransactionEffects {
         effects.iter().for_each(|e| e.publish());
     }
 
+    /// Hands the changes over, for work that outlives the transaction.
+    ///
+    /// A later [`rollback`](Self::rollback) of `self` no longer undoes them.
+    #[must_use]
+    pub fn take(&self) -> Self {
+        Self {
+            list: Mutex::new(std::mem::take(&mut *self.lock())),
+        }
+    }
+
     /// Settles every change as committed.
     pub fn commit(&self) {
         let effects = std::mem::take(&mut *self.lock());

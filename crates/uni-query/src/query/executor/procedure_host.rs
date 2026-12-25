@@ -610,9 +610,9 @@ impl QueryProcedureHost {
         if let Some(counters) = counters {
             executor.set_counters(Arc::clone(counters));
         }
-        // The inner query runs inside the outer one's poll -- and, for a
-        // declared procedure, under `block_in_place` -- so the outer
-        // `tokio::time::timeout` and cancellation race cannot interrupt it.
+        // The inner query runs inside the outer one's poll, so the outer
+        // `tokio::time::timeout` and cancellation race cannot interrupt it
+        // between two of its waits.
         // Only its own checks can, and they must spend the caller's budget.
         if let Some(clock) = deadline {
             executor.inherit_deadline(clock.clone());

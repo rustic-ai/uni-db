@@ -67,8 +67,6 @@ const CALLS: [&str; 2] = [
 /// Markers each form of [`CALLS`] creates.
 const MADE: [i64; 2] = [1, 2];
 
-/// Requires the multi-thread runtime: the declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_procedure_in_transaction_rollback_discards_writes() -> Result<()> {
     let (db, session) = with_write_procedures().await?;

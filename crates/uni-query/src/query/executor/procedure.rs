@@ -1143,8 +1143,8 @@ impl Executor {
         // The body reads the version-pinned storage inside a transaction, as
         // the outer query's own scans do, sees its L0 view, writes through its
         // writer (a declared `WRITE` procedure) and spends its budget: it runs
-        // inside this poll and under `block_in_place`, where the caller's
-        // timeout and cancellation cannot reach it.
+        // inside this poll, where the caller's timeout and cancellation cannot
+        // reach it between two waits.
         let host =
             crate::query::executor::procedure_host::QueryProcedureHost::from_executor(self, ctx)?;
         let caller_deadline = self.procedure_budget(ctx).0.effective();

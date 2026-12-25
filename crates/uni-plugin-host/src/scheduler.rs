@@ -12,7 +12,7 @@
 //!   the host's [`PluginRegistry`],
 //! - dispatches each provider's
 //!   [`execute`](uni_plugin::traits::background::BackgroundJobProvider::execute)
-//!   on [`tokio::task::spawn_blocking`] (the trait method is sync;
+//!   on [`uni_plugin::host::spawn_blocking`] (the trait method is sync;
 //!   providers that need async work `Handle::current().block_on(...)`
 //!   inside),
 //! - reports lifecycle transitions to the configured
@@ -247,9 +247,9 @@ impl JobHost for SchedulerJobHost {
 
     fn compact_storage(&self) -> Result<(), uni_plugin::FnError> {
         // `StorageManager::compact` is async; bridge sync→async via
-        // `block_in_place` + `Handle::current().block_on(...)`. Safe
-        // because the job's `execute()` already runs on
-        // `spawn_blocking`, which is a multi-thread tokio worker.
+        // `block_in_place` + `Handle::current().block_on(...)`. Safe on
+        // every runtime, because the job's `execute()` runs on a thread of
+        // the blocking pool.
         let storage = Arc::clone(&self.storage);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move { storage.compact().await })
@@ -273,7 +273,7 @@ impl JobHost for SchedulerJobHost {
         // runs, and the job is told so: reporting success here made a
         // scheduled job (and `uni.periodic.submit`, which used to come
         // through here) report work that never happened. The executor owns
-        // the `block_in_place`/current-thread-runtime guard and the
+        // the check that this thread may wait and the
         // Session/tx/commit body — see `UniInnerCypherExecutor` in `uni-db`.
         let exec = self.host_executor.get().ok_or_else(|| {
             uni_plugin::FnError::new(
@@ -570,7 +570,7 @@ fn dispatch_one_tick(
             scheduler.mark_finished(&id, false);
             circuit_breaker.record_failure(&plugin_id, &id);
             let persistence = Arc::clone(persistence);
-            tracker.track_task(tokio::task::spawn_blocking(move || {
+            tracker.track_task(uni_plugin::host::spawn_blocking(move || {
                 if let Err(e) = persistence.record_finished(&id, now, false) {
                     tracing::warn!(job = %id, error = %e, "scheduler: record_finished failed");
                 }
@@ -625,7 +625,7 @@ async fn run_job(
     let started = {
         let persistence = Arc::clone(&persistence);
         let id = id.clone();
-        tokio::task::spawn_blocking(move || persistence.record_started(&id, started_at)).await
+        uni_plugin::host::spawn_blocking(move || persistence.record_started(&id, started_at)).await
     };
     match started {
         Ok(Ok(())) => {}
@@ -642,7 +642,7 @@ async fn run_job(
     }
 
     let cancel_for_select = cancel.clone();
-    let mut blocking = tokio::task::spawn_blocking(move || {
+    let mut blocking = uni_plugin::host::spawn_blocking(move || {
         let mut ctx = JobContext::new(cancel, None);
         // The host Arc is held by `job_host` for the entire scope of
         // this closure, so the borrow stays valid for the synchronous
@@ -705,8 +705,10 @@ async fn run_job(
     }
     let finished = {
         let id = id.clone();
-        tokio::task::spawn_blocking(move || persistence.record_finished(&id, finished_at, success))
-            .await
+        uni_plugin::host::spawn_blocking(move || {
+            persistence.record_finished(&id, finished_at, success)
+        })
+        .await
     };
     match finished {
         Ok(Ok(())) => {}

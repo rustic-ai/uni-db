@@ -210,8 +210,6 @@ async fn fixture(flush_base: bool, flush_fork: bool) -> Result<Fixture> {
 /// The flush combinations every case runs under: (primary data, fork data).
 const FLUSHES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
-/// Requires the multi-thread runtime: a declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn procedure_reads_in_transaction_on_fork_see_the_forks_data() -> Result<()> {
     let mut failures = Vec::new();

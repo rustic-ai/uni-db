@@ -3561,8 +3561,6 @@ async fn db_with_per_row_procedure() -> Result<Uni> {
     Ok(db)
 }
 
-/// Requires the multi-thread runtime: the declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_procedure_called_per_row_shares_the_statements_memory_budget() -> Result<()> {
     let db = db_with_per_row_procedure().await?;

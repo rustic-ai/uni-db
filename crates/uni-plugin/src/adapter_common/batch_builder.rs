@@ -14,9 +14,12 @@
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{ArrowError, SchemaRef};
+use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
+
+use crate::errors::{FnError, fn_error_to_datafusion};
 
 /// Construct a single-row [`RecordBatch`] from the supplied schema and
 /// column arrays.
@@ -86,4 +89,50 @@ pub fn batch_into_stream(batch: RecordBatch) -> SendableRecordBatchStream {
     let schema = batch.schema();
     let stream = stream::iter(vec![Ok(batch)]);
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
+/// Streams the one batch that `work` makes, on a thread of its own.
+///
+/// For a procedure that runs statements through the host and waits for them,
+/// which the thread of a single-threaded runtime cannot do. `work` starts when
+/// the stream is first polled ([`crate::host::spawn_blocking`]) and is not
+/// interrupted when the stream is dropped: work of several steps calls
+/// `uni_common::statement_limits::check` between them.
+///
+/// # Panics
+///
+/// The stream panics when it is polled outside a tokio runtime, and passes on
+/// a panic of `work`.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use arrow_schema::Schema;
+/// use futures::StreamExt;
+/// use uni_plugin::FnError;
+/// use uni_plugin::adapter_common::batch_builder::blocking_batch_stream;
+///
+/// let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// runtime.block_on(async {
+///     let work = || Err(FnError::new(0x100, "no batch"));
+///     let mut stream = blocking_batch_stream(Arc::new(Schema::empty()), work);
+///     let error = stream.next().await.unwrap().unwrap_err();
+///     assert!(error.to_string().contains("no batch"));
+/// });
+/// ```
+#[must_use]
+pub fn blocking_batch_stream<F>(schema: SchemaRef, work: F) -> SendableRecordBatchStream
+where
+    F: FnOnce() -> Result<RecordBatch, FnError> + Send + 'static,
+{
+    let batch = async move {
+        match crate::host::spawn_blocking(work).await {
+            Ok(made) => made.map_err(|e| fn_error_to_datafusion(e.to_string(), e)),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime shut down before the work began.
+            Err(e) => Err(DataFusionError::Execution(format!("did not run: {e}"))),
+        }
+    };
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream::once(batch)))
 }

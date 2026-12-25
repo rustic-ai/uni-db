@@ -1044,7 +1044,7 @@ impl TriggerRouter {
                                     if let Some(h) = host.as_ref() {
                                         c = c.with_host(Arc::clone(h));
                                     }
-                                    plugin.fire(c, &mb_inner)
+                                    uni_plugin::host::allow_blocking(|| plugin.fire(c, &mb_inner))
                                 }));
                             handle_fire_outcome(result, &name, "async trigger", |until| {
                                 enqueue_deferral(

@@ -18,10 +18,13 @@
 
 // Rust guideline compliant
 
+pub mod blocking;
 pub mod context;
 pub mod effects;
 pub mod principal;
 
+#[doc(inline)]
+pub use blocking::{allow_blocking, on_blocking_thread, spawn_blocking};
 #[doc(inline)]
 pub use context::build_procedure_context;
 #[doc(inline)]

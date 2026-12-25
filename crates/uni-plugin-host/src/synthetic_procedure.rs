@@ -19,12 +19,14 @@ use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
-use uni_plugin::adapter_common::batch_builder::batch_into_stream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::TryFutureExt;
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::{FnError, PluginRegistry};
 use uni_plugin_custom::{DeclaredPlugin, ProcedureBodySynthesizer};
+use uni_query::query::executor::procedure_host::QueryProcedureHost;
 
 /// A procedure whose `invoke()` runs a stored Cypher body through the
 /// host's write-enabled `execute_inner_query`.
@@ -129,16 +131,15 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                 )
             })?
             .as_any();
-        let host: &uni_query::query::executor::procedure_host::QueryProcedureHost =
-            host_any.downcast_ref().ok_or_else(|| {
-                FnError::new(
-                    0xD01,
-                    format!(
-                        "declared procedure `{}`: host is not a QueryProcedureHost",
-                        self.qname
-                    ),
-                )
-            })?;
+        let host: &QueryProcedureHost = host_any.downcast_ref().ok_or_else(|| {
+            FnError::new(
+                0xD01,
+                format!(
+                    "declared procedure `{}`: host is not a QueryProcedureHost",
+                    self.qname
+                ),
+            )
+        })?;
 
         // Build the params map from positional args by name; the host has
         // checked their number against the signature.
@@ -157,58 +158,77 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
         }
 
         let body = self.body.clone();
-        let mode = self.mode;
-        let host_clone = host.clone();
-        let qname = self.qname.clone();
-
-        // Bridge the sync `invoke()` to async `execute_inner_query`
-        // via `block_in_place` + `Handle::current().block_on(...)`.
-        // Requires a multi-thread tokio runtime — which is `Uni`'s
-        // default. (`Uni::build_sync` constructs one explicitly.)
-        let rows: Vec<std::collections::HashMap<String, uni_common::Value>> =
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async move {
-                    host_clone.execute_inner_query(&body, &params, mode).await
-                })
-            })
-            .map_err(|e| {
-                // The body's typed error (a constraint violation, a policy
-                // denial) stays the cause, so the caller gets its variant.
-                uni_query::typed_error::fn_error_with(
-                    0xD03,
-                    format!("declared procedure `{qname}` execution: {e}"),
-                    e,
-                )
-            })?;
-
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
             "row_json",
             DataType::Utf8,
             false,
         )]));
-        // #233 Tier 1: `unwrap_or_else(|_| "{}")` emitted a literal empty
-        // JSON object as a REAL row, indistinguishable from a procedure that
-        // genuinely yielded an empty object.
-        let row_jsons: Vec<String> = rows
-            .iter()
-            .map(|r| {
-                serde_json::to_string(r).map_err(|e| {
-                    FnError::new(
-                        0xD05,
-                        format!("declared procedure `{}`: encode row: {e}", self.qname),
-                    )
-                })
-            })
-            .collect::<Result<Vec<String>, FnError>>()?;
-        let arr = Arc::new(StringArray::from(row_jsons)) as Arc<dyn Array>;
-        let batch = RecordBatch::try_new(schema, vec![arr]).map_err(|e| {
-            FnError::new(
-                0xD04,
-                format!("declared procedure `{}`: build batch: {e}", self.qname),
+        // The body runs as the stream is polled, inside the caller's poll:
+        // nothing waits on a thread, so it runs on every runtime.
+        let batch = run_body(
+            host.clone(),
+            self.qname.clone(),
+            body,
+            params,
+            self.mode,
+            Arc::clone(&schema),
+        )
+        .map_err(uni_query::typed_error::df_error);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::once(batch),
+        )))
+    }
+}
+
+/// Runs the body of the declared procedure `qname` and encodes each of its rows
+/// as one JSON text.
+///
+/// # Errors
+///
+/// `0xD03` for an error of the body, with its cause, and `0xD04` or `0xD05`
+/// for rows that cannot be encoded.
+async fn run_body(
+    host: QueryProcedureHost,
+    qname: String,
+    body: String,
+    params: uni_common::Params,
+    mode: ProcedureMode,
+    schema: SchemaRef,
+) -> Result<RecordBatch, FnError> {
+    let rows = host
+        .execute_inner_query(&body, &params, mode)
+        .await
+        .map_err(|e| {
+            // The body's typed error (a constraint violation, a policy
+            // denial) stays the cause, so the caller gets its variant.
+            uni_query::typed_error::fn_error_with(
+                0xD03,
+                format!("declared procedure `{qname}` execution: {e}"),
+                e,
             )
         })?;
-        Ok(batch_into_stream(batch))
-    }
+    // #233 Tier 1: `unwrap_or_else(|_| "{}")` emitted a literal empty
+    // JSON object as a REAL row, indistinguishable from a procedure that
+    // genuinely yielded an empty object.
+    let row_jsons: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            serde_json::to_string(r).map_err(|e| {
+                FnError::new(
+                    0xD05,
+                    format!("declared procedure `{qname}`: encode row: {e}"),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let column = Arc::new(StringArray::from(row_jsons)) as Arc<dyn Array>;
+    RecordBatch::try_new(schema, vec![column]).map_err(|e| {
+        FnError::new(
+            0xD04,
+            format!("declared procedure `{qname}`: build batch: {e}"),
+        )
+    })
 }
 
 /// Host-side [`ProcedureBodySynthesizer`] implementation.
@@ -260,10 +280,10 @@ pub(crate) fn judge_of(
     ctx: &ProcedureContext<'_>,
     registry: &Arc<PluginRegistry>,
 ) -> uni_query::authz::Judge {
-    match ctx.host.and_then(|h| {
-        h.as_any()
-            .downcast_ref::<uni_query::query::executor::procedure_host::QueryProcedureHost>()
-    }) {
+    match ctx
+        .host
+        .and_then(|h| h.as_any().downcast_ref::<QueryProcedureHost>())
+    {
         Some(host) => host.judge(),
         None => uni_query::authz::Judge::new(
             uni_query::PluginContext::current_or(Some(Arc::clone(registry))),

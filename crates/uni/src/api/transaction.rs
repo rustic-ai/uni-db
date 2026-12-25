@@ -1586,9 +1586,20 @@ impl Transaction {
             Err(other) => UniError::Internal(other),
         })?;
         if on_fork {
-            self.effects.publish();
+            // The records are statements on the primary, waited for on a thread
+            // that may. The changes go with them: this commit is final, also
+            // when its future is dropped here.
+            let effects = self.effects.take();
+            let published = uni_plugin::host::spawn_blocking(move || {
+                effects.publish();
+                effects.commit();
+            });
+            if let Err(e) = published.await {
+                warn!(error = %e, "the records of a fork's declarations were not written");
+            }
+        } else {
+            self.effects.commit();
         }
-        self.effects.commit();
         // Test seam: the commit is durable and visible, the writer's
         // serialization lock is released, and its notification is not yet
         // published. Another commit can complete in this window, which is what

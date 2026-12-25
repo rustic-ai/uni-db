@@ -12,8 +12,7 @@
 //! its session-scoped plugins and remaining deadline), so the policy sees
 //! the caller for every statement the procedure runs.
 //!
-//! The procedures run Cypher on the host through `block_in_place`, so every
-//! test uses the multi-thread runtime.
+//! `plugin::on_every_runtime` runs the procedures on both kinds of runtime.
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration -E 'test(periodic_principal)'

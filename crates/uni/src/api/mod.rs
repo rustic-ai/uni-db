@@ -3961,8 +3961,10 @@ impl UniBuilder {
                             // on a `current_thread` runtime is every task.
                             let (ec, queue) = (Arc::clone(&ec), Arc::clone(&queue));
                             let tick = tokio::task::spawn_blocking(move || {
-                                ec.flush_due(std::time::Instant::now());
-                                queue.tick();
+                                uni_plugin::host::allow_blocking(|| {
+                                    ec.flush_due(std::time::Instant::now());
+                                    queue.tick();
+                                });
                             });
                             if let Err(e) = tick.await {
                                 tracing::error!(error = %e, "deferral tick did not complete");

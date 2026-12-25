@@ -8,8 +8,7 @@
 //! rows, `batchSize` at a time, to the mutating query, each batch in its own
 //! transaction; every option is honoured or refused.
 //!
-//! The procedure runs Cypher on the host through `block_in_place`, so every
-//! test uses the multi-thread runtime.
+//! `plugin::on_every_runtime` runs it on both kinds of runtime.
 
 use anyhow::Result;
 use uni_db::{Uni, UniError};

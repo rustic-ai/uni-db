@@ -217,10 +217,9 @@ impl TriggerPlugin for SyntheticTriggerPlugin {
             let host_clone = host.clone();
             let qname = self.qname.clone();
 
-            // Bridge the sync `fire()` to async `execute_inner_query`
-            // via `block_in_place` + `Handle::current().block_on(...)`,
-            // mirroring `SyntheticProcedurePlugin::invoke`. Requires a
-            // multi-thread tokio runtime (Uni's default). The action
+            // Bridge the sync `fire()` to async `execute_inner_query`.
+            // A declared trigger is always `Async`, so it fires on a thread
+            // of the blocking pool, which may wait on every runtime. The action
             // runs in Write mode so `CREATE` / `SET` / `MERGE` land and
             // commit through the outer writer.
             tokio::task::block_in_place(|| {

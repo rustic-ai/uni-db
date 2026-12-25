@@ -50,8 +50,7 @@ async fn unknown_yield_column_is_refused() -> Result<()> {
 }
 
 /// A declared procedure yields `row_json`; any other name returned a column
-/// of NULLs, one per row the body produced. (A declared procedure runs its
-/// body with `block_in_place`, which needs the multi-threaded runtime.)
+/// of NULLs, one per row the body produced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_yield_of_a_declared_procedure_is_refused() -> Result<()> {
     let db = Uni::in_memory().build().await?;

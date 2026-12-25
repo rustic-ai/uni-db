@@ -19,7 +19,7 @@ use uni_plugin::scheduler::CallerContext;
 /// `FnError` that keeps the `UniError` as its cause
 /// ([`uni_plugin::FnError::with_cause`]), so a statement's typed error (an
 /// `AuthorizationDenied`, a constraint violation) reaches the caller of
-/// `uni.periodic.*` as the same variant. The current-thread-runtime guard / `block_in_place` handling
+/// `uni.periodic.*` as the same variant. The check that the thread may wait
 /// lives in the host's implementation, not here.
 ///
 /// Every statement runs as a [`CallerContext`]: the calling session's

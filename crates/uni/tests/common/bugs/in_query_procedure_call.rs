@@ -295,8 +295,6 @@ async fn markers(db: &Uni) -> Result<i64> {
     Ok(res.rows()[0].get::<i64>("n")?)
 }
 
-/// Requires the multi-thread runtime: the declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_query_procedure_call_writes_once_per_row() -> Result<()> {
     let (db, session) = with_marker_procedure().await?;

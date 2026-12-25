@@ -145,9 +145,7 @@ async fn declare_aggregate_round_trip_via_cypher() -> Result<()> {
 /// Requires the FU-1 principal-plumbing fix (Transaction →
 /// `CURRENT_PRINCIPAL` task-local → `ProcedureContext::with_principal`)
 /// so the capability gate on `declareProcedure WRITE` admits a
-/// principal holding `Capability::ProcedureWrites`. Requires the
-/// multi-thread runtime because `SyntheticProcedurePlugin` bridges
-/// sync→async via `tokio::task::block_in_place`.
+/// principal holding `Capability::ProcedureWrites`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_procedure_write_mode_creates_nodes() -> Result<()> {
     use std::sync::Arc;

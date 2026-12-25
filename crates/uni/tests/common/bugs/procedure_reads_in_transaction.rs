@@ -163,8 +163,6 @@ async fn in_tx(tx: &uni_db::Transaction, probe: Probe, root: i64) -> Result<(i64
     Ok((seen, oracle))
 }
 
-/// Requires the multi-thread runtime: a declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn procedure_reads_in_transaction_see_the_transactions_writes() -> Result<()> {
     let mut failures = Vec::new();
