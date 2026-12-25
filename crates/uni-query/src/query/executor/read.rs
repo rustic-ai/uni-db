@@ -2325,8 +2325,8 @@ impl Executor {
             let Expr::FunctionCall {
                 name,
                 args,
+                distinct,
                 window_spec: Some(window_spec),
-                ..
             } = window_expr
             else {
                 return Err(anyhow!(
@@ -2391,6 +2391,22 @@ impl Executor {
                             &window_spec.order_by,
                         )
                     });
+                }
+
+                if matches!(name_upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
+                    let folded = self.fold_window(
+                        Accumulator::new(name, *distinct),
+                        args.first(),
+                        row_indices,
+                        &order_keys,
+                        &rows,
+                        params,
+                    )?;
+                    let column = window_expr.to_string_repr();
+                    for (&row_idx, value) in row_indices.iter().zip(folded) {
+                        rows[row_idx].insert(column.clone(), value);
+                    }
+                    continue;
                 }
 
                 // Compute window function values for this partition
@@ -2575,6 +2591,36 @@ impl Executor {
         }
 
         Ok(rows)
+    }
+
+    /// What an aggregate over a window answers for each row of a partition.
+    ///
+    /// `partition` holds the indices of its rows in window order. A row's
+    /// frame ends with its last peer, a row with the same `order_keys`; without
+    /// an `ORDER BY` every row is a peer, and the frame is the partition.
+    fn fold_window(
+        &self,
+        mut running: Accumulator,
+        arg: Option<&Expr>,
+        partition: &[usize],
+        order_keys: &[Vec<Vec<u8>>],
+        rows: &[HashMap<String, Value>],
+        params: &uni_common::Params,
+    ) -> Result<Vec<Value>> {
+        let arg = arg.filter(|arg| !matches!(arg, Expr::Wildcard));
+        let mut folded = Vec::with_capacity(partition.len());
+        for peers in partition.chunk_by(|&a, &b| order_keys[a] == order_keys[b]) {
+            for &row in peers {
+                let value = match arg {
+                    Some(arg) => self.window_operand(arg, &rows[row], params)?,
+                    None => Value::Null,
+                };
+                running.update(&value, arg.is_none())?;
+            }
+            let value = running.finish();
+            folded.extend(peers.iter().map(|_| value.clone()));
+        }
+        Ok(folded)
     }
 
     /// The value of an operand of a window function for `row`.
