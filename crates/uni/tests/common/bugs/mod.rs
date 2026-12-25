@@ -328,3 +328,6 @@ pub mod nulls_are_one_group;
 
 // Rows are grouped by which node, relationship or path they hold.
 pub mod elements_group_by_identity;
+
+// Every entry point runs a statement the same way: snapshot, rules, limits, clock.
+pub mod one_statement_runner;

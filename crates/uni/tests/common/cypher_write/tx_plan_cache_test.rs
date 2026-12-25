@@ -3,7 +3,7 @@
 //
 // Tests for the transaction-write-path plan cache (Lever A).
 //
-// `UniInner::execute_internal_with_tx_l0` caches the pre-rewrite logical plan
+// The statement runner (`api/statement.rs`) caches the pre-rewrite logical plan
 // keyed by query-text hash + schema version. The critical correctness
 // invariant: a cached plan is *parameter-value independent* — reused across
 // batches of the same statement shape, with the new parameter values binding

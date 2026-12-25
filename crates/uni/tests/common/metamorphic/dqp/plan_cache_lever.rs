@@ -92,10 +92,7 @@ impl Lever for PlanCacheLever {
     /// the lever would compare a cached plan against a cached plan while still
     /// reporting full activation.
     ///
-    /// The counter is a `SessionMetrics` delta, not `QueryResult::plan_cache_hit`
-    /// — that field is assigned at exactly one site, on the write path, and is
-    /// permanently `false` for a read. `feasibility.rs` pins that fact, and
-    /// `observe_cached` exists because of it.
+    /// The counter is a `SessionMetrics` delta, which `observe_cached` takes.
     fn activated(&self, a: &Observed, b: &Observed) -> bool {
         b.witness.plan_cache_hits > 0 && a.witness.plan_cache_hits == 0
     }

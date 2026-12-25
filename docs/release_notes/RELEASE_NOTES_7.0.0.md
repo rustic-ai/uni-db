@@ -213,6 +213,10 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A statement dropped after it began to write makes its transaction rollback-only.** Wrapping `tx.execute` in a caller's own timeout and then committing could commit part of the statement. Use the statement's `.timeout(..)`, or retry the transaction.
 - **`commit()` waits for prepared statements still running on other tasks**, up to `commit_timeout`, then fails with `CommitTimeout` and commits nothing.
 - **A prepared `FOR UPDATE` takes its row locks**; it took none.
+- **`apply` and the Cypher commands of a Locy program read the transaction's snapshot.** They also saw what others had committed since. Changes that match only newer rows now do nothing: apply them in a new transaction.
+- **`tx.locy` and `tx.locy_with` use the rules of the session and the transaction**, as `tx.prepare_locy` does. They used the database's, so a rule registered on the database after the session was opened is no longer found. Open a new session, or register the rule on the transaction.
+- **A statement's timeout covers its planning on every route**, and a Cypher command of a Locy program is held to the program's remaining time and its `max_memory`.
+- **`session.cancel()` cancels the session's prepared Locy programs**, as it does prepared queries.
 
 ### Storage, sessions and configuration
 
@@ -277,6 +281,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Physical optimizer rules run**, on every physical plan, including the one `EXPLAIN` builds and discards. A rule that changes the plan's column names or types fails the statement.
 - **Writes to a label served by plugin storage are refused**; they went to native storage and could not be read back. Write through the plugin's store.
 - **A hook installed with `add_plugin` sees the query's parameters**, in `on_parse` and in `before_query`; the map was always empty. A hook that does not read them can return `false` from the new `SessionHook::reads_params`.
+- **The query hooks run once for every statement, on every route.** `session.locy_with`, cursors, `explain`, prepared statements and everything in a transaction ran some of them or none. A hook that refuses statements now refuses those too, and a refused Cypher statement makes its transaction rollback-only. `Transaction::apply` is one statement with the text `<locy-apply>`. The after hooks also run for a statement that fails or is cancelled; `ExecuteContext` has its `source`, `query_type` and `outcome`.
 - **`on_execute_start` and `on_abort` hooks run**; they were never called. A hook that rejects now stops the statement with `UniError::HookRejected`.
 - **Values must fit the declared type exactly**, for arguments and results of every plugin and user function, and for every loader. `2.5` for an integer is a `TypeError`; a type that never converts is refused at planning where it is known. Values used to be truncated, rounded, stringified or nulled. Convert explicitly, or declare `CypherValue`.
 - **Functions and aggregates declared from Cypher return their declared type exactly.** An `int` function whose body yields `2.5` fails. Use `toInteger(...)`, `round(...)` or `toString(...)` in the body.
@@ -339,6 +344,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **The string helpers of `uni_query_functions::datetime` are removed** (`add_duration_to_date`, `add_cypher_duration_to_*`, `parse_duration_to_micros`, `parse_datetime_with_tz` and the like). `uni_common::datetime` has the one parser and the one arithmetic: `TemporalParts`, `parse_duration`, `plus_duration` and `CypherDuration`, whose `add`, `sub`, `multiply` and `divide` now return a `Result`.
 - **`TryFrom<&Value> for Path` takes `Value::Path` only**, not a map with `nodes` and `relationships`.
 - **Capability lists are `AllowList`, not `Vec<SmolStr>`.** Build them with `AllowList::only([..])?`, `AllowList::everything()` or `AllowList::nothing()`. `HostQuery { scopes: Vec::new() }` becomes `everything()`, and an empty `allow` becomes `nothing()`.
+- **`QueryResult::update_parse_timing` and `set_frontend_timing` are removed**, as are `QueryProcedureHost::with_property_manager` and `with_l0_context`: a host takes its state from the statement that calls it.
 - **`LocyPlanBuilder::with_plugin_registry` is removed.** The builder uses the registry of the planner it is given.
 - **`StorageBackend::delete_rows` refuses a filter that matches every row**, as the fork path does. Use `replace_table_atomic` with no batches to clear a table.
 - **`HttpEgress` methods take a `&PermittedUrl`**, which only `CapabilitySet::permit_url` builds. Request `as_url()` and do not follow redirects. `HttpPolicyError::NotAllowed` carries a `UrlRefusal`.
@@ -617,6 +623,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 #### Forks, search, Locy and algorithms
 
+- `SHOW` and `EXPLAIN` work in a session's Locy program. They failed with "DDL/Admin operations should be handled separately".
+- `datetime()` in a statement read through a cursor is the time the statement started, not the time of the first read.
 - Which of several equally good `BEST BY` rows a recursive rule keeps no longer depends on the order they are read in.
 - A recursive `MSUM` that reaches NaN through infinities converges. It ran until the iteration limit.
 - A Locy `=` or `IN` compares nested values, points and zoned times as Cypher does, and `<` answers null for values with no order.
@@ -687,6 +695,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - A `Duration::MAX` timeout or a TTL past the year 9999 means no limit; both panicked.
 - A traversal no longer deadlocks with a write on another thread in the same transaction.
 - Variable-length patterns over an undeclared relationship type honour the time limit, the memory limit and `LIMIT`. They listed every path first, and a small dense graph could use up all memory and abort the process.
+
+- `PROFILE` returns the warnings of its statement, and `QueryMetrics` has the parse and plan times and `plan_cache_hit` on every route. `queries_executed` and `total_queries` count statements in transactions, cursors and prepared statements.
 
 ## Features
 

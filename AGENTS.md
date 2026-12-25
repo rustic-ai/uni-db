@@ -98,6 +98,31 @@
   (`scripts/ci/check_source_patterns.py`, rule `fresh-construction`). Building
   from scratch dropped the plugin registry, parameters, statistics, the L0
   manager or the config at ~19 sites (#362-#365 class K3).
+- **A nested plan gets its statement's state from one handover**, never field by
+  field: `GraphExecutionContext::nested`, `HybridPhysicalPlanner::nested` or
+  `Executor::child`. A new piece of statement state is added there.
+
+## Running a statement — invariants
+- **A Cypher statement runs only through `crates/uni/src/api/statement.rs`.**
+  Describe it as a `StatementRun` and call a terminal (`run_text`, `run_ast`,
+  `run_plan`, `profile_text`, `cursor_text`, `explain_text`). They own the
+  parse, the read-only and parameter checks, time travel, the plan cache, the
+  limits, the deadline (from the start of the statement, planning included),
+  the clock, warnings and metrics. A new option is a field of `StatementRun`.
+  `check_source_patterns.py` (rule `statement-runner`) keeps
+  `.statement_executor(` to the runner, a Locy program's strata and background
+  work.
+- **What runs in a transaction reads and writes through its `TxView`** (buffer,
+  reserved ids, snapshot), taken after the row locks, which can re-pin the
+  snapshot. Never pass the buffer alone.
+- **A caller's statement is observed once**: gate, policies, before hooks, row
+  locks, run, after hooks, in this order. An entry point calls
+  `StatementObserver::start` after the policies and ends the `Observation` with
+  `finish`, `fail` or `watch` (a cursor); a dropped one reports the statement
+  as cancelled. A Locy program uses `ProgramObservation`. What a statement runs
+  in turn (a procedure's or a trigger's body, a command of a program) is part
+  of it and never observed. `hooks::hooks_once_per_statement` lists every route;
+  add a new one there.
 
 ## Inputs are consumed or refused — invariant
 - **Every input is honoured completely or refused with a typed error; never

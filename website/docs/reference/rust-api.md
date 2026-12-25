@@ -1240,10 +1240,10 @@ Intercept queries and commits at the session level. Useful for audit logging, au
 
 ```rust
 pub trait SessionHook: Send + Sync {
-    /// Called before a query. Return Err to reject.
+    /// Called before every statement. Return Err to reject.
     fn before_query(&self, ctx: &HookContext) -> Result<()> { Ok(()) }
 
-    /// Called after a query completes. Panics are caught and logged.
+    /// Called when a statement ends, also by failing. Panics are caught and logged.
     fn after_query(&self, ctx: &HookContext, metrics: &QueryMetrics) {}
 
     /// Called before commit. Return Err to reject.
@@ -1302,6 +1302,13 @@ session.add_hook("audit", AuditHook);
 `Session::add_hook` and the other hook methods are deprecated; a hook registered
 as a plugin (`Uni::add_plugin(uni_plugin_host::hooks::BuiltinHookPlugin::new(...))`)
 fires for every session.
+
+The query hooks run once for every statement that the authorization policies
+allowed: queries, writes, cursors, EXPLAIN, PROFILE, prepared statements and
+Locy programs, in a session or a transaction. `Transaction::apply` is one
+statement with the text `<locy-apply>`. For a statement that fails or is
+cancelled, `after_query` gets its duration and no other metrics; a phased hook
+also gets the outcome.
 
 A plugin can also implement the phased `uni_plugin::traits::hook::SessionHook`
 directly. Its `on_execute_start` runs once per statement, after parse and logical
@@ -1506,7 +1513,7 @@ println!("Total queries: {}", m.total_queries);
 | `compaction_status` | `CompactionStatus` | Current compaction state. |
 | `wal_size_bytes` | `u64` | WAL size in bytes. |
 | `wal_lsn` | `u64` | Highest flushed WAL log sequence number. |
-| `total_queries` | `u64` | Total queries across all sessions. |
+| `total_queries` | `u64` | Cypher statements run by all sessions and their transactions, failed ones included. |
 | `total_commits` | `u64` | Total committed transactions. |
 | `storage_metadata_cache_bytes` | `u64` | Bytes held by the storage engine's (Lance) metadata cache; bounded by `UniConfig::lance_metadata_cache_bytes`. |
 | `storage_index_cache_bytes` | `u64` | Bytes held by the storage engine's index cache; bounded by `UniConfig::lance_index_cache_bytes`. |
@@ -1527,8 +1534,8 @@ Returned by `session.metrics()`.
 |-------|------|-------------|
 | `session_id` | `String` | The session ID. |
 | `active_since` | `Instant` | When the session was created. |
-| `queries_executed` | `u64` | Number of queries. |
-| `locy_evaluations` | `u64` | Number of Locy evaluations. |
+| `queries_executed` | `u64` | Cypher statements of the session and its transactions, failed ones and EXPLAIN included. |
+| `locy_evaluations` | `u64` | Locy programs of the session and its transactions, and calls of `apply`. |
 | `total_query_time` | `Duration` | Cumulative query execution time. |
 | `transactions_committed` | `u64` | Committed transactions. |
 | `transactions_rolled_back` | `u64` | Rolled-back transactions. |

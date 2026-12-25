@@ -59,12 +59,9 @@ pub struct Witness {
     pub snapshot_reads: u64,
     /// Plan-cache hits attributable to this query.
     ///
-    /// **Not** from `QueryMetrics`. `QueryResult::plan_cache_hit` is set at
-    /// exactly one site — `impl_query.rs:808`, on the *write* path — so it is
-    /// permanently `false` for a read and cannot witness anything; a test in
-    /// `feasibility.rs` pins that. The observable that does work is a delta on
-    /// `SessionMetrics::plan_cache_hits`, which only [`observe_cached`] can take
-    /// because it needs the session on both sides of the call.
+    /// A delta on `SessionMetrics::plan_cache_hits`, which only
+    /// [`observe_cached`] can take because it needs the session on both sides
+    /// of the call.
     ///
     /// So this field is `0` under plain [`observe`], and non-zero only where a
     /// lever has deliberately measured it. A lever must not read it unless it

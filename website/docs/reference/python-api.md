@@ -1492,12 +1492,12 @@ Register Python callbacks for query and commit lifecycle events:
 ```python
 class MyHook:
     def before_query(self, ctx):
-        """Called before each query. Raise to reject."""
+        """Called before each statement. Raise to reject."""
         if "DROP" in ctx["query_text"]:
             raise ValueError("DROP queries are forbidden")
 
     def after_query(self, ctx, metrics):
-        """Called after each query with metrics."""
+        """Called when a statement ends, also by failing."""
         if metrics.total_time_ms > 1000:
             print(f"Slow query: {ctx['query_text']}")
 
@@ -1511,6 +1511,12 @@ class MyHook:
 
 session.add_hook("my_hook", MyHook())
 ```
+
+`before_query` and `after_query` run once for every statement of the session and
+its transactions: queries, writes, cursors, `explain`, `profile`, prepared
+statements and Locy programs. `apply` is one statement with the text
+`<locy-apply>`. For a statement that fails or is cancelled, `metrics` holds its
+duration only.
 
 ---
 
