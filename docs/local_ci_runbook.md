@@ -385,7 +385,8 @@ Report generation alone does not establish that the suite passed.
 # so without PYTHONPATH the package is installed and still invisible, and the tests skip.
 ( cd bindings/uni-db
   SITE=$(uv run python -c "import site; print(site.getsitepackages()[0])")
-  PYTHONPATH="$SITE" cargo nextest run --manifest-path ../../Cargo.toml \
+  # The editable install of uni-db is a `.pth` file, ignored there: name its directory.
+  PYTHONPATH="$SITE:$PWD" cargo nextest run --manifest-path ../../Cargo.toml \
     -p uni-plugin-pyo3 --features pyo3 )
 
 # uni-pydantic  (working dir: bindings/uni-pydantic) — imports the uni-db .so via editable path dep

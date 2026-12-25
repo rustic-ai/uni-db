@@ -907,7 +907,9 @@ jobs:
         run: |
           SITE=$(uv run python -c "import site; print(site.getsitepackages()[0])")
           echo "embedded interpreter will read: $SITE"
-          PYTHONPATH="$SITE" cargo nextest run \
+          # The package itself is an editable install: a `.pth` file, which
+          # Python ignores in a PYTHONPATH entry, so its directory is named too.
+          PYTHONPATH="$SITE:$PWD" cargo nextest run \
             --manifest-path ../../Cargo.toml \
             -p uni-plugin-pyo3 --features pyo3
 
