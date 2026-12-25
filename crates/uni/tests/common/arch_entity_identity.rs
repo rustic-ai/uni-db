@@ -66,9 +66,6 @@ fn shape_budget() -> BTreeMap<&'static str, usize> {
         ),
         // Locy's row decoder converting its own map vocabulary to native.
         ("crates/uni-query/src/query/df_graph/locy_eval.rs", 3),
-        // Sort-key payload encoders that are map-shaped by construction; the
-        // native forms have their own encoders alongside.
-        ("crates/uni-query-functions/src/df_udfs/sort_key.rs", 3),
         // `labels()`'s map arm, which must accept a `_labels`-only map that
         // carries no id at all — wider than `entity_labels` allows.
         ("crates/uni-query-functions/src/df_udfs.rs", 1),
