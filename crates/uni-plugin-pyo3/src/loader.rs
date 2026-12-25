@@ -27,7 +27,7 @@ use smol_str::SmolStr;
 use uni_common::{PluginLimits, UniError};
 use uni_plugin::errors::FnError;
 use uni_plugin::limits::{GuestLimits, GuestRuntime};
-use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling};
+use uni_plugin::traits::scalar::{FnSignature, NullHandling};
 use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar, QName};
 
 use crate::adapter_aggregate::{PyAggregateFn, build_py_agg_signature};
