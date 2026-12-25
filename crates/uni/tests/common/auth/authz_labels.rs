@@ -935,3 +935,98 @@ async fn authz_a_label_kept_for_a_barred_relationship_does_not_name_it() -> Resu
     assert!(error.contains("'HID'"), "{error}");
     Ok(())
 }
+
+/// `KEEPS` may be read; that it takes a `Secret` may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_a_refused_endpoint_does_not_name_a_barred_label() -> Result<()> {
+    let db = store().await?;
+    db.schema()
+        .label("Plain")
+        .property_nullable("t", DataType::String)
+        .done()
+        .edge_type("KEEPS", &["Doc"], &["Doc", "Secret"])
+        .done()
+        .edge_type("HOLDS", &["Doc"], &["Secret"])
+        .done()
+        .apply()
+        .await?;
+    register(&db)?;
+    let owner = as_user(&db, "owner");
+    owner
+        .run(
+            "CREATE (:Plain {t: 'p'}), (:Plain:Secret {t: 'both'}), \
+             (:Doc {t: 'from'})-[:KEEPS]->(:Doc {t: 'to'})",
+        )
+        .await?;
+    let ids = owner
+        .query("MATCH (d:Doc {t: 'alpha'}), (p:Plain {t: 'p'}) RETURN id(d) AS d, id(p) AS p")
+        .await?;
+    let id = |name: &str| -> Result<uni_common::core::id::Vid> {
+        let id = ids.rows()[0].get::<i64>(name)?;
+        Ok(uni_common::core::id::Vid::new(u64::try_from(id)?))
+    };
+    let (doc, plain) = (id("d")?, id("p")?);
+
+    let statements = [
+        ("CREATE (:Doc)-[:KEEPS]->(:Plain)", vec!["Doc", "Secret"]),
+        ("CREATE (:Doc)-[:HOLDS]->(:Plain)", vec!["Secret"]),
+        (
+            "MATCH (d:Doc {t: 'to'}) REMOVE d:Doc",
+            vec!["Doc", "Secret"],
+        ),
+    ];
+    for (user, sees) in [("barred", false), ("owner", true)] {
+        let session = as_user(&db, user);
+        let mut errors = Vec::new();
+        for (statement, declared) in &statements {
+            let tx = session.tx().await?;
+            let error = tx.execute(*statement).await.map(drop).unwrap_err();
+            errors.push((statement.to_string(), error, declared.clone()));
+        }
+        for (ty, declared) in [("KEEPS", vec!["Doc", "Secret"]), ("HOLDS", vec!["Secret"])] {
+            let edge = vec![(doc, plain, Default::default())];
+            let tx = session.tx().await?;
+            let error = tx.bulk_insert_edges(ty, edge).await.unwrap_err();
+            errors.push((format!("bulk_insert_edges {ty}"), error, declared.clone()));
+            let tx = session.tx().await?;
+            let mut bulk = tx.bulk_writer().build()?;
+            let edge = uni_db::EdgeData::new(doc, plain, Default::default());
+            let error = bulk.insert_edges(ty, vec![edge]).await.unwrap_err();
+            let error = error
+                .downcast::<UniError>()
+                .unwrap_or_else(UniError::Internal);
+            errors.push((format!("bulk_writer {ty}"), error, declared));
+            bulk.abort().await?;
+        }
+        for (at, error, declared) in errors {
+            let at = format!("{user}: {at}: {error}");
+            assert_eq!(error.to_string().contains("Secret"), sees, "{at}");
+            let UniError::EdgeEndpointViolation { allowed, .. } = error else {
+                panic!("{at}");
+            };
+            let expected: Vec<&str> = declared
+                .into_iter()
+                .filter(|label| sees || *label != "Secret")
+                .collect();
+            assert_eq!(allowed, expected, "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// The name is taken by an index the principal may not know of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_a_taken_index_name_does_not_name_a_barred_label() -> Result<()> {
+    let db = store().await?;
+    register(&db)?;
+    let owner = as_user(&db, "owner");
+    let barred = as_user(&db, "barred");
+    // There is one of this name on `Secret`.
+    let taken = "CREATE INDEX secret_t FOR (d:Doc) ON (d.t)";
+    let error = barred.run(taken).await.map(drop).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert!(!error.contains("Secret"), "{error}");
+    let error = owner.run(taken).await.map(drop).unwrap_err().to_string();
+    assert!(error.contains("Secret"), "{error}");
+    Ok(())
+}

@@ -5034,14 +5034,9 @@ impl Writer {
             }
             let labels = self.endpoint_labels(vid, tx_l0).await?;
             if !labels.iter().any(|l| allowed.contains(l)) {
-                return Err(anyhow::Error::new(
-                    uni_common::UniError::EdgeEndpointViolation {
-                        edge_type: name,
-                        endpoint: endpoint.to_string(),
-                        labels,
-                        allowed: allowed.clone(),
-                    },
-                ));
+                return Err(anyhow::Error::new(uni_common::UniError::edge_endpoint(
+                    &name, endpoint, &labels, allowed,
+                )));
             }
         }
         Ok(())

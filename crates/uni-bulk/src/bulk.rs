@@ -1613,13 +1613,8 @@ impl BulkWriter {
                     continue;
                 }
                 if !labels.iter().any(|l| allowed.contains(l)) {
-                    return Err(UniError::EdgeEndpointViolation {
-                        edge_type: edge_type.to_string(),
-                        endpoint: endpoint.to_string(),
-                        labels: labels.to_vec(),
-                        allowed: allowed.to_vec(),
-                    }
-                    .into());
+                    let error = || UniError::edge_endpoint(edge_type, endpoint, labels, allowed);
+                    return Err(self.backend.with_hints(error).into());
                 }
                 if own.is_none() {
                     if endpoint == "source" {

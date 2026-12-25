@@ -4826,14 +4826,9 @@ impl Executor {
                                 .to_owned(),
                     }));
                 }
-                return Err(anyhow::Error::new(
-                    uni_common::UniError::EdgeEndpointViolation {
-                        edge_type: name.clone(),
-                        endpoint: endpoint.to_string(),
-                        labels: remaining.to_vec(),
-                        allowed: allowed.clone(),
-                    },
-                ));
+                return Err(anyhow::Error::new(uni_common::UniError::edge_endpoint(
+                    name, endpoint, remaining, allowed,
+                )));
             }
         }
         Ok(())

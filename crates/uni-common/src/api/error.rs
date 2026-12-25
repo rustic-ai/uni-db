@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use crate::core::names::did_you_mean;
+use crate::core::names::{NameKind, did_you_mean, may_show};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -562,11 +562,12 @@ pub enum UniError {
     /// edge is written (CREATE, MERGE, bulk insert, COPY FROM, fork promote)
     /// and when a `REMOVE` of a label would leave an existing edge violating
     /// its declaration. `endpoint` is `"source"` or `"target"`; `labels` are
-    /// the endpoint's labels, `allowed` the declared ones.
+    /// the endpoint's labels, `allowed` the declared ones, both without those
+    /// the caller may not read. Made by [`UniError::edge_endpoint`].
     #[error(
         "{EDGE_ENDPOINT_TAG}{edge_type}|{endpoint}|{}|{}: edge type '{edge_type}' requires \
-         its {endpoint} to carry one of [{}], but it carries [{}]",
-        labels.join(","), allowed.join(","), allowed.join(", "), labels.join(", ")
+         its {endpoint} to carry {}, but it carries [{}]",
+        labels.join(","), allowed.join(","), one_of(allowed), labels.join(", ")
     )]
     EdgeEndpointViolation {
         edge_type: String,
@@ -683,6 +684,15 @@ pub const SNAPSHOT_NOT_FOUND_TAG: &str = "SnapshotNotFound: ";
 /// Display prefix of [`UniError::WriteStalled`].
 pub const WRITE_STALLED_TAG: &str = "WriteStalled: ";
 
+/// The declared labels of an endpoint in a message.
+fn one_of(allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        "a label that is not shown".to_owned()
+    } else {
+        format!("one of [{}]", allowed.join(", "))
+    }
+}
+
 /// Display prefix of [`UniError::EdgeEndpointViolation`].
 pub const EDGE_ENDPOINT_TAG: &str = "EdgeEndpointViolation: ";
 
@@ -736,6 +746,30 @@ fn type_error_display(expected: &str, actual: &str) -> String {
 }
 
 impl UniError {
+    /// [`Self::EdgeEndpointViolation`], without the labels the caller may not
+    /// be shown ([`crate::core::names::scope`]).
+    #[must_use]
+    pub fn edge_endpoint(
+        edge_type: &str,
+        endpoint: &str,
+        labels: &[String],
+        allowed: &[String],
+    ) -> Self {
+        let shown = |labels: &[String]| {
+            labels
+                .iter()
+                .filter(|label| may_show(NameKind::Label, label))
+                .cloned()
+                .collect()
+        };
+        Self::EdgeEndpointViolation {
+            edge_type: edge_type.to_owned(),
+            endpoint: endpoint.to_owned(),
+            labels: shown(labels),
+            allowed: shown(allowed),
+        }
+    }
+
     /// The rejection of a write whose property is named after a storage column.
     #[must_use]
     pub fn reserved_property_name(name: &str) -> Self {
@@ -1606,6 +1640,27 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn edge_endpoint_violation_names_only_what_the_caller_may_read() {
+        use crate::core::names::{MayShow, sync_scope};
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let error = |allowed: &[&str]| {
+            let may_show = MayShow::only(|_, name| name != "Secret");
+            sync_scope(may_show, || {
+                let labels = names(&["Plain", "Secret"]);
+                UniError::edge_endpoint("R", "target", &labels, &names(allowed)).to_string()
+            })
+        };
+        let some = error(&["Doc", "Secret"]);
+        assert!(
+            some.contains("one of [Doc], but it carries [Plain]"),
+            "{some}"
+        );
+        let none = error(&["Secret"]);
+        assert!(none.contains("a label that is not shown"), "{none}");
+        assert!(!some.contains("Secret") && !none.contains("Secret"));
     }
 
     /// `Query` and `Internal` are generic: one deeper in the chain wins, and

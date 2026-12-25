@@ -304,6 +304,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`uni-query` takes statement parameters as `uni_common::Params`**, not `HashMap<String, Value>`; `Params::from(map)` converts. The `param` and `params` methods of `uni-db` are unchanged. `expr_eval::eval_scalar_function_with` and `ScalarFallback` take `&[&Value]`.
 - **`Schema` looks names up exactly.** `get_label_case_insensitive`, `get_edge_type_case_insensitive`, `label_id_by_name_case_insensitive`, `edge_type_id_by_name_case_insensitive`, `edge_type_id_unified_case_insensitive` and `canonical_label_name` are removed. Use `resolve_label`, `resolve_edge_type`, `label_id_by_name`, `edge_type_id_by_name` and `edge_type_id_unified`.
 - **`UniError::LabelNotFound` and `EdgeTypeNotFound` have a `similar` field**, the known name that differs only in case, and `QueryWarning` has a `NameInOtherCase` variant. `uni_bulk::AuthorizeLoad` requires `may_show`.
+- **Errors leave out names the principal may not read**: the labels in `UniError::EdgeEndpointViolation` (`labels` and `allowed` may be shorter than declared, or empty) and the label in a refusal of an index name that is taken.
 - **`LogicalPlan` has a `DropColumns` variant.**
 - **`LogicalPlan::Apply` has no `input_filter`**, and `GraphApplyExec::new` does not take one. Put a `Filter` on the input.
 - **`FnError` has a private field.** Build it with `FnError::new` or `FnError::retryable`, and attach the error it reports with `with_cause`.

@@ -1232,7 +1232,7 @@ impl Schema {
     /// the same index is not a clash. Replacing it by name silently dropped
     /// the index the name had (and let a refused type in as "recorded"). A
     /// made-up name is enough for that: `idx_A_B_c` is the index on `A(B_c)`
-    /// and on `A_B(c)`.
+    /// and on `A_B(c)`. The other label is named to those who may read it.
     #[must_use]
     pub fn index_name_clash(&self, index: &IndexDefinition) -> Option<String> {
         let existing = self.indexes.iter().find(|i| i.name() == index.name())?;
@@ -1243,7 +1243,9 @@ impl Schema {
         {
             return None;
         }
-        let on = if same_kind {
+        let on = if !names::may_show(NameKind::Label, existing.label()) {
+            "a label that is not shown".to_owned()
+        } else if same_kind {
             format!("{}({})", existing.label(), existing.properties().join(", "))
         } else {
             format!("{} (a different index kind)", existing.label())
