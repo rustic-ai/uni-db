@@ -327,7 +327,9 @@ session-local scope. Async database and session methods are awaitable.
 `grants` is a list of capability names (`ScalarFn`, `Procedure`, `Network`, …;
 default `ScalarFn`, `AggregateFn`, `Procedure`). Every loader (Python, WASM,
 Extism, Rhai, `finalize_plugin`) raises `ValueError` naming a grant that is not
-a grantable capability; such a name used to be dropped.
+a grantable capability; such a name used to be dropped. A bare quota name, such as
+`"FuelPerCall"`, stands for the default of the runtime and is refused where there is
+none; `limits` gives a number.
 
 `limits` is a dict of the `plugin_limits` keys, for this plugin only:
 `db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000, "call_timeout": 60.0})`.
