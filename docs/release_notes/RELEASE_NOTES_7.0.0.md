@@ -699,6 +699,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - A background job scheduled with `Schedule::Once` or `Schedule::Manual` runs once. After it succeeded, it ran again each time the database was opened. One that failed or was interrupted still runs at the next open.
 - Rules inside an `ASSUME` body can invoke the program's models. `USE module` resolves registered modules.
 - **Window functions read any expression and stand in any expression** of `RETURN`, `WITH` and their `ORDER BY`: `1 + max(size(n.l)) OVER (PARTITION BY n.a + n.b)`. Many failed with "No field named", and two windows whose texts differ only in parentheses shared one result.
+- **Two expressions in one clause no longer share a result because they look alike.** `RETURN sum((n.a + n.b) * n.c), sum(n.a + n.b * n.c)` returned the first sum twice, and so did pairs that differ in `1` and `1.0`, in the text of a string, or in the body of a `COUNT { }`. The same held for grouping keys, sort keys and window functions, and for a variable called like an expression, such as `` `count(*)` ``. The names of result columns have not changed.
+- **A grouping key can be part of a larger expression in `ORDER BY`**: `RETURN n.a + 1, count(*) ORDER BY (n.a + 1) * 2` failed.
 - An aggregate with `OVER` works in a statement that also calls an administrative procedure; it panicked.
 - `pow` accepts integers; the bitwise shift functions can be called.
 - DDL `DEFAULT` values apply to new rows on every write path.

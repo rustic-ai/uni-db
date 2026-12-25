@@ -400,6 +400,15 @@
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
   buffer knows the vertex.
 
+## Expression identity — invariant
+- **An expression is never identified by the text it is shown as.**
+  `Expr::to_string_repr` writes `(a + b) * c` as `a + b * c` and `1.0` as `1`;
+  two aggregates of one text were one column. Compare with `Expr::is_same`, key
+  by `Expr::identity`, and name the column of a plan that holds the value with
+  `Expr::column_name`, which no variable or property can have
+  (`check_source_patterns.py`, rule `expression-text`). What an expression above
+  an `Aggregate` reads of it goes through `over_groups`.
+
 ## Constraint keys — invariants
 - **`uni_store::runtime::constraints` alone decides which key a row has and
   whether it is taken**, for single writes, batches, bulk loads, relabels, WAL
