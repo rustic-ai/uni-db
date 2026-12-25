@@ -16,6 +16,7 @@ import unittest
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
+
 import uni_db
 
 PY_SCALAR_SRC = """
@@ -203,7 +204,10 @@ def test_null_handling_of_the_decorators():
     unwind = "UNWIND [1.0, null] AS x "
     rows = sess.query(unwind + "RETURN skips(x) AS a, sees(x) AS b")
     assert [(r["a"], r["b"]) for r in rows] == [(1.0, 1.0), (None, 1.0)]
-    rows = sess.query(unwind + "RETURN rows_with(x) AS a, rows_all(x) AS b")
+    rows = sess.query(
+        unwind + "RETURN ai.example.nulls.rows_with(x) AS a, "
+        "ai.example.nulls.rows_all(x) AS b"
+    )
     assert [(r["a"], r["b"]) for r in rows] == [(1, 2)]
     rows = sess.query(
         unwind + "CALL ai.example.nulls.none_for_null(x) YIELD v RETURN v"
@@ -306,7 +310,8 @@ def test_dates_and_durations_cross_into_plugins_exactly():
     assert ask("noon(1)") == datetime.time(12)
 
     rows = sess.query(
-        "UNWIND [$a, null, $b] AS x RETURN latest(x) AS v", {"a": at, "b": at + by}
+        "UNWIND [$a, null, $b] AS x RETURN ai.example.times.latest(x) AS v",
+        {"a": at, "b": at + by},
     )
     assert rows[0]["v"] == at + by
     rows = sess.query(
@@ -350,7 +355,7 @@ def test_a_plugin_reads_stored_dates(declared, flushed):
     sess.load_python_plugin(PY_TEMPORAL_SRC, "ai.example.times")
     row = sess.query(
         "MATCH (e:E) RETURN later(e.at, $by) AS at, weekday(e.day) AS day, "
-        "latest(e.at) AS last",
+        "ai.example.times.latest(e.at) AS last",
         {"by": uni_db.Duration(nanoseconds=1)},
     )[0]
     assert (row["at"], row["day"]) == (at + uni_db.Duration(nanoseconds=1), 1)

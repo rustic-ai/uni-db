@@ -1,6 +1,7 @@
 """A guest algorithm that returns one row of strings (#376)."""
 
 import pytest
+
 import uni_db
 
 GRANTS = ["Algorithm", "GraphCompute", "HostQuery"]

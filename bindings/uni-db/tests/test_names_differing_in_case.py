@@ -51,5 +51,6 @@ def test_a_known_name_does_not_warn(db):
 
 def test_an_error_names_the_known_label(db):
     with db.session().tx() as tx:
+        writer = tx.bulk_writer().build()
         with pytest.raises(uni_db.UniLabelNotFoundError, match="did you mean `Paper`"):
-            tx.bulk_insert_vertices("paper", [{"t": "c"}])
+            writer.insert_vertices("paper", [{"t": "c"}])
