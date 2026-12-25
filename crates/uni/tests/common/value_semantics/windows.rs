@@ -454,6 +454,133 @@ async fn a_body_beside_an_aggregate_reads_only_keys() -> Result<()> {
     Ok(())
 }
 
+/// An `ORDER BY` after an aggregation sorts the groups, which have aliases,
+/// grouping keys and aggregates only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_by_after_an_aggregation_reads_only_the_groups() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let nodes = "MATCH (n:W)";
+    let maps = "UNWIND [{i: 1, g: 1}, {i: 2, g: 0}, {i: 3, g: 1}] AS n";
+    let admin = "CALL uni.admin.compactionStatus() YIELD l1_runs";
+    let (admin_nodes, admin_maps) = (format!("{admin} {nodes}"), format!("{admin} {maps}"));
+    let sources = [nodes, maps, &admin_nodes, &admin_maps];
+    let tails = ["", " SKIP 0", " LIMIT 5", " SKIP 0 LIMIT 5"];
+    let mut wrong = Vec::new();
+
+    let mut refused = vec![
+        "RETURN n.g + 1 AS k, count(*) AS c ORDER BY n.g".to_owned(),
+        "WITH n.g + 1 AS k, count(*) AS c ORDER BY n.g RETURN k".to_owned(),
+        "RETURN count(*) AS c ORDER BY n.g".to_owned(),
+        "WITH n.g AS g, count(*) AS c ORDER BY rank() OVER (ORDER BY count(*)) + n.i RETURN g"
+            .to_owned(),
+    ];
+    for item in [
+        "n.i",
+        "n",
+        "g, n.i DESC",
+        "n.g + n.i",
+        "abs(n.i)",
+        "CASE WHEN n.i = 1 THEN 1 ELSE 2 END",
+        "size([x IN [1, 2] WHERE x > n.i])",
+        "COUNT { MATCH (m:W) WHERE m.i = n.i }",
+        "rank() OVER (ORDER BY n.g) + n.i",
+    ] {
+        for tail in tails {
+            refused.push(format!(
+                "RETURN n.g AS g, count(*) AS c ORDER BY {item}{tail}"
+            ));
+            refused.push(format!(
+                "WITH n.g AS g, count(*) AS c ORDER BY {item}{tail} RETURN g"
+            ));
+        }
+        // DISTINCT refuses a window on its own account.
+        if !item.contains("OVER") {
+            refused.push(format!(
+                "RETURN DISTINCT n.g AS g, count(*) AS c ORDER BY {item}"
+            ));
+            refused.push(format!(
+                "WITH DISTINCT n.g AS g, count(*) AS c ORDER BY {item} RETURN g"
+            ));
+        }
+    }
+    for clause in &refused {
+        for rows in sources {
+            let query = format!("{rows} {clause}");
+            let got = column(&session, &query, &Params::new()).await;
+            if !matches!(&got, Err(e) if e.contains("UndefinedVariable") && e.contains("'n'")) {
+                wrong.push(format!("{query}: {got:?}, want a refusal"));
+            }
+        }
+    }
+
+    let mut legal: Vec<(String, Vec<i64>)> = Vec::new();
+    for (item, want) in [
+        ("n.g", [0, 1]),
+        ("n.g + 1 DESC", [1, 0]),
+        ("g * 2 DESC", [1, 0]),
+        ("c DESC", [1, 0]),
+        ("count(*) DESC, n.g", [1, 0]),
+        ("abs(n.g - 1)", [1, 0]),
+        ("CASE WHEN n.g = 0 THEN 2 ELSE 1 END", [1, 0]),
+        ("size([x IN [0, 1] WHERE x <= n.g]) DESC", [1, 0]),
+        ("$two, g DESC", [1, 0]),
+        ("rank() OVER (ORDER BY n.g) * -1", [1, 0]),
+    ] {
+        for tail in tails {
+            legal.push((
+                format!("RETURN n.g AS g, count(*) AS c ORDER BY {item}{tail}"),
+                want.to_vec(),
+            ));
+            legal.push((
+                format!("WITH n.g AS g, count(*) AS c ORDER BY {item}{tail} RETURN g"),
+                want.to_vec(),
+            ));
+        }
+    }
+    for (clause, want) in [
+        // A computed key is read as the expression it is.
+        (
+            "RETURN n.g + 1 AS k, count(*) AS c ORDER BY (n.g + 1) * -1",
+            vec![2, 1],
+        ),
+        (
+            "WITH n.g + 1 AS k, count(*) AS c ORDER BY (n.g + 1) * -1 RETURN k",
+            vec![2, 1],
+        ),
+        // A variable that is a key has its properties.
+        (
+            "WITH n, count(*) AS c ORDER BY n.i DESC RETURN n.i",
+            vec![3, 2, 1],
+        ),
+        (
+            "WITH n AS m, count(*) AS c ORDER BY n.i DESC RETURN m.i",
+            vec![3, 2, 1],
+        ),
+        (
+            "WITH n, count(*) AS c ORDER BY n.i + count(*) DESC RETURN n.i",
+            vec![3, 2, 1],
+        ),
+        // Without an aggregation the rows are still there to sort by.
+        ("RETURN n.g AS g ORDER BY n.i DESC", vec![1, 0, 1]),
+        ("WITH n.g AS g ORDER BY n.i RETURN g", vec![1, 0, 1]),
+    ] {
+        legal.push((clause.to_owned(), want));
+    }
+    for (clause, want) in &legal {
+        let want: Vec<Value> = want.iter().copied().map(Value::Int).collect();
+        for rows in sources {
+            let query = format!("{rows} {clause}");
+            match values(&session, &query).await {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{query}: {got:?}, want {want:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A computed key has a column too, which a body that rebinds a name in it must
 /// not read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

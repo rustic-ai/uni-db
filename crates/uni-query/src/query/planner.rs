@@ -784,9 +784,9 @@ fn refuse_ungrouped_reads(
 /// `expr` reads and that is neither in `readable` nor bound around it.
 ///
 /// `readable` holds the column names of the grouping keys and, in an `ORDER BY`,
-/// the aliases; `bound` the loop and pattern variables around `expr`, and
-/// `in_body` tells whether there are any. What `expr` reads outside of those
-/// parts is for [`collect_non_aggregate_refs`]. The arguments of an aggregate
+/// the aliases, and `bound` the loop and pattern variables around `expr`. Unless
+/// `in_body` is set, what `expr` reads outside of those parts is left to
+/// [`collect_non_aggregate_refs`]. The arguments of an aggregate
 /// are read below the grouping.
 ///
 /// A subquery must have the variable itself: the column of `n.g` does not tell
@@ -816,11 +816,10 @@ fn ungrouped_read(
     };
     match expr {
         Expr::Variable(name) => return (in_body && !is_known(name)).then(|| name.clone()),
+        // `ClauseWindows` judges what a window reads.
         Expr::FunctionCall {
-            name,
-            window_spec: None,
-            ..
-        } if is_aggregate_function_name(name) => return None,
+            name, window_spec, ..
+        } if window_spec.is_some() || is_aggregate_function_name(name) => return None,
         // A grouping key is read from its column.
         _ if readable.contains(&expr.column_name()) && !may_read(expr, bound) => return None,
         _ => {}
@@ -898,6 +897,31 @@ fn ungrouped_read(
     }
 }
 
+/// Refuses an `ORDER BY` item of a clause that aggregates when it reads anything
+/// but the clause's aliases, its grouping keys and aggregates.
+///
+/// The item sorts the groups, and `keys` holds the expressions they are formed
+/// by. `scope` holds the variables bound before the clause.
+///
+/// # Errors
+///
+/// A `SyntaxError: UndefinedVariable` naming what the groups do not have.
+fn validate_order_by_over_groups(
+    expr: &Expr,
+    projected_aliases: &HashSet<String>,
+    keys: &[Expr],
+    scope: &[VariableInfo],
+) -> Result<()> {
+    let mut readable = projected_aliases.clone();
+    readable.extend(keys.iter().map(Expr::column_name));
+    match ungrouped_read(expr, &[], true, &readable, scope) {
+        None => Ok(()),
+        Some(name) => Err(anyhow!(
+            "SyntaxError: UndefinedVariable - Variable '{name}' not defined"
+        )),
+    }
+}
+
 fn validate_with_order_by_aggregate_item(
     expr: &Expr,
     projected_aggregate_reprs: &HashSet<String>,
@@ -921,7 +945,16 @@ fn validate_with_order_by_aggregate_item(
     collect_non_aggregate_refs(expr, projected_simple_reprs, &mut refs);
     refs.retain(|r| match r {
         NonAggregateRef::Var(v) => !projected_aliases.contains(v),
-        NonAggregateRef::Property { repr, .. } => !projected_simple_reprs.contains(repr),
+        // A property of a variable that the groups have is known too.
+        NonAggregateRef::Property { repr, base_var } => {
+            !projected_simple_reprs.contains(repr)
+                && !base_var.as_ref().is_some_and(|base| {
+                    projected_aliases.contains(base)
+                        || keys
+                            .iter()
+                            .any(|key| matches!(key, Expr::Variable(name) if name == base))
+                })
+        }
     });
 
     let mut dedup = HashSet::new();
@@ -4296,7 +4329,14 @@ impl QueryPlanner {
                         &projected_simple_reprs,
                         &projected_aliases,
                         &keys,
-                        &order_by_scope,
+                        vars_in_scope,
+                    )?;
+                } else if has_agg {
+                    validate_order_by_over_groups(
+                        &item.expr,
+                        &projected_aliases,
+                        &keys,
+                        vars_in_scope,
                     )?;
                 }
             }
@@ -9701,7 +9741,14 @@ impl QueryPlanner {
                         &projected_simple_reprs,
                         &projected_aliases,
                         &keys,
-                        &order_by_scope,
+                        vars_in_scope,
+                    )?;
+                } else if has_agg {
+                    validate_order_by_over_groups(
+                        &item.expr,
+                        &projected_aliases,
+                        &keys,
+                        vars_in_scope,
                     )?;
                 }
             }
