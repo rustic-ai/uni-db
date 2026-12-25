@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::num::IntErrorKind;
 
 use pest::iterators::{Pair, Pairs};
 use uni_common::Value;
@@ -1070,27 +1071,43 @@ fn apply_tail_to_expr(
 
 // Build comprehension WHERE expression - limited to single comparison to avoid ambiguity
 
-/// Negate an expression, folding integer literals at parse time.
+/// Negates an expression; the negative of a number literal is a literal.
 ///
-/// Integer literals require special handling because the parser sees the
-/// magnitude first (always positive) and the negation arrives separately.
-/// For `i64::MIN` (`-9223372036854775808`), the magnitude exceeds
-/// `i64::MAX` and is stored as `i64::MIN` by [`parse_integer_safe`].
-/// Negating it wraps back to itself, which is the correct result.
+/// `-2.5` is the literal -2.5, exactly the value `-(2.5)` evaluates to. Left as
+/// `Neg(2.5)` it was not a literal to any matcher downstream, so `n.f > -2.5` on
+/// an indexed property was never handed to the index while `n.x > -2` was. The
+/// smallest integer has no negative: negating it stays an operation, which
+/// overflows when it is evaluated.
 fn negate_expression(expr: Expr) -> Expr {
-    if let Expr::Literal(CypherLiteral::Integer(int_val)) = &expr {
-        return Expr::Literal(CypherLiteral::Integer(int_val.wrapping_neg()));
+    let folded = match &expr {
+        Expr::Literal(CypherLiteral::Integer(i)) => i.checked_neg().map(CypherLiteral::Integer),
+        Expr::Literal(CypherLiteral::Float(f)) => Some(CypherLiteral::Float(-f)),
+        _ => None,
+    };
+    match folded {
+        Some(literal) => Expr::Literal(literal),
+        None => Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr: Box::new(expr),
+        },
     }
-    // A float literal folds the same way: `-2.5` is the literal -2.5, exactly
-    // the value `-(2.5)` evaluates to. Left as `Neg(2.5)` it was not a literal
-    // to any matcher downstream, so `n.f > -2.5` on an indexed property was
-    // never handed to the index while `n.x > -2` was.
-    if let Expr::Literal(CypherLiteral::Float(f)) = &expr {
-        return Expr::Literal(CypherLiteral::Float(-f));
-    }
-    Expr::UnaryOp {
-        op: UnaryOp::Neg,
-        expr: Box::new(expr),
+}
+
+/// The integer token that is the whole of `operand`, if it is one.
+fn integer_token<'a>(operand: &Pair<'a, Rule>) -> Option<Pair<'a, Rule>> {
+    let mut pair = operand.clone();
+    loop {
+        match pair.as_rule() {
+            Rule::integer => return Some(pair),
+            Rule::postfix_expression | Rule::primary_expression | Rule::literal => {
+                let mut children = pair.into_inner();
+                pair = children.next()?;
+                if children.next().is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -1099,42 +1116,28 @@ fn build_unary_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
     let mut neg_count = 0u32;
 
     // Consume leading plus/minus tokens
-    while inner
-        .peek()
-        .is_some_and(|p| matches!(p.as_rule(), Rule::minus | Rule::plus))
-    {
-        let p = inner.next().unwrap();
-        if p.as_rule() == Rule::minus {
+    while let Some(sign) = inner.next_if(|p| matches!(p.as_rule(), Rule::minus | Rule::plus)) {
+        if sign.as_rule() == Rule::minus {
             neg_count += 1;
         }
         // plus is identity — skip
     }
 
-    let mut expr = build_expression(inner.next().unwrap())?;
+    let operand = inner.next().unwrap();
 
-    if neg_count == 0 {
-        // No negation: validate no bare overflow literal
-        if let Expr::Literal(CypherLiteral::Integer(i64::MIN)) = expr {
-            return Err(ParseError::new(
-                "IntegerOverflow: value too large".to_string(),
-            ));
-        }
-    } else {
-        // Apply negate_expression for each minus
-        for _ in 0..neg_count {
-            expr = negate_expression(expr);
-        }
-        // Even negation count on the boundary value wraps back to i64::MIN,
-        // which came from parsing a magnitude that was already overflowed.
-        if neg_count.is_multiple_of(2)
-            && matches!(expr, Expr::Literal(CypherLiteral::Integer(i64::MIN)))
-        {
-            return Err(ParseError::new(
-                "IntegerOverflow: value too large".to_string(),
-            ));
-        }
+    // The magnitude of the smallest integer is one too large for the type, so
+    // the sign has to be known when the token is read (Literals2 [8]).
+    if neg_count % 2 == 1
+        && let Some(token) = integer_token(&operand)
+        && parse_magnitude(token.as_str())? == i64::MIN.unsigned_abs()
+    {
+        return Ok(Expr::Literal(CypherLiteral::Integer(i64::MIN)));
     }
 
+    let mut expr = build_expression(operand)?;
+    for _ in 0..neg_count {
+        expr = negate_expression(expr);
+    }
     Ok(expr)
 }
 
@@ -1434,50 +1437,34 @@ fn unescape_string(s: &str, quote_char: char) -> Result<String, ParseError> {
     Ok(result)
 }
 
-/// Parse an unsigned integer string in the given radix with overflow handling.
+/// Reads the digits of an integer token: decimal, hexadecimal or octal.
 ///
-/// Values that fit in `i64` are returned directly. The boundary value
-/// `i64::MAX + 1` is stored as `i64::MIN` so that [`negate_expression`]
-/// can produce the correct result for `-9223372036854775808`. Larger
-/// values result in an error.
-fn parse_integer_safe(s: &str, radix: u32) -> Result<i64, ParseError> {
-    if let Ok(val) = i64::from_str_radix(s, radix) {
-        return Ok(val);
-    }
-
-    // i64 parse failed; try u64 to handle the i64::MIN boundary case.
-    // The magnitude i64::MAX+1 is stored as i64::MIN so that
-    // negate_expression can produce the correct -9223372036854775808.
-    let magnitude = u64::from_str_radix(s, radix)
-        .map_err(|e| ParseError::new(format!("Invalid integer: {e}")))?;
-
-    if magnitude == i64::MAX as u64 + 1 {
-        Ok(i64::MIN)
+/// The token has no sign, and the magnitude may be too large for an integer.
+fn parse_magnitude(token: &str) -> Result<u64, ParseError> {
+    let digits = token.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = if let Some(hex) = digits.strip_prefix("0x") {
+        (hex, 16)
+    } else if let Some(octal) = digits.strip_prefix("0o") {
+        (octal, 8)
     } else {
-        Err(ParseError::new(
-            "IntegerOverflow: value too large".to_string(),
-        ))
-    }
+        (digits.as_str(), 10)
+    };
+    u64::from_str_radix(digits, radix).map_err(|e| match e.kind() {
+        IntErrorKind::PosOverflow => integer_overflow(),
+        _ => ParseError::new(format!("Invalid integer: {e}")),
+    })
+}
+
+fn integer_overflow() -> ParseError {
+    ParseError::new("IntegerOverflow: value too large".to_string())
 }
 
 fn build_literal(pair: Pair<Rule>) -> Result<Expr, ParseError> {
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
         Rule::integer => {
-            let s_clean = inner.as_str().replace('_', "");
-            let value = if let Some(hex) = s_clean
-                .strip_prefix("0x")
-                .or_else(|| s_clean.strip_prefix("0X"))
-            {
-                parse_integer_safe(hex, 16)?
-            } else if let Some(oct) = s_clean
-                .strip_prefix("0o")
-                .or_else(|| s_clean.strip_prefix("0O"))
-            {
-                parse_integer_safe(oct, 8)?
-            } else {
-                parse_integer_safe(&s_clean, 10)?
-            };
+            let value =
+                i64::try_from(parse_magnitude(inner.as_str())?).map_err(|_| integer_overflow())?;
             Ok(Expr::Literal(CypherLiteral::Integer(value)))
         }
         Rule::float => {

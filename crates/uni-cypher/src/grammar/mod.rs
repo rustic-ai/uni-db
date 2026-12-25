@@ -677,6 +677,52 @@ mod tests {
         assert_eq!(expr, Expr::Literal(CypherLiteral::Integer(i64::MIN)));
     }
 
+    /// Literals2 \[8\]: the smallest integer is a literal, and so it is in
+    /// parentheses and in any place an expression has.
+    #[test]
+    fn the_smallest_integer_is_a_literal_wherever_it_stands() {
+        use crate::ast::{CypherLiteral, Expr, UnaryOp};
+        let min = || Expr::Literal(CypherLiteral::Integer(i64::MIN));
+        for text in [
+            "(-9223372036854775808)",
+            "((-9223372036854775808))",
+            "+(-9223372036854775808)",
+            "(-0x8000000000000000)",
+            "(-0o1000000000000000000000)",
+            "---9223372036854775808",
+        ] {
+            assert_eq!(parse_expression(text).unwrap(), min(), "{text}");
+        }
+        // Its negative is no integer, so the operation stays.
+        assert_eq!(
+            parse_expression("-(-9223372036854775808)").unwrap(),
+            Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                expr: Box::new(min()),
+            }
+        );
+    }
+
+    /// The magnitude of the smallest integer is no integer.
+    #[test]
+    fn a_magnitude_too_large_is_refused_wherever_it_stands() {
+        for text in [
+            "9223372036854775808",
+            "(9223372036854775808)",
+            "-(9223372036854775808)",
+            "--9223372036854775808",
+            "9223372036854775808[0]",
+            "-9223372036854775808[0]",
+            "[9223372036854775808]",
+            "-9223372036854775809",
+            "99999999999999999999999",
+            "0x8000000000000000",
+        ] {
+            let err = parse_expression(text).expect_err(text).to_string();
+            assert!(err.contains("IntegerOverflow"), "{text}: {err}");
+        }
+    }
+
     #[test]
     fn test_stacked_predicates_is_null_is_not_null() {
         // x IS NULL IS NOT NULL → error
