@@ -34,6 +34,7 @@ use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling, ScalarPlugi
 use crate::adapter_scalar_helpers::{PrimitiveColumnBuilder, classify_pyerr, scalar_to_py};
 use crate::arrow_bridge::{arrow_array_to_pyarrow, assert_array_datatype, pyarrow_to_arrow_array};
 use crate::runtime::PyPluginRuntime;
+use crate::watchdog::{CHECK_ROWS, run_guest};
 
 /// Scalar plugin adapter dispatching to a Python callable held in
 /// [`PyPluginRuntime`].
@@ -137,7 +138,8 @@ impl PyScalarFn {
         let arr_args = materialize_args(args, rows)?;
 
         let local_name = self.local_name.clone();
-        let result_arr = Python::attach(|py| -> Result<ArrayRef, FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        let result_arr = run_guest(&mut guest, |py, guest| -> Result<ArrayRef, FnError> {
             let py_args: Vec<Bound<'_, PyAny>> = arr_args
                 .iter()
                 .map(|arr| {
@@ -166,6 +168,11 @@ impl PyScalarFn {
                     ),
                 ));
             }
+            let bytes = array
+                .to_data()
+                .get_slice_memory_size()
+                .map_err(|e| FnError::new(0x84, e.to_string()))?;
+            guest.add_output(bytes)?;
             Ok(array)
         })?;
         Ok(ColumnarValue::Array(result_arr))
@@ -181,11 +188,16 @@ impl PyScalarFn {
         let null_handling = self.signature.null_handling;
         let local_name = self.local_name.clone();
 
-        Python::attach(|py| -> Result<ColumnarValue, FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        run_guest(&mut guest, |py, guest| -> Result<ColumnarValue, FnError> {
             let bound = callable.bind(py);
             let mut out =
                 PrimitiveColumnBuilder::new(&ret_ty, rows, 0x83, "PyO3 row-mode: return type")?;
+            let mut counted = 0;
             for row in 0..rows {
+                if row.is_multiple_of(CHECK_ROWS) {
+                    guest.check()?;
+                }
                 // Build per-row Python args. Propagate NULLs by short-
                 // circuiting to null output when any arg is null and
                 // `PropagateNulls` is set.
@@ -217,6 +229,9 @@ impl PyScalarFn {
                     .call1(tuple)
                     .map_err(|e| classify_pyerr(0x820, "", local_name.as_str(), e))?;
                 out.push_py(&result, 0x820, "", &local_name)?;
+                let bytes = out.byte_len();
+                guest.add_output(bytes - counted)?;
+                counted = bytes;
             }
             Ok(ColumnarValue::Array(out.finish()))
         })

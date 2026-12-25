@@ -42,6 +42,7 @@ use crate::adapter_scalar_helpers::{
     classify_pyerr, determinism_to_volatility, type_name_to_datatype,
 };
 use crate::runtime::PyPluginRuntime;
+use crate::watchdog::{CHECK_ROWS, run_guest};
 
 const STATE_FIELD_NAME: &str = "_py_state_json";
 
@@ -174,7 +175,8 @@ impl PluginAccumulator for PyAccumulator {
         let accumulate = self.callable("accumulate")?;
         let local_name = self.local_name.clone();
 
-        Python::attach(|py| -> Result<(), FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        run_guest(&mut guest, |py, guest| -> Result<(), FnError> {
             self.ensure_state(py)?;
             let mut state = self
                 .state
@@ -183,6 +185,9 @@ impl PluginAccumulator for PyAccumulator {
                 .clone_ref(py);
             let bound = accumulate.bind(py);
             for row in 0..rows {
+                if row.is_multiple_of(CHECK_ROWS) {
+                    guest.check()?;
+                }
                 let mut args: Vec<Bound<'_, PyAny>> = Vec::with_capacity(values.len() + 1);
                 args.push(state.bind(py).clone());
                 for (i, arr) in values.iter().enumerate() {
@@ -227,7 +232,8 @@ impl PluginAccumulator for PyAccumulator {
         let merge = self.callable("merge")?;
         let local_name = self.local_name.clone();
 
-        Python::attach(|py| -> Result<(), FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        run_guest(&mut guest, |py, guest| -> Result<(), FnError> {
             self.ensure_state(py)?;
             let mut state = self
                 .state
@@ -241,6 +247,9 @@ impl PluginAccumulator for PyAccumulator {
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
             let merge_bound = merge.bind(py);
             for i in 0..state_arr.len() {
+                if i.is_multiple_of(CHECK_ROWS) {
+                    guest.check()?;
+                }
                 if state_arr.is_null(i) {
                     continue;
                 }
@@ -262,30 +271,35 @@ impl PluginAccumulator for PyAccumulator {
 
     fn state(&self) -> Result<Vec<ScalarValue>, FnError> {
         let local_name = self.local_name.clone();
-        Python::attach(|py| -> Result<Vec<ScalarValue>, FnError> {
-            let state_obj = match &self.state {
-                Some(s) => s.clone_ref(py),
-                None => {
-                    // Empty accumulator — emit a NULL state so the receiving
-                    // `merge_batch` (which skips NULL entries) treats it as a
-                    // genuine no-op. Emitting a non-null `"{}"` here would be
-                    // `json.loads`'ed into `{}` and fed to the user's
-                    // `merge(state, {})`, breaking dict-shaped states.
-                    return Ok(vec![ScalarValue::Utf8(None)]);
-                }
-            };
-            let json_dumps = py
-                .import("json")
-                .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
-                .getattr("dumps")
-                .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
-            let s: String = json_dumps
-                .call1((state_obj,))
-                .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
-                .extract()
-                .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
-            Ok(vec![ScalarValue::Utf8(Some(s))])
-        })
+        let mut guest = self.runtime.limits.begin()?;
+        run_guest(
+            &mut guest,
+            |py, guest| -> Result<Vec<ScalarValue>, FnError> {
+                let state_obj = match &self.state {
+                    Some(s) => s.clone_ref(py),
+                    None => {
+                        // Empty accumulator — emit a NULL state so the receiving
+                        // `merge_batch` (which skips NULL entries) treats it as a
+                        // genuine no-op. Emitting a non-null `"{}"` here would be
+                        // `json.loads`'ed into `{}` and fed to the user's
+                        // `merge(state, {})`, breaking dict-shaped states.
+                        return Ok(vec![ScalarValue::Utf8(None)]);
+                    }
+                };
+                let json_dumps = py
+                    .import("json")
+                    .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
+                    .getattr("dumps")
+                    .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
+                let s: String = json_dumps
+                    .call1((state_obj,))
+                    .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?
+                    .extract()
+                    .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
+                guest.add_output(s.len())?;
+                Ok(vec![ScalarValue::Utf8(Some(s))])
+            },
+        )
     }
 
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
@@ -302,7 +316,8 @@ impl PluginAccumulator for PyAccumulator {
                 ));
             }
         };
-        Python::attach(|py| -> Result<ScalarValue, FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        run_guest(&mut guest, |py, guest| -> Result<ScalarValue, FnError> {
             let state_obj = match &self.state {
                 Some(s) => s.clone_ref(py),
                 None => {
@@ -313,7 +328,7 @@ impl PluginAccumulator for PyAccumulator {
             let result = bound
                 .call1((state_obj,))
                 .map_err(|e| classify_pyerr(0x820, "aggregate ", local_name.as_str(), e))?;
-            crate::adapter_scalar_helpers::py_to_declared(
+            let value = crate::adapter_scalar_helpers::py_to_declared(
                 &result,
                 &return_dt,
                 &uni_plugin::convert::Callee::new(
@@ -321,7 +336,9 @@ impl PluginAccumulator for PyAccumulator {
                     local_name.as_str(),
                 ),
                 uni_plugin::convert::Slot::Result,
-            )
+            )?;
+            guest.add_output(value.size())?;
+            Ok(value)
         })
     }
 

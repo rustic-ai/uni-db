@@ -53,6 +53,26 @@ pub enum ReturnedField {
 }
 
 impl Returned {
+    /// Bytes of the strings returned, names included, for the output limit of
+    /// a loader that has not counted them yet.
+    #[must_use]
+    pub fn text_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Fields(fields) => fields
+                .iter()
+                .map(|(name, value)| {
+                    name.len()
+                        + match value {
+                            ReturnedField::Text(text) => text.len(),
+                            ReturnedField::Other(_) => 0,
+                        }
+                })
+                .sum(),
+            Self::Other(_) => 0,
+        }
+    }
+
     /// Reads the bytes a compiled guest returned.
     ///
     /// They are JSON: a string, or an object of strings.
@@ -457,6 +477,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(emitted_bytes(&record), 0);
+        assert_eq!(Returned::Text("abc".to_owned()).text_bytes(), 3);
+        let fields = vec![
+            ("a".to_owned(), text("bcd")),
+            ("b".to_owned(), ReturnedField::Other("null".to_owned())),
+        ];
+        assert_eq!(Returned::Fields(fields).text_bytes(), 5);
     }
 
     #[test]

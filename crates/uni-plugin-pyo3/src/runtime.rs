@@ -17,6 +17,7 @@ use pyo3::prelude::*;
 use smol_str::SmolStr;
 
 use uni_plugin::PluginId;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 
 /// Per-plugin runtime state shared across every adapter the plugin
 /// registers.
@@ -28,16 +29,26 @@ use uni_plugin::PluginId;
 pub struct PyPluginRuntime {
     /// The plugin's id (for error reporting).
     pub plugin_id: PluginId,
+    /// The limits every call of the plugin runs under.
+    pub limits: Arc<GuestLimits>,
     /// Name → Python callable map.
     callables: RwLock<HashMap<SmolStr, Py<PyAny>>>,
 }
 
 impl PyPluginRuntime {
-    /// Construct a runtime handle.
+    /// Construct a runtime handle with the default limits of Python plugins.
     #[must_use]
     pub fn new(plugin_id: PluginId) -> Arc<Self> {
+        let limits = GuestLimits::defaults(GuestRuntime::Python, plugin_id.as_str());
+        Self::with_limits(plugin_id, limits)
+    }
+
+    /// Construct a runtime handle whose calls run under `limits`.
+    #[must_use]
+    pub fn with_limits(plugin_id: PluginId, limits: Arc<GuestLimits>) -> Arc<Self> {
         Arc::new(Self {
             plugin_id,
+            limits,
             callables: RwLock::new(HashMap::new()),
         })
     }

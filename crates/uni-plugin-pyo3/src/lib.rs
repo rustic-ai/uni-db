@@ -73,7 +73,7 @@ pub mod plugin_handle;
 #[cfg(feature = "pyo3")]
 pub mod runtime;
 #[cfg(feature = "pyo3")]
-pub mod watchdog;
+pub(crate) mod watchdog;
 
 #[doc(inline)]
 pub use crate::error::PyPluginError;

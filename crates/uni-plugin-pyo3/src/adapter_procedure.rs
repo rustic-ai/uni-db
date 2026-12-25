@@ -41,10 +41,12 @@ use smol_str::SmolStr;
 
 use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::GuestCall;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
 use crate::adapter_scalar_helpers::{PrimitiveColumnBuilder, classify_pyerr};
 use crate::runtime::PyPluginRuntime;
+use crate::watchdog::{CHECK_ROWS, run_guest};
 
 /// Procedure adapter dispatching to a Python callable held in
 /// [`PyPluginRuntime`].
@@ -111,7 +113,8 @@ impl ProcedurePlugin for PyProcedure {
         // Build the yield schema once.
         let schema: SchemaRef = Arc::new(Schema::new(self.signature.yields.clone()));
 
-        let batch = Python::attach(|py| -> Result<RecordBatch, FnError> {
+        let mut guest = self.runtime.limits.begin()?;
+        let batch = run_guest(&mut guest, |py, guest| -> Result<RecordBatch, FnError> {
             let mut py_args: Vec<Bound<'_, PyAny>> = Vec::with_capacity(scalar_args.len());
             for s in &scalar_args {
                 py_args.push(scalar_value_to_py(py, s)?);
@@ -122,7 +125,7 @@ impl ProcedurePlugin for PyProcedure {
             let result = bound
                 .call1(tuple)
                 .map_err(|e| classify_pyerr(0x830, "procedure ", local_name.as_str(), e))?;
-            build_record_batch_from_dicts(&result, schema.clone(), local_name.as_str())
+            build_record_batch_from_dicts(&result, schema.clone(), local_name.as_str(), guest)
         })?;
 
         // Wrap as a single-element stream.
@@ -173,6 +176,7 @@ fn build_record_batch_from_dicts(
     obj: &Bound<'_, PyAny>,
     schema: SchemaRef,
     qname: &str,
+    guest: &GuestCall,
 ) -> Result<RecordBatch, FnError> {
     let mut builders: Vec<PrimitiveColumnBuilder> = schema
         .fields()
@@ -184,7 +188,13 @@ fn build_record_batch_from_dicts(
         .try_iter()
         .map_err(|e| classify_pyerr(0x830, "procedure ", qname, e))?;
     let mut row_count: usize = 0;
+    let mut counted = 0;
     for item in iter {
+        // Row by row: a generator may never end, and what it yielded is held
+        // until it does.
+        if row_count.is_multiple_of(CHECK_ROWS) {
+            guest.check()?;
+        }
         let row = item.map_err(|e| classify_pyerr(0x830, "procedure ", qname, e))?;
         let dict = row.cast::<PyDict>().map_err(|_| {
             FnError::new(
@@ -223,6 +233,10 @@ fn build_record_batch_from_dicts(
             )?;
         }
         row_count += 1;
+        guest.check_rows(row_count)?;
+        let bytes: usize = builders.iter().map(PrimitiveColumnBuilder::byte_len).sum();
+        guest.add_output(bytes - counted)?;
+        counted = bytes;
     }
 
     let columns: Vec<ArrayRef> = builders

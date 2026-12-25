@@ -337,6 +337,17 @@ impl PrimitiveColumnBuilder {
         Ok(())
     }
 
+    /// Bytes of the values so far.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Float64(b) => size_of_val(b.values_slice()),
+            Self::Int64(b) => size_of_val(b.values_slice()),
+            Self::Utf8(b) => b.values_slice().len() + size_of_val(b.offsets_slice()),
+            Self::Boolean(b) => b.len().div_ceil(8),
+        }
+    }
+
     /// Finish the builder, producing the column array.
     #[must_use]
     pub fn finish(self) -> ArrayRef {

@@ -25,6 +25,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 use smol_str::SmolStr;
 
+use uni_common::{PluginLimits, UniError};
+use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling};
 use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar, QName};
 
@@ -39,6 +42,7 @@ use crate::manifest::{
     ManifestBuilder, PyAggregateEntry, PyManifest, PyProcedureEntry, PyScalarEntry,
 };
 use crate::runtime::PyPluginRuntime;
+use crate::watchdog::run_attached;
 
 /// Outcome of a successful Python plugin load.
 #[derive(Debug)]
@@ -62,7 +66,7 @@ pub struct LoadOutcome {
     pub algorithms_registered: Vec<String>,
     /// Strong reference to the per-plugin runtime. Adapters hold inner
     /// `Arc` clones; the host can drop this on unload to release the
-    /// captured callables.
+    /// captured callables. Its `limits` are what each call runs under.
     pub runtime: Arc<PyPluginRuntime>,
 }
 
@@ -126,6 +130,9 @@ impl PyPluginLoader {
     ///   Python errors raised by the module body.
     /// - [`PyPluginError::RegistrarRejected`] if the registrar rejects
     ///   an adapter (missing capability, duplicate qname).
+    /// - [`PyPluginError::Limits`] if `registrar_caps` hold a quota that Python
+    ///   cannot be held to ([`GuestLimits::resolve`]), or the module body goes
+    ///   over a limit.
     pub fn load(
         &self,
         py: Python<'_>,
@@ -142,17 +149,28 @@ impl PyPluginLoader {
         let module_src_c = CString::new(module_src).map_err(|e| {
             PyPluginError::ManifestInvalid(format!("module source contains NUL: {e}"))
         })?;
-        py.run(
-            module_src_c.as_c_str(),
-            Some(&module.dict()),
-            Some(&module.dict()),
-        )
+        // The module body is guest code like any call.
+        let limits = resolve_limits(module_name, registrar_caps)?;
+        let stopped = |e: FnError| match UniError::recover(&e) {
+            Some(limit) => PyPluginError::Limits(limit),
+            None => PyPluginError::Internal(e.to_string()),
+        };
+        let call = limits.begin().map_err(stopped)?;
+        run_attached(py, &call, |_| {
+            Ok(py.run(
+                module_src_c.as_c_str(),
+                Some(&module.dict()),
+                Some(&module.dict()),
+            ))
+        })
+        .map_err(stopped)?
         .map_err(|err| {
             // Tag the embedded "<unknown>" qname with the module name
             // so error messages tell the operator which module body
             // failed to import.
             PyPluginError::from(err).with_qname(format!("<module {module_name}>"))
         })?;
+        drop(call);
 
         // Phase 3: drain the builder and register adapters.
         let manifest = builder.into_manifest();
@@ -200,7 +218,8 @@ impl PyPluginLoader {
         manifest.validate_non_empty()?;
 
         let resolved_id = self.resolve_plugin_id(manifest, default_id)?;
-        let runtime = PyPluginRuntime::new(resolved_id.clone());
+        let limits = resolve_limits(resolved_id.as_str(), registrar_caps)?;
+        let runtime = PyPluginRuntime::with_limits(resolved_id.clone(), limits);
 
         let declared = derive_declared_capabilities(manifest);
         let (effective, denied) = intersect_caps(&declared, registrar_caps);
@@ -283,6 +302,19 @@ impl PyPluginLoader {
         };
         Ok(PluginId::new(id_str))
     }
+}
+
+/// The limits of `plugin` under the host's `grants`.
+///
+/// A Python module has no place to declare limits of its own.
+fn resolve_limits(plugin: &str, grants: &CapabilitySet) -> Result<Arc<GuestLimits>, UniError> {
+    GuestLimits::resolve(
+        GuestRuntime::Python,
+        plugin,
+        grants,
+        &PluginLimits::default(),
+        &CapabilitySet::new(),
+    )
 }
 
 /// Resolve an entry's effective determinism: a per-entry declaration wins, and

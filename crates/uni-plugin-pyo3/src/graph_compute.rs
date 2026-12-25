@@ -13,8 +13,8 @@
 //! [`deadline`] check here: it fires the moment a guest calls a kernel past the
 //! deadline (typed `Timeout`, `0x867`) — cheap, but it alone cannot stop a guest
 //! spinning in pure Python (`while True: pass`) since that never calls back. The
-//! **forced** layer is the wall-clock watchdog in [`crate::watchdog`], armed by
-//! the adapter, which injects `KeyboardInterrupt` into the guest thread at the
+//! **forced** layer is the watchdog in [`crate::watchdog`], armed for every
+//! Python call, which injects `KeyboardInterrupt` into the guest thread at the
 //! deadline and does bound a pure-Python spin loop. The native-work budget on the
 //! session is the third, work-proportional bound (proposal §5.1). Caveat: a guest
 //! blocked in a C extension that never yields the GIL is not interruptible — the
