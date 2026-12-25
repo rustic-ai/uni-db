@@ -457,14 +457,15 @@ pattern_expression = {
 }
 
 pattern_ahead = @{ node_ahead ~ ws_or_comment* ~ rel_ahead ~ ws_or_comment* ~ node_ahead }
-// `node_ahead` and `rel_ahead` read the first hop. Being atomic, they allow no
-// whitespace inside a label list, a type list or a range, which is narrower than
-// the real rules: `RETURN (a: A)-->(b)` is refused, though `MATCH` accepts it.
+// `node_ahead` and `rel_ahead` read the first hop. They are atomic, so a rule
+// they call sees no whitespace: a label list, a type list and a range are read
+// by the `*_ahead` rules, which spell it out. With the real rules,
+// `RETURN (a: A)-->(b)` was a syntax error and `(a: A)--(b)` a subtraction.
 // Two dashes with a space between them subtract: `(a) - -(b)`.
 node_ahead = @{
     "(" ~ ws_or_comment*
     ~ (identifier ~ ws_or_comment*)?
-    ~ (node_labels ~ ws_or_comment*)?
+    ~ (labels_ahead ~ ws_or_comment*)?
     ~ (predicate_ahead ~ ws_or_comment*)?
     ~ ")"
 }
@@ -475,27 +476,15 @@ rel_ahead = @{
 rel_detail_ahead = @{
     "[" ~ ws_or_comment*
     ~ (identifier ~ ws_or_comment*)?
-    ~ (relationship_types ~ ws_or_comment*)?
-    ~ (range_literal ~ ws_or_comment*)?
-    ~ (predicate_ahead ~ ws_or_comment*)?
-    ~ "]"
-}
-// A hop after the first, with whitespace wherever the real rules allow it.
-hop_ahead = @{
-    ("<-->" | ("<-" | "-") ~ ws_or_comment* ~ (hop_detail_ahead ~ ws_or_comment*)? ~ ("->" | "-"))
-    ~ ws_or_comment* ~ "(" ~ ws_or_comment*
-    ~ (identifier ~ ws_or_comment*)?
-    ~ (labels_ahead ~ ws_or_comment*)?
-    ~ (predicate_ahead ~ ws_or_comment*)?
-    ~ ")"
-}
-hop_detail_ahead = @{
-    "[" ~ ws_or_comment*
-    ~ (identifier ~ ws_or_comment*)?
     ~ (types_ahead ~ ws_or_comment*)?
     ~ (range_ahead ~ ws_or_comment*)?
     ~ (predicate_ahead ~ ws_or_comment*)?
     ~ "]"
+}
+// A hop after the first, which also takes two dashes with a space between them.
+hop_ahead = @{
+    ("<-->" | ("<-" | "-") ~ ws_or_comment* ~ (rel_detail_ahead ~ ws_or_comment*)? ~ ("->" | "-"))
+    ~ ws_or_comment* ~ node_ahead
 }
 labels_ahead = @{
     ":" ~ ws_or_comment* ~ identifier_or_keyword

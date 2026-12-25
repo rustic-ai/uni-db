@@ -58,6 +58,48 @@ fn a_pattern_followed_by_a_list_or_a_sum_ends_there() {
     }
 }
 
+/// Whitespace in the first hop changes nothing, as in `MATCH`.
+///
+/// `(a: Person)-->(b)` was a syntax error, and `(a: Person)--(b)` was read as
+/// `a:Person` less the negation of `b`.
+#[test]
+fn whitespace_in_the_first_hop_keeps_a_pattern_a_pattern() {
+    assert_reads_as(&[
+        ("(a: Person)-->(b)", "(a:Person)-->(b)"),
+        ("(a: Person)--(b)", "(a:Person)--(b)"),
+        ("(a : A : B)--( : C | D)", "(a:A:B)--(:C|D)"),
+        ("(a: A | B {k: 1})--(b)", "(a:A|B {k: 1})--(b)"),
+        ("(a)-[r: T]->(b)", "(a)-[r:T]->(b)"),
+        ("(a)-[r: T | : U]-(b)", "(a)-[r:T|:U]-(b)"),
+        ("(a)-[* 1..2]->(b)", "(a)-[*1..2]->(b)"),
+        (
+            "(a)-[r : T * 1 .. 2 {k: 1}]-(b)",
+            "(a)-[r:T*1..2 {k: 1}]-(b)",
+        ),
+        ("(a: /* who */ Person)--(b)", "(a:Person)--(b)"),
+        ("[(a: A)-[: T]->(b) | b.x]", "[(a:A)-[:T]->(b) | b.x]"),
+    ]);
+    for text in [
+        "(a:Person)-->(b)",
+        "(a:Person)--(b)",
+        "(a: Person)-->(b)",
+        "(a: Person)--(b)",
+        "(a)-[r: T]->(b)",
+        "(a)-[* 1..2]->(b)",
+    ] {
+        match parse_expression(text) {
+            Ok(Expr::Exists { .. }) => {}
+            other => panic!("{text} must be a pattern: {other:?}"),
+        }
+    }
+    // Still not patterns.
+    assert_reads_as(&[
+        ("(a: Person) - 1", "((a:Person)) - 1"),
+        ("(a: Person) - (b)", "((a:Person)) - (b)"),
+        ("(a: Person) - [1]", "((a:Person)) - ([1])"),
+    ]);
+}
+
 /// Argument lists the special forms of these names do not take are ordinary
 /// calls, and names that merely contain a keyword commit to nothing.
 #[test]
