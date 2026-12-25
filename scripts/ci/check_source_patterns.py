@@ -841,8 +841,8 @@ FN_NAME = re.compile(r"\bfn\s+(\w+)")
 # (path, function) -> why its `match` over function names is not a second table.
 DISPATCH_ALLOWLIST: dict[tuple[str, str], str] = {
     ("crates/uni-query-functions/src/datetime.rs", "eval_datetime_function"): "a kernel of the table, by the function's name in it",
-    ("crates/uni-query-functions/src/datetime.rs", "eval_datetime_function_with_clock"): "a kernel of the table, by the function's name in it",
-    ("crates/uni-query-functions/src/datetime.rs", "eval_temporal_accessor"): "the components of a time, which some functions share a name with",
+    ("crates/uni-query-functions/src/datetime.rs", "now_value"): "a kernel of the table, by the function's name in it",
+    ("crates/uni-query-functions/src/datetime.rs", "component"): "the components of a time, which some functions share a name with",
     ("crates/uni-query-functions/src/datetime.rs", "eval_truncate"): "units of time",
     ("crates/uni-query-functions/src/datetime.rs", "truncate_adjustment"): "units of time",
     ("crates/uni-query-functions/src/datetime.rs", "truncate_datetime_to_unit"): "units of time",
