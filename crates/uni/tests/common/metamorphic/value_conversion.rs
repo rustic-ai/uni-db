@@ -152,27 +152,77 @@ async fn a_procedure_argument_keeps_the_value() -> Result<()> {
     Ok(())
 }
 
+/// The types a declared function can return, but for text.
+const RETURNED: [&str; 3] = ["int", "float", "bool"];
+
+/// Declares `vc.<type>`, which returns its argument, for each type of
+/// [`RETURNED`], and `vc.shown`, which returns the text of any argument.
+async fn declare_showing(tx: &uni_db::Transaction) -> Result<()> {
+    for returned in RETURNED {
+        tx.execute(&format!(
+            "CALL uni.plugin.declareFunction('vc.{returned}', '$x', '{returned}', '[\"x\"]')"
+        ))
+        .await?;
+    }
+    tx.execute("CALL uni.plugin.declareFunction('vc.shown', 'toString($x)', 'string', '[\"x\"]')")
+        .await?;
+    Ok(())
+}
+
+/// The function of [`declare_showing`] that shows `v`, and what it returns.
+///
+/// The text of a string is the string, and of a list, map or other value its
+/// `Debug` form, which names the type of every part.
+fn shown(v: &Value) -> (&'static str, Value) {
+    match v {
+        Value::Int(_) => ("vc.int", v.clone()),
+        Value::Float(_) => ("vc.float", v.clone()),
+        Value::Bool(_) => ("vc.bool", v.clone()),
+        Value::String(_) => ("vc.shown", v.clone()),
+        other => ("vc.shown", text(&format!("{other:?}"))),
+    }
+}
+
+/// `v` with the characters of a text sorted: a map's entries have no order.
+fn unordered(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let mut chars: Vec<char> = s.chars().collect();
+            chars.sort_unstable();
+            Value::String(chars.into_iter().collect())
+        }
+        other => other.clone(),
+    }
+}
+
 /// A function and a procedure declared from Cypher get the value itself.
 #[tokio::test]
 async fn a_declared_functions_argument_keeps_the_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     let tx = db.session().tx().await?;
-    tx.execute("CALL uni.plugin.declareFunction('vc.same', '$x', 'any', '[\"x\"]')")
-        .await?;
+    declare_showing(&tx).await?;
     tx.execute(
         "CALL uni.plugin.declareProcedure('vc.year', 'RETURN $x.year AS y, $x AS d', 'READ', \
          '[]', '[]', '[\"x\"]')",
     )
     .await?;
     tx.commit().await?;
-    keeps_every_value(
-        &db,
-        &[
-            "RETURN vc.same($v) AS r",
-            "UNWIND $vs AS v RETURN vc.same(v) AS r",
-        ],
-    )
-    .await;
+    let mut changed = Changed::default();
+    for v in awkward() {
+        let (function, want) = shown(&v);
+        for q in [
+            format!("RETURN {function}($v) AS r"),
+            format!("UNWIND $vs AS v RETURN {function}(v) AS r"),
+        ] {
+            let got = one(&db, &q, &v).await?;
+            if matches!(&v, Value::Map(entries) if entries.len() > 1) {
+                changed.check(&q, &unordered(&want), Some(&unordered(&got)));
+            } else {
+                changed.check(&q, &want, Some(&got));
+            }
+        }
+    }
+    changed.finish();
     // A declared procedure yields its rows as JSON.
     let day = date(19_800);
     for q in [
@@ -204,21 +254,22 @@ async fn a_large_list_leaves_a_statement_as_itself() -> Result<()> {
         .apply()
         .await?;
     let tx = db.session().tx().await?;
-    tx.execute("CALL uni.plugin.declareFunction('vc.same', '$x', 'any', '[\"x\"]')")
-        .await?;
+    declare_showing(&tx).await?;
     tx.commit().await?;
 
     let list = ints(&(0..1000).collect::<Vec<_>>());
     let nested = map([("l", list.clone())]);
     let collect = "UNWIND range(0, 999) AS i WITH collect(i) AS big ";
+    let (_, list_shown) = shown(&list);
+    let (_, nested_shown) = shown(&nested);
     let mut changed = Changed::default();
     for (rest, want) in [
         ("RETURN big AS r", &list),
         ("RETURN {l: big} AS r", &nested),
         ("CALL vc.echo(big) YIELD r RETURN r", &list),
         ("CALL vc.echo({l: big}) YIELD r RETURN r", &nested),
-        ("RETURN vc.same(big) AS r", &list),
-        ("RETURN vc.same({l: big}) AS r", &nested),
+        ("RETURN vc.shown(big) AS r", &list_shown),
+        ("RETURN vc.shown({l: big}) AS r", &nested_shown),
         ("CALL { WITH big RETURN {l: big} AS r } RETURN r", &nested),
         (
             "RETURN COLLECT { UNWIND [1] AS x RETURN big }[0] AS r",
