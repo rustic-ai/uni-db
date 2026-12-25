@@ -374,8 +374,11 @@ are not affected.
   computed label, another stored projection, a rerouted, declared or Python
   procedure), using it needs every label and edge type. Write the labels in the
   queries to share a projection with a restricted principal.
-- **Names are given as the catalog spells them.** The engine matches labels and
-  edge types ignoring case, so a policy sees `Secret` for `MATCH (s:secret)`.
+- **Names are given as the statement writes them.** Case matters in labels and
+  edge types: `MATCH (s:secret)` reads vertices labelled `secret` and nothing of
+  `Secret`, and a policy sees `secret`. A rule for `Secret` says nothing about
+  `secret`; if both exist, list both. A "did you mean `Secret`?" hint is given only
+  to a principal that may read `Secret`.
 - **A rerouted call is judged as the procedure that runs.** When a
   `ReplacementScanProvider` replaces an unknown procedure name, the policy is asked
   about the replacement and its arguments, with the path `CALL <replacement>`,
@@ -415,7 +418,8 @@ A policy should deny verbs it does not know.
 (`MATCH (n:Doc {t: 1})`). It does not list `n.t`, so do not build a rule on it.
 
 An error can still tell a principal that something exists: `DELETE n` (without
-`DETACH`) fails when `n` has a relationship of any type.
+`DETACH`) fails when `n` has a relationship of any type, and `REMOVE n:Doc` when one
+requires the label. Neither names a type the principal may not read.
 
 The order of rows can do the same. Without `ORDER BY` it is not specified, and after an
 `OPTIONAL MATCH` it can differ when a node has a barred relationship, though the rows are the

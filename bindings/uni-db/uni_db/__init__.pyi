@@ -734,6 +734,9 @@ class QueryWarning:
     """A query warning emitted during execution (e.g., missing index)."""
 
     code: str
+    """``index_unavailable``, ``no_index_for_filter``, ``name_in_other_case``
+    (a read names a label or relationship type that is known only in another
+    case, as ``paper`` for ``Paper``) or ``other``."""
     message: str
 
 class Node:

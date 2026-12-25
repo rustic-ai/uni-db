@@ -41,6 +41,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{self, Schema};
 use uni_common::{UniError, Value};
 use uni_cypher::ast::{
@@ -411,6 +412,16 @@ impl AuthzFields {
         self.operations.insert(operation.to_owned());
     }
 
+    /// The labels named.
+    pub(crate) fn labels(&self) -> impl Iterator<Item = &str> {
+        self.labels.iter().map(String::as_str)
+    }
+
+    /// The relationship types named.
+    pub(crate) fn rel_types(&self) -> impl Iterator<Item = &str> {
+        self.rel_types.iter().map(String::as_str)
+    }
+
     /// Adds everything `other` names.
     pub fn merge(&mut self, other: &Self) {
         self.labels.extend(other.labels.iter().cloned());
@@ -429,20 +440,12 @@ impl AuthzFields {
     /// The [`Resource`] of a request at `path`, with "any" spelled out as
     /// [`ANY`] and every name in `schema`.
     ///
-    /// Names are given as the catalog spells them: the engine matches them
-    /// ignoring case, so `(:secret)` reads the label `Secret`.
+    /// Names are given as the statement writes them: the engine looks them up
+    /// exactly so ([`Schema::resolve_label`]), and `(:secret)` reads nothing
+    /// of the label `Secret`.
     fn resource(&self, path: &str, schema: Option<&Schema>) -> Resource {
-        let mut labels = in_catalog_spelling(&self.labels, || {
-            schema.into_iter().flat_map(|s| s.labels.keys())
-        });
-        let mut rel_types = in_catalog_spelling(&self.rel_types, || {
-            schema.into_iter().flat_map(|s| {
-                s.edge_types
-                    .keys()
-                    .map(String::as_str)
-                    .chain(s.schemaless_registry.all_names())
-            })
-        });
+        let mut labels = self.labels.clone();
+        let mut rel_types = self.rel_types.clone();
         if self.any_label {
             labels.insert(ANY.to_owned());
             labels.extend(schema.into_iter().flat_map(|s| s.labels.keys().cloned()));
@@ -462,26 +465,6 @@ impl AuthzFields {
             operations: self.operations.iter().cloned().collect(),
         }
     }
-}
-
-/// `names` with each replaced by the names of `catalog` it matches ignoring
-/// case; one that matches none is kept as written.
-fn in_catalog_spelling<S: AsRef<str>, I: Iterator<Item = S>>(
-    names: &BTreeSet<String>,
-    catalog: impl Fn() -> I,
-) -> BTreeSet<String> {
-    let mut spelled = BTreeSet::new();
-    for name in names {
-        let mut declared = false;
-        for known in catalog().filter(|k| k.as_ref().eq_ignore_ascii_case(name)) {
-            declared = true;
-            spelled.insert(known.as_ref().to_owned());
-        }
-        if !declared {
-            spelled.insert(name.clone());
-        }
-    }
-    spelled
 }
 
 /// What a walk over the text of a statement found that it names.
@@ -676,6 +659,30 @@ impl Judge {
         Ok(())
     }
 
+    /// Which names of the catalog a hint may show the caller: all of them when
+    /// no policy is registered.
+    ///
+    /// A name is shown to those who may read what it names: "did you mean
+    /// `Secret`?" would tell a caller barred from it that there is one.
+    #[must_use]
+    pub fn may_show(&self) -> names::MayShow {
+        if !self.is_active() {
+            return names::MayShow::all();
+        }
+        let judge = self.clone();
+        names::MayShow::only(move |kind, name| {
+            let mut fields = AuthzFields::default();
+            match kind {
+                NameKind::Label => fields.add_label(name),
+                NameKind::EdgeType => fields.add_rel_type(name),
+            }
+            fields.add_operation(AuthzVerb::Read.as_str());
+            judge
+                .request(AuthzVerb::Read, "<name-hint>", &fields)
+                .is_ok()
+        })
+    }
+
     /// Authorizes running `query`, whose text is `path`: one request per verb
     /// it needs, each naming all the statement touches.
     ///
@@ -804,6 +811,19 @@ impl Judge {
         }
         let values: Vec<Option<Value>> = values.iter().cloned().map(Some).collect();
         self.request_call(name, mode, &values, Some(stored))
+    }
+
+    /// The labels and edge types a call of `name` with `values` names in its
+    /// arguments, when the procedure only reads.
+    pub(crate) fn read_by_call(&self, name: &str, values: &[Value]) -> AuthzFields {
+        let mut fields = AuthzFields::default();
+        if self.mode_of(name) == ProcedureMode::Read {
+            let values: Vec<Option<Value>> = values.iter().cloned().map(Some).collect();
+            // For hints alone: the call was judged, and what does not show in
+            // its arguments is no name the caller wrote.
+            let _ = self.add_call(&mut fields, name, &values, None);
+        }
+        fields
     }
 
     /// Judges a call the planner reroutes to `name`, by what its constant
@@ -1170,11 +1190,11 @@ fn add_index(fields: &mut AuthzFields, schema: Option<&Schema>, name: &str) {
         return;
     };
     let on = index.label();
-    let is_type = schema.edge_types.contains_key(on);
+    let is_type = schema.resolve_edge_type(on).is_some();
     if is_type {
         fields.add_rel_type(on);
     }
-    if !is_type || schema.labels.contains_key(on) {
+    if !is_type || schema.resolve_label(on).is_some() {
         fields.add_label(on);
     }
 }
@@ -1812,8 +1832,7 @@ impl Visitor for FieldWalk<'_> {
             // else a label; without a catalog a policy sees it as both.
             SchemaCommand::CopyTo(uni_cypher::ast::CopyToCommand { label, .. })
             | SchemaCommand::CopyFrom(uni_cypher::ast::CopyFromCommand { label, .. }) => {
-                let is_type =
-                    schema.map(|s| s.edge_type_id_unified_case_insensitive(label).is_some());
+                let is_type = schema.map(|s| s.edge_type_id_unified(label).is_some());
                 if is_type != Some(true) {
                     fields.add_label(label);
                 }

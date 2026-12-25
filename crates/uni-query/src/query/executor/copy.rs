@@ -289,16 +289,12 @@ impl Executor {
     fn resolve_copy_target(&self, identifier: &str) -> CopyTarget {
         let schema = self.storage.schema_manager().schema();
         if let Some(name) = schema
-            .edge_type_id_unified_case_insensitive(identifier)
+            .edge_type_id_unified(identifier)
             .and_then(|id| schema.edge_type_name_by_id_unified(id))
         {
             return CopyTarget::EdgeType(name);
         }
-        CopyTarget::Label(
-            schema
-                .canonical_label_name(identifier)
-                .unwrap_or_else(|| identifier.to_string()),
-        )
+        CopyTarget::Label(identifier.to_string())
     }
 
     /// The declared properties of a label or edge type.
@@ -344,9 +340,12 @@ impl Executor {
         let schema = self.storage.schema_manager().schema();
         if rows.is_empty()
             && matches!(target, CopyTarget::Label(_))
-            && schema.canonical_label_name(identifier).is_none()
+            && schema.resolve_label(identifier).is_none()
         {
-            return Err(anyhow!("Unknown label or edge type: '{identifier}'"));
+            return Err(anyhow!(
+                "Unknown label or edge type: '{identifier}'{}",
+                schema.label_or_type_hint(identifier)
+            ));
         }
 
         let columns: Vec<String> = rows
@@ -576,12 +575,13 @@ impl Executor {
         let target = self.resolve_copy_target(identifier);
         let schema = self.storage.schema_manager().schema();
         let declared_target = match &target {
-            CopyTarget::Label(n) => schema.labels.contains_key(n),
-            CopyTarget::EdgeType(n) => schema.edge_types.contains_key(n),
+            CopyTarget::Label(n) => schema.resolve_label(n).is_some(),
+            CopyTarget::EdgeType(n) => schema.resolve_edge_type(n).is_some(),
         };
         if self.config.strict_schema && !declared_target {
             return Err(anyhow!(
-                "COPY FROM: '{identifier}' is not declared (strict_schema is enabled)"
+                "COPY FROM: '{identifier}' is not declared (strict_schema is enabled){}",
+                schema.label_or_type_hint(identifier)
             ));
         }
         let declared = self.declared_properties(&target);

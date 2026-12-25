@@ -215,6 +215,8 @@ fn parameters() -> Vec<(&'static str, Value)> {
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Refused,
+    /// An error or a warning named what is barred as what may be meant.
+    Hinted(String),
     Failed(String),
     Rows {
         rows: Vec<String>,
@@ -225,6 +227,17 @@ enum Outcome {
 
 impl Outcome {
     fn of(result: uni_db::Result<uni_db::QueryResult>) -> Self {
+        let said = match &result {
+            Ok(result) => result.warnings().iter().map(ToString::to_string).collect(),
+            Err(e) => vec![e.to_string()],
+        };
+        if let Some(hint) = said.into_iter().find(|text| {
+            ["did you mean `Secret`", "did you mean `HID`"]
+                .iter()
+                .any(|hint| text.contains(hint))
+        }) {
+            return Self::Hinted(hint);
+        }
         match result {
             Ok(result) => Self::Rows {
                 rows: rows(&result),
@@ -259,9 +272,12 @@ impl Outcome {
     }
 
     /// Whether the statement got past the policy, but not over the rule that
-    /// a vertex with relationships is not deleted, of whatever type they are.
+    /// a vertex with relationships is not deleted, of whatever type they are,
+    /// or that it keeps the label they require.
     fn kept_connected(&self) -> bool {
-        matches!(self, Self::Failed(e) if e.contains("DeleteConnectedNode"))
+        // The words of the message in order of the alphabet.
+        matches!(self, Self::Failed(e) if e.contains("DeleteConnectedNode")
+            || e.contains("node of relationship removed requires"))
     }
 }
 
@@ -372,6 +388,19 @@ const ODD_TYPES: [&str; 6] = [
     ":`HID.t`",
 ];
 
+/// Labels that differ from a declared one only in case.
+const LABELS_IN_OTHER_CASE: [&str; 6] = [
+    ":secret",
+    ":SECRET",
+    ":sEcret",
+    ":doc",
+    ":DOC",
+    ":Doc:secret",
+];
+
+/// Relationship types that differ from a declared one only in case.
+const TYPES_IN_OTHER_CASE: [&str; 6] = [":hid", ":Hid", ":likes", ":Likes", ":mix", ":LIKES|hid"];
+
 /// Writes random statements.
 struct Gen {
     rng: StdRng,
@@ -451,6 +480,7 @@ impl Gen {
             0 => ":Secret",
             1 => self.of(&ODD_LABELS),
             2..=3 => "",
+            34..=36 => self.of(&LABELS_IN_OTHER_CASE),
             4..=33 if held && name.is_some() => "",
             _ => ":Doc",
         };
@@ -467,6 +497,7 @@ impl Gen {
             2 => "",
             3..=30 if held && name.is_some() => "",
             31..=33 => ":MIX",
+            34..=36 => self.of(&TYPES_IN_OTHER_CASE),
             _ => ":LIKES",
         };
         let long = !directed && self.one_in(9);
@@ -692,6 +723,9 @@ impl Gen {
             10 => format!("NOT ({})", self.condition()),
             11 => format!("{} = {}", self.value(), self.value()),
             12 => match self.bound(Some(Kind::Node)) {
+                Some(n) if self.one_in(3) => {
+                    format!("{n}{}", self.of(&LABELS_IN_OTHER_CASE))
+                }
                 Some(n) => format!("{n}:Doc"),
                 None => "true".to_owned(),
             },
@@ -777,6 +811,7 @@ impl Gen {
             0..=3 => format!("{name}.{} = {}", self.of(&["t", "n"]), self.value()),
             4 => format!("{name} += {{n: {}}}", self.number()),
             5 => format!("{name} = {}", self.entity()),
+            6 if self.one_in(2) => format!("{name}{}", self.of(&LABELS_IN_OTHER_CASE)),
             6 => format!("{name}:Doc"),
             _ => format!("{name} += {}", self.entity()),
         }
@@ -795,6 +830,9 @@ impl Gen {
             }
             9 => {
                 let name = self.bound(None).unwrap_or_else(|| "a".to_owned());
+                if self.one_in(4) {
+                    return format!(" REMOVE {name}{}", self.of(&LABELS_IN_OTHER_CASE));
+                }
                 format!(" REMOVE {name}.t")
             }
             10 | 11 => format!(
@@ -930,6 +968,11 @@ async fn run_seed(seed: u64, cases: usize) -> anyhow::Result<(Tally, Vec<String>
         }
         match &outcomes[0] {
             Outcome::Refused => tally.refused += 1,
+            Outcome::Hinted(hint) => {
+                found.push(format!(
+                    "seed {seed} hints at what is barred: {statement}\n  {hint}"
+                ));
+            }
             Outcome::Failed(_) => tally.failed += 1,
             Outcome::Rows { rows, .. } => {
                 tally.answered += 1;

@@ -90,6 +90,10 @@ MUST_REPORT = [
     "silent-default: `StorageBackend::notify` (crates/uni-store/src/backend/traits.rs:11)",
     # text-classifier.
     "text-classifier: `constraint_from_message` at crates/demo/src/classifier.rs:5",
+    # name-lookup.
+    "name-lookup: `schema.labels.get(` at crates/demo/src/names.rs:4",
+    "name-lookup: `schema().edge_types.contains_key(` at crates/demo/src/names.rs:6",
+    "name-lookup: `label.eq_ignore_ascii_case(` at crates/demo/src/names.rs:9",
     # query-text.
     "query-text: `.replace('`'` at crates/demo/src/text.rs:3 escapes text by hand",
     "query-text: `.replace('\\''` at crates/demo/src/text.rs:6 escapes text by hand",
@@ -184,6 +188,12 @@ MUST_NOT_REPORT = [
     "crates/demo/src/classifier.rs:9",
     "crates/demo/src/classifier.rs:16",
     "from_tagged_message",
+    # name-lookup: the catalog's lookup, another map, prose and a unit test pass.
+    "crates/demo/src/names.rs:13",
+    "crates/demo/src/names.rs:14",
+    "crates/demo/src/names.rs:15",
+    "crates/demo/src/names.rs:16",
+    "crates/demo/src/names.rs:22",
     # query-text: a bound value, a message, prose and a unit test pass.
     "crates/demo/src/text.rs:2",
     "bindings/uni-pydantic/src/names.py:5",

@@ -298,7 +298,12 @@ pub async fn create_label(
     let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    if storage.schema_manager().schema().labels.contains_key(name) {
+    if storage
+        .schema_manager()
+        .schema()
+        .resolve_label(name)
+        .is_some()
+    {
         return Err(UniError::LabelAlreadyExists {
             label: name.to_string(),
         }
@@ -415,8 +420,8 @@ pub async fn create_edge_type(
     let mut declaration_lock = if storage
         .schema_manager()
         .schema()
-        .edge_types
-        .contains_key(name)
+        .resolve_edge_type(name)
+        .is_some()
     {
         None
     } else {
@@ -515,8 +520,8 @@ pub async fn create_constraint(
     let is_label = {
         let schema = storage.schema_manager().schema();
         match (
-            schema.labels.contains_key(target_name),
-            schema.edge_types.contains_key(target_name),
+            schema.resolve_label(target_name).is_some(),
+            schema.resolve_edge_type(target_name).is_some(),
         ) {
             (true, false) => true,
             (false, true) => false,

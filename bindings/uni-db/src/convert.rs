@@ -1773,6 +1773,10 @@ pub fn query_warning_to_py(w: &::uni_db::QueryWarning) -> crate::types::PyQueryW
             code: "rrf_point_context".to_string(),
             message: "RRF used in point-query context".to_string(),
         },
+        ::uni_db::QueryWarning::NameInOtherCase { .. } => crate::types::PyQueryWarning {
+            code: "name_in_other_case".to_string(),
+            message: w.to_string(),
+        },
         ::uni_db::QueryWarning::Other(msg) => crate::types::PyQueryWarning {
             code: "other".to_string(),
             message: msg.clone(),

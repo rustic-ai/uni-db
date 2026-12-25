@@ -3,6 +3,7 @@
 
 //! Indexes facade for managing and rebuilding indexes.
 
+use uni_common::core::names;
 use uni_common::{Result, UniError};
 
 use super::UniInner;
@@ -34,6 +35,10 @@ impl Indexes<'_> {
     /// When `background` is true, rebuilds asynchronously and returns a task ID.
     /// When `background` is false, blocks until complete and returns `None`.
     pub async fn rebuild(&self, label: &str, background: bool) -> Result<Option<String>> {
+        names::unjudged(self.rebuild_label(label, background)).await
+    }
+
+    async fn rebuild_label(&self, label: &str, background: bool) -> Result<Option<String>> {
         if background {
             // Queued on the database's one manager, whose worker picks it up.
             let task_ids = self

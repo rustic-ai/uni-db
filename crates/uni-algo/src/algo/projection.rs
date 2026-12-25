@@ -477,19 +477,23 @@ impl ProjectionBuilder {
     ) -> Result<(Vec<u16>, Vec<u32>)> {
         let mut label_ids = Vec::new();
         for label_name in &self.config.node_labels {
-            let meta = schema
-                .labels
-                .get(label_name)
-                .ok_or_else(|| anyhow!("Label {} not found", label_name))?;
+            let meta = schema.resolve_label(label_name).ok_or_else(|| {
+                anyhow!(
+                    "Label {label_name} not found{}",
+                    schema.label_hint(label_name)
+                )
+            })?;
             label_ids.push(meta.id);
         }
 
         let mut edge_type_ids = Vec::new();
         for type_name in &self.config.edge_types {
-            let meta = schema
-                .edge_types
-                .get(type_name)
-                .ok_or_else(|| anyhow!("Edge type {} not found", type_name))?;
+            let meta = schema.resolve_edge_type(type_name).ok_or_else(|| {
+                anyhow!(
+                    "Edge type {type_name} not found{}",
+                    schema.edge_type_hint(type_name)
+                )
+            })?;
             edge_type_ids.push(meta.id);
         }
 

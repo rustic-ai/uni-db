@@ -28,6 +28,7 @@ pub mod core {
     pub mod edge_type;
     pub mod fork;
     pub mod id;
+    pub mod names;
     pub mod schema;
     pub mod snapshot;
     pub mod write_gate;

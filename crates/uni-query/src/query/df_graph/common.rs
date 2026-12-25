@@ -2788,7 +2788,7 @@ pub fn uniform_target_schema_props(
     sorted_ids.sort_unstable();
     for edge_type_id in sorted_ids {
         let name = uni_schema.edge_type_name_by_id_unified(edge_type_id)?;
-        let meta = uni_schema.edge_types.get(name.as_str())?;
+        let meta = uni_schema.resolve_edge_type(name.as_str())?;
         // Traversing outgoing lands on the declared destination, incoming on the
         // declared source; an undirected hop can land on either.
         let sides: &[&Vec<String>] = match direction {

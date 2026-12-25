@@ -671,7 +671,7 @@ async fn batch_resolve_primary_vids<Q: ForkQueryHost + ?Sized>(
     // table and so no UidIndex: the flush registers UIDs only for declared
     // labels. Every lookup would miss and promote would insert a duplicate
     // of each row primary already holds. Resolve it by content instead.
-    if !primary.schema().schema().labels.contains_key(label) {
+    if primary.schema().schema().resolve_label(label).is_none() {
         return resolve_primary_vids_by_scan(primary, label, uids, primary_ext_ids).await;
     }
     let Some(mut out) =

@@ -134,7 +134,7 @@ impl<'a> ForkSchemaBuilder<'a> {
                         .map_err(|e| UniError::Schema {
                             message: e.to_string(),
                         })?;
-                    let meta = manager.schema().labels.get(&name).cloned().ok_or_else(|| {
+                    let meta = manager.schema().resolve_label(&name).cloned().ok_or_else(|| {
                         UniError::Internal(anyhow::anyhow!(
                             "fork_schema: label {name} not visible in fork SchemaManager after add"
                         ))
@@ -173,8 +173,7 @@ impl<'a> ForkSchemaBuilder<'a> {
                         })?;
                     let meta = manager
                         .schema()
-                        .edge_types
-                        .get(&name)
+                        .resolve_edge_type(&name)
                         .cloned()
                         .ok_or_else(|| UniError::Internal(anyhow::anyhow!(
                             "fork_schema: edge type {name} not visible in fork SchemaManager after add"

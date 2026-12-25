@@ -383,7 +383,7 @@ impl QueryPlanner {
                 try_type_or_to_union(conjunct, &var.name).and_then(|types| {
                     types
                         .iter()
-                        .map(|t| self.env.schema.edge_types.get(t).map(|meta| meta.id))
+                        .map(|t| self.env.schema.resolve_edge_type(t).map(|meta| meta.id))
                         .collect()
                 });
             ids.is_some_and(|ids| self.place(plan, &var.name, reader, Edit::EdgeTypes(ids)))
@@ -433,7 +433,7 @@ impl QueryPlanner {
         let share_schema = self.label_branches_share_property_schema(labels);
         let branch = |label: &String| {
             let declared = share_schema
-                .then(|| self.env.schema.get_label_case_insensitive(label))
+                .then(|| self.env.schema.resolve_label(label))
                 .flatten();
             match declared {
                 Some(meta) => LogicalPlan::Scan {

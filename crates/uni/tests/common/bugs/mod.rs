@@ -313,3 +313,6 @@ pub mod names_with_separators;
 
 // A returned variable names its column, however it is quoted.
 pub mod quoted_variable_columns;
+
+// Case matters for labels and relationship types, on every route.
+pub mod names_differing_in_case;

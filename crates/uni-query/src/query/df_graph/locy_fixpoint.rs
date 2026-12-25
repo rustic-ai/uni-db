@@ -5014,7 +5014,7 @@ async fn precompute_neighbor_feature_maps(
     for ((rel_type, prop_name, direction), subject_vars) in by_key {
         // Resolve edge_type_id from schema.
         let schema = storage.schema_manager().schema();
-        let Some(edge_meta) = schema.edge_types.get(&rel_type) else {
+        let Some(edge_meta) = schema.resolve_edge_type(&rel_type) else {
             // Unregistered rel-type → empty map. The resolver surfaces
             // Null at row time, consistent with the no-neighbor case.
             out.insert((rel_type, prop_name, direction), Arc::new(HashMap::new()));

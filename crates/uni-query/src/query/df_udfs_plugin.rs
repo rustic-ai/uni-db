@@ -425,7 +425,11 @@ impl PluginContext {
 
     /// Run `fut` with this context's registries and principal installed as
     /// the task-locals every resolver reads.
+    ///
+    /// The hints of errors and warnings are kept to names the policies let
+    /// the principal read ([`crate::authz::Judge::may_show`]).
     pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let fut = uni_common::core::names::scope(self.may_show(), fut);
         let fut = maybe_scope_with_principal(self.principal.clone(), fut);
         let effects = self.effects.clone();
         let fut = async move {
@@ -446,9 +450,15 @@ impl PluginContext {
         }
     }
 
+    /// Which names of the catalog a hint may show this context's principal.
+    fn may_show(&self) -> uni_common::core::names::MayShow {
+        crate::authz::Judge::new(self.clone(), None).may_show()
+    }
+
     /// [`Self::scope`] for synchronous work (planning a statement prepared
     /// for later execution).
     pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let f = || uni_common::core::names::sync_scope(self.may_show(), f);
         let with_effects = || match self.effects.clone() {
             Some(effects) => uni_plugin::host::CURRENT_EFFECTS.sync_scope(effects, f),
             None => f(),

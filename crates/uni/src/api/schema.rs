@@ -3,6 +3,7 @@
 
 use crate::api::Uni;
 use std::path::Path;
+use uni_common::core::names;
 use uni_common::core::schema::{
     AnalyzerConfig, ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType,
     DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, ScalarIndexConfig,
@@ -169,6 +170,10 @@ impl<'a> SchemaBuilder<'a> {
     }
 
     pub async fn apply(self) -> Result<()> {
+        names::unjudged(self.apply_pending()).await
+    }
+
+    async fn apply_pending(self) -> Result<()> {
         let manager = &self.db.inner.schema;
 
         // Changes apply one at a time to the live schema, so a property name
@@ -197,7 +202,7 @@ impl<'a> SchemaBuilder<'a> {
                 .pending
                 .iter()
                 .filter_map(|change| match change {
-                    SchemaChange::AddLabel { name, .. } if !schema.labels.contains_key(name) => {
+                    SchemaChange::AddLabel { name, .. } if schema.resolve_label(name).is_none() => {
                         Some(name.clone())
                     }
                     _ => None,
@@ -293,7 +298,7 @@ impl<'a> SchemaBuilder<'a> {
                 })
                 .collect();
             move |entity: &str| {
-                if schema.edge_types.contains_key(entity) || new_edge_types.contains(entity) {
+                if schema.resolve_edge_type(entity).is_some() || new_edge_types.contains(entity) {
                     DeclaredEntity::EdgeType
                 } else {
                     DeclaredEntity::Label
@@ -519,8 +524,7 @@ fn build_draft(
                     Err(e) if e.to_string().contains("already exists") => {
                         let stored = draft
                             .schema()
-                            .labels
-                            .get(name)
+                            .resolve_label(name)
                             .and_then(|m| m.description.clone());
                         if description.is_some() && *description != stored {
                             draft
@@ -711,12 +715,9 @@ fn build_draft(
                         // must not be silently swallowed (which would leave
                         // the stale definition). Mirror `declare_property`
                         // and surface it.
-                        let matches = draft
-                            .schema()
-                            .get_edge_type_case_insensitive(name)
-                            .is_some_and(|m| {
-                                &m.src_labels == from_labels && &m.dst_labels == to_labels
-                            });
+                        let matches = draft.schema().resolve_edge_type(name).is_some_and(|m| {
+                            &m.src_labels == from_labels && &m.dst_labels == to_labels
+                        });
                         if !matches {
                             return Err(UniError::Schema {
                                 message: format!(
@@ -731,7 +732,7 @@ fn build_draft(
                         // stored one, as for labels.
                         let stored = draft
                             .schema()
-                            .get_edge_type_case_insensitive(name)
+                            .resolve_edge_type(name)
                             .and_then(|m| m.description.clone());
                         if description.is_some() && *description != stored {
                             draft
@@ -1639,7 +1640,7 @@ impl Uni {
     /// catalog's own reader would drop it); or a declaration is refused.
     pub async fn load_schema(&self, path: impl AsRef<Path>) -> Result<()> {
         let schema = read_schema_file(path.as_ref()).await?;
-        self.apply_loaded_schema(schema).await
+        names::unjudged(self.apply_loaded_schema(schema)).await
     }
 
     /// Declares `schema`, as read by [`read_schema_file`].
@@ -1655,7 +1656,7 @@ impl Uni {
             schema
                 .labels
                 .keys()
-                .filter(|name| !current.labels.contains_key(*name))
+                .filter(|name| current.resolve_label(name).is_none())
                 .cloned()
                 .collect()
         };
@@ -1673,9 +1674,9 @@ impl Uni {
                 .properties
                 .iter()
                 .filter_map(|(entity, props)| {
-                    let kind = if schema.edge_types.contains_key(entity) {
+                    let kind = if schema.resolve_edge_type(entity).is_some() {
                         DeclaredEntity::EdgeType
-                    } else if schema.labels.contains_key(entity) {
+                    } else if schema.resolve_label(entity).is_some() {
                         DeclaredEntity::Label
                     } else {
                         return None;
@@ -1821,7 +1822,8 @@ impl Uni {
                     // label nor as an edge type has no table to widen, as
                     // `added` above reflects.
                     changes.added_properties.retain(|(entity, _, _)| {
-                        loaded.labels.contains_key(entity) || loaded.edge_types.contains_key(entity)
+                        loaded.resolve_label(entity).is_some()
+                            || loaded.resolve_edge_type(entity).is_some()
                     });
                     changes.ensure_widened(widened)
                 },
@@ -1860,14 +1862,14 @@ impl Uni {
     /// Check if a label exists in the schema.
     pub async fn label_exists(&self, name: &str) -> Result<bool> {
         let schema = self.inner.schema.schema();
-        Ok(element_active(schema.labels.get(name).map(|l| &l.state)))
+        Ok(element_active(schema.resolve_label(name).map(|l| &l.state)))
     }
 
     /// Check if an edge type exists in the schema.
     pub async fn edge_type_exists(&self, name: &str) -> Result<bool> {
         let schema = self.inner.schema.schema();
         Ok(element_active(
-            schema.edge_types.get(name).map(|e| &e.state),
+            schema.resolve_edge_type(name).map(|e| &e.state),
         ))
     }
 
@@ -1929,7 +1931,7 @@ impl Uni {
         name: &str,
     ) -> Result<Option<crate::api::schema::LabelInfo>> {
         let schema = self.inner.schema.schema();
-        if let Some(label_meta) = schema.labels.get(name) {
+        if let Some(label_meta) = schema.resolve_label(name) {
             // Row count via Cypher, matching `get_edge_type_info`.
             //
             // `backend.count_rows` reads flushed storage only, so a label whose
@@ -1971,7 +1973,7 @@ impl Uni {
         name: &str,
     ) -> Result<Option<crate::api::schema::EdgeTypeInfo>> {
         let schema = self.inner.schema.schema();
-        let edge_meta = match schema.edge_types.get(name) {
+        let edge_meta = match schema.resolve_edge_type(name) {
             Some(meta) => meta,
             None => return Ok(None),
         };

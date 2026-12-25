@@ -183,7 +183,7 @@ Error: Parse error at line 1, column 15: unexpected token
 
 **Symptom:**
 ```
-Label 'Paper' not found in schema
+Label 'paper' not found in schema; did you mean `Paper`?
 ```
 
 **Solution:**
@@ -192,8 +192,13 @@ Label 'Paper' not found in schema
 uni query "CALL uni.schema.labels() YIELD label RETURN label" --path ./storage
 
 # Check spelling/case
-# Labels are case-sensitive: Paper != paper
+# Labels and relationship types are case-sensitive: Paper != paper
 ```
+
+A read of an unknown name is no error. It returns what is stored under that name,
+often nothing, and warns when a known name differs only in case:
+`result.warnings` holds ``There is no label `paper`; did you mean `Paper`?`` (code
+`name_in_other_case` in Python, `QueryWarning::NameInOtherCase` in Rust).
 
 **Symptom:**
 ```

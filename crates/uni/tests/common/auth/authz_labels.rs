@@ -170,7 +170,11 @@ const REACHING: &[&str] = &[
     "MATCH (n) WHERE id(n) = 0 RETURN n.t",
     "MATCH (d:Doc) SET d:Secret",
     "MATCH (n) DETACH DELETE n",
-    // The engine matches names whatever their case.
+];
+
+/// Statements that write `Secret` and `HID` in another case. Those are other
+/// names, which hold nothing here.
+const OTHER_CASE: &[&str] = &[
     "MATCH (s:secret) RETURN s.t",
     "MATCH (s:SECRET) RETURN s.t",
     "MATCH (d:Doc)-[:hid]->(x:Doc) RETURN x.t",
@@ -181,6 +185,20 @@ const REACHING: &[&str] = &[
     "CALL uni.algo.wcc(['secret'], ['LIKES']) YIELD nodeId RETURN nodeId",
     "CALL uni.algo.wcc(['Doc'], ['hid']) YIELD nodeId RETURN nodeId",
     "CALL uni.schema.labelInfo('secret') YIELD property RETURN property",
+    "MATCH (n) WHERE n:secret RETURN n.t",
+    "MATCH (d:Doc)-[:LIKES]->(x:secret) RETURN x.t",
+    "MATCH (d:Doc) WHERE EXISTS { MATCH (d)-[:hid]->(:secret) } RETURN d.t",
+    "MATCH (d:Doc) RETURN [(d)-[:hid]->(x:secret) | x.t] AS ts",
+    "MERGE (s:secret {t: 'classified'}) SET s.t = 'taken'",
+    "MATCH (s:secret) DELETE s",
+    "CALL uni.algo.wcc({nodeLabels: ['secret'], edgeTypes: ['hid']}, {}) YIELD nodeId \
+     RETURN nodeId",
+    "ALTER LABEL secret ADD PROPERTY x STRING",
+    "DROP LABEL secret",
+    "CREATE INDEX fresh FOR (s:secret) ON (s.t)",
+    "CREATE CONSTRAINT fresh_c ON (s:secret) ASSERT s.t IS UNIQUE",
+    "CALL uni.schema.dropLabel('secret')",
+    "CALL uni.schema.createIndex('secret', 't', {type: 'BTREE'})",
 ];
 
 /// Statements that read only `Doc` and `LIKES`, which must keep running.
@@ -195,7 +213,6 @@ const WITHIN: &[&str] = &[
     "MATCH (d:Doc) RETURN [(d)-[:LIKES]->(x:Doc) | x.t] AS ts",
     "MATCH (n) WHERE n:Doc AND n.t = 'alpha' RETURN n.t",
     "MATCH (d:Doc)-[r:LIKES]->(x:Doc) WITH r MATCH (:Doc)-[r]->(:Doc) RETURN r.w",
-    "MATCH (d:doc)-[:likes]->(x:DOC) RETURN x.t",
     "RETURN 1 AS x",
     "CREATE (:Doc {t: 'new'})",
     "CALL uni.vector.query('Doc', 'v', [1.0, 0.0], 5) YIELD vid RETURN vid",
@@ -310,9 +327,109 @@ async fn authz_labels_within_bounds_still_run() -> Result<()> {
     Ok(())
 }
 
-/// A label the schema does not declare has no catalog spelling to give a
-/// policy, and is matched exactly: another case finds no row of it. An
-/// undeclared edge type is known by name, so any case of it is refused.
+/// A barred name in another case is another name: a statement that writes it
+/// gets no row of the barred one, leaves it as it was, and is not told that it
+/// exists. A policy that lists what is allowed refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_labels_in_another_case_reach_nothing_barred() -> Result<()> {
+    // `Secret` and `HID` as nobody barred sees them.
+    async fn barred_data(db: &Uni) -> Result<Vec<String>> {
+        let owner = as_user(db, "owner");
+        let mut rows = Vec::new();
+        for c in [
+            "MATCH (s:Secret) RETURN labels(s) AS l, s.t AS t, s.v AS v ORDER BY t",
+            "MATCH (a)-[r:HID]->(b) RETURN r.w AS w, id(a) AS a, id(b) AS b ORDER BY w",
+        ] {
+            rows.extend(
+                owner
+                    .query(c)
+                    .await?
+                    .rows()
+                    .iter()
+                    .map(|r| format!("{r:?}")),
+            );
+        }
+        Ok(rows)
+    }
+    for flushed in [true, false] {
+        let db = store().await?;
+        if !flushed {
+            let tx = db.session().tx().await?;
+            tx.execute(
+                "MATCH (d:Doc {t: 'alpha'}) CREATE (d)-[:HID {w: 2.0}]->(:Secret {t: 'classified too'})",
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        register(&db)?;
+        let before = barred_data(&db).await?;
+        let catalog = || {
+            let schema = db.schema().current();
+            serde_json::json!({
+                "labels": &schema.labels,
+                "edge_types": &schema.edge_types,
+                "indexes": &schema.indexes,
+                "constraints": &schema.constraints,
+                "properties": [
+                    schema.properties.get("Secret"),
+                    schema.properties.get("HID"),
+                ],
+            })
+        };
+        let declared = catalog();
+        for c in OTHER_CASE {
+            for user in ["barred", "allow_list"] {
+                let tx = as_user(&db, user).tx().await?;
+                let r = in_tx(&tx, c).fetch_all().await;
+                let said = match &r {
+                    Ok(rows) => format!("{:?} {:?}", rows.rows(), rows.warnings()),
+                    Err(e) => format!("{e} {e:?}"),
+                };
+                if user == "allow_list" {
+                    assert!(is_denied(&r), "{user}: {c}: {said}");
+                    tx.rollback();
+                    continue;
+                }
+                assert!(!is_denied(&r), "{user}: {c}: {said}");
+                for shown in ["Secret", "HID", "classified"] {
+                    // A value the statement itself writes is no answer.
+                    assert!(
+                        !said.contains(shown) || c.contains(shown),
+                        "{user}: {c}, flushed: {flushed}: {said}"
+                    );
+                }
+                match r {
+                    Ok(_) => {
+                        tx.commit().await?;
+                    }
+                    Err(_) => tx.rollback(),
+                }
+                assert_eq!(barred_data(&db).await?, before, "{c}");
+            }
+        }
+        assert_eq!(catalog(), declared);
+        // Whoever may read them is told, and a plan that told one principal
+        // tells the next, who shares the session's plan cache, nothing.
+        let owner = as_user(&db, "owner");
+        let barred = owner.clone().with_principal(Arc::new(Principal {
+            id: "barred".to_owned(),
+            groups: vec![],
+            capabilities: CapabilitySet::default(),
+        }));
+        for (session, told) in [(&owner, true), (&barred, false), (&owner, true)] {
+            let r = session.query("MATCH (s:sECRET) RETURN s.t").await?;
+            assert_eq!(r.len(), 0);
+            let said = r
+                .warnings()
+                .iter()
+                .any(|w| w.to_string().contains("`Secret`"));
+            assert_eq!(said, told, "{:?}", r.warnings());
+        }
+    }
+    Ok(())
+}
+
+/// The same for names the schema does not declare.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authz_labels_undeclared_names_have_no_other_spelling() -> Result<()> {
     let db = Uni::temporary().build().await?;
@@ -330,12 +447,13 @@ async fn authz_labels_undeclared_names_have_no_other_spelling() -> Result<()> {
         assert!(is_denied(&r), "flushed: {flushed}: {r:?}");
         let r = barred.query("MATCH (s:secret) RETURN s.t").await?;
         assert_eq!(r.len(), 0, "flushed: {flushed}");
-        for ty in ["HID", "hid"] {
-            let r = barred
-                .query(&format!("MATCH (:Doc)<-[r:{ty}]-(:Doc) RETURN r"))
-                .await;
-            assert!(is_denied(&r), "{ty}, flushed: {flushed}: {r:?}");
-        }
+        let r = barred.query("MATCH (:Doc)<-[r:HID]-() RETURN r").await;
+        assert!(is_denied(&r), "flushed: {flushed}: {r:?}");
+        let r = barred
+            .query("MATCH (:Doc)<-[r:hid]-(:Doc) RETURN r")
+            .await?;
+        assert_eq!(r.len(), 0, "flushed: {flushed}");
+        assert!(r.warnings().is_empty(), "{:?}", r.warnings());
     }
     Ok(())
 }
@@ -366,9 +484,6 @@ async fn authz_labels_ddl_names_its_label() -> Result<()> {
         "DROP CONSTRAINT secret_c",
         "DROP LABEL Secret",
         "ALTER LABEL Secret ADD PROPERTY x STRING",
-        "ALTER LABEL secret ADD PROPERTY x STRING",
-        "DROP LABEL secret",
-        "CREATE INDEX fresh FOR (s:secret) ON (s.t)",
     ] {
         let tx = s.tx().await?;
         let r = in_tx(&tx, c).param("idx", "secret_t").fetch_all().await;
@@ -782,5 +897,41 @@ async fn authz_labels_session_locy_refuses_ddl() -> Result<()> {
     tx.locy("CREATE LABEL ViaTxLocy (x INT)").await?;
     tx.commit().await?;
     assert!(db.label_exists("ViaTxLocy").await?);
+    Ok(())
+}
+
+/// A label stays where a relationship's declaration requires it. Whoever may
+/// not read the relationship is not told its type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_a_label_kept_for_a_barred_relationship_does_not_name_it() -> Result<()> {
+    let db = store().await?;
+    register(&db)?;
+    let owner = as_user(&db, "owner");
+    let run = async |s: &Session, cypher: &str| -> Result<String> {
+        let tx = s.tx().await?;
+        let error = tx.execute(cypher).await.map(drop).unwrap_err();
+        Ok(error.to_string())
+    };
+    // `beta` is the target of `LIKES` too, which `barred` may read.
+    let both = "MATCH (d:Doc {t: 'beta'}) REMOVE d:Doc";
+    owner
+        .run("MATCH (a:Doc {t: 'alpha'}), (b:Doc {t: 'beta'}) CREATE (a)-[:HID]->(b)")
+        .await?;
+    for _ in 0..20 {
+        let error = run(&as_user(&db, "barred"), both).await?;
+        assert!(error.contains("LIKES") && !error.contains("HID"), "{error}");
+    }
+    let only = "MATCH (d:Doc {t: 'gamma'}) REMOVE d:Doc";
+    owner
+        .run("CREATE (:Doc {t: 'gamma'})-[:HID]->(:Secret {t: 'x'})")
+        .await?;
+    let error = run(&as_user(&db, "barred"), only).await?;
+    assert!(error.contains("relationship"), "{error}");
+    assert!(
+        !error.contains("HID") && !error.contains("Secret"),
+        "{error}"
+    );
+    let error = run(&owner, only).await?;
+    assert!(error.contains("'HID'"), "{error}");
     Ok(())
 }

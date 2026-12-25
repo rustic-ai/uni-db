@@ -31,6 +31,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Plugins are checked at install.** Native plugins with a wrong ABI range, a missing dependency, a duplicate id or a manifest that disagrees with what they register are refused, and values that do not fit a declared type exactly are errors instead of being truncated.
 - **Rewrite plugin grants and manifests.** `Network` and `Filesystem` patterns have a new, stricter syntax, an empty list no longer means everything, and quotas the host grants bind every plugin; see [Plugins](#plugins).
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
+- **Case matters in labels and relationship types.** `MATCH (n:paper)` no longer finds `Paper` vertices. Look for names that differ only in case, in your queries and in your stores. See [Names that differ only in case](#names-that-differ-only-in-case).
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
 - **A transaction is held to every statement in it.** A prepared statement, Locy program or write cursor that fails after writing, or is dropped part way, makes the transaction rollback-only, and one run after the transaction ended is an error. Code that ignored such a failure and committed now gets `UniError::TransactionRollbackOnly`. The same holds for a bulk load whose insert failed part way (`UniError::BulkLoadFailed`).
 - **Storage failures surface.** Opens, snapshot listings, fork creation, promotes, commits and queries that used to go on with an empty answer when a read failed now return the error. Retry once the store answers.
@@ -83,6 +84,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A relationship variable used twice in one `MATCH` is an error**, also when an earlier clause bound it.
 - **Column names that contain `._` are reserved**, as in ``RETURN 1 AS `n._vid` ``. Choose another name.
 - **A returned variable written in backticks names its column without them.** ``RETURN `my var` `` gave the column `` `my var` ``, and in a `CALL { }` the variable was not known under its name outside. Read the column as `my var`.
+- **Labels and relationship types are matched exactly**, on every route: Cypher, Locy, DDL, `COPY`, bulk loads, search and algorithm procedures, forks, promote and authorization policies. Some routes ignored case. `MERGE (:person {...})` no longer matches a `Person` vertex; it creates a `person` one. A read that names an unknown spelling of a known name gets a warning (`QueryWarning::NameInOtherCase`, Python code `name_in_other_case`), and an error about an unknown name asks "did you mean `Paper`?". See [Names that differ only in case](#names-that-differ-only-in-case).
 - **A variable that reads as a property of another one is refused**: `` `a.id` `` beside `a`, as in ``WITH a, 5 AS `a.id` ``, is a `VariableTypeConflict`. Both are the column `a.id`, and one silently had the value of the other. Choose another name. ``WITH a, a.id AS `a.id` `` is accepted, until a later clause writes `id`. `RETURN a, a.id`, ``WITH a.id AS `a.id` `` and names with a dot that no other variable begins are fine. openCypher allows all of these names; the restriction is to go.
 - **`f(DISTINCT x)` on a scalar function, `REMOVE n:A|B`, and `WHERE` inside a `CREATE` or `MERGE` pattern are refused**; each was ignored or misread.
 - **`RETURN` or `WITH DISTINCT ... ORDER BY` a value that is not projected is refused** with `UndefinedVariable`. Project the value you sort by.
@@ -279,6 +281,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **New variants break exhaustive matches**: `SchemaChange::AddUniqueConstraint`, `LocyError::Engine`, `NlpExtractError::InvalidOption`. `SimilarToError` option errors are now `SimilarToError::Option`.
 - **`OperatorStats::actual_rows` and `time_ms` are `Option`.**
 - **`uni-query` takes statement parameters as `uni_common::Params`**, not `HashMap<String, Value>`; `Params::from(map)` converts. The `param` and `params` methods of `uni-db` are unchanged. `expr_eval::eval_scalar_function_with` and `ScalarFallback` take `&[&Value]`.
+- **`Schema` looks names up exactly.** `get_label_case_insensitive`, `get_edge_type_case_insensitive`, `label_id_by_name_case_insensitive`, `edge_type_id_by_name_case_insensitive`, `edge_type_id_unified_case_insensitive` and `canonical_label_name` are removed. Use `resolve_label`, `resolve_edge_type`, `label_id_by_name`, `edge_type_id_by_name` and `edge_type_id_unified`.
+- **`UniError::LabelNotFound` and `EdgeTypeNotFound` have a `similar` field**, the known name that differs only in case, and `QueryWarning` has a `NameInOtherCase` variant. `uni_bulk::AuthorizeLoad` requires `may_show`.
 - **`LogicalPlan` has a `DropColumns` variant.**
 - **`LogicalPlan::Apply` has no `input_filter`**, and `GraphApplyExec::new` does not take one. Put a `Filter` on the input.
 - **`FnError` has a private field.** Build it with `FnError::new` or `FnError::retryable`, and attach the error it reports with `with_cause`.
@@ -327,7 +331,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Label rules missed most ways of naming a label.** A principal barred from `Secret` could read it with `CALL uni.vector.query('Secret', ...)`, `uni.fts.query`, `uni.search`, `uni.algo.*`, `uni.graph.project`, a stored projection, or simply `MATCH (n)`. Now:
     - an argument that names a label or edge type reaches the policy; one given by a parameter or an expression is judged when the call runs, before the procedure starts;
     - a pattern with no label or type (`MATCH (n)`, `(:Doc)-->(x)`, `-[:R*]->`, an algorithm without `nodeLabels`) sends `"*"` and every declared name. **A policy that keeps a principal to some labels now refuses these queries.** Name the labels in the pattern, or `WHERE n:Doc`;
-    - names are sent as the catalog spells them: `MATCH (s:secret)` read `Secret` while the policy was asked about `secret`;
+    - `MATCH (s:secret)` read `Secret` while the policy was asked about `secret`. Case matters now: it reads nothing of `Secret`. **A rule for `Secret` does not cover vertices labelled `secret`**; [look for them](#names-that-differ-only-in-case) and list both. A hint names `Secret` only to a principal that may read it;
+    - `REMOVE n:Doc` refused for a relationship that requires the label named its type, also to a principal that may not read it. It names one the principal may read, or none;
     - `bulk_writer().insert_edges` and `COPY ... FROM` of an edge type send the labels of the vertices the edges join, as `bulk_insert_edges` does; a vertex without a label, or one that does not exist, counts as every label;
     - a stored projection keeps the labels it was built from. If its queries do not show them all (a computed label, another projection, a declared or rerouted procedure), using it needs every label;
     - a call inside `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or a `UNION` is judged for the session's principal and by its policies, like any other;
@@ -418,6 +423,32 @@ In releases 4.0.0 to 6.0.0, a list built by `collect()` lost its value when `CAL
   A list that was stored inside another list is found by `WHERE any(x IN n.v WHERE x IN $refs)`, on a property that holds lists.
 
   The number restarts with each process and grows by one with each large list. Raise the bound for a process that ran for a long time. In a store written by 4.x look for `n.v IS NULL` where a list is expected.
+
+### Names that differ only in case
+
+Up to 6.0.0 some lookups ignored case and others did not, and nothing was changed on write: a vertex created as `(:paper)` is stored with the label `paper`, also where `Paper` is declared, and both names could be declared side by side. `MATCH (n:paper)` then read the vertices of `Paper` and left out those labelled `paper`. Relationship types were matched exactly on most read routes. With `strict_schema` on, a relationship written as `knows` where `KNOWS` is declared was stored as `KNOWS`.
+
+7.0.0 rewrites nothing. The same store now answers `MATCH (n:paper)` with the vertices labelled `paper`, and `MATCH (n:Paper)` with those labelled `Paper`. These queries list the names of a store that differ only in case:
+
+```cypher
+MATCH (n) WITH DISTINCT labels(n) AS ls UNWIND ls AS l
+WITH DISTINCT l WITH toLower(l) AS folded, collect(l) AS names
+WHERE size(names) > 1 RETURN names
+```
+
+```cypher
+MATCH ()-[r]->() WITH DISTINCT type(r) AS t
+WITH toLower(t) AS folded, collect(t) AS names
+WHERE size(names) > 1 RETURN names
+```
+
+Compare the names in use with the declared ones too (`CALL uni.schema.labels()`): a label in use that is declared only in another case is listed by the first query only if vertices with the declared spelling exist. To move vertices to the declared label:
+
+```cypher
+MATCH (n:paper) SET n:Paper REMOVE n:paper
+```
+
+This holds them to the constraints of `Paper`. A relationship cannot change its type; create it again with the other one.
 
 ### Wrong answers
 

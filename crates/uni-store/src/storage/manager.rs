@@ -2151,9 +2151,9 @@ impl StorageManager {
     pub fn property_tables_for(&self, entity: &str) -> Vec<String> {
         use crate::backend::table_names::{delta_table_name, vertex_table_name};
         let schema = self.schema_manager().schema();
-        if schema.labels.contains_key(entity) {
+        if schema.resolve_label(entity).is_some() {
             vec![vertex_table_name(entity)]
-        } else if schema.edge_types.contains_key(entity) {
+        } else if schema.resolve_edge_type(entity).is_some() {
             vec![
                 delta_table_name(entity, "fwd"),
                 delta_table_name(entity, "bwd"),
@@ -2195,7 +2195,7 @@ impl StorageManager {
         // label is declared and backfilled (#304), so a label populated
         // schemalessly and flushed has no label table to count yet.
         let schema = self.schema_manager.schema();
-        if total == 0 && !schema.edge_types.contains_key(entity) {
+        if total == 0 && schema.resolve_edge_type(entity).is_none() {
             let main = table_names::main_vertex_table_name();
             if backend.table_exists(main).await? {
                 let carries = FilterExpr::array_contains("labels", Scalar::Str(entity.to_string()));
@@ -2290,7 +2290,7 @@ impl StorageManager {
     /// Propagates scan, decode and write failures.
     pub async fn backfill_declared_label(&self, label: &str) -> Result<usize> {
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
+        if schema.resolve_label(label).is_none() {
             return Ok(0);
         }
         let backend = self.head_backend();
@@ -2553,7 +2553,7 @@ impl StorageManager {
             let label = String::from_utf8(bytes.to_vec()).map_err(|e| {
                 anyhow!("label backfill marker {} is not UTF-8: {e}", meta.location)
             })?;
-            if self.schema_manager.schema().labels.contains_key(&label) {
+            if self.schema_manager.schema().resolve_label(&label).is_some() {
                 match self.backfill_declared_label(&label).await {
                     Ok(rows) => {
                         tracing::warn!(
@@ -2766,7 +2766,12 @@ impl StorageManager {
         if properties.is_empty() {
             return Ok(());
         }
-        let kind = if self.schema_manager.schema().edge_types.contains_key(entity) {
+        let kind = if self
+            .schema_manager
+            .schema()
+            .resolve_edge_type(entity)
+            .is_some()
+        {
             DeclaredEntity::EdgeType
         } else {
             DeclaredEntity::Label
@@ -3991,7 +3996,7 @@ impl StorageManager {
             };
             // The lease is dropped at once: nothing reads the CSR here, and
             // the cache may evict it like any other.
-            if let Some(etid) = schema.edge_type_id_unified_case_insensitive(&info.edge_type)
+            if let Some(etid) = schema.edge_type_id_unified(&info.edge_type)
                 && let Err(e) = am.warm(&this, etid, direction, None).await.map(drop)
             {
                 log::warn!(
@@ -5552,9 +5557,8 @@ impl StorageManager {
     pub fn vertex_dataset(&self, label: &str) -> Result<VertexDataset> {
         let schema = self.schema_manager.schema();
         let label_meta = schema
-            .labels
-            .get(label)
-            .ok_or_else(|| anyhow!("Label '{}' not found", label))?;
+            .resolve_label(label)
+            .ok_or_else(|| anyhow!("Label '{label}' not found{}", schema.label_hint(label)))?;
         Ok(VertexDataset::new(&self.base_uri, label, label_meta.id))
     }
 

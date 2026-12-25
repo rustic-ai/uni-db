@@ -15,6 +15,7 @@ use std::sync::Arc;
 use uni_common::DataType;
 use uni_common::UniError;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{
     Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, SchemaDraft,
     dry_run_draft, no_widening,
@@ -293,6 +294,20 @@ fn references_any_variable(expr: &Expr, vars: &HashSet<String>) -> bool {
     let mut found = false;
     expr.for_each_child(&mut |child| found = found || references_any_variable(child, vars));
     found
+}
+
+/// The declaration of `label`, which `strict_schema` requires.
+fn strict_label<'a>(
+    schema: &'a uni_common::core::schema::Schema,
+    label: &str,
+) -> Result<&'a uni_common::core::schema::LabelMeta> {
+    schema.resolve_label(label).ok_or_else(|| {
+        anyhow!(
+            "Label '{label}' is not defined in the schema (strict_schema is enabled). \
+             Declare it with db.schema().label(...).apply() first{}",
+            schema.label_hint(label)
+        )
+    })
 }
 
 impl Executor {
@@ -584,6 +599,19 @@ impl Executor {
         }
     }
 
+    /// The id of the edge type `name`, which `strict_schema` requires to be
+    /// declared.
+    fn strict_edge_type_id(&self, name: &str) -> Result<u32> {
+        let schema = self.storage.schema_manager().schema();
+        schema.edge_type_id_by_name(name).ok_or_else(|| {
+            anyhow!(
+                "Edge type '{name}' is not defined in the schema (strict_schema is enabled). \
+                 Declare it with db.schema().edge_type(...).apply() first{}",
+                schema.edge_type_hint(name)
+            )
+        })
+    }
+
     /// Resolve edge type ID from a Value, supporting both Int and String representations.
     /// DataFusion traverse stores _type as String("KNOWS"), while write operations need u32 ID.
     ///
@@ -595,17 +623,7 @@ impl Executor {
             Value::Int(i) => Ok(*i as u32),
             Value::String(name) => {
                 if self.config.strict_schema {
-                    let schema = self.storage.schema_manager().schema();
-                    schema
-                        .edge_type_id_by_name_case_insensitive(name)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Edge type '{}' is not defined in the schema \
-                                 (strict_schema is enabled). \
-                                 Declare it with db.schema().edge_type(...).apply() first.",
-                                name
-                            )
-                        })
+                    self.strict_edge_type_id(name)
                 } else {
                     // Schemaless: assign new ID if not found in schema or registry.
                     self.storage.schema_manager().edge_type_id_for_write(name)
@@ -642,9 +660,7 @@ impl Executor {
                 };
 
                 // Get edge_type_id
-                if let Some(edge_type_id) =
-                    schema.edge_type_id_unified_case_insensitive(&info.edge_type)
-                {
+                if let Some(edge_type_id) = schema.edge_type_id_unified(&info.edge_type) {
                     // Re-warm from storage (clears old CSR, loads new L2 + L1
                     // delta). Nothing reads it here, so the lease is dropped
                     // at once and the cache may evict it like any other.
@@ -874,14 +890,14 @@ impl Executor {
 
     pub(crate) async fn execute_create_label(&self, clause: CreateLabel) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().labels.contains_key(&clause.name) {
+        if clause.if_not_exists && sm.schema().resolve_label(&clause.name).is_some() {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
         let defaults = self
             .evaluate_property_defaults(&clause.name, &clause.properties, &types)
             .await?;
-        let is_new = !sm.schema().labels.contains_key(&clause.name);
+        let is_new = sm.schema().resolve_label(&clause.name).is_none();
         // Existing schemaless values must fit the declared types, or the
         // backfill would store them as NULL; refused before anything changes.
         // See `StorageManager::check_declared_values`.
@@ -1096,7 +1112,7 @@ impl Executor {
 
     pub(crate) async fn execute_create_edge_type(&self, clause: CreateEdgeType) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().edge_types.contains_key(&clause.name) {
+        if clause.if_not_exists && sm.schema().resolve_edge_type(&clause.name).is_some() {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
@@ -1111,7 +1127,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let mut declaration_lock = if sm.schema().edge_types.contains_key(&clause.name) {
+        let mut declaration_lock = if sm.schema().resolve_edge_type(&clause.name).is_some() {
             None
         } else {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
@@ -1236,7 +1252,7 @@ impl Executor {
                 // anything is published. A property already declared is
                 // refused by `add_property_with_desc` on the draft, so it is
                 // not widened to a type it does not have.
-                let target = if sm.schema().edge_types.contains_key(entity_name) {
+                let target = if sm.schema().resolve_edge_type(entity_name).is_some() {
                     ConstraintTarget::EdgeType(entity_name.to_string())
                 } else {
                     ConstraintTarget::Label(entity_name.to_string())
@@ -1300,7 +1316,7 @@ impl Executor {
             AlterAction::SetDescription(desc) => {
                 sm.transact(
                     |draft| {
-                        if draft.schema().labels.contains_key(entity_name) {
+                        if draft.schema().resolve_label(entity_name).is_some() {
                             draft.set_label_description(entity_name, desc.clone())
                         } else {
                             draft.set_edge_type_description(entity_name, desc.clone())
@@ -1428,13 +1444,13 @@ impl Executor {
     ) -> Result<()> {
         let schema = self.storage.schema_manager().schema();
         let declared = match kind {
-            DeclaredEntity::Label => schema.labels.get(name).is_some_and(|m| {
+            DeclaredEntity::Label => schema.resolve_label(name).is_some_and(|m| {
                 matches!(
                     m.state,
                     uni_common::core::schema::SchemaElementState::Active
                 )
             }),
-            DeclaredEntity::EdgeType => schema.edge_types.get(name).is_some_and(|m| {
+            DeclaredEntity::EdgeType => schema.resolve_edge_type(name).is_some_and(|m| {
                 matches!(
                     m.state,
                     uni_common::core::schema::SchemaElementState::Active
@@ -1804,19 +1820,8 @@ impl Executor {
         if entries.is_empty() {
             return None;
         }
-        // Resolve the label to its schema-canonical case so the fast path agrees
-        // with the general MERGE path (which matches labels case-insensitively).
-        // Without this, `MERGE (:person …)` after a `:Person` row was flushed
-        // scans/keys a different label than the canonical one and creates a
-        // duplicate (review #3a). Falls back to the as-written label when the
-        // schema does not know it (schemaless).
-        let canonical = self
-            .storage
-            .schema_manager()
-            .schema()
-            .canonical_label_name(&labels[0])
-            .unwrap_or_else(|| labels[0].clone());
-        Some((n, canonical))
+        let label = labels[0].clone();
+        Some((n, label))
     }
 
     /// RC3: detect the bound-endpoints, anonymous-edge relationship MERGE shape
@@ -1964,7 +1969,7 @@ impl Executor {
             self.storage
                 .schema_manager()
                 .schema()
-                .edge_type_id_by_name_case_insensitive(type_name)?
+                .edge_type_id_by_name(type_name)?
         } else {
             self.storage
                 .schema_manager()
@@ -1996,14 +2001,7 @@ impl Executor {
             }
         };
 
-        // Canonical, or the scan reads a different table than the create writes.
-        let keyed_names = keyed.labels.names();
-        let keyed_label = self
-            .storage
-            .schema_manager()
-            .schema()
-            .canonical_label_name(&keyed_names[0])
-            .unwrap_or_else(|| keyed_names[0].clone());
+        let keyed_label = keyed.labels.names()[0].clone();
 
         Some(MergeRelKeyedShape {
             bound_var: plain.variable.clone().unwrap_or_default(),
@@ -2078,7 +2076,7 @@ impl Executor {
             self.storage
                 .schema_manager()
                 .schema()
-                .edge_type_id_by_name_case_insensitive(type_name)?
+                .edge_type_id_by_name(type_name)?
         } else {
             self.storage
                 .schema_manager()
@@ -2112,14 +2110,10 @@ impl Executor {
     /// decodes each row's full property map.
     fn merge_keys_are_stored_columns(&self, node: &NodePattern, label: &str) -> bool {
         let schema = self.storage.schema_manager().schema();
-        if schema.get_label_case_insensitive(label).is_none() {
+        if schema.resolve_label(label).is_none() {
             return true;
         }
-        let declared = schema
-            .properties
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(label))
-            .map(|(_, props)| props);
+        let declared = schema.properties.get(label);
         match &node.properties {
             Some(Expr::Map(entries)) => entries.iter().all(|(k, _)| {
                 k == "ext_id"
@@ -2326,7 +2320,7 @@ impl Executor {
             .storage
             .schema_manager()
             .schema()
-            .get_label_case_insensitive(label)
+            .resolve_label(label)
             .is_none()
         {
             return self
@@ -3651,14 +3645,7 @@ impl Executor {
                             // Strict schema: reject undeclared labels.
                             if self.config.strict_schema {
                                 for label_name in &n.labels {
-                                    if schema.get_label_case_insensitive(label_name).is_none() {
-                                        return Err(anyhow!(
-                                            "Label '{}' is not defined in the schema \
-                                             (strict_schema is enabled). \
-                                             Declare it with db.schema().label(...).apply() first.",
-                                            label_name
-                                        ));
-                                    }
+                                    strict_label(&schema, label_name)?;
                                 }
                             }
 
@@ -3680,7 +3667,7 @@ impl Executor {
 
                             // Enrich with generated columns only for known labels
                             for label_name in &n.labels {
-                                if schema.get_label_case_insensitive(label_name).is_some() {
+                                if schema.resolve_label(label_name).is_some() {
                                     self.enrich_properties_with_generated_columns(
                                         label_name,
                                         &mut props,
@@ -3812,17 +3799,7 @@ impl Executor {
                         }
                         let type_name = &r.types[0];
                         let type_id = if self.config.strict_schema {
-                            let schema = self.storage.schema_manager().schema();
-                            schema
-                                .edge_type_id_by_name_case_insensitive(type_name)
-                                .ok_or_else(|| {
-                                    anyhow!(
-                                        "Edge type '{}' is not defined in the schema \
-                                         (strict_schema is enabled). \
-                                         Declare it with db.schema().edge_type(...).apply() first.",
-                                        type_name
-                                    )
-                                })?
+                            self.strict_edge_type_id(type_name)?
                         } else {
                             // Schemaless: get or assign edge type ID (bit 31 = 1 for dynamic).
                             self.storage
@@ -4781,7 +4758,8 @@ impl Executor {
     /// edges count as well as edges written earlier in this transaction.
     ///
     /// # Errors
-    /// `EdgeEndpointViolation` naming the first such edge type.
+    /// `EdgeEndpointViolation` naming the first such edge type, by name, that
+    /// the caller may read; `Constraint` naming none where it may read none.
     async fn check_label_removal_keeps_edges_declared(
         &self,
         vid: Vid,
@@ -4816,6 +4794,8 @@ impl Executor {
         if probes.is_empty() {
             return Ok(());
         }
+        let shown = |name: &str| names::may_show(NameKind::EdgeType, name);
+        probes.sort_by_cached_key(|(name, _, _, endpoint, _)| (!shown(name), *name, *endpoint));
         let l0_context = match ctx {
             Some(c) => crate::query::df_graph::L0Context::from_query_context(c),
             None => crate::query::df_graph::L0Context::empty(),
@@ -4839,6 +4819,13 @@ impl Executor {
             // and the violating removal went through.
             graph_ctx.ensure_adjacency_warmed(&[type_id], dir).await?;
             if !graph_ctx.get_neighbors(vid, type_id, dir).is_empty() {
+                if !shown(name) {
+                    return Err(anyhow::Error::new(uni_common::UniError::Constraint {
+                        message:
+                            "a label cannot be removed: a relationship of the node requires it"
+                                .to_owned(),
+                    }));
+                }
                 return Err(anyhow::Error::new(
                     uni_common::UniError::EdgeEndpointViolation {
                         edge_type: name.clone(),
@@ -5266,23 +5253,10 @@ impl Executor {
                                 let label_name = &n.labels[0];
                                 let schema = self.storage.schema_manager().schema();
                                 if self.config.strict_schema {
-                                    schema
-                                        .get_label_case_insensitive(label_name)
-                                        .map(|m| m.id)
-                                        .ok_or_else(|| {
-                                            anyhow!(
-                                                "Label '{}' is not defined in the schema \
-                                                 (strict_schema is enabled). \
-                                                 Declare it with db.schema().label(...).apply() first.",
-                                                label_name
-                                            )
-                                        })?
+                                    strict_label(&schema, label_name)?.id
                                 } else {
                                     // Fall back to label_id 0 (any/schemaless) when not in schema.
-                                    schema
-                                        .get_label_case_insensitive(label_name)
-                                        .map(|m| m.id)
-                                        .unwrap_or(0)
+                                    schema.resolve_label(label_name).map(|m| m.id).unwrap_or(0)
                                 }
                             };
 
@@ -5346,15 +5320,7 @@ impl Executor {
                                     } else {
                                         let type_name = &r.types[0];
                                         let type_id = if self.config.strict_schema {
-                                            let s = self.storage.schema_manager().schema();
-                                            s.edge_type_id_by_name_case_insensitive(type_name)
-                                                .ok_or_else(|| {
-                                                    anyhow!(
-                                                        "Edge type '{}' is not defined in the schema \
-                                                         (strict_schema is enabled).",
-                                                        type_name
-                                                    )
-                                                })?
+                                            self.strict_edge_type_id(type_name)?
                                         } else {
                                             // Schemaless: assign new ID if not found.
                                             self.storage
@@ -5369,10 +5335,7 @@ impl Executor {
                                     let target_label_id: u16 = if let Some(lbl) =
                                         n_target.labels.first()
                                     {
-                                        schema
-                                            .get_label_case_insensitive(lbl)
-                                            .map(|m| m.id)
-                                            .unwrap_or(0)
+                                        schema.resolve_label(lbl).map(|m| m.id).unwrap_or(0)
                                     } else if let Some(var) = &n_target.variable {
                                         if let Some(val) = row.get(var) {
                                             let Value::Node(node) = val else {
@@ -5381,9 +5344,7 @@ impl Executor {
                                             // No label, or one no schema declares: any.
                                             node.labels
                                                 .first()
-                                                .and_then(|label| {
-                                                    schema.get_label_case_insensitive(label)
-                                                })
+                                                .and_then(|label| schema.resolve_label(label))
                                                 .map_or(0, |meta| meta.id)
                                         } else {
                                             return Err(anyhow!(

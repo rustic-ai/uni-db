@@ -1032,9 +1032,9 @@ fn build_step_from_rel_and_node(
 }
 
 /// Resolve an edge type name to its ID, checking both the schema-defined
-/// edge types and the schemaless registry (case-insensitive).
+/// edge types and the schemaless registry.
 fn resolve_edge_type_id_unified(uni_schema: &UniSchema, type_name: &str) -> Option<u32> {
-    uni_schema.edge_type_id_unified_case_insensitive(type_name)
+    uni_schema.edge_type_id_unified(type_name)
 }
 
 /// Convert AST direction to storage direction.

@@ -111,6 +111,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uni_algo::algo::AlgorithmRegistry;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::NameKind;
+use uni_common::core::schema::Schema;
 use uni_store::runtime::context::QueryContext;
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::property_manager::PropertyManager;
@@ -794,6 +796,27 @@ impl GraphExecutionContext {
             && !w.contains(&warning)
         {
             w.push(warning);
+        }
+    }
+
+    /// Warns when `schema` has the label `name` only in another case.
+    pub(crate) fn warn_of_unknown_label(&self, schema: &Schema, name: &str) {
+        self.warn_of_other_case(NameKind::Label, name, schema.label_in_other_case(name));
+    }
+
+    /// Warns when `schema` has the edge type `name` only in another case.
+    pub(crate) fn warn_of_unknown_edge_type(&self, schema: &Schema, name: &str) {
+        let similar = schema.edge_type_in_other_case(name);
+        self.warn_of_other_case(NameKind::EdgeType, name, similar);
+    }
+
+    fn warn_of_other_case(&self, kind: NameKind, name: &str, similar: Option<&str>) {
+        if let Some(similar) = similar {
+            self.push_warning(QueryWarning::NameInOtherCase {
+                kind,
+                name: name.to_owned(),
+                similar: similar.to_owned(),
+            });
         }
     }
 

@@ -252,7 +252,6 @@ pub(super) fn is_denied<T>(r: &uni_db::Result<T>) -> bool {
 /// the argument out.
 const CONSTANT: &[&str] = &[
     "CALL vec('Secret', 'v', [1.0, 0.0], 5) YIELD vid RETURN vid",
-    "CALL vec('secret', 'v', [1.0, 0.0], 5) YIELD vid RETURN vid",
     "CALL fts('Secret', 't', 'classified', 5) YIELD vid RETURN vid",
     "CALL info('Secret') YIELD property RETURN property",
     "CALL counts() YIELD label RETURN label",
@@ -288,6 +287,11 @@ const COMPUTED: &[&str] = &[
 
 /// Rerouted calls within what `barred` may read, and their row counts.
 const WITHIN: &[(&str, usize)] = &[
+    // Another label than `Secret`, which has no vertex.
+    (
+        "CALL vec('secret', 'v', [1.0, 0.0], 5) YIELD vid RETURN vid",
+        0,
+    ),
     (
         "CALL vec('Doc', 'v', [1.0, 0.0], 5) YIELD vid RETURN vid",
         1,

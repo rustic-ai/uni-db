@@ -326,14 +326,14 @@ async fn promote_of_fork_declared_types_missing_on_primary_is_refused() -> Resul
         .promote_from_fork("f", &[PromotePattern::label("ForkOnly")])
         .await;
     assert!(
-        matches!(&res, Err(UniError::LabelNotFound { label }) if label == "ForkOnly"),
+        matches!(&res, Err(UniError::LabelNotFound { label, .. }) if label == "ForkOnly"),
         "expected LabelNotFound, got {res:?}"
     );
     let res = db
         .promote_from_fork("f", &[PromotePattern::edge_type("FORK_REL")])
         .await;
     assert!(
-        matches!(&res, Err(UniError::EdgeTypeNotFound { edge_type }) if edge_type == "FORK_REL"),
+        matches!(&res, Err(UniError::EdgeTypeNotFound { edge_type, .. }) if edge_type == "FORK_REL"),
         "expected EdgeTypeNotFound, got {res:?}"
     );
     // Nothing reached primary.

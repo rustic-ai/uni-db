@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use uni_common::UniConfig;
 use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::{self, MayShow};
 use uni_common::core::schema::SchemaManager;
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_common::{Properties, UniError};
@@ -129,6 +130,9 @@ pub trait AuthorizeLoad: Send + Sync {
     /// [`Self::check`] and the lookup of its edges' endpoint labels.
     fn is_active(&self) -> bool;
 
+    /// Which names of the catalog an error may show whoever runs the load.
+    fn may_show(&self) -> MayShow;
+
     /// Allows or refuses rows of `target`.
     ///
     /// # Errors
@@ -153,6 +157,15 @@ impl BulkBackend {
             Some(authorizer) => Ok(authorizer.check(target)?),
             None => Ok(()),
         }
+    }
+
+    /// Runs `f`, which makes the error for a name the catalog lacks, with
+    /// hints kept to what the load's caller may be shown.
+    fn with_hints<R>(&self, f: impl FnOnce() -> R) -> R {
+        let may_show = self
+            .authorizer()
+            .map_or_else(MayShow::all, AuthorizeLoad::may_show);
+        names::sync_scope(may_show, f)
     }
 
     /// Track `handle` as [`Self::track_task`] says: so the database's shutdown
@@ -853,11 +866,8 @@ impl BulkWriter {
         let schema = self.backend.schema.schema();
         // Validate label exists in schema
         schema
-            .labels
-            .get(label)
-            .ok_or_else(|| UniError::LabelNotFound {
-                label: label.to_string(),
-            })?;
+            .resolve_label(label)
+            .ok_or_else(|| self.backend.with_hints(|| schema.label_not_found(label)))?;
         if let Some(refusal) = self.backend.storage.plugin_storage_write_refusal([label]) {
             return Err(refusal.into());
         }
@@ -1360,12 +1370,10 @@ impl BulkWriter {
         }
         // Validate the edge type exists, but its id is no longer needed:
         // `allocate_eids` does not partition by type.
-        let meta = schema
-            .edge_types
-            .get(edge_type)
-            .ok_or_else(|| UniError::EdgeTypeNotFound {
-                edge_type: edge_type.to_string(),
-            })?;
+        let meta = schema.resolve_edge_type(edge_type).ok_or_else(|| {
+            self.backend
+                .with_hints(|| schema.edge_type_not_found(edge_type))
+        })?;
         // Before anything of this edge type is staged or recorded.
         if !edges.is_empty() {
             self.check_before_triggers(crate::events::BulkWriteKind::Edge, edge_type)?;
@@ -2614,7 +2622,7 @@ impl BulkWriter {
         // so that subsequent traversal queries can find the edges.
         let schema = self.backend.storage.schema_manager().schema();
         for edge_type_name in &self.touched_edge_types {
-            if let Some(meta) = schema.edge_types.get(edge_type_name.as_str()) {
+            if let Some(meta) = schema.resolve_edge_type(edge_type_name.as_str()) {
                 let type_id = meta.id;
                 for &dir in uni_store::storage::direction::Direction::Both.expand() {
                     // #233 P3: pure prewarm. `uni-query`'s
@@ -3148,7 +3156,7 @@ pub(crate) fn show_load(
     let schema = storage.schema_manager().schema();
     let ids: Vec<u32> = edge_types
         .iter()
-        .filter_map(|name| schema.edge_types.get(name).map(|meta| meta.id))
+        .filter_map(|name| schema.resolve_edge_type(name).map(|meta| meta.id))
         .collect();
     hold.release(|| {
         for &id in &ids {

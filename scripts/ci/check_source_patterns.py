@@ -212,6 +212,16 @@ allowlist entry carrying its reason. The rules:
                       until its timeout. A waiter in another file than its
                       `notify_waiters` is not seen by this rule.
 
+  name-lookup         a label or relationship type is looked up only by
+                      `Schema::resolve_label`, `resolve_edge_type` and the
+                      functions built on them (crates/uni-common/src/core/
+                      schema.rs): no `schema.labels.get(..)`, no
+                      `schema.edge_types.contains_key(..)`, and no comparison
+                      of a label or type that ignores case. Case matters in
+                      these names; 16 lookups ignored it and about 90 did not,
+                      so one name meant different things by route, and a policy
+                      asked about `secret` guarded a read of `Secret`.
+
   raw-seconds         no `from_secs_f64(` / `from_secs_f32(` in
                       bindings/uni-db/src, and `try_from_secs_f64(` only in
                       convert.rs (`duration_from_seconds`). The plain
@@ -768,6 +778,30 @@ def check_query_text(root: Path) -> list[str]:
             problems.append(
                 f"query-text: `{m.group(0)}` at {path.relative_to(root).as_posix()}:{line} "
                 "accepts a trailing newline"
+            )
+    return problems
+
+
+NAME_LOOKUP_HOME = "crates/uni-common/src/core/"
+NAME_LOOKUP = re.compile(
+    r"((?:schema(?:\(\))?\s*\.\s*(?:labels|edge_types)\s*\.\s*(?:get|contains_key)"
+    r"|\b\w*(?:label|edge_type|rel_type)(?:_name)?(?:\.as_str\(\))?"
+    r"\.(?:eq_ignore_ascii_case|to_lowercase|to_ascii_lowercase)))\("
+)
+
+
+def check_name_lookups(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(NAME_LOOKUP_HOME):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for found, line in production_matches(text, NAME_LOOKUP):
+            found = re.sub(r"\s+", "", found)
+            problems.append(
+                f"name-lookup: `{found}(` at {rel}:{line} looks a label or relationship type up "
+                "beside the catalog's lookup"
             )
     return problems
 
@@ -1898,6 +1932,7 @@ def main() -> int:
     plugin_scope_problems = check_plugin_scope(root)
     thread_problems = check_statement_threads(root)
     classifier_problems = check_text_classifiers(root)
+    name_lookup_problems = check_name_lookups(root)
     constraint_problems = check_constraint_keys(root)
     value_key_problems = check_value_keys(root, value_keys)
     binding_lock_problems = check_binding_locks(root)
@@ -1918,6 +1953,7 @@ def main() -> int:
         + plugin_scope_problems
         + thread_problems
         + classifier_problems
+        + name_lookup_problems
         + constraint_problems
         + value_key_problems
         + binding_lock_problems
@@ -1972,6 +2008,12 @@ def main() -> int:
                 "\nfix: start the thread with `StatementScope::of(&graph_ctx).on_thread(..)` "
                 "(crates/uni-query/src/query/statement_scope.rs); background work that runs no "
                 "caller's statement goes in THREAD_ALLOWLIST with its reason"
+            )
+        if name_lookup_problems:
+            print(
+                "\nfix: look the name up with `Schema::resolve_label`, `resolve_edge_type`, "
+                "`label_id_by_name`, `edge_type_id_by_name` or `edge_type_id_unified`; for a "
+                "hint use `label_hint` or `edge_type_hint`"
             )
         if classifier_problems:
             print(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::core::names::did_you_mean;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -82,12 +83,20 @@ pub enum UniError {
     WriterFenced { reason: String },
 
     /// Label not found in schema
-    #[error("Label '{label}' not found in schema")]
-    LabelNotFound { label: String },
+    #[error("Label '{label}' not found in schema{}", did_you_mean(.similar.as_deref()))]
+    LabelNotFound {
+        label: String,
+        /// The declared label it differs from only in case.
+        similar: Option<String>,
+    },
 
     /// Edge type not found in schema
-    #[error("Edge type '{edge_type}' not found in schema")]
-    EdgeTypeNotFound { edge_type: String },
+    #[error("Edge type '{edge_type}' not found in schema{}", did_you_mean(.similar.as_deref()))]
+    EdgeTypeNotFound {
+        edge_type: String,
+        /// The known edge type it differs from only in case.
+        similar: Option<String>,
+    },
 
     /// Property not found on node/edge
     #[error("Property '{property}' not found on {entity_type} with label '{label}'")]
@@ -1289,11 +1298,13 @@ impl UniError {
             Self::WriterFenced { reason } => Self::WriterFenced {
                 reason: reason.clone(),
             },
-            Self::LabelNotFound { label } => Self::LabelNotFound {
+            Self::LabelNotFound { label, similar } => Self::LabelNotFound {
                 label: label.clone(),
+                similar: similar.clone(),
             },
-            Self::EdgeTypeNotFound { edge_type } => Self::EdgeTypeNotFound {
+            Self::EdgeTypeNotFound { edge_type, similar } => Self::EdgeTypeNotFound {
                 edge_type: edge_type.clone(),
+                similar: similar.clone(),
             },
             Self::PropertyNotFound {
                 property,

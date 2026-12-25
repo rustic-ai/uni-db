@@ -6582,8 +6582,20 @@ registry lookup cannot classify them. Their modes live in one table,
   registry's, and any refusal wins. Never read `authz_policies()` of one registry
   to decide; ask `Judge::is_active`. A forked session copies its parent's
   session policies (`PluginRegistry::inherit_authz_policies`).
-- Spelling: requests carry the catalog's spelling of a name
-  (`AuthzFields::resource`), because lookups ignore case.
+- Spelling: requests carry a name as the statement writes it
+  (`AuthzFields::resource`), because lookups are exact (`Schema::resolve_label`,
+  `resolve_edge_type`, `edge_type_id_unified`). The two belong together: a lookup
+  that ignored case would read `Secret` for a policy asked about `secret`.
+  `check_source_patterns.py` (rule `name-lookup`) refuses another lookup.
+- Hints: an unknown name that differs from a known one only in case is reported
+  with it: `; did you mean `Paper`?` in an error (`Schema::label_hint`,
+  `edge_type_hint`), `QueryWarning::NameInOtherCase` on a read, pushed where the
+  physical plan is built (`warn_of_names_in_other_case`), so a cached plan warns
+  too. The suggested name goes through `uni_common::core::names::MayShow`, a
+  task-local `PluginContext::scope` installs from `Judge::may_show`: only a name the
+  caller may read. Where it is not installed (a spawned task) there is no hint.
+  Entry points of the database handle, which nothing judges, use
+  `names::unjudged`.
 - Edges given by vertex id carry the endpoints' stored labels: `bulk_insert_edges`
   (`authorize_write_to`), `BulkTarget::Edges` for a `bulk_writer`, and
   `Executor::authorize_imported_edges` for `COPY FROM`, once the file is read. An

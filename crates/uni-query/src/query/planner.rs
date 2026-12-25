@@ -6329,17 +6329,14 @@ impl QueryPlanner {
             // `ReplacementScanProvider` and allocate a virtual label-id
             // (M5b follow-up #6). Virtual ids dispatch to
             // `CatalogVertexScanExec` at physical-plan time.
-            let target_label_id = if let Some(meta) = self
-                .env
-                .schema
-                .get_label_case_insensitive(target_label_name)
-            {
-                Some(meta.id)
-            } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
-                Some(vid)
-            } else {
-                None
-            };
+            let target_label_id =
+                if let Some(meta) = self.env.schema.resolve_label(target_label_name) {
+                    Some(meta.id)
+                } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
+                    Some(vid)
+                } else {
+                    None
+                };
 
             if let Some(target_label_id) = target_label_id {
                 // An entry naming another variable — `(b {x: a.x})` — cannot be
@@ -6397,7 +6394,7 @@ impl QueryPlanner {
                 // schemaless id, as an untyped pattern does. A type with neither
                 // has no edges, so it contributes nothing to walk — the answer
                 // an ordinary `-[:T]->` gives for it, not an error.
-                if let Some(meta) = self.env.schema.edge_types.get(type_name) {
+                if let Some(meta) = self.env.schema.resolve_edge_type(type_name) {
                     ids.push(meta.id);
                 } else if let Some((vid, _)) = self.allocate_virtual_edge_type(type_name)? {
                     ids.push(vid);
@@ -7726,7 +7723,7 @@ impl QueryPlanner {
                             } else {
                                 for type_name in &rel.types {
                                     if let Some(edge_meta) =
-                                        self.env.schema.edge_types.get(type_name)
+                                        self.env.schema.resolve_edge_type(type_name)
                                     {
                                         step_edge_type_ids.push(edge_meta.id);
                                     }
@@ -7913,7 +7910,7 @@ impl QueryPlanner {
                         let target_label_meta = target_node
                             .labels
                             .first()
-                            .and_then(|l| self.env.schema.get_label_case_insensitive(l));
+                            .and_then(|l| self.env.schema.resolve_label(l));
 
                         // Collect scope match variables
                         let mut scope_match_variables: HashSet<String> = vars_in_scope
@@ -8150,7 +8147,7 @@ impl QueryPlanner {
             src_labels = Some(Vec::new());
             dst_labels = Some(Vec::new());
             for type_name in &params.rel.types {
-                if let Some(edge_meta) = self.env.schema.edge_types.get(type_name) {
+                if let Some(edge_meta) = self.env.schema.resolve_edge_type(type_name) {
                     // Known type - use standard Traverse with type_id
                     edge_type_ids.push(edge_meta.id);
                     Self::narrowing_side(&mut src_labels, edge_meta, &edge_meta.src_labels);
@@ -8217,7 +8214,7 @@ impl QueryPlanner {
                 // `Scan`.
                 let all_resolvable = labels
                     .iter()
-                    .all(|l| self.env.schema.get_label_case_insensitive(l).is_some());
+                    .all(|l| self.env.schema.resolve_label(l).is_some());
                 // Single label only, and measured rather than cautious: with
                 // one label the rewrite is a plain `Scan`, the plan the
                 // hand-written `(:Person)-[...]` form gets. With two or more it
@@ -8346,7 +8343,7 @@ impl QueryPlanner {
         if !unknown_types.is_empty() && !mixes_virtual {
             let mut type_names = unknown_types.clone();
             for type_name in &params.rel.types {
-                if self.env.schema.edge_types.contains_key(type_name)
+                if self.env.schema.resolve_edge_type(type_name).is_some()
                     && !type_names.contains(type_name)
                 {
                     type_names.push(type_name.clone());
@@ -8589,7 +8586,7 @@ impl QueryPlanner {
         } else if let Some(label_name) = params.target_node.labels.first() {
             // Use first label for target_label_id
             // For schemaless support, allow unknown target labels
-            match self.env.schema.get_label_case_insensitive(label_name) {
+            match self.env.schema.resolve_label(label_name) {
                 Some(meta) => Some(meta),
                 None => {
                     if let Some((vid, _)) = self.allocate_virtual_label(label_name)? {
@@ -8626,7 +8623,7 @@ impl QueryPlanner {
                 .into_iter()
                 .collect();
             if unique.len() == 1 {
-                self.env.schema.get_label_case_insensitive(&unique[0])
+                self.env.schema.resolve_label(&unique[0])
             } else {
                 // Several (or no) labels: allow any target, as for
                 // `MATCH (a)-[:EDGE_TYPE]-(b) WHERE b:Label`.
@@ -9099,7 +9096,7 @@ impl QueryPlanner {
                     let meta = self
                         .env
                         .schema
-                        .get_label_case_insensitive(label_name)
+                        .resolve_label(label_name)
                         .expect("share_property_schema true implies all labels in schema");
                     LogicalPlan::Scan {
                         label_id: meta.id,
@@ -9132,7 +9129,7 @@ impl QueryPlanner {
         let label_name = &node.labels[0];
 
         // Check if label exists in schema
-        if let Some(label_meta) = self.env.schema.get_label_case_insensitive(label_name) {
+        if let Some(label_meta) = self.env.schema.resolve_label(label_name) {
             // Known label: use standard Scan
             let scan = LogicalPlan::Scan {
                 label_id: label_meta.id,
@@ -9168,8 +9165,9 @@ impl QueryPlanner {
                     "Label `{}` is not defined in schema and no \
                      CatalogProvider or ReplacementScanProvider claimed it; \
                      strict-mode (replacement_scans=true) requires the label \
-                     to resolve",
-                    label_name
+                     to resolve{}",
+                    label_name,
+                    self.env.schema.label_hint(label_name)
                 ));
             }
 

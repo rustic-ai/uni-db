@@ -577,8 +577,11 @@ impl IndexManager {
         );
 
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
+        if schema.resolve_label(label).is_none() {
+            return Err(anyhow!(
+                "Label '{label}' not found{}",
+                schema.label_hint(label)
+            ));
         }
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
@@ -904,8 +907,11 @@ impl IndexManager {
         );
 
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
+        if schema.resolve_label(label).is_none() {
+            return Err(anyhow!(
+                "Label '{label}' not found{}",
+                schema.label_hint(label)
+            ));
         }
 
         // L1/Manhattan has no ANN backend metric — an L1 column is searched
@@ -1049,8 +1055,12 @@ impl IndexManager {
         );
 
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(&config.label) {
-            return Err(anyhow!("Label '{}' not found", config.label));
+        if schema.resolve_label(&config.label).is_none() {
+            return Err(anyhow!(
+                "Label '{}' not found{}",
+                config.label,
+                schema.label_hint(&config.label)
+            ));
         }
         // The key is chosen from the declared type (an index recorded before
         // its type had a key gets one here, at its next build). A column type
@@ -1662,7 +1672,7 @@ impl IndexManager {
             HashMap::new();
         for idx in &schema.indexes {
             let label = idx.label().to_string();
-            if !schema.labels.contains_key(&label) {
+            if schema.resolve_label(&label).is_none() {
                 continue;
             }
             let status = &idx.metadata().status;
@@ -1931,8 +1941,11 @@ impl IndexManager {
         );
 
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
+        if schema.resolve_label(label).is_none() {
+            return Err(anyhow!(
+                "Label '{label}' not found{}",
+                schema.label_hint(label)
+            ));
         }
         let registered = schema
             .properties
@@ -2447,8 +2460,11 @@ impl IndexManager {
         );
 
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{}' not found", label));
+        if schema.resolve_label(label).is_none() {
+            return Err(anyhow!(
+                "Label '{label}' not found{}",
+                schema.label_hint(label)
+            ));
         }
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
@@ -2613,11 +2629,11 @@ pub fn check_index_declaration(
     def: &IndexDefinition,
 ) -> Result<()> {
     let label = def.label();
-    if !schema.labels.contains_key(label) {
+    if schema.resolve_label(label).is_none() {
         return Err(anyhow!(
-            "index '{}': label '{}' is not declared; declare the label before its index",
+            "index '{}': label '{label}' is not declared; declare the label before its index{}",
             def.name(),
-            label
+            schema.label_hint(label)
         ));
     }
     match def {

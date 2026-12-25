@@ -439,6 +439,21 @@ impl std::fmt::Debug for HybridPhysicalPlanner {
     }
 }
 
+/// Calls `f` with every label a label test inside `predicate` names.
+fn for_each_label_checked(predicate: &Expr, f: &dyn Fn(&str)) {
+    match predicate {
+        Expr::LabelCheck { labels, .. } => labels.iter().for_each(|name| f(name)),
+        // How the planner writes the labels of a traversal's target.
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("hasLabel") => {
+            if let Some(Expr::Literal(CypherLiteral::String(label))) = args.get(1) {
+                f(label);
+            }
+        }
+        _ => {}
+    }
+    predicate.for_each_child(&mut |child| for_each_label_checked(child, f));
+}
+
 impl HybridPhysicalPlanner {
     /// Create a new hybrid physical planner.
     ///
@@ -1355,6 +1370,7 @@ impl HybridPhysicalPlanner {
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         uni_common::statement_limits::check()?;
+        self.warn_of_names_in_other_case(logical);
         let inherited = self.multiplicity_insensitive.load(Ordering::Relaxed);
         let here = match logical {
             LogicalPlan::MultiplicityInsensitive { .. } | LogicalPlan::Distinct { .. } => true,
@@ -1374,6 +1390,54 @@ impl HybridPhysicalPlanner {
         self.multiplicity_insensitive
             .store(inherited, Ordering::Relaxed);
         planned
+    }
+
+    /// Warns of the names `logical` reads by that the catalog has only in
+    /// another case (`QueryWarning::NameInOtherCase`).
+    ///
+    /// Here rather than when the statement is planned, so that a cached plan
+    /// warns too, and only of names its caller may be shown.
+    fn warn_of_names_in_other_case(&self, logical: &LogicalPlan) {
+        let label = |name: &str| self.graph_ctx.warn_of_unknown_label(&self.schema, name);
+        let predicate = match logical {
+            // A plugin's label is known, only not to the catalog.
+            LogicalPlan::Scan {
+                label_id, filter, ..
+            } if uni_common::core::schema::is_virtual_label_id(*label_id) => filter.as_ref(),
+            LogicalPlan::ScanMainByLabels { labels, filter, .. }
+            | LogicalPlan::Scan { labels, filter, .. }
+            | LogicalPlan::FusedIndexScan { labels, filter, .. } => {
+                labels.iter().for_each(|name| label(name));
+                filter.as_ref()
+            }
+            LogicalPlan::ScanAll { filter, .. } => filter.as_ref(),
+            LogicalPlan::TraverseMainByType {
+                type_names,
+                target_filter,
+                ..
+            } => {
+                for name in type_names {
+                    self.graph_ctx.warn_of_unknown_edge_type(&self.schema, name);
+                }
+                target_filter.as_ref()
+            }
+            LogicalPlan::Traverse {
+                target_filter,
+                qpp_steps,
+                ..
+            } => {
+                for step in qpp_steps.iter().flatten() {
+                    step.source_label.iter().for_each(|name| label(name));
+                    step.target_label.iter().for_each(|name| label(name));
+                }
+                target_filter.as_ref()
+            }
+            LogicalPlan::Filter { predicate, .. } => Some(predicate),
+            _ => None,
+        };
+        if let Some(predicate) = predicate {
+            for_each_label_checked(predicate, &label);
+        }
     }
 
     fn plan_node(

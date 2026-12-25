@@ -1491,7 +1491,7 @@ impl Writer {
                 "WAL replay: committed rows lack this NOT NULL property; storing it \
                  nullable so they can be flushed; new writes are still held to it"
             );
-            let tables: Vec<String> = if schema.labels.contains_key(entity) {
+            let tables: Vec<String> = if schema.resolve_label(entity).is_some() {
                 vec![crate::backend::table_names::vertex_table_name(entity)]
             } else {
                 vec![
@@ -3083,7 +3083,7 @@ impl Writer {
         // Built for the first key met, since most rows have none.
         let mut probe = None;
         for label in labels {
-            if schema.get_label_case_insensitive(label).is_none() {
+            if schema.resolve_label(label).is_none() {
                 continue;
             }
             let owner = Owner::Label(label);
@@ -3235,9 +3235,11 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
-        let (any_src, any_dst) = schema.edge_types.get(edge_type).map_or((true, true), |m| {
-            (m.src_labels.is_empty(), m.dst_labels.is_empty())
-        });
+        let (any_src, any_dst) = schema
+            .resolve_edge_type(edge_type)
+            .map_or((true, true), |m| {
+                (m.src_labels.is_empty(), m.dst_labels.is_empty())
+            });
         let unchecked: Vec<(Vid, &str)> = endpoints
             .into_iter()
             .flat_map(|(src, dst)| {
@@ -3852,10 +3854,11 @@ impl Writer {
         match labels
             .iter()
             .filter(|label| !uni_common::config::SYSTEM_LABELS.contains(&label.as_str()))
-            .find(|label| schema.get_label_case_insensitive(label).is_none())
+            .find(|label| schema.resolve_label(label).is_none())
         {
             Some(label) => Err(anyhow!(
-                "Label '{label}' is not defined in the schema (strict_schema is enabled)."
+                "Label '{label}' is not defined in the schema (strict_schema is enabled){}",
+                schema.label_hint(label)
             )),
             None => Ok(()),
         }
@@ -4956,7 +4959,9 @@ impl Writer {
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
         let meta = match edge_type_name {
-            Some(name) => schema.edge_types.get(name).map(|m| (name.to_string(), m)),
+            Some(name) => schema
+                .resolve_edge_type(name)
+                .map(|m| (name.to_string(), m)),
             None => schema
                 .edge_types
                 .iter()
@@ -5006,13 +5011,14 @@ impl Writer {
         if create && self.config.strict_schema {
             let schema = self.schema_manager.schema();
             let declared = match edge_type_name.as_deref() {
-                Some(name) => schema.edge_types.contains_key(name),
+                Some(name) => schema.resolve_edge_type(name).is_some(),
                 None => schema.edge_type_name_by_id(edge_type).is_some(),
             };
             if !declared {
+                let name = edge_type_name.unwrap_or_else(|| edge_type.to_string());
                 return Err(anyhow!(
-                    "Edge type '{}' is not defined in the schema (strict_schema is enabled).",
-                    edge_type_name.unwrap_or_else(|| edge_type.to_string())
+                    "Edge type '{name}' is not defined in the schema (strict_schema is enabled){}",
+                    schema.edge_type_hint(&name)
                 ));
             }
         }

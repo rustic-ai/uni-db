@@ -71,11 +71,11 @@ impl AlgoProcedure for AStarProcedure {
         let stream = async_stream::try_stream! {
             let schema = ctx.storage.schema_manager().schema();
 
-            if !schema.edge_types.contains_key(&edge_type) {
-                Err(anyhow::anyhow!("Edge type '{}' not found", edge_type))?;
+            if schema.resolve_edge_type(&edge_type).is_none() {
+                Err(anyhow::anyhow!("Edge type '{edge_type}' not found{}", schema.edge_type_hint(&edge_type)))?;
             }
 
-            let edge_meta = schema.edge_types.get(&edge_type).unwrap();
+            let edge_meta = schema.resolve_edge_type(&edge_type).unwrap();
             let mut labels = edge_meta.src_labels.clone();
             labels.extend(edge_meta.dst_labels.clone());
             labels.sort();

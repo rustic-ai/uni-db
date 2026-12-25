@@ -448,13 +448,19 @@ pub async fn build_projection_from_direct_args(
 
     let schema = ctx.storage.schema_manager().schema();
     for label in &node_labels {
-        if !schema.labels.contains_key(label) {
-            return Err(anyhow!("Label '{label}' not found"));
+        if schema.resolve_label(label).is_none() {
+            return Err(anyhow!(
+                "Label '{label}' not found{}",
+                schema.label_hint(label)
+            ));
         }
     }
     for etype in &edge_types {
-        if !schema.edge_types.contains_key(etype) {
-            return Err(anyhow!("Edge type '{etype}' not found"));
+        if schema.resolve_edge_type(etype).is_none() {
+            return Err(anyhow!(
+                "Edge type '{etype}' not found{}",
+                schema.edge_type_hint(etype)
+            ));
         }
     }
 

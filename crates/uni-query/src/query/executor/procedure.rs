@@ -495,9 +495,12 @@ impl Executor {
         let sm = self.storage.schema_manager_arc();
         let schema = sm.schema();
         if let Some(name) = only
-            && !schema.edge_types.contains_key(name)
+            && schema.resolve_edge_type(name).is_none()
         {
-            return Err(anyhow!("Edge type '{}' not found", name));
+            return Err(anyhow!(
+                "Edge type '{name}' not found{}",
+                schema.edge_type_hint(name)
+            ));
         }
         let mut names: Vec<&String> = schema
             .edge_types

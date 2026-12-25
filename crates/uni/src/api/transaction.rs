@@ -227,6 +227,10 @@ impl uni_bulk::AuthorizeLoad for LoadAuthorizer {
         self.judge().is_active()
     }
 
+    fn may_show(&self) -> uni_common::core::names::MayShow {
+        self.judge().may_show()
+    }
+
     fn check(&self, target: uni_bulk::BulkTarget<'_>) -> Result<()> {
         let judge = self.judge();
         match target {
@@ -845,7 +849,7 @@ impl Transaction {
         properties_list: Vec<uni_common::Properties>,
     ) -> Result<Vec<uni_common::core::id::Vid>> {
         self.authorize_typed_write("<bulk-insert-vertices>", labels, &[])?;
-        self.insert_vertices_batch_impl(labels, properties_list, false)
+        self.with_plugin_scope(self.insert_vertices_batch_impl(labels, properties_list, false))
             .await
     }
 
@@ -869,11 +873,8 @@ impl Transaction {
             let schema = self.db.schema.schema();
             for label in labels {
                 schema
-                    .labels
-                    .get(*label)
-                    .ok_or_else(|| UniError::LabelNotFound {
-                        label: (*label).to_string(),
-                    })?;
+                    .resolve_label(label)
+                    .ok_or_else(|| schema.label_not_found(label))?;
             }
         }
         let writer_lock = self.db.writer.as_ref().ok_or_else(|| UniError::ReadOnly {
@@ -1001,7 +1002,8 @@ impl Transaction {
             .collect();
         self.authorize_write_to("<bulk-insert-edges>", &[], &[edge_type], &endpoints)
             .await?;
-        self.insert_edges_batch_impl(edge_type, edges, false).await
+        self.with_plugin_scope(self.insert_edges_batch_impl(edge_type, edges, false))
+            .await
     }
 
     /// Shared body of the bulk edge insert. `allow_schemaless` resolves an
@@ -1023,8 +1025,7 @@ impl Transaction {
             .db
             .schema
             .schema()
-            .edge_types
-            .get(edge_type)
+            .resolve_edge_type(edge_type)
             .map(|meta| meta.id);
         let type_id = match declared {
             Some(id) => id,
@@ -1037,9 +1038,7 @@ impl Transaction {
                     })?
             }
             None => {
-                return Err(UniError::EdgeTypeNotFound {
-                    edge_type: edge_type.to_string(),
-                });
+                return Err(self.db.schema.schema().edge_type_not_found(edge_type));
             }
         };
         let writer_lock = self.db.writer.as_ref().ok_or_else(|| UniError::ReadOnly {

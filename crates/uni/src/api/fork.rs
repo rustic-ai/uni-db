@@ -627,7 +627,7 @@ pub(crate) fn fork_candidate_dataset_names(
     let schemaless = schema
         .schemaless_registry
         .all_names()
-        .filter(|name| !schema.edge_types.contains_key(*name));
+        .filter(|name| schema.resolve_edge_type(name).is_none());
     for edge_type in schema
         .edge_types
         .keys()

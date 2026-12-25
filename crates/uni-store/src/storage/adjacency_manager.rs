@@ -954,7 +954,7 @@ impl AdjacencyManager {
         let schema = storage.schema_manager().schema();
         let edge_type_name = schema.edge_type_name_by_id_unified(edge_type)?;
         let labels: Vec<String> = {
-            let meta = schema.edge_types.get(&edge_type_name);
+            let meta = schema.resolve_edge_type(&edge_type_name);
             match (direction, meta) {
                 (Direction::Outgoing, Some(m)) => m.src_labels.clone(),
                 (Direction::Incoming, Some(m)) => m.dst_labels.clone(),
@@ -1421,7 +1421,7 @@ impl AdjacencyManager {
 
         // Determine which labels to load adjacency for based on edge type metadata
         let labels_to_load: Vec<String> = {
-            let edge_meta = schema.edge_types.get(&edge_type_name);
+            let edge_meta = schema.resolve_edge_type(&edge_type_name);
             match (direction, edge_meta) {
                 (Direction::Outgoing, Some(meta)) => meta.src_labels.clone(),
                 (Direction::Incoming, Some(meta)) => meta.dst_labels.clone(),

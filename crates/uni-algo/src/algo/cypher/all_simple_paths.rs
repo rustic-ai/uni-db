@@ -75,14 +75,14 @@ impl AlgoProcedure for AllSimplePathsProcedure {
 
             if !node_labels.is_empty() {
                 for label in &node_labels {
-                    if !schema.labels.contains_key(label) {
-                        Err(anyhow::anyhow!("Label '{}' not found", label))?;
+                    if schema.resolve_label(label).is_none() {
+                        Err(anyhow::anyhow!("Label '{label}' not found{}", schema.label_hint(label)))?;
                     }
                 }
             }
             for etype in &edge_types {
-                if !schema.edge_types.contains_key(etype) {
-                    Err(anyhow::anyhow!("Edge type '{}' not found", etype))?;
+                if schema.resolve_edge_type(etype).is_none() {
+                    Err(anyhow::anyhow!("Edge type '{etype}' not found{}", schema.edge_type_hint(etype)))?;
                 }
             }
 

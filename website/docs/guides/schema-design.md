@@ -238,6 +238,11 @@ as an undeclared property, written with backticks in Cypher (`` n.`a.b` ``,
 `` n.`has``tick` ``). Spaces, keywords and other punctuation are fine in a
 declared name.
 
+**Case matters.** `Paper` and `paper` are two labels, and `KNOWS` and `knows`
+two relationship types, in queries, schema calls, bulk loads, procedures, forks
+and authorization policies. A read that names a known name in another case finds
+nothing of it and warns: ``There is no label `paper`; did you mean `Paper`?``.
+
 **Characters a relationship type cannot use.** Every relationship type has
 tables of its own, declared or not, so its name cannot hold whitespace, `/`,
 `\` or a control character. Declaring such a type, or writing a relationship of

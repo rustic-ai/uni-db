@@ -70,10 +70,12 @@ impl AlgoProcedure for ShortestPathProcedure {
             let mut csr_leases = Vec::new();
 
             for type_name in &edge_types_str {
-                let meta = schema
-                    .edge_types
-                    .get(type_name)
-                    .ok_or_else(|| anyhow!("Edge type {} not found", type_name))?;
+                let meta = schema.resolve_edge_type(type_name).ok_or_else(|| {
+                    anyhow!(
+                        "Edge type {type_name} not found{}",
+                        schema.edge_type_hint(type_name)
+                    )
+                })?;
                 edge_type_ids.push(meta.id);
 
                 // The snapshot's row-version ceiling for a pinned view.

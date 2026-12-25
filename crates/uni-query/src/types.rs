@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use uni_common::core::names::NameKind;
 use uni_common::{Result, UniError};
 
 // Re-export core value types from uni-common.
@@ -319,6 +320,19 @@ pub enum QueryWarning {
         note = "never emitted: similar_to defaults to method 'mean' and refuses 'rrf' over several sources; removed in 8.0.0"
     )]
     RrfPointContext,
+    /// A read names a label or relationship type the catalog lacks, and the
+    /// catalog has one that differs only in case.
+    ///
+    /// Case matters: the read finds what is stored under the name as written,
+    /// often nothing.
+    NameInOtherCase {
+        /// What the name stands for.
+        kind: NameKind,
+        /// The name as the statement writes it.
+        name: String,
+        /// The name the catalog has.
+        similar: String,
+    },
     /// Generic warning message.
     Other(String),
 }
@@ -351,6 +365,13 @@ impl std::fmt::Display for QueryWarning {
                     "RRF fusion degenerated to equal-weight fusion in point-computation context \
                      (no global ranking available). Consider using method: 'weighted' with explicit weights."
                 )
+            }
+            QueryWarning::NameInOtherCase {
+                kind,
+                name,
+                similar,
+            } => {
+                write!(f, "There is no {kind} `{name}`; did you mean `{similar}`?")
             }
             QueryWarning::Other(msg) => write!(f, "{}", msg),
         }

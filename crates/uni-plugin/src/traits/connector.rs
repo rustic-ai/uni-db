@@ -170,8 +170,9 @@ pub struct AuthzError(pub String);
 /// `Session::watch` are asked about one label at a time, as `"read"` at the
 /// path `<watch>`.
 ///
-/// Labels and relationship types are given as the catalog spells them, since
-/// the engine matches them ignoring case.
+/// Labels and relationship types are given as the statement writes them. Case
+/// matters: `secret` is another label than `Secret`, and a rule for one says
+/// nothing about the other.
 ///
 /// A policy of the instance registry judges every session. One registered on a
 /// session's own registry (`Session::plugin_registry`) judges that session, and

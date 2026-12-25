@@ -13,6 +13,7 @@
 use std::sync::atomic::Ordering;
 
 use uni_common::core::fork::ForkId;
+use uni_common::core::names;
 use uni_common::{Result, UniError};
 
 use crate::api::{Uni, fork_diff};
@@ -619,6 +620,15 @@ impl Uni {
         patterns: &[fork_diff::PromotePattern],
         options: &fork_diff::PromoteOptions,
     ) -> Result<fork_diff::PromoteReport> {
+        names::unjudged(self.promote_patterns(fork_name, patterns, options)).await
+    }
+
+    async fn promote_patterns(
+        &self,
+        fork_name: &str,
+        patterns: &[fork_diff::PromotePattern],
+        options: &fork_diff::PromoteOptions,
+    ) -> Result<fork_diff::PromoteReport> {
         // Promote commits to primary: a read-only handle writes nothing.
         if self.inner.is_read_only() {
             return Err(UniError::ReadOnly {
@@ -646,21 +656,17 @@ impl Uni {
         for pat in patterns {
             if pat.is_edge() {
                 let edge_type = pat.edge_type_name();
-                if !primary_schema.edge_types.contains_key(edge_type)
-                    && fork_schema.edge_types.contains_key(edge_type)
+                if primary_schema.resolve_edge_type(edge_type).is_none()
+                    && fork_schema.resolve_edge_type(edge_type).is_some()
                 {
-                    return Err(UniError::EdgeTypeNotFound {
-                        edge_type: edge_type.to_string(),
-                    });
+                    return Err(primary_schema.edge_type_not_found(edge_type));
                 }
             } else {
                 let label = pat.label_name();
-                if !primary_schema.labels.contains_key(label)
-                    && fork_schema.labels.contains_key(label)
+                if primary_schema.resolve_label(label).is_none()
+                    && fork_schema.resolve_label(label).is_some()
                 {
-                    return Err(UniError::LabelNotFound {
-                        label: label.to_string(),
-                    });
+                    return Err(primary_schema.label_not_found(label));
                 }
             }
         }

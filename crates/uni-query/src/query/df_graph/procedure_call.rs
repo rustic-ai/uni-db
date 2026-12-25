@@ -36,6 +36,7 @@ use crate::query::df_graph::common::{
     labels_data_type,
 };
 use crate::query::df_graph::scan::{property_field, resolve_property_type};
+use crate::query::executor::procedure_host::{judge_call, judge_for};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 
 /// Maps a user-provided yield name to a canonical name.
@@ -693,6 +694,22 @@ struct ProcedureCallStream {
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
 
+/// Warns of the names a reading procedure is given that the catalog has only in
+/// another case.
+///
+/// Such a procedure answers for an unknown label with no rows.
+fn warn_of_unknown_names(graph_ctx: &GraphExecutionContext, procedure: &str, args: &[Value]) {
+    let storage = graph_ctx.storage();
+    let names = judge_for(graph_ctx.procedure_registry(), storage).read_by_call(procedure, args);
+    let schema = storage.schema_manager().schema();
+    for name in names.labels() {
+        graph_ctx.warn_of_unknown_label(&schema, name);
+    }
+    for name in names.rel_types() {
+        graph_ctx.warn_of_unknown_edge_type(&schema, name);
+    }
+}
+
 impl ProcedureCallStream {
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
@@ -746,7 +763,7 @@ impl ProcedureCallStream {
                         let reservation =
                             MemoryConsumer::new("GraphProcedureCallExec").register(&pool);
                         graph_ctx.check_timeout().map_err(exec_err)?;
-                        crate::query::executor::procedure_host::judge_call(
+                        judge_call(
                             graph_ctx.procedure_registry(),
                             graph_ctx.storage(),
                             &procedure_name,
@@ -759,6 +776,7 @@ impl ProcedureCallStream {
                                 e,
                             )
                         })?;
+                        warn_of_unknown_names(&graph_ctx, &procedure_name, &evaluated_args);
 
                         // DF-4 streaming lift: an algorithm provider (procedure-
                         // table miss + algorithm-registry hit) is forwarded

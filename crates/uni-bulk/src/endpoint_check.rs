@@ -80,7 +80,7 @@ pub(crate) fn conforming_types<'a>(
     let mut out: Vec<String> = edge_types
         .into_iter()
         .filter(|name| {
-            schema.edge_types.get(name.as_str()).is_some_and(|meta| {
+            schema.resolve_edge_type(name.as_str()).is_some_and(|meta| {
                 meta.endpoint_conformance.is_conforming()
                     && !(meta.src_labels.is_empty() && meta.dst_labels.is_empty())
             })
@@ -214,7 +214,7 @@ pub(crate) async fn downgrade_violating_types(
     let schema = sm.schema();
     let mut found = Vec::new();
     for (edge_type, ends) in endpoints {
-        let Some(meta) = schema.edge_types.get(edge_type.as_str()) else {
+        let Some(meta) = schema.resolve_edge_type(edge_type.as_str()) else {
             continue;
         };
         if !meta.endpoint_conformance.is_conforming() {
@@ -320,7 +320,7 @@ pub(crate) async fn apply_fork_downgrades(storage: &StorageManager) -> Result<()
     };
     let sm = storage.schema_manager();
     for name in read_fork_record(storage, &path).await? {
-        if sm.schema().edge_types.contains_key(name.as_str()) {
+        if sm.schema().resolve_edge_type(name.as_str()).is_some() {
             sm.set_endpoint_conformance(&name, EndpointConformance::Unverified)?;
         }
     }

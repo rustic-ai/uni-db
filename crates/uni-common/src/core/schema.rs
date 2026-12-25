@@ -5,6 +5,7 @@ use crate::core::edge_type::{
     MAX_SCHEMA_TYPE_ID, VIRTUAL_EDGE_TYPE_ID_SENTINEL, VIRTUAL_EDGE_TYPE_ID_START,
     is_schemaless_edge_type, make_schemaless_id,
 };
+use crate::core::names::{self, NameKind};
 use crate::sync::{acquire_read, acquire_write};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -1509,14 +1510,6 @@ impl SchemalessEdgeTypeRegistry {
         self.name_to_id.get(type_name).copied()
     }
 
-    /// Looks up the edge type ID for `type_name` with case-insensitive matching.
-    pub fn id_by_name_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.name_to_id
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(type_name))
-            .map(|(_, &id)| id)
-    }
-
     /// Returns all registered schemaless type IDs.
     pub fn all_type_ids(&self) -> Vec<u32> {
         self.id_to_name.keys().copied().collect()
@@ -1905,9 +1898,13 @@ impl Schema {
                     format!("CREATE EDGE TYPE {target_name} (...) FROM ... TO ...")
                 }
             };
+            let hint = match &target {
+                ConstraintTarget::Label(_) => self.label_hint(target_name),
+                ConstraintTarget::EdgeType(_) => self.edge_type_hint(target_name),
+            };
             return Err(refuse(format!(
                 "{} '{target_name}' is not declared, and constraints are enforced only on \
-                 declared {}s; declare it first ({how}, or the schema builder)",
+                 declared {}s; declare it first ({how}, or the schema builder){hint}",
                 target.kind(),
                 target.kind()
             )));
@@ -2071,61 +2068,102 @@ impl Schema {
         })
     }
 
-    /// Get label metadata with case-insensitive lookup.
+    /// The declaration of the label `name`, if the schema has one.
     ///
-    /// This allows queries to match labels regardless of case, providing
-    /// better user experience when label names vary in casing.
-    pub fn get_label_case_insensitive(&self, name: &str) -> Option<&LabelMeta> {
-        self.labels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
+    /// Case matters: `paper` is not `Paper`. Every route that takes a label
+    /// (patterns, DDL, bulk loads, procedures, forks, policies) looks it up
+    /// here, so that all of them agree on what a name stands for.
+    #[must_use]
+    pub fn resolve_label(&self, name: &str) -> Option<&LabelMeta> {
+        self.labels.get(name)
     }
 
-    /// Get the schema-canonical spelling of a label, matched case-insensitively.
+    /// The declaration of the edge type `name`, if the schema has one.
     ///
-    /// Returns the stored label name whose spelling differs only in case from
-    /// `name`, or `None` if no such label is registered. Callers use this to
-    /// normalize a user-supplied label to the canonical form the storage tier
-    /// keys on, so case variants resolve to the same vertex table.
-    pub fn canonical_label_name(&self, name: &str) -> Option<String> {
-        self.labels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(k, _)| k.clone())
+    /// Case matters, as for [`Self::resolve_label`]. A type that is written
+    /// without a declaration is found by [`Self::edge_type_id_unified`].
+    #[must_use]
+    pub fn resolve_edge_type(&self, name: &str) -> Option<&EdgeTypeMeta> {
+        self.edge_types.get(name)
     }
 
-    /// Get label ID with case-insensitive lookup.
-    pub fn label_id_by_name_case_insensitive(&self, label_name: &str) -> Option<u16> {
-        self.get_label_case_insensitive(label_name)
-            .map(|meta| meta.id)
-    }
-
-    /// Get edge type metadata with case-insensitive lookup.
+    /// The declared label an undeclared `name` differs from only in case.
     ///
-    /// This allows queries to match edge types regardless of case, providing
-    /// better user experience when type names vary in casing.
-    pub fn get_edge_type_case_insensitive(&self, name: &str) -> Option<&EdgeTypeMeta> {
-        self.edge_types
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
+    /// For a hint ([`Self::label_hint`]), never for a lookup. `None` when
+    /// `name` is declared, and when the caller may not be shown the label
+    /// ([`names::scope`]).
+    #[must_use]
+    pub fn label_in_other_case(&self, name: &str) -> Option<&str> {
+        if self.labels.contains_key(name) {
+            return None;
+        }
+        let active = |meta: &LabelMeta| matches!(meta.state, SchemaElementState::Active);
+        let declared = self.labels.iter().filter(|(_, meta)| active(meta));
+        names::in_other_case(
+            NameKind::Label,
+            name,
+            declared.map(|(known, _)| known.as_str()),
+        )
     }
 
-    /// Get edge type ID with case-insensitive lookup (schema-defined types only).
-    pub fn edge_type_id_by_name_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.get_edge_type_case_insensitive(type_name)
-            .map(|meta| meta.id)
+    /// The edge type an unknown `name` differs from only in case.
+    ///
+    /// Knows the declared types and those with committed edges; otherwise as
+    /// [`Self::label_in_other_case`].
+    #[must_use]
+    pub fn edge_type_in_other_case(&self, name: &str) -> Option<&str> {
+        if self.edge_type_id_unified(name).is_some() {
+            return None;
+        }
+        let active = |meta: &EdgeTypeMeta| matches!(meta.state, SchemaElementState::Active);
+        let declared = self.edge_types.iter().filter(|(_, meta)| active(meta));
+        names::in_other_case(
+            NameKind::EdgeType,
+            name,
+            declared
+                .map(|(known, _)| known.as_str())
+                .chain(self.schemaless_registry.names()),
+        )
     }
 
-    /// Get edge type ID with case-insensitive lookup, checking both
-    /// schema-defined and schemaless registries.
-    pub fn edge_type_id_unified_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.edge_type_id_by_name_case_insensitive(type_name)
-            .or_else(|| {
-                self.schemaless_registry
-                    .id_by_name_case_insensitive(type_name)
-            })
+    /// The end of a message about the undeclared label `name`: which declared
+    /// one may be meant, or nothing.
+    #[must_use]
+    pub fn label_hint(&self, name: &str) -> String {
+        names::did_you_mean(self.label_in_other_case(name))
+    }
+
+    /// [`Self::label_hint`] for an edge type.
+    #[must_use]
+    pub fn edge_type_hint(&self, name: &str) -> String {
+        names::did_you_mean(self.edge_type_in_other_case(name))
+    }
+
+    /// The hint for `name`, which is neither a label nor an edge type.
+    #[must_use]
+    pub fn label_or_type_hint(&self, name: &str) -> String {
+        names::did_you_mean(
+            self.label_in_other_case(name)
+                .or_else(|| self.edge_type_in_other_case(name)),
+        )
+    }
+
+    /// The error for the undeclared label `name`.
+    #[must_use]
+    pub fn label_not_found(&self, name: &str) -> crate::UniError {
+        crate::UniError::LabelNotFound {
+            label: name.to_owned(),
+            similar: self.label_in_other_case(name).map(str::to_owned),
+        }
+    }
+
+    /// The error for the undeclared edge type `name`.
+    #[must_use]
+    pub fn edge_type_not_found(&self, name: &str) -> crate::UniError {
+        crate::UniError::EdgeTypeNotFound {
+            edge_type: name.to_owned(),
+            similar: self.edge_type_in_other_case(name).map(str::to_owned),
+        }
     }
 
     /// Returns the edge type ID for `type_name`, checking the schema first
@@ -3818,10 +3856,10 @@ impl<'a> SchemaDraft<'a> {
         conformance: EndpointConformance,
     ) -> Result<()> {
         let schema = &mut *self.schema;
-        let meta = schema
-            .edge_types
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Edge type '{}' not found", name))?;
+        let Some(meta) = schema.edge_types.get_mut(name) else {
+            let hint = schema.edge_type_hint(name);
+            return Err(anyhow!("Edge type '{}' not found{hint}", name));
+        };
         if meta.endpoint_conformance != conformance {
             meta.endpoint_conformance = conformance;
             schema.bump_version();
@@ -4045,10 +4083,10 @@ impl<'a> SchemaDraft<'a> {
 
     pub fn set_label_description(&mut self, name: &str, description: Option<String>) -> Result<()> {
         let schema = &mut *self.schema;
-        let meta = schema
-            .labels
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Label '{}' does not exist", name))?;
+        let Some(meta) = schema.labels.get_mut(name) else {
+            let hint = schema.label_hint(name);
+            return Err(anyhow!("Label '{}' does not exist{hint}", name));
+        };
         meta.description = description;
         Ok(())
     }
@@ -4059,10 +4097,10 @@ impl<'a> SchemaDraft<'a> {
         description: Option<String>,
     ) -> Result<()> {
         let schema = &mut *self.schema;
-        let meta = schema
-            .edge_types
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Edge type '{}' does not exist", name))?;
+        let Some(meta) = schema.edge_types.get_mut(name) else {
+            let hint = schema.edge_type_hint(name);
+            return Err(anyhow!("Edge type '{}' does not exist{hint}", name));
+        };
         meta.description = description;
         Ok(())
     }
@@ -4074,10 +4112,10 @@ impl<'a> SchemaDraft<'a> {
         description: Option<String>,
     ) -> Result<()> {
         let schema = &mut *self.schema;
-        let props = schema
-            .properties
-            .get_mut(entity)
-            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
         let meta = props
             .get_mut(prop_name)
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
@@ -4094,10 +4132,10 @@ impl<'a> SchemaDraft<'a> {
         default: Option<crate::value::Value>,
     ) -> Result<()> {
         let schema = &mut *self.schema;
-        let props = schema
-            .properties
-            .get_mut(entity)
-            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
         let meta = props
             .get_mut(prop_name)
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
@@ -4125,10 +4163,10 @@ impl<'a> SchemaDraft<'a> {
         required: bool,
     ) -> Result<()> {
         let schema = &mut *self.schema;
-        let props = schema
-            .properties
-            .get_mut(entity)
-            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
         let meta = props
             .get_mut(prop_name)
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
@@ -4247,7 +4285,10 @@ impl<'a> SchemaDraft<'a> {
     pub fn drop_property(&mut self, label_or_type: &str, prop_name: &str) -> Result<()> {
         let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
-            return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
+            let hint = schema.label_or_type_hint(label_or_type);
+            return Err(anyhow!(
+                "Label or Edge Type '{label_or_type}' not found{hint}"
+            ));
         };
         if props.remove(prop_name).is_none() {
             return Err(anyhow!(
@@ -4273,7 +4314,10 @@ impl<'a> SchemaDraft<'a> {
         validate_property_name(new_name)?;
         let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
-            return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
+            let hint = schema.label_or_type_hint(label_or_type);
+            return Err(anyhow!(
+                "Label or Edge Type '{label_or_type}' not found{hint}"
+            ));
         };
         let Some(meta) = props.remove(old_name) else {
             return Err(anyhow!(
@@ -4302,7 +4346,10 @@ impl<'a> SchemaDraft<'a> {
         } else if if_exists {
             Ok(())
         } else {
-            Err(anyhow!("Label '{}' not found", name))
+            Err(anyhow!(
+                "Label '{name}' not found{}",
+                schema.label_hint(name)
+            ))
         }
     }
 
@@ -4316,7 +4363,10 @@ impl<'a> SchemaDraft<'a> {
         } else if if_exists {
             Ok(())
         } else {
-            Err(anyhow!("Edge Type '{}' not found", name))
+            Err(anyhow!(
+                "Edge Type '{name}' not found{}",
+                schema.edge_type_hint(name)
+            ))
         }
     }
 }
