@@ -2,6 +2,8 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::runtime::wal::{Mutation, WriteAheadLog};
+use crate::storage::declared_values::DeclaredEntity;
+use crate::storage::property_change::{PropertyChange, RowsInTheWay};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -541,6 +543,24 @@ impl<Id: Copy + Eq + std::hash::Hash> Removals<Id> {
     fn forget(&mut self, id: Id) {
         self.by_entity.remove(&id);
     }
+
+    /// Follows the rename of property `old` of `id` to `new`, or its drop.
+    fn rename(&mut self, id: Id, old: &str, new: Option<&str>) {
+        let Some(keys) = self.by_entity.get_mut(&id) else {
+            return;
+        };
+        let version = keys.remove(old);
+        if let Some(new) = new {
+            // What was removed under the new name before is gone with it.
+            keys.remove(new);
+            if let Some(version) = version {
+                keys.insert(new.to_string(), version);
+            }
+        }
+        if keys.is_empty() {
+            self.forget(id);
+        }
+    }
 }
 
 impl std::fmt::Debug for L0Buffer {
@@ -628,6 +648,117 @@ impl Clone for L0Buffer {
 }
 
 impl L0Buffer {
+    /// The labels this buffer gives `vid`, or `None` where it says nothing: a
+    /// write of properties alone leaves an empty entry.
+    fn labels_given(&self, vid: Vid) -> Option<&[String]> {
+        let labels = self.vertex_labels.get(&vid)?;
+        (!labels.is_empty() || self.vertex_label_overwrites.contains(&vid))
+            .then_some(labels.as_slice())
+    }
+
+    /// The vertices with properties here whose labels must be looked up in
+    /// older layers.
+    #[must_use]
+    pub fn vids_without_labels(&self) -> HashSet<Vid> {
+        self.vertex_properties
+            .keys()
+            .copied()
+            .filter(|vid| self.labels_given(*vid).is_none())
+            .collect()
+    }
+
+    /// The type of `eid` as this buffer or `schema` names it.
+    fn edge_type_of(&self, eid: Eid, schema: &uni_common::Schema) -> Option<String> {
+        self.edge_types.get(&eid).cloned().or_else(|| {
+            let (_, _, type_id) = self.edge_endpoints.get(&eid)?;
+            schema.edge_type_name_by_id_unified(*type_id)
+        })
+    }
+
+    /// Reports the live rows here of the label or edge type `change` is about.
+    ///
+    /// `labels` holds the labels of the [`Self::vids_without_labels`].
+    pub fn look_for_rows_in_the_way(
+        &self,
+        schema: &uni_common::Schema,
+        change: &PropertyChange,
+        labels: &HashMap<Vid, Vec<String>>,
+        found: &mut RowsInTheWay,
+    ) {
+        match change.kind {
+            DeclaredEntity::Label => {
+                for (vid, props) in &self.vertex_properties {
+                    let labels = self
+                        .labels_given(*vid)
+                        .or_else(|| labels.get(vid).map(Vec::as_slice))
+                        .unwrap_or_default();
+                    if labels.contains(&change.entity) && !self.vertex_tombstones.contains(vid) {
+                        found.look_at(schema, change, labels, props);
+                    }
+                }
+            }
+            DeclaredEntity::EdgeType => {
+                for (eid, props) in &self.edge_properties {
+                    if self.edge_type_of(*eid, schema).as_ref() == Some(&change.entity)
+                        && !self.tombstones.contains_key(eid)
+                    {
+                        found.look_at(schema, change, &[], props);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes `change` in every row of its label or edge type held here, for a
+    /// buffer that a transaction goes on with after the stored rows changed.
+    ///
+    /// `labels` is as in [`Self::look_for_rows_in_the_way`].
+    pub fn change_property(
+        &mut self,
+        schema: &uni_common::Schema,
+        change: &PropertyChange,
+        labels: &HashMap<Vid, Vec<String>>,
+    ) {
+        let new = change.renamed_to.as_deref();
+        match change.kind {
+            DeclaredEntity::Label => {
+                let vids: Vec<Vid> = self
+                    .vertex_properties
+                    .keys()
+                    .copied()
+                    .filter(|vid| {
+                        self.labels_given(*vid)
+                            .or_else(|| labels.get(vid).map(Vec::as_slice))
+                            .is_some_and(|labels| labels.contains(&change.entity))
+                    })
+                    .collect();
+                for vid in vids {
+                    if let Some(props) = self.vertex_properties.get_mut(&vid) {
+                        change.apply(props);
+                    }
+                    self.vertex_removals.rename(vid, &change.property, new);
+                }
+            }
+            DeclaredEntity::EdgeType => {
+                let eids: Vec<Eid> = self
+                    .edge_properties
+                    .keys()
+                    .copied()
+                    .filter(|eid| self.edge_type_of(*eid, schema).as_ref() == Some(&change.entity))
+                    .collect();
+                for eid in eids {
+                    if let Some(props) = self.edge_properties.get_mut(&eid) {
+                        change.apply(props);
+                    }
+                    if let Some(props) = self.stored_edge_crdt_hints.get_mut(&eid) {
+                        change.apply(props);
+                    }
+                    self.edge_removals.rename(eid, &change.property, new);
+                }
+            }
+        }
+    }
+
     /// Append labels to a vec, skipping duplicates.
     fn append_unique_labels(existing: &mut Vec<String>, labels: &[String]) {
         for label in labels {
@@ -2351,6 +2482,83 @@ impl L0Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of a property reaches the rows of its label and no others,
+    /// including one whose labels only older layers know, and the removals.
+    #[test]
+    fn a_changed_property_moves_in_the_rows_of_its_label() {
+        let mut schema = uni_common::Schema::default();
+        uni_common::core::schema::SchemaDraft::new(&mut schema)
+            .add_label("Doc")
+            .unwrap();
+        let props = |of: &[(&str, Value)]| -> Properties {
+            of.iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect()
+        };
+        let a = |n: i64| props(&[("a", Value::Int(n))]);
+        let (doc, other, older) = (Vid::new(1), Vid::new(2), Vid::new(3));
+        let mut l0 = L0Buffer::new(0, None);
+        l0.insert_vertex_with_labels(doc, a(1), &["Doc".to_string()]);
+        l0.insert_vertex_with_labels(other, a(2), &["Other".to_string()]);
+        l0.insert_vertex(older, props(&[("a", Value::Null)]));
+        assert_eq!(l0.vids_without_labels(), HashSet::from([older]));
+        assert!(l0.vertex_removals.contains(older, "a"));
+
+        let labels = HashMap::from([(older, vec!["Doc".to_string()])]);
+        let mut change = PropertyChange {
+            entity: "Doc".to_string(),
+            kind: DeclaredEntity::Label,
+            property: "a".to_string(),
+            renamed_to: Some("c".to_string()),
+        };
+        let mut found = RowsInTheWay::default();
+        l0.look_for_rows_in_the_way(&schema, &change, &labels, &mut found);
+        assert!(found.into_blockers(&change).is_empty());
+        l0.change_property(&schema, &change, &labels);
+        assert_eq!(l0.vertex_properties[&doc], props(&[("c", Value::Int(1))]));
+        assert_eq!(l0.vertex_properties[&other], a(2));
+        assert!(l0.vertex_removals.contains(older, "c"));
+        assert!(!l0.vertex_removals.contains(older, "a"));
+
+        change.property = "c".to_string();
+        change.renamed_to = None;
+        l0.change_property(&schema, &change, &labels);
+        assert!(l0.vertex_properties[&doc].is_empty());
+        assert!(!l0.vertex_removals.contains(older, "c"));
+    }
+
+    /// The same for relationships, found by the id of their type where the
+    /// buffer has no name for it.
+    #[test]
+    fn a_changed_property_moves_in_the_relationships_of_its_type() {
+        let mut schema = uni_common::Schema::default();
+        let knows = uni_common::core::schema::SchemaDraft::new(&mut schema)
+            .add_edge_type("KNOWS", vec![], vec![])
+            .unwrap();
+        let a = Properties::from([("a".to_string(), Value::Int(1))]);
+        let (named, unnamed, other) = (Eid::new(1), Eid::new(2), Eid::new(3));
+        let mut l0 = L0Buffer::new(0, None);
+        for (eid, id, name) in [
+            (named, knows, Some("KNOWS")),
+            (unnamed, knows, None),
+            (other, knows + 1, Some("LIKES")),
+        ] {
+            let name = name.map(str::to_string);
+            l0.insert_edge(Vid::new(1), Vid::new(2), id, eid, a.clone(), name)
+                .unwrap();
+        }
+        let change = PropertyChange {
+            entity: "KNOWS".to_string(),
+            kind: DeclaredEntity::EdgeType,
+            property: "a".to_string(),
+            renamed_to: None,
+        };
+        l0.change_property(&schema, &change, &HashMap::new());
+        assert!(l0.edge_properties[&named].is_empty());
+        assert!(l0.edge_properties[&unnamed].is_empty());
+        assert_eq!(l0.edge_properties[&other], a);
+    }
 
     /// A transaction buffer's identity memo is neither merged into the main
     /// buffer nor copied by a fork, so neither carries its charge.

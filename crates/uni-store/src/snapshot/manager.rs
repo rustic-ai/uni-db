@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::storage::property_change::PropertyChangeIntent;
 use crate::store_utils::{
     DEFAULT_TIMEOUT, get_with_timeout, is_not_found, list_with_timeout, put_opts_with_timeout,
     put_with_timeout,
@@ -64,6 +65,9 @@ pub struct RestoreIntent {
     #[serde(default)]
     pub rebuild_indexes_for: Vec<String>,
 }
+
+/// The file, in the catalog, of a [`PropertyChangeIntent`].
+pub(crate) const PROPERTY_CHANGE_INTENT_FILE: &str = "property_change_intent.json";
 
 /// Reads and writes snapshot manifests + the `latest` pointer.
 ///
@@ -837,6 +841,54 @@ impl SnapshotManager {
     /// When the object store delete fails for a reason other than absence.
     pub async fn clear_restore_intent(&self) -> Result<()> {
         match self.store.delete(&self.restore_intent_path()).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn property_change_intent_path(&self) -> ObjectStorePath {
+        ObjectStorePath::from(format!(
+            "{}/{PROPERTY_CHANGE_INTENT_FILE}",
+            self.catalog_prefix()
+        ))
+    }
+
+    /// Record that a property is being renamed or dropped, before any table
+    /// changes; see [`crate::storage::property_change`].
+    ///
+    /// # Errors
+    ///
+    /// When the object store write fails.
+    pub async fn save_property_change_intent(&self, intent: &PropertyChangeIntent) -> Result<()> {
+        let json = serde_json::to_string_pretty(intent)?;
+        put_with_timeout(
+            &self.store,
+            &self.property_change_intent_path(),
+            Bytes::from(json),
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The rename or drop of a property that a crash interrupted, if any.
+    ///
+    /// # Errors
+    ///
+    /// When the object store read fails for a reason other than absence, or
+    /// the record does not parse.
+    pub async fn load_property_change_intent(&self) -> Result<Option<PropertyChangeIntent>> {
+        self.load_json(&self.property_change_intent_path()).await
+    }
+
+    /// Remove that record once the catalog has the change, or the change never
+    /// happened.
+    ///
+    /// # Errors
+    ///
+    /// When the object store delete fails for a reason other than absence.
+    pub async fn clear_property_change_intent(&self) -> Result<()> {
+        match self.store.delete(&self.property_change_intent_path()).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }

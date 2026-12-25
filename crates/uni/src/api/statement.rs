@@ -365,11 +365,12 @@ impl UniInner {
     ///
     /// Waits while a snapshot restore replaces the state, within the
     /// statement's deadline. A statement of a transaction is in the state the
-    /// transaction began in, and does not wait for another.
+    /// transaction began in, and one on a view of a flush's manifest in the
+    /// state the view was made in; neither waits for another.
     ///
     /// # Errors
     ///
-    /// [`UniError::StoreRestored`] if the state of the transaction was
+    /// [`UniError::StoreRestored`] if the state of the transaction or view was
     /// replaced, and [`UniError::WriterFenced`] after a restore that did not
     /// finish.
     async fn state_for(&self, run: &StatementRun<'_>) -> Result<SeenState> {
@@ -378,6 +379,10 @@ impl UniInner {
         if let Some(seen) = run.tx.as_ref().and_then(TxView::state_seen) {
             seen.check()?;
             return Ok(seen);
+        }
+        if let Some(seen) = self.storage.history_seen() {
+            seen.check()?;
+            return Ok(seen.clone());
         }
         let states = self.storage.store_states();
         let seen = states.seen();

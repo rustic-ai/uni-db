@@ -1170,11 +1170,14 @@ pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
 /// ([`SchemaManager::unrecorded_not_null_candidates`]).
 pub const WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED: &str = "not_null_declarations_recorded";
 
-/// Writer feature: every flushed vertex's registered content UID leaves out
-/// nulls and the columns the engine fills.
+/// Writer feature: every flushed vertex is registered under the UID of its
+/// content as this binary computes it: without nulls and the columns the
+/// engine fills.
 ///
 /// Older binaries hashed both, so the UID index may hold such a vertex under a
-/// UID nothing computes any more. Unlike the other features this one describes
+/// UID nothing computes any more. The same holds after a property of a label
+/// was renamed or dropped, which changes the content of its rows where they
+/// are: the manifest of that change leaves the feature out. Unlike the other features this one describes
 /// the stored rows, not the last writer: a manifest made from one without it
 /// does not gain it (`SnapshotManager::save_snapshot`). While the latest
 /// manifest lacks it, a UID the index does not hold is looked up by content
@@ -2929,6 +2932,19 @@ impl SchemaManager {
         format!("_gen_{}_{:x}", sanitized, hash)
     }
 
+    /// The catalog as the store holds it now, without making it the live one.
+    ///
+    /// For a read-only handle, whose live catalog does not follow the writer's
+    /// by itself. [`Self::replace_schema`] installs the result.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read or parsed.
+    pub async fn stored_schema(&self) -> Result<Schema> {
+        let stored = Self::load_from_store(Arc::clone(&self.store), &self.path).await?;
+        Ok((*stored.schema()).clone())
+    }
+
     pub fn replace_schema(&self, new_schema: Schema) {
         let mut schema = self
             .schema
@@ -3802,6 +3818,110 @@ impl SchemaChangeSet {
 /// When `changes` adds a property.
 pub async fn no_widening(changes: SchemaChangeSet) -> Result<()> {
     changes.ensure_widened(std::iter::empty())
+}
+
+impl Schema {
+    /// The catalog to read the tables of an earlier snapshot with, whose own
+    /// was `then`; `None` when this one, the live catalog, will do.
+    ///
+    /// The live one will do unless a property has been renamed, dropped or
+    /// retyped since: the snapshot's tables have the column it had then. What
+    /// was declared since is no reason, since a property the tables lack reads
+    /// as null.
+    ///
+    /// An index of the snapshot is kept only where the live catalog has it
+    /// with the same configuration, and under the live build status, since
+    /// what is stored beside the tables is the live index.
+    #[must_use]
+    pub fn as_of(&self, then: &Self) -> Option<Self> {
+        let is_live = |entity: &str, name: &str, meta: &PropertyMeta| {
+            self.properties
+                .get(entity)
+                .and_then(|props| props.get(name))
+                .is_some_and(|live| live.r#type == meta.r#type)
+        };
+        let all_live = then
+            .properties
+            .iter()
+            .all(|(entity, props)| props.iter().all(|(name, meta)| is_live(entity, name, meta)));
+        if all_live {
+            return None;
+        }
+        let mut read = then.clone();
+        read.indexes = then
+            .indexes
+            .iter()
+            .filter_map(|index| self.indexes.iter().find(|live| live.same_config_as(index)))
+            .cloned()
+            .collect();
+        read.writer_features.clone_from(&self.writer_features);
+        read.trusted_unmarked_manifest
+            .clone_from(&self.trusted_unmarked_manifest);
+        Some(read)
+    }
+
+    /// What in the catalog uses `property` of the label or edge type `entity`,
+    /// besides its own declaration, in words for a message.
+    ///
+    /// Indexes (on the property, embedding from it, or filtered by it),
+    /// constraints, and generated columns computed from it. A rename or drop
+    /// of the property would leave each with a name that means nothing.
+    #[must_use]
+    pub fn users_of_property(&self, entity: &str, property: &str) -> Vec<String> {
+        let mut users = Vec::new();
+        for index in self.indexes.iter().filter(|i| i.label() == entity) {
+            let embeds = match index {
+                IndexDefinition::Vector(c) => c.embedding_config.as_ref(),
+                IndexDefinition::Sparse(c) => c.embedding_config.as_ref(),
+                _ => None,
+            };
+            let filter = match index {
+                IndexDefinition::Scalar(c) => c.where_clause.as_deref(),
+                _ => None,
+            };
+            if index.properties().contains(&property)
+                || embeds.is_some_and(|e| e.source_properties.iter().any(|p| p == property))
+                || filter.is_some_and(|text| mentions_name(text, property))
+            {
+                users.push(format!("index '{}'", index.name()));
+            }
+        }
+        for constraint in &self.constraints {
+            let uses = match &constraint.constraint_type {
+                ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                    properties.iter().any(|p| p == property)
+                }
+                ConstraintType::Exists { property: p } => p == property,
+                ConstraintType::Check { expression } => mentions_name(expression, property),
+            };
+            if uses && constraint.target.name() == entity {
+                users.push(format!("constraint '{}'", constraint.name));
+            }
+        }
+        let columns = self.properties.get(entity).into_iter().flatten();
+        let mut generated: Vec<String> = columns
+            .filter(|(name, _)| name.as_str() != property)
+            .filter_map(|(name, meta)| {
+                let expression = meta.generation_expression.as_deref()?;
+                mentions_name(expression, property)
+                    .then(|| format!("generated column '{name}' ({expression})"))
+            })
+            .collect();
+        generated.sort();
+        users.append(&mut generated);
+        users
+    }
+}
+
+/// Whether the expression `text` contains `name` as a whole word, or quoted.
+///
+/// A string literal that spells the name counts too: a use too many is
+/// refused with a message, one too few would break the expression.
+fn mentions_name(text: &str, name: &str) -> bool {
+    text.contains(&format!("`{name}`"))
+        || text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
 }
 
 /// Runs `build` on a private copy of `base` and returns the copy, for a DDL
@@ -5858,6 +5978,106 @@ mod tests {
         let result = schema.vector_index_for_property("Document", "embedding");
         assert!(result.is_some());
         assert_eq!(result.unwrap().metric, DistanceMetric::Cosine);
+    }
+
+    /// A snapshot is read with its own catalog once a property it has is not
+    /// declared like that any more, and with the live one otherwise.
+    #[test]
+    fn an_earlier_snapshot_is_read_with_the_names_it_has() {
+        let mut then = Schema::default();
+        let mut draft = SchemaDraft::new(&mut then);
+        draft.add_label("Doc").unwrap();
+        draft
+            .add_property("Doc", "a", DataType::String, true)
+            .unwrap();
+        let after = |change: &dyn Fn(&mut SchemaDraft<'_>) -> Result<()>| {
+            dry_run_draft(&then, change).unwrap()
+        };
+        let added = after(&|draft| draft.add_property("Doc", "b", DataType::Int64, true));
+        assert!(added.as_of(&then).is_none());
+        for changed in [
+            after(&|draft| draft.rename_property("Doc", "a", "c")),
+            after(&|draft| draft.drop_property("Doc", "a")),
+            after(&|draft| {
+                draft.drop_property("Doc", "a")?;
+                draft.add_property("Doc", "a", DataType::Int64, true)
+            }),
+        ] {
+            let read = changed.as_of(&then).expect("the names of the snapshot");
+            assert_eq!(read.properties["Doc"]["a"].r#type, DataType::String);
+            assert!(!read.properties["Doc"].contains_key("c"));
+        }
+    }
+
+    /// Everything that names a property is found, and nothing else: not what
+    /// another label has of the same name, nor a longer name around it.
+    #[test]
+    fn the_users_of_a_property_are_found_by_name() {
+        let scalar = |name: &str, label: &str, property: &str, filter: Option<&str>| {
+            IndexDefinition::Scalar(ScalarIndexConfig {
+                name: name.to_string(),
+                label: label.to_string(),
+                properties: vec![property.to_string()],
+                index_type: ScalarIndexType::BTree,
+                where_clause: filter.map(str::to_string),
+                metadata: IndexMetadata::default(),
+                key: None,
+            })
+        };
+        let constraint = |name: &str, constraint_type| Constraint {
+            name: name.to_string(),
+            constraint_type,
+            target: ConstraintTarget::Label("Doc".to_string()),
+            enabled: true,
+        };
+        let indexes = vec![
+            scalar("on_a", "Doc", "a", None),
+            scalar("on_ab", "Doc", "ab", None),
+            scalar("partial", "Doc", "b", Some("n.a > 3")),
+            scalar("elsewhere", "Other", "a", None),
+        ];
+        let constraints = vec![
+            constraint(
+                "check_a",
+                ConstraintType::Check {
+                    expression: "n.a > 0".to_string(),
+                },
+            ),
+            constraint(
+                "key",
+                ConstraintType::NodeKey {
+                    properties: vec!["b".to_string(), "a".to_string()],
+                },
+            ),
+            constraint(
+                "exists_b",
+                ConstraintType::Exists {
+                    property: "b".to_string(),
+                },
+            ),
+        ];
+        let mut schema = Schema {
+            indexes,
+            constraints,
+            ..Schema::default()
+        };
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("Doc").expect("a label");
+        draft
+            .add_generated_property("Doc", "_gen_a", DataType::String, "lower(a)".to_string())
+            .expect("a generated column");
+        assert_eq!(
+            schema.users_of_property("Doc", "a"),
+            [
+                "index 'on_a'",
+                "index 'partial'",
+                "constraint 'check_a'",
+                "constraint 'key'",
+                "generated column '_gen_a' (lower(a))",
+            ]
+        );
+        assert_eq!(schema.users_of_property("Doc", "ab"), ["index 'on_ab'"]);
+        assert!(schema.users_of_property("Doc", "c").is_empty());
     }
 
     #[tokio::test]

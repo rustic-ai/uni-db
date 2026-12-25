@@ -122,6 +122,7 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 | `ForkCorruptRegistry` | `message` | `UniForkCorruptRegistryError` | The on-disk fork registry failed to parse or validate. |
 | `ForkLifecycle` | `name`, `stage`, `source` | `UniForkLifecycleError` | A create, open, drop, schema-overlay, tag, untag or list-tags step failed at the named `stage` (for example `create_branch`, `tombstoned_open`, `delete_branch`, `overlay_persist`, `tag`). `tag_fork` also raises it (stage `tag`) for a fork that has branched no datasets, which has nothing to tag. |
 | `RestoreBlockedByForks` | `forks` | `UniRestoreBlockedByForksError` | `restore_snapshot` while any fork exists; drop them first. |
+| `PropertyChangeBlocked` | `entity`, `property`, `change`, `blockers` | `UniPropertyChangeBlockedError` | `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` while any fork exists (`blockers` names them, and whatever else is in the way): a fork keeps the property names it was created with. Drop the forks first. |
 | `ReadOnly` | `operation` | `UniReadOnlyError` | Fork create, drop, tag or promote on a read-only handle, a flush of a read-only handle's fork, or a write on a pinned forked session. |
 
 `ForkInflightTx` fires when `drop_fork` is called while at least one `Transaction` is alive on the fork — commit or roll back first, then retry. `forked.tx()` is fully writable; there is no read-only-fork restriction.

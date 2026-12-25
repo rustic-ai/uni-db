@@ -175,6 +175,9 @@ pub struct StorageManager {
     /// this one, forks included: a restore, which refuses while one exists,
     /// replaces what they all read.
     store_states: Arc<crate::storage::store_state::StoreStates>,
+    /// For a view of an earlier manifest read from the live tables, the state
+    /// of the store it was made in; see [`Self::history_seen`].
+    history_seen: Option<crate::storage::store_state::SeenState>,
     /// Cancels compaction on this manager at its next safe point. Cancelled
     /// once, at shutdown; it is never reset. See [`Self::cancel_compaction`].
     compaction_cancel: tokio_util::sync::CancellationToken,
@@ -1114,6 +1117,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
             store_states: crate::storage::store_state::StoreStates::new(),
+            history_seen: None,
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -1261,6 +1265,19 @@ impl StorageManager {
     /// [`store_state`](crate::storage::store_state).
     pub fn store_states(&self) -> &Arc<crate::storage::store_state::StoreStates> {
         &self.store_states
+    }
+
+    /// The state of the store that a view of an earlier manifest needs, `None`
+    /// for one that needs none.
+    ///
+    /// A manifest written by a flush is read from the live tables, below a
+    /// version. A restore, or the rename or drop of a property, replaces what
+    /// those hold below it, too, and the view keeps the catalog of before. An
+    /// explicit snapshot is read from the versions its restore point tagged,
+    /// which nothing replaces.
+    #[must_use]
+    pub fn history_seen(&self) -> Option<&crate::storage::store_state::SeenState> {
+        self.history_seen.as_ref()
     }
 
     /// Whether this handle may still write.
@@ -1777,12 +1794,29 @@ impl StorageManager {
     /// The labels of the vertices go with it: a traversal drops the targets
     /// whose labels the index does not hold, so one left at an earlier version
     /// hid the relationships of an undeclared type written since. A manifest on
-    /// the other side of a restore is another state of the store: the
-    /// statements running then fail with `UniError::StoreRestored`.
+    /// the other side of a restore, or of a rename or drop of a property, is
+    /// another state of the store: the statements running then fail with
+    /// `UniError::StoreRestored`, and the catalog is that of the new state.
     ///
     /// # Errors
-    /// The labels could not be read; the handle then reads as before.
+    /// The labels or the catalog could not be read, or the writer has not saved
+    /// the catalog yet; the handle then reads as before.
     pub async fn read_at(&self, manifest: &SnapshotManifest) -> Result<()> {
+        let other_state = self.store_states.is_other(manifest.restores);
+        let catalog = if other_state {
+            let stored = self.schema_manager.stored_schema().await?;
+            // The change of a property saves its catalog after its manifest.
+            // Read before that, the new columns would not be named.
+            if stored.schema_version < manifest.schema_version {
+                anyhow::bail!(
+                    "the catalog of manifest '{}' is not saved yet",
+                    manifest.snapshot_id
+                );
+            }
+            Some(stored)
+        } else {
+            None
+        };
         let tables = &manifest.tables;
         let labels = match tables.get(table_names::main_vertex_table_name()) {
             // An older binary's manifest: every table at its newest version.
@@ -1794,14 +1828,27 @@ impl StorageManager {
         let id = &manifest.snapshot_id;
         let index = Arc::clone(&self.vid_labels_index);
         let states = Arc::clone(&self.store_states);
+        let schema_manager = Arc::clone(&self.schema_manager);
         let restores = manifest.restores;
         self.read_cut.at_publish(id, move || {
             if let Some(labels) = labels {
                 *index.write() = labels;
             }
-            states.follow(restores);
+            if let Some(catalog) = catalog {
+                schema_manager.replace_schema(catalog);
+            }
+            if other_state {
+                states.leave();
+            } else {
+                states.follow(restores);
+            }
         });
+        // No `await` from here to `follow`: no state is served in between.
         self.read_cut.publish(id, tables.clone());
+        if other_state {
+            self.store_states.forget_replayed();
+            self.store_states.follow(restores);
+        }
         Ok(())
     }
 
@@ -1996,6 +2043,8 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
             store_states: Arc::clone(&self.store_states),
+            // A fork's tables are its own, and are never replaced.
+            history_seen: self.fork_scope.is_none().then(|| self.store_states.seen()),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -2037,15 +2086,21 @@ impl StorageManager {
     /// live tables since: semantic compaction folding superseded rows and
     /// edge deltas away, or a table dropped and recreated. The version
     /// ceiling still applies on top.
+    ///
+    /// `catalog` is the view's, a private copy: it names the columns that those
+    /// versions have, whatever is renamed in the live tables later.
     #[must_use]
     pub fn pinned_at_restore_point(
         &self,
         snapshot: SnapshotManifest,
         tables: &std::collections::BTreeMap<String, u64>,
+        catalog: Arc<SchemaManager>,
     ) -> Self {
         let mut view = self.pinned(snapshot);
+        view.schema_manager = catalog;
         if let Some(backend) = self.backend.at_table_versions(tables) {
             view.backend = backend;
+            view.history_seen = None;
             // Its tables are tagged versions compaction cannot change.
             view.pin_guard = None;
             view.history_whole = true;
@@ -2114,6 +2169,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
             store_states: Arc::clone(&self.store_states),
+            history_seen: self.history_seen.clone(),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -2219,6 +2275,7 @@ impl StorageManager {
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
             store_states: Arc::clone(&self.store_states),
+            history_seen: self.history_seen.clone(),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -6249,7 +6306,9 @@ impl StorageManager {
     ///
     /// Not so once the store holds rows of a binary that hashed nulls and the
     /// engine's columns: such a row keeps the UID it was registered under, and
-    /// that UID cannot be computed from the row's content. A lookup by content
+    /// that UID cannot be computed from the row's content. Nor once a property
+    /// of a label was renamed or dropped, which leaves its rows registered under
+    /// the content they had before. A lookup by content
     /// UID must then read the label for what the index lacks. The latest
     /// manifest says which
     /// ([`uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS`]);

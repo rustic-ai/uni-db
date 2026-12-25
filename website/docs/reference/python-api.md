@@ -2049,7 +2049,7 @@ with no more specific class.
 | `UniCommitTimeoutError` | Commit timed out waiting for writer lock |
 | `UniConstraintConflictError` | Commit-time uniqueness race (e.g. concurrent `MERGE` on the same key); retriable |
 | `UniLockTimeoutError` | Timed out waiting for a `FOR UPDATE` row lock; retriable |
-| `UniStoreRestoredError` | A snapshot was restored since the statement, transaction or bulk load began; nothing of it was applied; retriable |
+| `UniStoreRestoredError` | A snapshot was restored, or a property renamed or dropped, since the statement, transaction or bulk load began; nothing of it was applied; retriable |
 
 **Resource Limits:**
 
@@ -2136,6 +2136,7 @@ with no more specific class.
 | `UniForkWritesNotYetSupportedError` | A write through a fork was refused because the fork cannot take writes (no current fork raises it) |
 | `UniRestoreBlockedByForksError` | `restore_snapshot` refused because the database has forks; `forks` lists them |
 | `UniRestoreBlockedError` | `restore_snapshot` refused because of an open transaction, a publishing bulk load or a failed flush; `reason` |
+| `UniPropertyChangeBlockedError` | `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused because of what uses the property or the new name; `entity`, `property`, `change`, `blockers` |
 
 **Plugins:**
 

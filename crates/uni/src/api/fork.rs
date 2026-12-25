@@ -504,7 +504,8 @@ async fn create_fork_2pc(
     registry.begin_create(info).await?;
     // A restore that started after the capture rewound primary under the
     // fork point just taken, and could not see this fork to refuse. Any
-    // restore starting from here on sees the Pending entry and refuses.
+    // restore starting from here on sees the Pending entry and refuses. The
+    // rename or drop of a property counts as one.
     if let Some(writer) = parent.db.writer.as_ref()
         && (restore_epoch != Some(writer.restore_epoch()) || state.check().is_err())
     {
@@ -514,8 +515,9 @@ async fn create_fork_2pc(
         return Err(UniError::ForkLifecycle {
             name,
             stage: "restore_race",
-            source: "a snapshot restore ran while the fork was being created, so its fork \
-                     point predates the restored state; retry the fork"
+            source: "a snapshot restore, or a rename or drop of a property, ran while the \
+                     fork was being created, so its fork point predates the state served now; \
+                     retry the fork"
                 .into(),
         });
     }

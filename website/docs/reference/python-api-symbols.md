@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**230 classes, 6 module functions.**
+**231 classes, 6 module functions.**
 
 ---
 
@@ -3084,6 +3084,21 @@ A call into a guest plugin went over a limit and was stopped.
 
 ---
 
+## `UniPropertyChangeBlockedError` — extends `UniError`
+
+`ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `entity` | `str` |
+| `property` | `str` |
+| `change` | `str` |
+| `blockers` | `list[str]` |
+
+---
+
 ## `UniPropertyNotFoundError` — extends `UniError`
 
 Property not found on entity.
@@ -3204,7 +3219,7 @@ Another handle holds the store open for writing; ``holder`` names it.
 
 ## `UniStoreRestoredError` — extends `UniError`
 
-A snapshot was restored since the work began.
+A snapshot was restored, or a property renamed or dropped, since the work began.
 
 ---
 

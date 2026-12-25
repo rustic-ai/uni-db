@@ -4134,12 +4134,27 @@ class UniRestoreBlockedError(UniError):
     reason: str
 
 class UniStoreRestoredError(UniError):
-    """A snapshot was restored since the work began.
+    """A snapshot was restored, or a property renamed or dropped, since the work began.
 
     Raised by a statement, transaction or bulk load that began before a
-    ``restore_snapshot``: the state it was reading is gone. Nothing of it was
-    applied. Begin it again on the restored state; retriable.
+    ``restore_snapshot``, or before ``ALTER ... RENAME PROPERTY`` or ``DROP
+    PROPERTY``: the state it was reading is gone. Nothing of it was applied.
+    Begin it again on the state served now; retriable.
     """
+
+class UniPropertyChangeBlockedError(UniError):
+    """`ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused.
+
+    ``blockers`` names everything in the way: an index, constraint or
+    generated column on the property, a fork, rows that have a value under the
+    new name already. Nothing was changed. ``change`` is ``"rename"`` or
+    ``"drop"``, and ``entity`` the label or edge type.
+    """
+
+    entity: str
+    property: str
+    change: str
+    blockers: list[str]
 
 class UniForkTaggedError(UniError):
     """`drop_fork` / `drop_fork_cascade` refused because a fork has tags.

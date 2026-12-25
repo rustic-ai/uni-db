@@ -38,7 +38,7 @@ tx.commit().await?;
 
 `UniError::Fork*`: `ForkNotFound`, `ForkAlreadyExists`, `ForkNameInvalid { reason }` (empty, too long or control characters), `ForkInUse { name, holder_count }`, `ForkInflightTx { name }`, `ForkHasChildren { name, children }`, `ForkTagged { name, tags }`, `ForkSubtreeInUse { blockers }`, `ForkBudgetExceeded { current, max }`, `ForkCorruptRegistry`, `ForkLifecycle { name, stage, source }`.
 
-Related: `PendingFlushTimeout { name }` (drop refused: the fork's async flushes did not drain within `UniConfig::drop_fork_drain_timeout`) and `RestoreBlockedByForks { forks }` (`restore_snapshot` refused while any fork exists, since a restore does not rewind fork branches; drop them first).
+Related: `PendingFlushTimeout { name }` (drop refused: the fork's async flushes did not drain within `UniConfig::drop_fork_drain_timeout`) and `RestoreBlockedByForks { forks }` (`restore_snapshot` refused while any fork exists, since a restore does not rewind fork branches; drop them first). `ALTER ... RENAME PROPERTY` / `DROP PROPERTY` is refused while any fork exists too (`PropertyChangeBlocked { entity, property, change, blockers }`).
 
 ## Cheaper alternatives: pinned reads and scratch writes
 

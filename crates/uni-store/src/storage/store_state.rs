@@ -6,7 +6,9 @@
 //! A snapshot restore replaces the rows, the labels, the edges and the catalog
 //! a handle serves. They live in several places, and a statement asks them one
 //! at a time, so it could take rows from before a restore and edges from after
-//! it. [`StoreStates`] numbers the states:
+//! it. A rename or drop of a property replaces the rows and the catalog in the
+//! same way ([`crate::storage::property_change`]), and "restore" below means
+//! either. [`StoreStates`] numbers the states:
 //!
 //! - A statement takes the number when it begins ([`StoreStates::settled`],
 //!   which waits while a restore is replacing the state) and compares it when it
@@ -24,12 +26,13 @@
 //! A restore that starts replacing the state and does not finish, because of an
 //! error or because its future was dropped, leaves parts of two states. The
 //! handle then serves neither: statements fail and its write fence is tripped.
-//! The next open completes the restore.
+//! The next open completes the restore, or completes or undoes the change of
+//! the property.
 
 // Rust guideline compliant
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -59,6 +62,19 @@ pub struct StoreStates {
     running: Mutex<Running>,
     /// Notified when anything in `running` ends or the epoch becomes even.
     ended: Notify,
+    forget: Forget,
+}
+
+/// See [`StoreStates::on_leaving`].
+#[derive(Default)]
+struct Forget(OnceLock<Box<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Forget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Forget")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
 }
 
 impl StoreStates {
@@ -189,13 +205,50 @@ impl StoreStates {
     }
 
     /// Tells that a read-only handle reads another manifest from now on, one
-    /// that `restores` restores led to. Call it as the cut moves.
+    /// that `restores` restores led to. Call it as the cut moves; if
+    /// [`Self::leave`] was called then, once the rest has followed.
     pub fn follow(&self, restores: u64) {
         self.moves.fetch_add(1, Ordering::SeqCst);
         let before = self.running.lock().followed.replace(restores);
         if before.is_some_and(|before| before != restores) {
             // From one whole state to the next: nothing in between is served.
-            self.epoch.fetch_add(2, Ordering::SeqCst);
+            let left = !self.epoch.load(Ordering::SeqCst).is_multiple_of(2);
+            let steps = if left { 1 } else { 2 };
+            self.epoch.fetch_add(steps, Ordering::SeqCst);
+        }
+        self.ended.notify_waiters();
+    }
+
+    /// Whether a manifest that `restores` restores led to is another state
+    /// than the one a read-only handle reads.
+    #[must_use]
+    pub fn is_other(&self, restores: u64) -> bool {
+        let followed = self.running.lock().followed;
+        followed.is_some_and(|followed| followed != restores)
+    }
+
+    /// Ends the state a read-only handle reads, on its way to one that
+    /// [`Self::is_other`]: statements that begin wait for [`Self::follow`].
+    ///
+    /// Call it as the cut moves, and `follow` without an `await` in between.
+    pub fn leave(&self) {
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Sets what a read-only handle forgets on its way to another state: the
+    /// commits it read from the WAL when it opened. The manifest of the other
+    /// state covers them, and they are rows of the state it leaves.
+    ///
+    /// The first call decides.
+    pub fn on_leaving(&self, forget: impl Fn() + Send + Sync + 'static) {
+        let _ = self.forget.0.set(Box::new(forget));
+    }
+
+    /// Runs what [`Self::on_leaving`] set, between `leave` and `follow`.
+    pub fn forget_replayed(&self) {
+        if let Some(forget) = self.forget.0.get() {
+            forget();
         }
     }
 
@@ -310,13 +363,13 @@ impl RestoreTurn {
     /// those that begin wait for [`Replacing::finish`].
     ///
     /// Without that call the state stays unusable, and `fence` is tripped with
-    /// the name of `snapshot_id`.
-    pub fn replace<'a>(&'a self, fence: &'a WriteFence, snapshot_id: &'a str) -> Replacing<'a> {
+    /// `what`, which names what replaces it ("restore of snapshot ..").
+    pub fn replace<'a>(&'a self, fence: &'a WriteFence, what: &'a str) -> Replacing<'a> {
         self.states.epoch.fetch_add(1, Ordering::SeqCst);
         Replacing {
             states: &self.states,
             fence,
-            snapshot_id,
+            what,
             failure: None,
             finished: false,
         }
@@ -336,7 +389,7 @@ impl Drop for RestoreTurn {
 pub struct Replacing<'a> {
     states: &'a Arc<StoreStates>,
     fence: &'a WriteFence,
-    snapshot_id: &'a str,
+    what: &'a str,
     failure: Option<String>,
     finished: bool,
 }
@@ -365,8 +418,8 @@ impl Drop for Replacing<'_> {
             .take()
             .unwrap_or_else(|| "it was canceled".to_string());
         let reason = format!(
-            "restore of snapshot {} failed part way ({cause}); reopen the database to complete it",
-            self.snapshot_id
+            "{} failed part way ({cause}); reopen the database to complete it",
+            self.what
         );
         self.fence.trip(reason.clone());
         self.states.running.lock().broken = Some(reason);
@@ -471,7 +524,7 @@ mod tests {
             let fence = WriteFence::new();
             let before = states.seen();
             let turn = states.begin_restore().await.unwrap();
-            let replacing = turn.replace(&fence, "s");
+            let replacing = turn.replace(&fence, "restore of snapshot s");
             match &failure {
                 Some(e) => replacing.fail(e),
                 None => drop(replacing),
@@ -503,8 +556,32 @@ mod tests {
         states.follow(3);
         seen.check().expect("a later flush is the same history");
         assert_ne!(states.cache_name(), name);
+        assert!(!states.is_other(3));
+        assert!(states.is_other(4));
         states.follow(4);
         assert!(matches!(seen.check(), Err(UniError::StoreRestored)));
         states.seen().check().unwrap();
+    }
+
+    /// Between two states a read-only handle forgets what belongs to the first,
+    /// and what begins meanwhile waits for the second.
+    #[tokio::test]
+    async fn a_read_only_handle_is_in_no_state_while_it_moves() {
+        let states = StoreStates::new();
+        states.follow(3);
+        let forgot = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&forgot);
+        states.on_leaving(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let seen = states.seen();
+        states.leave();
+        assert!(matches!(seen.check(), Err(UniError::StoreRestored)));
+        assert!(waits(states.settled()).await);
+        states.forget_replayed();
+        states.follow(4);
+        assert_eq!(forgot.load(Ordering::SeqCst), 1);
+        states.settled().await.unwrap().check().unwrap();
+        assert!(matches!(seen.check(), Err(UniError::StoreRestored)));
     }
 }

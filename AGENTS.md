@@ -610,6 +610,13 @@ from each phase for deeper context.
   Never mutate the live catalog and then fail; the direct
   `SchemaManager` mutators are for non-DDL bookkeeping (index build
   status, schemaless interning, conformance) and the fork overlay path.
+- **A property is renamed or dropped only through `Writer::change_property`**,
+  which changes the stored rows with the catalog, in the turn of a restore.
+  Its tables change before the catalog names them, so an intent
+  (`catalog/property_change_intent.json`) lets the next open finish or undo it
+  (`recover_interrupted_change`). A new place that stores properties by name
+  must be added to `property_change::change_tables`. It is refused while any
+  fork exists: a branch keeps the columns it was created with.
   A fork's merged view (`with_overlay`) refuses both `transact` and
   `save`: it shares primary's catalog path, and saving it wrote the
   fork's view over primary's catalog file (Cypher DDL and index DDL on

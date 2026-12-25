@@ -989,7 +989,8 @@ impl<'a> LocyEngine<'a> {
         // One state of the store for the whole program, which reads it stratum
         // by stratum: the transaction's, or the one that is served now.
         let seen = self.state_seen();
-        let seen = if self.tx_l0_override.is_some() || seen.check().is_ok() {
+        let fixed = self.tx_l0_override.is_some() || self.db.storage.history_seen().is_some();
+        let seen = if fixed || seen.check().is_ok() {
             seen.check()?;
             seen
         } else {
@@ -1016,12 +1017,13 @@ impl<'a> LocyEngine<'a> {
         whole(&seen, done)
     }
 
-    /// The state of the store this evaluation reads: that of its buffer, or the
-    /// one that is served now.
+    /// The state of the store this evaluation reads: that of its buffer, that a
+    /// view of an earlier manifest was made in, or the one that is served now.
     fn state_seen(&self) -> SeenState {
         let of_buffer = self.tx_l0_override.as_ref();
         of_buffer
             .and_then(|l0| l0.read().state_seen.clone())
+            .or_else(|| self.db.storage.history_seen().cloned())
             .unwrap_or_else(|| self.db.storage.store_states().seen())
     }
 

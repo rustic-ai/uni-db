@@ -75,6 +75,7 @@ _EXC_INSTANCE_ATTRS: dict[str, set[str]] = {
     "UniForkSubtreeInUseError": {"blockers"},
     "UniRestoreBlockedByForksError": {"forks"},
     "UniRestoreBlockedError": {"reason"},
+    "UniPropertyChangeBlockedError": {"entity", "property", "change", "blockers"},
     "UniSnapshotNotFoundError": {"snapshot_id"},
     "UniForkBudgetExceededError": {"current", "max"},
     "UniRegexBacktrackLimitError": {"pattern", "limit"},

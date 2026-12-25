@@ -85,8 +85,11 @@ build on the restored state.
   restoring another snapshot, so take one first if you may want to go back.
 - The schema is restored with the data. Labels, relationship types,
   properties, indexes and constraints declared after the snapshot are gone;
-  ones dropped since are back; a property renamed or redeclared with another
-  type since has its old name and type again.
+  ones dropped since are back; a property renamed, dropped or redeclared with
+  another type since has its old name, type and values again. A session pinned to
+  the snapshot reads it with those names too. One pinned to a snapshot that an
+  ordinary flush wrote ends with `UniError::StoreRestored` when a property is
+  renamed or dropped, or a snapshot restored, after it was pinned; pin it again.
 - Reads see the database from before the restore or from after it, never a mix.
   Whatever begins while the restore replaces the data -- a statement, a
   transaction, a schema change, a fork -- waits for it and then uses the restored

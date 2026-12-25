@@ -469,10 +469,12 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 // Add property (nullable, no data rewrite)
 ALTER LABEL Person ADD PROPERTY phone STRING
 
-// Drop property (soft-delete)
+// Drop property: removes its values from every row
 ALTER LABEL Person DROP PROPERTY age
 
-// Rename property
+// Rename property: every row has its value under the new name.
+// Rename and drop rewrite rows, and fail with PropertyChangeBlocked while an
+// index, constraint, generated column or fork uses the property
 ALTER LABEL Person RENAME PROPERTY name TO full_name
 
 // Add edge property

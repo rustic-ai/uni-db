@@ -2285,6 +2285,16 @@ ALTER LABEL Paper DROP PROPERTY deprecated_field
 ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
 ```
 
+`RENAME PROPERTY` and `DROP PROPERTY` change the stored nodes or relationships with the schema: after a rename every value is under the new name, and after a drop it is gone, also if you add a property of that name later. A dropped value comes back only by restoring a snapshot taken before.
+
+- `NOT NULL`, `DEFAULT` and the description follow the new name.
+- Both are refused with `UniError::PropertyChangeBlocked` (Python `UniPropertyChangeBlockedError`), which names everything in the way, while:
+    - an index, a constraint or a generated column uses the property; drop it first, and declare it again on the new name;
+    - the database has a fork; drop it first, since a fork keeps the names it was created with;
+    - a node with the label has another label that declares the property, or the new name, too;
+    - a node or relationship has a value under the new name already, in a property that was never declared; remove that value first.
+- Both write out what is in memory and rewrite the stored property map of every row with the label or type, so on a large label they take a while. Other statements wait meanwhile. A statement, cursor, transaction or bulk load that began before ends with `UniError::StoreRestored` and can be begun again; the transaction that runs the `ALTER` goes on. Like other schema changes, they stay if that transaction is rolled back.
+
 ### Drop Schema Elements
 
 ```cypher

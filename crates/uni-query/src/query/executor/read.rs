@@ -19,7 +19,10 @@ use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType};
 use uni_common::semantics::{order_key, push_key, push_text_key, truth};
-use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
+use uni_cypher::ast::{
+    AlterAction, AlterEdgeType, AlterLabel, ConstraintTarget as AstConstraintTarget, Expr,
+    ShowConstraints,
+};
 use uni_query_functions::row_eval::{self, RowEnv};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
@@ -185,14 +188,24 @@ pub(super) fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
     }
 }
 
-/// Whether `plan` itself, not one below it, changes the schema or an index.
+/// Whether `plan` itself, not one below it, changes the schema or an index
+/// while the state of the store stays as it is.
+///
+/// Renaming or dropping a property replaces the state, as a restore does, and
+/// waits for the changes this announces: it must not be one of them.
 fn changes_schema(plan: &LogicalPlan) -> bool {
+    if let LogicalPlan::AlterLabel(AlterLabel { action, .. })
+    | LogicalPlan::AlterEdgeType(AlterEdgeType { action, .. }) = plan
+    {
+        return !matches!(
+            action,
+            AlterAction::DropProperty(_) | AlterAction::RenameProperty { .. }
+        );
+    }
     matches!(
         plan,
         LogicalPlan::CreateLabel(_)
             | LogicalPlan::CreateEdgeType(_)
-            | LogicalPlan::AlterLabel(_)
-            | LogicalPlan::AlterEdgeType(_)
             | LogicalPlan::DropLabel(_)
             | LogicalPlan::DropEdgeType(_)
             | LogicalPlan::CreateConstraint(_)

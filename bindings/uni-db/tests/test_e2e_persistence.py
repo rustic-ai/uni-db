@@ -481,6 +481,30 @@ def test_restore_snapshot_refused_while_forks_exist(tmp_path):
     db.shutdown()
 
 
+def test_rename_property_moves_the_values_and_names_what_blocks_it(tmp_path):
+    """A flushed value is read under the new name; a blocked rename says why."""
+    db = uni_db.UniBuilder.open(str(tmp_path / "rename_db")).build()
+    db.schema().label("Doc").property("a", "string").apply()
+    s = db.session()
+    tx = s.tx()
+    tx.execute("CREATE (:Doc {a: 'x'})")
+    tx.commit()
+    db.flush()
+    s.run("CREATE INDEX by_a FOR (d:Doc) ON (d.a)")
+
+    with pytest.raises(uni_db.UniPropertyChangeBlockedError) as excinfo:
+        s.run("ALTER LABEL Doc RENAME PROPERTY a TO c")
+    e = excinfo.value
+    assert (e.entity, e.property, e.change) == ("Doc", "a", "rename")
+    assert e.blockers == ["index 'by_a'"]
+
+    s.run("DROP INDEX by_a")
+    s.run("ALTER LABEL Doc RENAME PROPERTY a TO c")
+    rows = s.query("MATCH (d:Doc) RETURN d.a AS a, d.c AS c")
+    assert (rows[0]["a"], rows[0]["c"]) == (None, "x")
+    db.shutdown()
+
+
 def _store_with_snapshot(db_path):
     """A store holding A, a snapshot of it, then B."""
     db = uni_db.UniBuilder.open(db_path).build()

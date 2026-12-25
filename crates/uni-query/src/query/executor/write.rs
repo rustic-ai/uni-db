@@ -36,6 +36,7 @@ use uni_store::runtime::l0_visibility;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::declared_values::DeclaredEntity;
+use uni_store::storage::property_change::PropertyChange;
 
 /// Records the UNIQUE constraint a `UNIQUE` property definition declares,
 /// named `{target}_{property}_unique` (see `Constraint::derived_name`).
@@ -1418,21 +1419,12 @@ impl Executor {
                 })
                 .await?;
             }
-            AlterAction::DropProperty(prop_name) => {
-                sm.transact(
-                    |draft| draft.drop_property(entity_name, &prop_name),
-                    no_widening,
-                )
-                .await?;
+            AlterAction::DropProperty(property) => {
+                self.change_property(entity_name, property, None).await?;
             }
             AlterAction::RenameProperty { old_name, new_name } => {
-                // Catalog only: the stored column keeps its name, so the
-                // renamed declaration widens nothing.
-                sm.transact(
-                    |draft| draft.rename_property(entity_name, &old_name, &new_name),
-                    |_| async { Ok(()) },
-                )
-                .await?;
+                self.change_property(entity_name, old_name, Some(new_name))
+                    .await?;
             }
             AlterAction::SetDescription(desc) => {
                 sm.transact(
@@ -1461,6 +1453,38 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    /// Renames or drops a declared property, in the stored rows as in the
+    /// catalog; see [`uni_store::Writer::change_property`].
+    async fn change_property(
+        &self,
+        entity: &str,
+        property: String,
+        renamed_to: Option<String>,
+    ) -> Result<()> {
+        let schema = self.storage.schema_manager().schema();
+        let change = PropertyChange {
+            entity: entity.to_string(),
+            kind: if schema.resolve_edge_type(entity).is_some() {
+                DeclaredEntity::EdgeType
+            } else {
+                DeclaredEntity::Label
+            },
+            property,
+            renamed_to,
+        };
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
+        let running = uni_store::runtime::RunningStatement {
+            seen: self.state_seen.as_ref(),
+            transaction: self.transaction_l0_override.as_ref(),
+            view: self.read_snapshot.as_ref(),
+        };
+        // Boxed: it holds the state of a flush and of the storage step.
+        Box::pin(writer.change_property(&change, &running)).await
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush

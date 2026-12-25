@@ -403,8 +403,18 @@ create_exception!(
     _uni_db,
     UniStoreRestoredError,
     UniError,
-    "A snapshot was restored since this statement, transaction or bulk load \
-     began. Nothing of it was applied. Retriable."
+    "A snapshot was restored, or a property renamed or dropped, since this \
+     statement, transaction or bulk load began. Nothing of it was applied. \
+     Retriable."
+);
+create_exception!(
+    _uni_db,
+    UniPropertyChangeBlockedError,
+    UniError,
+    "ALTER ... RENAME PROPERTY or DROP PROPERTY refused because of what uses \
+     the property or the new name. Nothing was changed. Carries \
+     `entity: str`, `property: str`, `change: str` (\"rename\" or \"drop\") \
+     and `blockers: list[str]`."
 );
 create_exception!(
     _uni_db,
@@ -760,6 +770,18 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        PropertyChangeBlocked {
+            entity,
+            property,
+            change,
+            blockers,
+        } => fork_err_with(UniPropertyChangeBlockedError::new_err(msg), |py, val| {
+            val.setattr("entity", entity)?;
+            val.setattr("property", property)?;
+            val.setattr("change", change)?;
+            val.setattr("blockers", pyo3::types::PyList::new(py, &blockers)?)?;
+            Ok(())
+        }),
         ForkTagged { name, tags } => fork_err_with(UniForkTaggedError::new_err(msg), |py, val| {
             val.setattr("name", name)?;
             val.setattr("tags", pyo3::types::PyList::new(py, &tags)?)?;
@@ -1076,6 +1098,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniRestoreBlockedByForksError,
         UniRestoreBlockedError,
         UniStoreRestoredError,
+        UniPropertyChangeBlockedError,
         UniForkBudgetExceededError,
         UniForkCorruptRegistryError,
         UniForkLifecycleError,

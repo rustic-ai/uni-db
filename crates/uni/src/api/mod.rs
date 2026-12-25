@@ -712,6 +712,9 @@ impl UniInner {
     /// Returns a new `UniInner` that is pinned to the specified snapshot state.
     /// The returned instance is read-only.
     pub(crate) async fn at_snapshot(&self, snapshot_id: &str) -> Result<UniInner> {
+        // The view takes the catalog, the tables and the labels one by one.
+        // Checked at the end, so that they are of one state.
+        let state = self.storage.store_states().settled().await?;
         let manifest = self
             .storage
             .snapshot_manager()
@@ -726,9 +729,6 @@ impl UniInner {
         let schema = self
             .schema
             .with_overlay(&uni_common::core::fork::SchemaDelta::empty());
-        schema
-            .distrust_verifications_after(manifest.created_at)
-            .map_err(UniError::Internal)?;
         // An explicit snapshot reads its tables at the versions its restore
         // point tagged; a flush manifest has none and reads the live tables
         // under its version ceiling.
@@ -738,10 +738,23 @@ impl UniInner {
             .load_restore_point(snapshot_id)
             .await
             .map_err(UniError::Internal)?;
+        // Those versions have the columns the catalog named then: a property
+        // renamed, dropped or retyped since is read as it was.
+        let then = restore_point
+            .as_ref()
+            .and_then(|point| point.catalog.as_ref())
+            .and_then(|then| self.schema.schema().as_of(then));
+        if let Some(then) = then {
+            schema.replace_schema(then);
+        }
+        schema
+            .distrust_verifications_after(manifest.created_at)
+            .map_err(UniError::Internal)?;
         let pinned_storage = Arc::new(match &restore_point {
-            Some(point) => self
-                .storage
-                .pinned_at_restore_point(manifest, &point.tables),
+            Some(point) => {
+                self.storage
+                    .pinned_at_restore_point(manifest, &point.tables, Arc::clone(&schema))
+            }
             None => self.storage.pinned(manifest),
         });
         if !pinned_storage.history_is_whole() {
@@ -762,6 +775,7 @@ impl UniInner {
             .rewind_vid_labels_index_to_pin(&self.storage)
             .await
             .map_err(UniError::Internal)?;
+        state.check()?;
 
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             pinned_storage.clone(),
@@ -1752,7 +1766,8 @@ impl Uni {
     /// after it, whether those writes were flushed or not. Writes after the
     /// restore build on the restored state. The schema catalog is restored
     /// too: labels, edge types, properties, indexes and constraints declared,
-    /// dropped, renamed or retyped after the snapshot are back as they were.
+    /// dropped, renamed or retyped after the snapshot are back as they were,
+    /// and so are the values of a property renamed or dropped since.
     /// Background index builds wait for the restore and then run against the
     /// restored store.
     ///
@@ -3075,6 +3090,12 @@ impl UniBuilder {
         if !read_only {
             schema_manager.set_catalog_publisher(storage.catalog_publisher());
         }
+        // Before anything reads rows by the names in the catalog, a recovery
+        // below included: the rename or drop of a property may be in the
+        // tables and not in the catalog yet.
+        uni_store::storage::property_change::recover_interrupted_change(&storage, !read_only)
+            .await
+            .map_err(UniError::Internal)?;
         let recovered_loads = if read_only {
             Vec::new()
         } else {
@@ -3829,6 +3850,17 @@ impl UniBuilder {
         // silently miss them — a partially-flushed database would answer from
         // its flushed half alone, with no error.
         let l0_manager_field = Some(Arc::clone(&writer.l0_manager));
+        if read_only {
+            // Those mutations are part of the state read now. A restore, or
+            // the rename or drop of a property, begins another, whose manifest
+            // covers what was committed before it.
+            let (l0, adjacency) = (Arc::clone(&writer.l0_manager), storage.adjacency_manager());
+            let gate = Arc::clone(storage.bulk_gate());
+            storage.store_states().on_leaving(move || {
+                l0.rotate(0, None);
+                gate.supersede(|| adjacency.reset());
+            });
+        }
         // Lift the id allocator out for the same reason as the L0 tier above.
         // A fork (created from a writable handle, opened from any) needs the parent's VID/EID
         // high-water marks to bootstrap the fork's allocator above them;

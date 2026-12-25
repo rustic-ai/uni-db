@@ -677,6 +677,7 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-store/src/snapshot/manager.rs", "load_snapshot"): (2, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "manifest_path"): (2, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "named_snapshots_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "property_change_intent_path"): (1, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "restore_intent_path"): (2, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "restore_point_path"): (2, ID),
     ("crates/uni-store/src/snapshot/restore.rs", "uri"): (

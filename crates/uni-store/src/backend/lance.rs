@@ -56,10 +56,11 @@ pub struct LanceDbBackend {
     existence_cache: DashMap<String, bool>,
     /// Schema cache populated lazily by [`Self::get_table_schema`].
     ///
-    /// Lance schemas change only by *widening* — [`StorageBackend::evolve_table_schema`]
-    /// adds a nullable column or relaxes a `NOT NULL`, and purges this entry
-    /// while holding the table's write lock. Nothing else alters columns in
-    /// place. (Before #249 this said schemas were stable for the table's
+    /// Lance schemas change by *widening* — [`StorageBackend::evolve_table_schema`]
+    /// adds a nullable column or relaxes a `NOT NULL` — and by
+    /// [`StorageBackend::change_column`], which renames or drops one. Both
+    /// purge this entry while holding the table's write lock. Nothing else
+    /// alters columns in place. (Before #249 this said schemas were stable for the table's
     /// lifetime; declaring a property on a populated label now widens it.)
     /// Caching avoids the per-query
     /// dataset open + schema conversion for every Cypher query that
@@ -1114,6 +1115,54 @@ impl StorageBackend for LanceDbBackend {
             // re-populates the pre-widen schema and the next append re-diffs
             // against stale data.
             self.schema_cache.remove(table_name);
+            Self::finish_commit(ticket, None, dataset.version().version)
+        })
+        .await
+    }
+
+    async fn change_column(
+        &self,
+        table_name: &str,
+        column: &str,
+        renamed_to: Option<&str>,
+    ) -> Result<()> {
+        use lance::dataset::ColumnAlteration;
+
+        self.ensure_writable(table_name)?;
+        if !self.table_exists(table_name).await? {
+            return Ok(());
+        }
+        crate::storage::manager::retry_on_lance_conflict(|| async {
+            // The same mutex, ticket and reopen as in `evolve_table_schema`.
+            let _guard = self.lock_table_for_write(table_name).await;
+            let ticket = self.begin_commit(table_name)?;
+            let mut dataset = self.directory.open(table_name).await?;
+            if let Some(ticket) = &ticket {
+                ticket.check_read(dataset.version().version)?;
+            }
+            let holds = |name: &str| dataset.schema().fields.iter().any(|f| f.name == name);
+            if holds(column) {
+                // Both commits write a manifest only: Lance keeps the data
+                // files and knows a column in them by its id, not its name.
+                let in_the_way = renamed_to.filter(|name| holds(name));
+                let dropped = if renamed_to.is_none() {
+                    Some(column)
+                } else {
+                    in_the_way
+                };
+                if let Some(name) = dropped {
+                    dataset.drop_columns(&[name]).await.map_err(|e| {
+                        anyhow!("Failed to drop column '{name}' of '{table_name}': {e}")
+                    })?;
+                }
+                if let Some(new) = renamed_to {
+                    let rename = ColumnAlteration::new(column.to_string()).rename(new.to_string());
+                    dataset.alter_columns(&[rename]).await.map_err(|e| {
+                        anyhow!("Failed to rename column '{column}' of '{table_name}': {e}")
+                    })?;
+                }
+                self.schema_cache.remove(table_name);
+            }
             Self::finish_commit(ticket, None, dataset.version().version)
         })
         .await

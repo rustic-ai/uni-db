@@ -810,6 +810,8 @@ pub enum UniError {
     TransactionExpired { tx_id, hint }, CommitTimeout { tx_id, hint },
     SerializationConflict { message }, ConstraintConflict { message }, TransactionRollbackOnly,
     LockTimeout { timeout_ms }, StoreRestored,
+    // Schema: ALTER .. RENAME / DROP PROPERTY refused; blockers name what is in the way
+    PropertyChangeBlocked { entity, property, change, blockers },
     // Access control
     ReadOnly { operation }, PermissionDenied { action }, DatabaseLocked /* never raised */,
     // Single writer and hybrid lineage

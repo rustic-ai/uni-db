@@ -364,6 +364,33 @@ pub trait StorageBackend: Send + Sync + 'static {
         anyhow::bail!("schema evolution is not supported by this backend")
     }
 
+    /// Rename column `column` of `table_name` to `renamed_to`, or drop it when
+    /// that is `None`, without rewriting a row.
+    ///
+    /// Every row keeps its values, under the new name after a rename. An index
+    /// on the column is dropped with it.
+    ///
+    /// Implementations must:
+    /// - treat an absent table, and an absent `column`, as a no-op, so that a
+    ///   change can be run again after a part of it was done;
+    /// - drop a column `renamed_to` that stands in the way of a rename: the
+    ///   caller vouches that the catalog declares no such property;
+    /// - serialize against concurrent writes to the same table, and retry a
+    ///   commit conflict rather than surfacing it.
+    ///
+    /// # Errors
+    /// Returns an error if the commit fails, or if the backend cannot change
+    /// the columns of a table.
+    async fn change_column(
+        &self,
+        table_name: &str,
+        column: &str,
+        renamed_to: Option<&str>,
+    ) -> Result<()> {
+        let _ = (table_name, column, renamed_to);
+        anyhow::bail!("renaming or dropping a column is not supported by this backend")
+    }
+
     /// Whether [`Self::stage_append`] keeps rows invisible until published.
     ///
     /// `false` means `stage_append` writes visibly, so a caller

@@ -523,9 +523,9 @@ pub enum UniError {
     /// `backend_unsupported`, `recovery`, `restore_race`, `promote_lookup`) so
     /// recovery and humans can triage without parsing prose. `promote_lookup`
     /// means a promote could not find out what primary already holds and
-    /// applied nothing. `restore_race` means a
-    /// snapshot restore ran while the fork was being created; the create was
-    /// rolled back and can be retried.
+    /// applied nothing. `restore_race` means a snapshot restore, or a rename
+    /// or drop of a property, ran while the fork was being created; the create
+    /// was rolled back and can be retried.
     #[error("Fork '{name}' lifecycle failed at stage '{stage}': {source}")]
     ForkLifecycle {
         name: String,
@@ -633,17 +633,39 @@ pub enum UniError {
     #[error("{RESTORE_BLOCKED_TAG}restore_snapshot refused: {reason}")]
     RestoreBlocked { reason: String },
 
-    /// A snapshot was restored since the statement, transaction or bulk load
-    /// began.
+    /// A snapshot was restored, or a property renamed or dropped, since the
+    /// statement, transaction or bulk load began.
     ///
-    /// A restore replaces the state it was reading, or writing to, so it ends
+    /// Either replaces the state it was reading, or writing to, so it ends
     /// with this error rather than mix two states. Nothing of it was applied.
-    /// Begin it again, on the restored state, if it still applies there.
+    /// Begin it again, on the state that is served now, if it still applies
+    /// there.
     #[error(
-        "{STORE_RESTORED_TAG}a snapshot was restored since this statement, transaction or bulk \
-         load began, and the state it began in is gone; nothing of it was applied, begin it again"
+        "{STORE_RESTORED_TAG}a snapshot was restored, or a property renamed or dropped, since \
+         this statement, transaction or bulk load began, and the state it began in is gone; \
+         nothing of it was applied, begin it again"
     )]
     StoreRestored,
+
+    /// `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused because of what
+    /// uses the property, or the new name.
+    ///
+    /// Raised before the catalog or storage changes. `entity` is the label or
+    /// edge type, `change` is `"rename"` or `"drop"`, and `blockers` names
+    /// everything in the way: indexes, constraints and generated columns on
+    /// the property, forks, another label that declares the property for the
+    /// same nodes, rows that hold the new name already. Drop or change those,
+    /// then retry.
+    #[error(
+        "{PROPERTY_CHANGE_BLOCKED_TAG}cannot {change} property '{property}' of '{entity}': {}",
+        blockers.join("; ")
+    )]
+    PropertyChangeBlocked {
+        entity: String,
+        property: String,
+        change: &'static str,
+        blockers: Vec<String>,
+    },
 
     /// A property declaration refused because values the entity already holds
     /// cannot be stored in the declared type.
@@ -715,6 +737,9 @@ pub const RESTORE_BLOCKED_TAG: &str = "RestoreBlocked: ";
 
 /// Display prefix of [`UniError::StoreRestored`].
 pub const STORE_RESTORED_TAG: &str = "StoreRestored: ";
+
+/// Display prefix of [`UniError::PropertyChangeBlocked`].
+pub const PROPERTY_CHANGE_BLOCKED_TAG: &str = "PropertyChangeBlocked: ";
 
 /// Display prefix of [`UniError::SnapshotNotFound`].
 pub const SNAPSHOT_NOT_FOUND_TAG: &str = "SnapshotNotFound: ";
@@ -853,7 +878,7 @@ impl UniError {
     /// time out again; only `CommitTimeout` (lock contention at the commit point)
     /// and `LockTimeout` (a contended `FOR UPDATE` row lock / deadlock) signal
     /// retriable contention. `StoreRestored` is retriable because a fresh
-    /// transaction begins in the restored state.
+    /// transaction begins in the state that is served now.
     ///
     /// # Examples
     /// ```
@@ -1677,6 +1702,17 @@ impl UniError {
                 reason: reason.clone(),
             },
             Self::StoreRestored => Self::StoreRestored,
+            Self::PropertyChangeBlocked {
+                entity,
+                property,
+                change,
+                blockers,
+            } => Self::PropertyChangeBlocked {
+                entity: entity.clone(),
+                property: property.clone(),
+                change,
+                blockers: blockers.clone(),
+            },
             Self::DeclaredTypeConflict { detail } => Self::DeclaredTypeConflict {
                 detail: detail.clone(),
             },
@@ -1723,6 +1759,36 @@ mod tests {
             })
         ));
         assert!(UniError::recover_anyhow(&anyhow::anyhow!("unrelated")).is_none());
+    }
+
+    #[test]
+    fn a_blocked_property_change_names_what_is_in_the_way() {
+        let e = UniError::PropertyChangeBlocked {
+            entity: "Doc".into(),
+            property: "a".into(),
+            change: "rename",
+            blockers: vec!["index 'doc_a'".into(), "fork 'f'".into()],
+        };
+        assert_eq!(
+            e.to_string(),
+            "PropertyChangeBlocked: cannot rename property 'a' of 'Doc': index 'doc_a'; fork 'f'"
+        );
+        assert!(!e.is_retriable());
+        let wrapped = anyhow::Error::new(e).context("ALTER LABEL failed");
+        let Some(UniError::PropertyChangeBlocked {
+            entity,
+            property,
+            change,
+            blockers,
+        }) = UniError::recover_anyhow(&wrapped)
+        else {
+            panic!("not recovered: {wrapped:?}");
+        };
+        assert_eq!(
+            (entity.as_str(), property.as_str(), change),
+            ("Doc", "a", "rename")
+        );
+        assert_eq!(blockers, ["index 'doc_a'", "fork 'f'"]);
     }
 
     #[test]

@@ -768,8 +768,13 @@ This promotion reads and rewrites the label's table once, so it is the one
 schema change whose cost scales with data size. Declaring properties up front
 avoids it entirely.
 
-**Dropping a property is safe too**, and equally does not rewrite data. The
-column stays on disk, unread, until the next compaction.
+**Renaming or dropping a property changes the stored rows.** The typed column is
+renamed or dropped without rewriting it, but every row is also kept with all its
+properties in one map, and those maps are rewritten. The cost grows with the
+number of rows of the label or relationship type, and other statements wait
+meanwhile. An index, constraint, generated column or fork that uses the property
+has to be dropped first; see
+[Alter Schema](cypher-querying.md#alter-schema).
 
 ### Deprecating Properties
 

@@ -22,7 +22,9 @@
 //! declares. A catalog column storage lacks fails every read, while a storage
 //! column the catalog does not declare is harmless; dropping the tables
 //! created since also removes columns whose type a later declaration changed.
-//! Renames are catalog-only, so rewinding the catalog undoes them.
+//! A property renamed or dropped since is back under its old name, with its
+//! values, in both: that change rewrote the tables and the catalog
+//! ([`crate::storage::property_change`]), and both are rewound.
 //!
 //! A restore point recorded before the catalog was has no catalog, and such a
 //! snapshot is refused by [`crate::Writer::restore_snapshot`]. Only an
@@ -334,15 +336,15 @@ async fn install_catalog(
 
 /// Sync the catalog file on a local store, so a restore whose intent is
 /// cleared afterwards cannot reopen to the pre-restore catalog over rewound
-/// tables.
-async fn sync_catalog_file(storage: &StorageManager) -> Result<()> {
+/// tables. The change of a property clears its intent under the same rule.
+pub(crate) async fn sync_catalog_file(storage: &StorageManager) -> Result<()> {
     let Some(file) = storage.schema_manager().local_file().map(Path::to_path_buf) else {
         return Ok(());
     };
     tokio::task::spawn_blocking(move || crate::runtime::wal::sync_file_and_parent(&file))
         .await
-        .map_err(|e| anyhow!("sync catalog after restore: task failed: {e}"))?
-        .context("sync catalog after restore")
+        .map_err(|e| anyhow!("sync the catalog file: task failed: {e}"))?
+        .context("sync the catalog file")
 }
 
 /// Give every property table a column for each declared property it lacks.

@@ -217,6 +217,17 @@ impl StorageBackend for ReadCutBackend {
             .await
     }
 
+    async fn change_column(
+        &self,
+        table_name: &str,
+        column: &str,
+        renamed_to: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .change_column(table_name, column, renamed_to)
+            .await
+    }
+
     fn stages_invisibly(&self) -> bool {
         self.inner.stages_invisibly()
     }

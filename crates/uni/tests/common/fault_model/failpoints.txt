@@ -76,6 +76,8 @@ main_edge::exists-by-eid error
 nested_fork_before_branch bare
 nontx::after-capture bare
 nontx::edge-before-write bare
+property-change::after-publish bare
+property-change::after-table bare
 property_manager::scan error
 restore::after-publish bare
 restore::after-table bare

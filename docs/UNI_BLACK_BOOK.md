@@ -742,7 +742,8 @@ and compaction carry the stored values. A content UID covers neither these colum
 (`uid_properties`, for vertices and edges alike), since a query result, from which promote
 recomputes it, shows neither. 6.x hashed both, and its rows keep that UID in `_uid` and in the UID
 index: a manifest covering such rows lacks the writer feature `content_uids_without_nulls` and never
-gains it, and while it does, promote looks for the UIDs the index lacks in the whole label
+gains it (nor does one from the rename or drop of a label's property on, whose rows keep the UID of
+the content they had), and while it does, promote looks for the UIDs the index lacks in the whole label
 (`StorageManager::uid_index_is_complete`) instead of among the unflushed rows.
 
 Writes (`check_written_property_names`, which refuses every reserved name, declared or not): checked
@@ -1419,10 +1420,12 @@ Two related behaviours:
     lacks the feature, and a writable open saves the catalog so it carries
     the feature and later opens are quiet. Re-applying the schema records the
     declarations again. Pinned by `not_null_unrecorded_catalog`.
-- **`DROP PROPERTY` is the mirror case.** Lance tolerates a column missing from
-  an appended batch only when the *stored* field is nullable, so dropping a
-  `NOT NULL` property wedges the table with `missing=[p], unexpected=[]`. The
-  stored column is relaxed to nullable instead — also metadata-only.
+- **A column the catalog does not declare is the mirror case.** Lance tolerates a
+  column missing from an appended batch only when the *stored* field is nullable,
+  so a leftover `NOT NULL` column wedged the table with `missing=[p],
+  unexpected=[]`. Such a column (one a 6.x `DROP PROPERTY` left behind) is
+  relaxed to nullable, which is metadata-only too. `DROP PROPERTY` itself now
+  drops the column; see "Renaming and dropping a property" below.
 
 A write-path reconcile in `uni-store/src/storage/schema_evolution.rs` backstops
 all of this: before an append or merge, a batch carrying a column its table
@@ -1627,6 +1630,53 @@ ALTER LABEL Person RENAME PROPERTY name TO full_name
 DROP LABEL IF EXISTS TempData
 DROP EDGE TYPE IF EXISTS OLD_RELATION
 ```
+
+#### Renaming and dropping a property
+
+`ALTER ... RENAME PROPERTY` and `DROP PROPERTY` go to `Writer::change_property`
+with a `PropertyChange` (`uni-store/src/storage/property_change.rs`), which
+changes the rows with the catalog. A value lives in the typed column of the
+label's table (or both delta tables), in `props_json` of the main table, in
+`overflow_json` of the tables of a node's *other* labels, and in L0. The steps:
+
+1. Refuse with `PropertyChangeBlocked` for `Schema::users_of_property` (indexes,
+   constraints, generated columns, by name or by a mention in their expression)
+   and for any fork: a branch has its own columns, and the shared main tables
+   would lose its names.
+2. Take the turn of a restore (`StoreStates::begin_restore`), so the executor
+   must not announce these two as a schema change (`changes_schema`). Pause index
+   builds and compaction, take the declaration lock, bump `restore_epoch` (a fork
+   being created gives way), look at forks and catalog again, flush L0, publish
+   loose commits.
+3. Look at the live rows (`blockers_in_storage`, and the transaction's own
+   buffer): a value under the new name, or another label that declares either.
+4. Store `catalog/property_change_intent.json` with the id of a new manifest. As
+   one read-cut unit of that id: `StorageBackend::change_column` (Lance
+   `alter_columns` / `drop_columns`, manifest-only commits), then rewrite the maps
+   of every stored row *version*, since a pinned reader reads older ones, keyed
+   by `(id, _version)`. Publish the manifest, with `restores` one higher and, for
+   a label, without `content_uids_without_nulls`.
+5. Save the catalog (`SchemaManager::transact`, whose `widen` steps 4 are), sync
+   it, clear the intent. Change the transaction's buffer and the flushed buffers
+   it still reads (`L0Buffer::change_property`); its `SeenState` catches up.
+
+This is the one DDL that cannot put storage first and stay readable: between the
+two the old catalog names a column that is gone. Hence the intent. At open,
+`recover_interrupted_change` runs right after `begin_read_cut`: if `latest` is the
+intent's manifest, the catalog gets the change (a read-only handle changes its
+own copy), otherwise the commits are above the read cut and
+`reconcile_read_cut` rolls them back. In the running handle nothing is served
+from step 4 to the end, as during a restore, and a failure trips the fence.
+
+A read-only handle reads the catalog again when `restores` moved
+(`StorageManager::read_at`), and stays on its old cut until the stored
+`schema_version` has reached the manifest's. A label a 6.x rename left without its
+column is repaired by renaming the property back: `blockers_in_storage` lets that
+pass when the table has the new name and not the old. An explicit snapshot is read with
+the catalog of its restore point when a property it has is not declared like that
+any more (`Schema::as_of`); a view of a flush manifest reads the live tables and
+ends (`StorageManager::history_seen`). Tests: `bugs/property_changes_reach_the_rows.rs`,
+`bugs/property_change_crash_resilience.rs`.
 
 `DROP LABEL` / `DROP EDGE TYPE` (and `uni.schema.dropLabel` / `uni.schema.dropEdgeType`) are refused while data carries the label or edge type: `Executor::refuse_drop_while_populated` counts it with a `MATCH ... RETURN count(...)` in the statement's own view, so unflushed writes and the current transaction's count. The error names it and the count (`Cannot drop label 'TempData': 3 vertices still carry it; remove the label from them or delete them first`).
 
@@ -9086,6 +9136,7 @@ catalog/
 ├── restore_points/
 │   └── {snapshot_id}.json          // RestorePoint of an explicit snapshot (versions + catalog)
 ├── restore_intent.json             // Present only while a restore is under way
+├── property_change_intent.json     // Present only while a property is renamed or dropped
 ├── latest                          // File containing latest snapshot_id
 └── named_snapshots.json            // { "name" → "snapshot_id" } map
 ```
@@ -9217,8 +9268,8 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
    verifications after the snapshot's `created_at`, widens every property table
    to what that catalog declares (a safety net for a DDL caught between its
    in-memory change and its widening), saves the catalog and fsyncs it.
-   Property renames and drops are catalog-only, so rewinding the catalog undoes
-   them against the rolled-back columns.
+   A property renamed or dropped since is back in both: that change rewrote the
+   tables and the catalog, and both are rewound.
 5. Publish the new manifest as `latest` (fsynced) and cache it. The labels of the
    rewound vertices replace the `VidLabelsIndex` in the same step; a stale entry
    made a traversal's target-label check reject a relabelled vertex.
@@ -9253,7 +9304,11 @@ of step 7.
 | Schema and index DDL (builders, `load_schema`, Cypher, `uni.schema.*`) | `begin_change`: waits for the restore, which waits for it |
 | Bulk load | `begin_load`, before its commit point: refused with `StoreRestored` if it began before the restore. Held until it is finalized, by the commit or by the re-drive; a restore then fails with `RestoreBlocked` |
 | Fork creation | waits, then compares the number and `restore_epoch` after `begin_create` |
-| Read-only handle | the number moves with the read cut when `SnapshotManifest::restores` changed |
+| Read-only handle | the number moves with the read cut when `SnapshotManifest::restores` changed. In between it is odd, while the handle forgets the commits it replayed from the WAL (`StoreStates::on_leaving`), and the catalog is read again |
+| View of a flush's manifest | stamped when it is made (`StorageManager::history_seen`), since it reads the live tables; a view of an explicit snapshot reads tagged versions and needs none |
+
+The rename or drop of a property (`Writer::change_property`) replaces the state in
+the same way and has the turn of a restore.
 
 A snapshot is not offered to a statement that began before: an autocommit
 statement holds none, and keeping the old cut, labels and CSRs for it would need

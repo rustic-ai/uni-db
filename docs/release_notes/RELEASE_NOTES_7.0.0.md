@@ -40,6 +40,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A transaction is held to every statement in it.** A prepared statement, Locy program or write cursor that fails after writing, or is dropped part way, makes the transaction rollback-only, and one run after the transaction ended is an error. Code that ignored such a failure and committed now gets `UniError::TransactionRollbackOnly`. The same holds for a bulk load whose insert failed part way (`UniError::BulkLoadFailed`).
 - **Storage failures surface.** Opens, snapshot listings, fork creation, promotes, commits and queries that used to go on with an empty answer when a read failed now return the error. Retry once the store answers.
 - **Very deep statements are refused.** The limits are 2,500 clauses and 4,096 chained operators; see [Cypher](#cypher).
+- **Check labels and relationship types whose properties you renamed or dropped.** Releases up to 6.0.0 changed the schema only. A flushed label is unreadable after a rename (`column types must match schema types`): rename the property back to its first name, which repairs it, and then rename it again. That is refused, with the number of rows, when rows written since the rename carry the property under both names. Values a drop left behind are not told apart from other undeclared values and stay; remove them with `SET n.x = null` if you do not want them. See [Data loss and durability](#data-loss-and-durability).
 - **Rust 1.97 is the minimum** (it was 1.96).
 
 ## Breaking changes
@@ -70,6 +71,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`UniBuilder::schema_file` is applied at `build()`**; it was never read. The build fails when the file is unreadable, a declaration is refused or the handle is read-only.
 - **DDL on a forked session is refused.** Cypher and index DDL there wrote the fork's view over primary's catalog. Declare indexes and constraints on primary; add fork-local labels with `Session::fork_schema()`.
 - **`DROP LABEL` and `DROP EDGE TYPE` are refused while data carries them**; the error gives the count. Delete the rows first.
+- **`ALTER ... RENAME PROPERTY` and `DROP PROPERTY` change the rows, and can be refused.** They return `UniError::PropertyChangeBlocked` (`UniPropertyChangeBlockedError`), naming what is in the way, while an index, constraint or generated column uses the property, while the database has a fork, while a node with the label has another label that declares the property, or while a row has a value under the new name. Drop or change those first. They rewrite the rows of the label or type, and end every other statement, transaction and bulk load that began before with `UniError::StoreRestored`, which is retriable.
 - **Invalid CRDT payloads are refused on write, and fail on read.** `UniConfig::crdt_decode_mode` is `Strict` by default; `Lenient` logs a stored value that does not decode and returns it unchanged.
 
 ### Cypher
@@ -472,6 +474,14 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 ### Data loss and durability
 
+- `ALTER ... RENAME PROPERTY` and `DROP PROPERTY` change the stored rows, of labels and of relationship types, flushed or not. Both changed the schema only, in every release up to 6.0.0:
+    - after a rename, every read of a label whose rows were flushed failed with `column types must match schema types`; rows not flushed yet kept the value under the old name;
+    - after a drop, the value stayed in the stored rows. It came back as an undeclared property once rows were flushed or read without their label, and as the value of a property of that name declared later;
+    - a promote inserted the rows a fork had inherited from primary a second time;
+    - an index, constraint or generated column on the property went on naming one that was not there.
+
+  A crash part way leaves the store as before the change or as after it. A read-only handle follows the change, and a session pinned to an explicit snapshot reads the names the snapshot has.
+- A read-only handle that had read unflushed commits from the write-ahead log when it opened forgets them when a snapshot is restored; it went on returning rows the restore had removed.
 - `REMOVE` of a CRDT property removes it, as does setting it to `null`. On a vertex it did nothing, and on an edge it took effect only at a later flush. The property reads as `null`, a later write starts from empty, and no merge, replay, flush or compaction of older state brings the value back. A transaction that built a new value on the removed state fails with `SerializationConflict`.
 - A fork whose ID allocator file is lost or cannot be read no longer hands out ids it had used, which overwrote committed rows. A lost file resumes above the ids in the fork's tables and its write-ahead log, as on the primary; an unreadable one is an error.
 - `SET` of a CRDT property on a flushed edge merges with the stored state. The value set replaced it at the next flush, so a counter `{a: 10}` followed by `{b: 20}` kept only `{b: 20}`. State already replaced is not recovered; an unmerged value still in the write-ahead log is merged when it is replayed.

@@ -30,6 +30,7 @@ pub mod main_vertex;
 pub mod manager;
 pub mod muvera_index;
 pub mod property_builder;
+pub mod property_change;
 pub mod read_cut;
 pub mod resilient_store;
 pub mod schema_evolution;

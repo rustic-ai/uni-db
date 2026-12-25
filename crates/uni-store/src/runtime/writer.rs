@@ -21,6 +21,7 @@ use crate::storage::delta::{L1Entry, Op};
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::manager::StorageManager;
+use crate::storage::property_change::PropertyChange;
 use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
 use metrics;
@@ -820,6 +821,27 @@ pub struct Writer {
     /// Set while [`Writer::restore_snapshot`] runs; a snapshot deletion
     /// refuses meanwhile.
     restore_in_progress: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The statement that renames or drops a property ([`Writer::change_property`]).
+#[derive(Clone, Copy, Default)]
+pub struct RunningStatement<'a> {
+    /// The state of the store it began in.
+    pub seen: Option<&'a crate::storage::store_state::SeenState>,
+    /// The writes of its transaction.
+    pub transaction: Option<&'a Arc<RwLock<L0Buffer>>>,
+    /// What its transaction reads besides storage.
+    pub view: Option<&'a crate::runtime::SnapshotView>,
+}
+
+impl std::fmt::Debug for RunningStatement<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningStatement")
+            .field("seen", &self.seen)
+            .field("transaction", &self.transaction.is_some())
+            .field("view", &self.view.is_some())
+            .finish()
+    }
 }
 
 /// The refusal of a restore because of what runs beside it.
@@ -6506,7 +6528,8 @@ impl Writer {
         // what this handle served until then is gone, and nothing is served
         // until the new state is whole.
         let fence = self.storage.write_fence();
-        let replacing = turn.replace(fence, snapshot_id);
+        let what = format!("restore of snapshot {snapshot_id}");
+        let replacing = turn.replace(fence, &what);
         let replace = self.replace_state(&point, &target, manifest, &intent);
         if let Err(e) = replace.await {
             replacing.fail(&e);
@@ -6588,6 +6611,263 @@ impl Writer {
 
         // 7.
         restore::finish(&self.storage, intent).await
+    }
+
+    /// Renames or drops a declared property in every row and in the catalog.
+    ///
+    /// `running` is the statement that asks for it. A transaction goes on with
+    /// its own writes changed the same way; every other statement, transaction
+    /// and bulk load that began before ends with `UniError::StoreRestored`, as
+    /// for a restore, since what it read has other columns now.
+    ///
+    /// In order, in the turn of a restore ([`StoreStates::begin_restore`]) and
+    /// with commits, flushes, compaction and index builds held off: L0 is
+    /// flushed; the rows are looked at for what is in the way; an intent is
+    /// stored; the tables change as one read-cut unit, and the manifest that
+    /// names them is published; the catalog is saved. See
+    /// [`crate::storage::property_change`] for the tables and for a crash.
+    ///
+    /// [`StoreStates::begin_restore`]: crate::storage::store_state::StoreStates::begin_restore
+    ///
+    /// # Errors
+    ///
+    /// `UniError::PropertyChangeBlocked`, naming everything in the way: an
+    /// index, constraint or generated column on the property; a fork, whose
+    /// branches keep the columns they were made with; rows that have a value
+    /// under the new name, or another label that declares the property; a bulk
+    /// load that publishes. `UniError::StoreRestored` when the state `running`
+    /// began in is gone. The property is not declared, or cannot have the new
+    /// name. Refused on a fork. Otherwise any failing step; from the intent on
+    /// this handle serves nothing any more, and reopening settles the change.
+    pub async fn change_property(
+        &self,
+        change: &PropertyChange,
+        running: &RunningStatement<'_>,
+    ) -> Result<()> {
+        use crate::storage::property_change;
+
+        let fence = self.storage.write_fence();
+        fence.check()?;
+        if self.fork_id.is_some() || self.storage.fork_scope().is_some() {
+            anyhow::bail!(
+                "schema DDL is not supported on a forked session; rename or drop the property on \
+                 the primary database, once its forks are dropped"
+            );
+        }
+        if change.renamed_to.as_ref() == Some(&change.property) {
+            // Its own name: nothing to do, but the property must exist.
+            property_change::changed(&self.storage.schema_manager().schema(), change)?;
+            return Ok(());
+        }
+        // Up front too, before anything waits or is flushed.
+        self.refuse_property_change(change).await?;
+
+        // The turn of a restore, for the reasons a restore has one; see
+        // `restore_snapshot`, which this follows step by step.
+        let states = Arc::clone(self.storage.store_states());
+        let turn = states.begin_restore().await.map_err(|e| match e {
+            uni_common::UniError::RestoreBlocked { reason } => change.blocked(vec![reason]),
+            other => other,
+        })?;
+        if let Some(seen) = running.seen {
+            seen.check()?;
+        }
+        let _in_progress = RestoreInProgress::set(&self.restore_in_progress);
+        let _builds = self.storage.pause_index_builds().await;
+        let _paused = self.storage.pause_compaction().await?;
+        let _flush_lock_guard = self.declaration_lock().await?;
+        if !self.storage.bulk_gate().hidden().is_empty() {
+            return Err(change
+                .blocked(vec!["a bulk load is publishing".to_string()])
+                .into());
+        }
+        // Before the forks are read again; see `restore_epoch`.
+        self.restore_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.refuse_property_change(change).await?;
+        self.flush_inline_under_lock(None).await?;
+        self.ensure_no_failed_flush()?;
+        if !self.l0_manager.get_pending_flush().is_empty() {
+            return Err(change
+                .blocked(vec!["an earlier flush left L0 unflushed".to_string()])
+                .into());
+        }
+        // The unit below must be all that its manifest adds.
+        self.storage.publish_cut().await?;
+
+        let mut blockers = property_change::blockers_in_storage(&self.storage, change).await?;
+        if let Some(tx) = running.transaction {
+            let labels = self.labels_for(tx).await?;
+            let schema = self.storage.schema_manager().schema();
+            let mut found = property_change::RowsInTheWay::default();
+            tx.read()
+                .look_for_rows_in_the_way(&schema, change, &labels, &mut found);
+            let uncommitted = found.into_blockers(change);
+            blockers.extend(
+                uncommitted
+                    .into_iter()
+                    .map(|b| format!("in this transaction, {b}")),
+            );
+        }
+        if !blockers.is_empty() {
+            return Err(change.blocked(blockers).into());
+        }
+
+        let current = self
+            .cached_manifest
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow!("no manifest after the flush of a property change"))?;
+        let mut manifest = current.clone();
+        manifest.snapshot_id = Uuid::new_v4().to_string();
+        manifest.name = None;
+        manifest.created_at = Utc::now();
+        manifest.parent_snapshot = Some(current.snapshot_id);
+        manifest.restores += 1;
+        // The version the catalog has once it holds the change.
+        manifest.schema_version =
+            property_change::changed(&self.storage.schema_manager().schema(), change)?
+                .schema_version;
+        if change.kind == crate::storage::declared_values::DeclaredEntity::Label {
+            // The rows keep the UIDs of the content they had.
+            manifest.writer_features.retain(|f| {
+                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
+            });
+        }
+
+        let what = format!(
+            "{} of property '{}' of '{}'",
+            change.verb(),
+            change.property,
+            change.entity
+        );
+        let replacing = turn.replace(fence, &what);
+        let replaced = async {
+            self.replace_property(change, manifest).await?;
+            self.change_running(change, running).await
+        };
+        if let Err(e) = replaced.await {
+            replacing.fail(&e);
+            return Err(e);
+        }
+        replacing.finish();
+        let of_buffer = running
+            .transaction
+            .and_then(|tx| tx.read().state_seen.clone());
+        for seen in running.seen.into_iter().chain(of_buffer.as_ref()) {
+            seen.catch_up();
+        }
+        info!(what, "changed a property in the stored rows");
+        Ok(())
+    }
+
+    /// Refuses `change` for what the catalog and the fork registry say.
+    async fn refuse_property_change(&self, change: &PropertyChange) -> Result<()> {
+        let schema = self.storage.schema_manager().schema();
+        let mut blockers = crate::storage::property_change::blockers_in_catalog(&schema, change)?;
+        if let Some(registry) = self.storage.fork_registry() {
+            // Keyed by name in a `BTreeMap`, so already sorted.
+            let forks = registry.snapshot().await.forks.into_keys();
+            blockers.extend(forks.map(|name| format!("fork '{name}'")));
+        }
+        if blockers.is_empty() {
+            return Ok(());
+        }
+        Err(change.blocked(blockers).into())
+    }
+
+    /// The labels of the vertices with properties in `buffer` that it does not
+    /// name itself.
+    async fn labels_for(
+        &self,
+        buffer: &Arc<RwLock<L0Buffer>>,
+    ) -> Result<HashMap<Vid, Vec<String>>> {
+        let vids = buffer.read().vids_without_labels();
+        self.labels_of_existing(&vids, None).await
+    }
+
+    /// The part of [`Self::change_property`] that a crash leaves to the next
+    /// open: the intent, the tables, `manifest` and the catalog.
+    async fn replace_property(
+        &self,
+        change: &PropertyChange,
+        manifest: SnapshotManifest,
+    ) -> Result<()> {
+        use crate::snapshot::manager::PROPERTY_CHANGE_INTENT_FILE;
+        use crate::storage::property_change::{self, PropertyChangeIntent};
+
+        let sm = self.storage.snapshot_manager();
+        let tables = async {
+            let id = manifest.snapshot_id.clone();
+            sm.save_property_change_intent(&PropertyChangeIntent {
+                change: change.clone(),
+                manifest_id: id.clone(),
+            })
+            .await?;
+            self.fsync_catalog(vec![PROPERTY_CHANGE_INTENT_FILE.to_string()])
+                .await?;
+            // As for a restore: what the unit commits is read only once the
+            // manifest it is named by is, and a catalog save in between
+            // publishes none of it.
+            let unit = self.storage.read_cut().open_unit(&id);
+            let publish: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
+            > = Box::pin(async {
+                let rewritten = property_change::change_tables(&self.storage, change).await?;
+                debug!(rewritten, "rewrote the properties of the changed rows");
+                self.storage.replace_vid_labels_at_publish(&id).await?;
+                sm.save_snapshot(&manifest).await?;
+                sm.set_latest_snapshot(&id).await?;
+                // Test-only seam: the tables have changed, the catalog not.
+                fail::fail_point!("property-change::after-publish");
+                Ok(())
+            });
+            crate::storage::read_cut::in_unit(id.clone(), publish).await?;
+            drop(unit);
+            let local_root = self.storage.local_fs_root();
+            tokio::task::spawn_blocking(move || {
+                crate::snapshot::manager::fsync_snapshot_pointer(local_root.as_deref(), None, &id)
+            })
+            .await
+            .map_err(|e| anyhow!("fsync the pointer to a manifest: task failed: {e}"))??;
+            Ok(())
+        };
+        // Boxed: the state machine of the storage step is large.
+        self.storage
+            .schema_manager()
+            .transact(|draft| change.record(draft), |_| Box::pin(tables))
+            .await?;
+        *self.cached_manifest.lock() = Some(manifest);
+        crate::snapshot::restore::sync_catalog_file(&self.storage).await?;
+        sm.clear_property_change_intent().await?;
+
+        self.storage.settle_vid_labels().await?;
+        if let Some(pm) = self.property_manager.as_ref() {
+            pm.clear_cache().await;
+        }
+        self.storage.backend().clear_cache();
+        self.storage.cardinality().invalidate_all();
+        self.l0_manager.key_candidates().invalidate();
+        Ok(())
+    }
+
+    /// Makes `change` in what the transaction of `running` holds in memory: its
+    /// own writes, and the flushed buffers it goes on reading.
+    async fn change_running(
+        &self,
+        change: &PropertyChange,
+        running: &RunningStatement<'_>,
+    ) -> Result<()> {
+        let read = running
+            .view
+            .into_iter()
+            .flat_map(|view| std::iter::once(&view.main).chain(view.extra.oldest_first()));
+        for buffer in read.chain(running.transaction) {
+            let labels = self.labels_for(buffer).await?;
+            let schema = self.storage.schema_manager().schema();
+            buffer.write().change_property(&schema, change, &labels);
+        }
+        Ok(())
     }
 
     /// Delete a snapshot: its restore point, the tags pinning its versions,

@@ -41,10 +41,13 @@ pub struct SnapshotManifest {
     /// EID counterpart of [`next_vid`](Self::next_vid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_eid: Option<u64>,
-    /// How many restores the store has been through. Only a restore takes
-    /// rows out of a published table, so between two manifests with the same
-    /// count the later one has every row of the earlier. Zero in a manifest
-    /// an older binary wrote.
+    /// How many restores, and renames and drops of a property, the store has
+    /// been through. Only a restore takes rows out of a published table, so
+    /// between two manifests with the same count the later one has every row
+    /// of the earlier; and only a restore, or such a change of a property,
+    /// changes stored rows together with the catalog, so a read-only handle
+    /// reads the catalog again when the count moves. Zero in a manifest an
+    /// older binary wrote.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub restores: u64,
     /// The read cut: the Lance version of every table and index dataset

@@ -331,6 +331,11 @@ pub mod labels_follow_the_rows_read_resilience;
 #[cfg(all(unix, feature = "failpoints"))]
 pub mod restore_is_one_step_resilience;
 
+// RENAME PROPERTY and DROP PROPERTY change the stored rows with the catalog.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod property_change_crash_resilience;
+pub mod property_changes_reach_the_rows;
+
 // A null is one group, however it was stored or computed.
 pub mod nulls_are_one_group;
 
