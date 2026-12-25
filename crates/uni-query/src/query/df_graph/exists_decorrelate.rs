@@ -33,6 +33,7 @@ use arrow_schema::{DataType, Schema};
 use datafusion::error::Result as DFResult;
 use uni_cypher::ast::{Clause, Expr, PatternElement, Query};
 
+use super::common::is_identity_column;
 use super::expr_compiler::free_variables;
 
 /// How many matched identities the per-operator cache may hold in total.
@@ -220,10 +221,7 @@ impl BatchGrouping {
             let identity_cols: Vec<usize> = key_cols
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    let name = schema.field(i).name();
-                    name.ends_with("._vid") || name.ends_with("._eid")
-                })
+                .filter(|&i| is_identity_column(schema.field(i)))
                 .collect();
 
             let Some(rows) = encode_rows(batch, &key_cols)? else {

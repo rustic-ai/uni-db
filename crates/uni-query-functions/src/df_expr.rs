@@ -33,9 +33,7 @@
 use crate::functions::Compiled;
 use anyhow::{Result, anyhow};
 use datafusion::common::{Column, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, expr::InList, lit,
-};
+use datafusion::logical_expr::{ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, lit};
 use datafusion::prelude::ExprFunctionExt;
 use std::hash::{Hash, Hasher};
 use std::ops::{ControlFlow, Not};
@@ -66,9 +64,11 @@ fn is_primitive_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
 /// Splits the column `name` into its variable and what it holds of it:
 /// `n._vid` is `_vid` of `n`.
 ///
-/// The names of a variable and of a property may hold dots themselves, so
-/// where a column splits is told by `is_variable`, which is asked about every
-/// prefix, the longest first. `None` when no prefix is a variable.
+/// The name of a property may hold dots itself, and so may that of a variable
+/// in a Locy rule. So where a column splits is told by `is_variable`, which is
+/// asked about every prefix, the shortest first: beside `n`, the column `n.a`
+/// is no variable, and `n.a.b` the property `a.b` of `n`. `None` when no prefix
+/// is a variable.
 ///
 /// # Examples
 ///
@@ -78,9 +78,11 @@ fn is_primitive_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
 /// let is_variable = |name: &str| name == "a.b";
 /// assert_eq!(split_column("a.b._vid", is_variable), Some(("a.b", "_vid")));
 /// assert_eq!(split_column("a.b", is_variable), None);
+/// let is_column = |name: &str| ["n", "n.a"].contains(&name);
+/// assert_eq!(split_column("n.a._vid", is_column), Some(("n", "a._vid")));
 /// ```
 pub fn split_column(name: &str, is_variable: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
-    name.rmatch_indices('.')
+    name.match_indices('.')
         .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
         .find(|(base, _)| is_variable(base))
 }
@@ -382,23 +384,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             if let Some(ctx) = context
                 && let Some(value) = ctx.parameters.get(name)
             {
-                // Handle batched correlation parameters: Value::List converts to IN list
-                // ONLY for correlation keys (ending with ._vid), not general list parameters
-                match value {
-                    Value::List(values) if name.ends_with("._vid") => {
-                        // Batch mode for correlation parameters: generate IN list
-                        let literals = values
-                            .iter()
-                            .map(|v| value_to_scalar(v).map(lit))
-                            .collect::<Result<Vec<_>>>()?;
-                        return Ok(DfExpr::InList(InList {
-                            expr: Box::new(DfExpr::Column(Column::from_name(name))),
-                            list: literals,
-                            negated: false,
-                        }));
-                    }
-                    other_value => return value_to_scalar(other_value).map(lit),
-                }
+                return value_to_scalar(value).map(lit);
             }
 
             // Priority 4: Column fallback
@@ -853,22 +839,7 @@ fn translate_property_access(
             && !is_graph_entity
             && let Some(value) = ctx.parameters.get(&col_name)
         {
-            // Handle batched correlation parameters: Value::List converts to IN list
-            // ONLY for correlation keys (ending with ._vid), not general list parameters
-            match value {
-                Value::List(values) if col_name.ends_with("._vid") => {
-                    let literals = values
-                        .iter()
-                        .map(|v| value_to_scalar(v).map(lit))
-                        .collect::<Result<Vec<_>>>()?;
-                    return Ok(DfExpr::InList(InList {
-                        expr: Box::new(DfExpr::Column(Column::from_name(&col_name))),
-                        list: literals,
-                        negated: false,
-                    }));
-                }
-                other_value => return value_to_scalar(other_value).map(lit),
-            }
+            return value_to_scalar(value).map(lit);
         }
 
         // Nested property access on non-graph variable (e.g., m.a.b where m is a map):

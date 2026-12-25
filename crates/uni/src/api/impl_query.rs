@@ -208,13 +208,16 @@ pub(crate) fn split_time_travel(
 /// A traversal row carries `b._vid`, `b._labels`, `b.name` next to the `n` the
 /// user asked for. These names are the fingerprint of the guessing path below
 /// having been handed rows it cannot name.
-const INTERNAL_COLUMN_SUFFIXES: [&str; 6] = [
-    "._vid",
-    "._labels",
-    "._eid",
-    "._type",
-    "._all_props",
-    ".overflow_json",
+///
+/// A variable has no dot in a plan, so what follows the first one is the whole
+/// name of what the column holds: `n.a._vid` is the property `a._vid`.
+const INTERNAL_COLUMNS: [&str; 6] = [
+    "_vid",
+    "_labels",
+    "_eid",
+    "_type",
+    "_all_props",
+    "overflow_json",
 ];
 
 /// The columns of a result, in order.
@@ -269,9 +272,8 @@ pub(crate) fn columns_for_results(
         let mut cols: Vec<String> = results[0].keys().cloned().collect();
         cols.sort();
         if let Some(internal) = cols.iter().find(|c| {
-            INTERNAL_COLUMN_SUFFIXES
-                .iter()
-                .any(|suffix| c.ends_with(suffix))
+            c.split_once('.')
+                .is_some_and(|(_, held)| INTERNAL_COLUMNS.contains(&held))
         }) {
             return Err(UniError::Query {
                 message: format!(
@@ -1148,11 +1150,15 @@ mod tests {
     /// produces the column name `n.name`.
     #[test]
     fn a_dotted_user_column_does_not_trip_the_guard() {
-        let results = vec![row(&["n.name", "n.type_of_thing"])];
+        let results = vec![row(&["n.a._vid", "n.name", "n.type_of_thing"])];
         let cols = columns_for_results(&results, None).unwrap();
         assert_eq!(
             *cols.names,
-            vec!["n.name".to_string(), "n.type_of_thing".to_string()]
+            vec![
+                "n.a._vid".to_string(),
+                "n.name".to_string(),
+                "n.type_of_thing".to_string()
+            ]
         );
     }
 }

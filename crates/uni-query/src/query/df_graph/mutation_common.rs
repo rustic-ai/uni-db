@@ -451,11 +451,10 @@ fn bind_flattened_entities(row: &mut HashMap<String, Value>) {
     let dotted_vars: HashSet<String> = row
         .keys()
         .filter_map(|key| {
-            // `` `a.b` `` beside `a.b._vid` is a binding, not a column of `a`.
-            if has_identity(row, key) {
-                return None;
-            }
-            split_column(key, |base| has_identity(row, base)).or_else(|| key.split_once('.'))
+            split_column(key, |base| has_identity(row, base)).or_else(|| {
+                // `` `a.b` `` of a Locy rule beside `a.b._vid` is a binding.
+                (!has_identity(row, key)).then_some(key)?.split_once('.')
+            })
         })
         .filter(|(var, _)| !row.contains_key(*var))
         .map(|(var, _)| var.to_owned())
@@ -880,7 +879,7 @@ pub(crate) fn sync_flat_properties(row: &mut HashMap<String, Value>, var: &str) 
         .keys()
         .filter(|k| {
             k.strip_prefix(prefix.as_str())
-                .is_some_and(|prop| !prop.starts_with('_'))
+                .is_some_and(|prop| !uni_common::core::schema::is_reserved_property_name(prop))
         })
         .cloned()
         .collect();

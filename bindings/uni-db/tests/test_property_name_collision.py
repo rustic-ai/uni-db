@@ -84,3 +84,29 @@ def test_copy_to_csv_carries_undeclared_properties(tmp_path):
     assert list(rows[0].keys()) == ["_vid", "a", "b", "label"]
     got = sorted((r["a"], r["b"], r["label"]) for r in rows)
     assert got == [("", "two", ""), ("1", "", "l")]
+
+
+@pytest.mark.parametrize("held", ["_vid", "_type", "overflow_json", "__key_x"])
+def test_a_property_named_like_an_identity_is_a_property(held):
+    """Only the end of such a name is an engine's; every route stores it."""
+    name = f"a.{held}"
+    db = uni_db.Uni.temporary()
+    db.schema().label("D").property_nullable("id", "int64").apply()
+    tx = db.session().tx()
+    tx.execute("CREATE (n:D {id: 1}) SET n += $props", {"props": {name: 7}})
+    tx.execute(f"CREATE (:D {{id: 2, `{name}`: 7}})")
+    tx.commit()
+    tx = db.session().tx()
+    writer = tx.bulk_writer().build()
+    writer.insert_vertices("D", [{"id": 3, name: 7}])
+    writer.commit()
+    tx.commit()
+    for _ in range(2):
+        rows = (
+            db.session()
+            .query(f"MATCH (n:D) RETURN n, n.`{name}` AS p, n.id AS id ORDER BY id")
+            .rows
+        )
+        assert [(row["id"], row["p"]) for row in rows] == [(1, 7), (2, 7), (3, 7)]
+        assert [row["n"].properties[name] for row in rows] == [7, 7, 7]
+        db.flush()

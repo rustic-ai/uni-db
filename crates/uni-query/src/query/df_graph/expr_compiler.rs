@@ -3260,12 +3260,9 @@ impl OuterNames {
         let named = |name: &str| mentions.names().contains(name);
         let mut entities: HashSet<String> = HashSet::new();
         for field in schema.fields() {
-            let name = field.name();
             // A node's identity column, or a relationship's: an outer
             // relationship is as much an entity as an outer node (W5 #4).
-            if let Some(base) = name
-                .strip_suffix("._vid")
-                .or_else(|| name.strip_suffix("._eid"))
+            if let Some(base) = crate::query::df_graph::common::identified_by(field)
                 && (!crate::query::scope::is_made_up(base) || named(base))
             {
                 entities.insert(base.to_string());

@@ -1955,6 +1955,39 @@ async fn execute_subplan_planned_with(
     Ok((all_batches, execution_plan))
 }
 
+/// The variable that `field`, an engine column `{variable}.{held}` of type
+/// `data_type`, belongs to.
+///
+/// A property can have a name that ends like such a column: `` `a._vid` `` of
+/// `n` is the column `n.a._vid`, which is no identity of an `n.a`. A variable
+/// of a statement has no dot in a plan ([`uni_common::core::names::in_plan`]),
+/// and one of a Locy rule may. There the type decides: a property with a dot in
+/// its name cannot be declared, so its values are encoded ones.
+///
+/// Every operator that looks for such columns asks here or
+/// [`is_identity_column`], never for the end of a name.
+pub(crate) fn owner_of_engine_column<'f>(
+    field: &'f Field,
+    held: &str,
+    data_type: &DataType,
+) -> Option<&'f str> {
+    let variable = field.name().strip_suffix(held)?.strip_suffix('.')?;
+    (!variable.contains('.') || field.data_type() == data_type).then_some(variable)
+}
+
+/// The variable whose node or relationship id `field` holds, as `n._vid` does
+/// that of `n`; see [`owner_of_engine_column`].
+pub(crate) fn identified_by(field: &Field) -> Option<&str> {
+    ["_vid", "_eid"]
+        .iter()
+        .find_map(|id| owner_of_engine_column(field, id, &DataType::UInt64))
+}
+
+/// Whether `field` holds the ids of a variable; see [`identified_by`].
+pub(crate) fn is_identity_column(field: &Field) -> bool {
+    identified_by(field).is_some()
+}
+
 /// Whether `name` is a column of a variable of `schema` (`n._vid`, `n.k`)
 /// rather than one that holds a variable whole.
 pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool {
@@ -2634,6 +2667,22 @@ mod tests {
     use super::*;
     use arrow_array::{LargeBinaryArray, UInt64Array};
     use arrow_schema::Schema;
+
+    /// The end of a name does not make a column an identity.
+    #[test]
+    fn a_property_named_like_an_identity_belongs_to_no_variable() {
+        let id = |name: &str| Field::new(name, DataType::UInt64, true);
+        let property = |name: &str| Field::new(name, DataType::LargeBinary, true);
+        assert_eq!(identified_by(&id("n._vid")), Some("n"));
+        assert_eq!(identified_by(&id("r._eid")), Some("r"));
+        // An identity that was encoded is one still.
+        assert_eq!(identified_by(&property("n._vid")), Some("n"));
+        assert_eq!(identified_by(&property("n.a._vid")), None);
+        assert_eq!(identified_by(&property("n.a._eid")), None);
+        assert_eq!(identified_by(&id("n.a_vid")), None);
+        // A variable of a Locy rule can have a dot.
+        assert_eq!(identified_by(&id("a.b._vid")), Some("a.b"));
+    }
 
     /// A null node is no vertex, whatever its placeholder `_vid` child holds.
     ///

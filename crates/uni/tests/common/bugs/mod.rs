@@ -334,3 +334,6 @@ pub mod one_statement_runner;
 
 // An expression means the same in every clause and over every carrier.
 pub mod one_expression_one_meaning;
+
+// A property is never taken for the identity of an element, whatever its name.
+pub mod properties_named_like_identities;

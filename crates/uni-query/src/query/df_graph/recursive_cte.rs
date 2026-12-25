@@ -17,7 +17,9 @@
 //!    e. Accumulate new rows and repeat
 //! 3. Output all accumulated rows as a single-column list
 
-use crate::query::df_graph::common::{arrow_err, compute_plan_properties, execute_subplan};
+use crate::query::df_graph::common::{
+    arrow_err, compute_plan_properties, execute_subplan, owner_of_engine_column,
+};
 use crate::query::df_graph::unwind::batch_cell_value;
 use crate::query::df_graph::{GraphExecutionContext, MutationContext};
 use crate::query::planner::LogicalPlan;
@@ -224,19 +226,32 @@ impl ExecutionPlan for RecursiveCTEExec {
 // Free functions for the CTE iteration loop
 // ---------------------------------------------------------------------------
 
-/// Extract values from record batches into a flat list of `Value`.
-///
-/// Each row becomes a single `Value`. If the row has one column, the column
-/// value is used directly. If multiple columns, they are combined into a `Value::Map`.
-fn batches_to_values(batches: &[RecordBatch]) -> DFResult<Vec<Value>> {
+/// One row of the working table.
+#[derive(Clone)]
+struct CteRow {
+    /// The only column's value, or a map of all columns.
+    value: Value,
+    /// The id of the vertex the recursion goes on from; see [`row_vid`].
+    vid: Option<u64>,
+}
+
+/// The rows of `batches`.
+fn batches_to_rows(batches: &[RecordBatch]) -> DFResult<Vec<CteRow>> {
     let mut values = Vec::new();
     for batch in batches {
         let num_cols = batch.num_columns();
         let schema = batch.schema();
+        // The first by name, so that every run takes the same one.
+        let identity = schema
+            .fields()
+            .iter()
+            .filter(|f| owner_of_engine_column(f, "_vid", &DataType::UInt64).is_some())
+            .map(|f| f.name().as_str())
+            .min();
 
         for row_idx in 0..batch.num_rows() {
-            if num_cols == 1 {
-                values.push(batch_cell_value(batch, 0, row_idx)?);
+            let value = if num_cols == 1 {
+                batch_cell_value(batch, 0, row_idx)?
             } else {
                 let mut map = Vec::new();
                 for col_idx in 0..num_cols {
@@ -244,37 +259,32 @@ fn batches_to_values(batches: &[RecordBatch]) -> DFResult<Vec<Value>> {
                     let val = batch_cell_value(batch, col_idx, row_idx)?;
                     map.push((col_name, val));
                 }
-                values.push(Value::Map(map.into_iter().collect()));
-            }
+                Value::Map(map.into_iter().collect())
+            };
+            let vid = row_vid(&value, identity.filter(|_| num_cols > 1));
+            values.push(CteRow { value, vid });
         }
     }
     Ok(values)
 }
 
-/// Extract the VID from a CTE result value.
+/// The id of the vertex that `value`, a row of a CTE, stands for.
 ///
 /// A CTE working-set row legitimately carries a raw id as well as an entity —
 /// a single-column `RETURN id(n)` recursion produces integers — so this uses
 /// the lenient [`uni_common::Value::coerce_vid`].
 ///
-/// The one thing it adds over the shared reader is the qualified-column form:
-/// a multi-column scan result arrives as a map keyed `n._vid` rather than
-/// `_vid`. Picking that key by iterating the map chose arbitrarily between
-/// several candidates, since `HashMap` iteration order is not stable — two
-/// entity columns in the working set meant a per-run coin flip over which
-/// entity the recursion followed. The smallest key by name is picked instead,
-/// so the choice is at least the same on every run.
-fn extract_vid(val: &Value) -> Option<u64> {
-    if let Some(vid) = val.coerce_vid() {
+/// A row of several columns is a map, and `identity` the key of it that is an
+/// identity column (`n._vid`). Only the columns tell: a map the statement made
+/// can have a key that is spelled so.
+fn row_vid(value: &Value, identity: Option<&str>) -> Option<u64> {
+    if let Some(vid) = value.coerce_vid() {
         return Some(vid.as_u64());
     }
-    let Value::Map(map) = val else {
+    let Value::Map(map) = value else {
         return None;
     };
-    map.iter()
-        .filter(|(k, _)| k.ends_with("._vid"))
-        .min_by(|(a, _), (b, _)| a.cmp(b))
-        .and_then(|(_, v)| v.as_u64())
+    map.get(identity?)?.as_u64()
 }
 
 /// Run the full recursive CTE iteration loop and produce the output batch.
@@ -303,11 +313,14 @@ async fn run_cte_loop(
         mutation_ctx,
     )
     .await?;
-    let mut working_values = batches_to_values(&anchor_batches)?;
+    let mut working_values = batches_to_rows(&anchor_batches)?;
     let mut result_values = working_values.clone();
 
     // Track seen values for cycle detection, by the key equivalent rows share.
-    let mut seen: HashSet<Vec<u8>> = working_values.iter().map(equivalence_key).collect();
+    let mut seen: HashSet<Vec<u8>> = working_values
+        .iter()
+        .map(|row| equivalence_key(&row.value))
+        .collect();
 
     let mut converged = working_values.is_empty();
 
@@ -323,7 +336,7 @@ async fn run_cte_loop(
         let vid_list = Value::List(
             working_values
                 .iter()
-                .filter_map(|v| extract_vid(v).map(|vid| Value::Int(vid as i64)))
+                .filter_map(|row| row.vid.map(|vid| Value::Int(vid as i64)))
                 .collect(),
         );
         let mut next_params = params.clone();
@@ -341,7 +354,7 @@ async fn run_cte_loop(
             mutation_ctx,
         )
         .await?;
-        let next_values = batches_to_values(&recursive_batches)?;
+        let next_values = batches_to_rows(&recursive_batches)?;
 
         if next_values.is_empty() {
             converged = true;
@@ -349,10 +362,10 @@ async fn run_cte_loop(
         }
 
         // Filter out already-seen values (cycle detection)
-        let new_values: Vec<Value> = next_values
+        let new_values: Vec<CteRow> = next_values
             .into_iter()
-            .filter(|val| {
-                seen.insert(equivalence_key(val)) // returns false if already present
+            .filter(|row| {
+                seen.insert(equivalence_key(&row.value)) // returns false if already present
             })
             .collect();
 
@@ -374,10 +387,8 @@ async fn run_cte_loop(
     // 3. Build output: single row with a LargeList<Int64> column of VIDs.
     // Each element is a VID (as Int64) extracted from the CTE results.
     let mut list_builder = LargeListBuilder::new(Int64Builder::new());
-    for val in &result_values {
-        if let Some(vid) = extract_vid(val) {
-            list_builder.values().append_value(vid as i64);
-        }
+    for vid in result_values.iter().filter_map(|row| row.vid) {
+        list_builder.values().append_value(vid as i64);
     }
     list_builder.append(true);
     let array = Arc::new(list_builder.finish());
@@ -427,5 +438,40 @@ impl Stream for RecursiveCTEStream {
 impl RecordBatchStream for RecursiveCTEStream {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, LargeBinaryArray, UInt64Array};
+    use uni_common::cypher_value_codec::encode;
+
+    fn vids(columns: Vec<(&str, ArrayRef)>) -> Vec<Option<u64>> {
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let rows = batches_to_rows(&[batch]).unwrap();
+        rows.into_iter().map(|row| row.vid).collect()
+    }
+
+    fn encoded(value: Value) -> ArrayRef {
+        Arc::new(LargeBinaryArray::from_iter_values([encode(&value)]))
+    }
+
+    #[test]
+    fn a_row_goes_on_from_its_identity_column_only() {
+        let id: ArrayRef = Arc::new(UInt64Array::from(vec![7]));
+        // The property comes first by name.
+        let property = encoded(Value::Int(3));
+        assert_eq!(
+            vids(vec![("n.A._vid", property.clone()), ("n._vid", id)]),
+            [Some(7)]
+        );
+        assert_eq!(
+            vids(vec![("n.A._vid", property.clone()), ("n.b", property)]),
+            [None]
+        );
+        // A map the statement made.
+        let map = Value::Map(HashMap::from([("n._vid".to_owned(), Value::Int(3))]));
+        assert_eq!(vids(vec![("m", encoded(map))]), [None]);
     }
 }

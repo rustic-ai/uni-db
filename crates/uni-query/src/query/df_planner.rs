@@ -36,6 +36,7 @@ use crate::query::df_expr::{TranslationContext, VariableKind, cypher_expr_to_df}
 use crate::query::df_graph::ReadSetRecordingExec;
 use crate::query::df_graph::bind_fixed_path::BindFixedPathExec;
 use crate::query::df_graph::bind_zero_length_path::BindZeroLengthPathExec;
+use crate::query::df_graph::common::{identified_by, is_identity_column, owner_of_engine_column};
 use crate::query::df_graph::edge_source_scan::EdgeSourceScanExec;
 use crate::query::df_graph::mutation_common::{
     MutationKind, extended_schema_for_new_vars, new_create_exec, new_merge_exec,
@@ -3961,8 +3962,7 @@ impl HybridPhysicalPlanner {
                 let name = f.name();
                 if exclude_col.is_some_and(|exc| name == exc) {
                     None
-                } else if name.ends_with("._eid") {
-                    let var_name = name.trim_end_matches("._eid");
+                } else if let Some(var_name) = name.strip_suffix("._eid") {
                     scope_match_variables
                         .contains(var_name)
                         .then(|| name.clone())
@@ -12205,24 +12205,23 @@ impl EquivalenceGroups {
 /// Such a column is a property read along with the entity, not a value of the
 /// row, unless the statement asked for it by name (`projected`).
 fn entity_companions(schema: &Schema, projected: &[String]) -> HashSet<usize> {
-    let is_id = |name: &str| {
-        name.rsplit_once('.')
-            .is_some_and(|(_, id)| id == "_vid" || id == "_eid")
-    };
-    let prefixes: Vec<&str> = schema
+    let entities: Vec<&str> = schema
         .fields()
         .iter()
-        .filter(|f| is_id(f.name()))
-        .filter_map(|f| f.name().rfind('.').map(|dot| &f.name()[..=dot]))
+        .filter_map(|f| identified_by(f))
         .collect();
+    let accompanies = |name: &str| {
+        entities.iter().any(|entity| {
+            name.strip_prefix(entity)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
     schema
         .fields()
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            !is_id(f.name())
-                && !projected.contains(f.name())
-                && prefixes.iter().any(|p| f.name().starts_with(p))
+            !is_identity_column(f) && !projected.contains(f.name()) && accompanies(f.name())
         })
         .map(|(i, _)| i)
         .collect()
@@ -12252,19 +12251,15 @@ fn plan_equivalence_distinct(
     input: Arc<dyn ExecutionPlan>,
     projected: &[String],
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let walked = format!(".{COL_FWD}");
-    let input: Arc<dyn ExecutionPlan> = if input
-        .schema()
-        .fields()
-        .iter()
-        .any(|f| f.name().ends_with(&walked))
-    {
+    let walked =
+        |f: &arrow_schema::Field| owner_of_engine_column(f, COL_FWD, &DataType::Boolean).is_some();
+    let input: Arc<dyn ExecutionPlan> = if input.schema().fields().iter().any(|f| walked(f)) {
         let schema = input.schema();
         let kept = schema
             .fields()
             .iter()
             .enumerate()
-            .filter(|(_, f)| !f.name().ends_with(&walked))
+            .filter(|(_, f)| !walked(f))
             .map(|(i, f)| {
                 let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
                     datafusion::physical_expr::expressions::Column::new(f.name(), i),

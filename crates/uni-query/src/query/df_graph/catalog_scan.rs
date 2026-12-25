@@ -72,10 +72,13 @@ fn virtual_vid_base(virtual_label_id: u16) -> u64 {
 }
 
 /// Verify the catalog table's schema has no reserved column names.
+///
+/// A column has the type the table gives it, so of one called `a._vid` neither
+/// the name nor the type would tell that it is no identity.
 /// Returns the offending name on failure so the caller can surface it.
 fn check_no_reserved_columns(schema: &SchemaRef) -> Result<(), String> {
     for field in schema.fields() {
-        if field.name().starts_with('_') {
+        if field.name().starts_with('_') || field.name().contains("._") {
             return Err(field.name().clone());
         }
     }
@@ -195,8 +198,8 @@ impl CatalogVertexScanExec {
         if let Err(bad) = check_no_reserved_columns(&table_schema) {
             return Err(anyhow::anyhow!(
                 "CatalogTable for label `{label_name}` declares reserved column \
-                 `{bad}` (names starting with `_` are synthesized by the graph-row \
-                 adapter — rename it in the underlying table)"
+                 `{bad}` (names that start with `_` or contain `._` are synthesized by \
+                 the graph-row adapter — rename it in the underlying table)"
             ));
         }
         let schema = Self::build_output_schema(&variable, &properties, &table_schema);
@@ -456,7 +459,8 @@ impl CatalogEdgeScanExec {
         if let Err(bad) = check_no_reserved_columns(&table_schema) {
             return Err(anyhow::anyhow!(
                 "CatalogTable for edge type `{type_name}` declares reserved column \
-                 `{bad}` (names starting with `_` are synthesized by the graph-row adapter)"
+                 `{bad}` (names that start with `_` or contain `._` are synthesized by the \
+                 graph-row adapter)"
             ));
         }
         for required in ["src_id", "dst_id"] {

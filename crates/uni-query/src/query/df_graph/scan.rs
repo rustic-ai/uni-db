@@ -1370,13 +1370,16 @@ fn build_all_props_column_with_l0_overlay(
 
 /// Extract a target VID from a DataFusion physical filter expression.
 ///
+/// `variable` is the scan's: its identity column is `_vid` or `{variable}._vid`,
+/// and any other name that ends so is a property's.
+///
 /// Looks for patterns like `_vid = <uint64_literal>` or `<uint64_literal> = _vid`
 /// in the top-level expression or as a conjunct of an AND chain. Returns the first
 /// VID literal found, or `None` if the filter does not contain such a pattern.
 ///
 /// This also handles `CAST(literal AS UInt64)` which DataFusion may insert when
 /// the original literal is Int64.
-fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u64> {
+fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>, variable: &str) -> Option<u64> {
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::BinaryExpr;
 
@@ -1384,19 +1387,19 @@ fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u6
     if let Some(bin) = filter.downcast_ref::<BinaryExpr>() {
         if bin.op() == &Operator::Eq {
             // Check both directions: col = lit and lit = col
-            if let Some(vid) = try_extract_vid_eq(bin.left(), bin.right()) {
+            if let Some(vid) = try_extract_vid_eq(bin.left(), bin.right(), variable) {
                 return Some(vid);
             }
-            if let Some(vid) = try_extract_vid_eq(bin.right(), bin.left()) {
+            if let Some(vid) = try_extract_vid_eq(bin.right(), bin.left(), variable) {
                 return Some(vid);
             }
         }
         // Recurse into AND conjuncts
         if bin.op() == &Operator::And {
-            if let Some(vid) = extract_vid_from_physical_filter(bin.left()) {
+            if let Some(vid) = extract_vid_from_physical_filter(bin.left(), variable) {
                 return Some(vid);
             }
-            return extract_vid_from_physical_filter(bin.right());
+            return extract_vid_from_physical_filter(bin.right(), variable);
         }
     }
     None
@@ -1408,12 +1411,13 @@ fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u6
 fn try_extract_vid_eq(
     col_side: &Arc<dyn PhysicalExpr>,
     val_side: &Arc<dyn PhysicalExpr>,
+    variable: &str,
 ) -> Option<u64> {
     use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 
     // Check that col_side is Column("_vid") or Column("variable._vid")
     let col = col_side.downcast_ref::<Column>()?;
-    if col.name() != "_vid" && !col.name().ends_with("._vid") {
+    if col.name() != "_vid" && col.name().strip_suffix("._vid") != Some(variable) {
         return None;
     }
 
@@ -1891,7 +1895,9 @@ pub(crate) async fn columnar_scan_vertex_batch_static(
     // Single-VID pushdown is the WHERE-clause `id(x) = $literal` path; the
     // multi-VID list comes from the IN-list path (`UNWIND ... WHERE id(x) =
     // e.field`, issue #55 PR #4).
-    let target_vid = filter.as_ref().and_then(extract_vid_from_physical_filter);
+    let target_vid = filter
+        .as_ref()
+        .and_then(|filter| extract_vid_from_physical_filter(filter, variable));
     // The runtime filter below stays authoritative; this structured copy only
     // lets the storage layer skip L0 rows that cannot match (W3b).
     // Only for a flat property: an L0 value of a nested or opaque type
@@ -2301,7 +2307,9 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     // Extract target VID from filter for short-circuit lookup. See the
     // detailed comment on the per-label scan for the IN-list path
     // (issue #55 PR #4).
-    let target_vid = filter.as_ref().and_then(extract_vid_from_physical_filter);
+    let target_vid = filter
+        .as_ref()
+        .and_then(|filter| extract_vid_from_physical_filter(filter, variable));
 
     // Build the Lance filter expression — do NOT filter _deleted here;
     // MVCC dedup must see deletion tombstones to pick the highest version.

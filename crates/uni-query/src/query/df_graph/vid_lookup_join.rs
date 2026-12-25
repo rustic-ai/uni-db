@@ -58,7 +58,7 @@ use std::task::{Context, Poll};
 
 use arrow_array::builder::UInt32Builder;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{Result as DFResult, ScalarValue};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -68,7 +68,7 @@ use futures::{Stream, StreamExt};
 use uni_plugin::metered::OperatorMeter;
 
 use super::ReadSetRecordingExec;
-use super::common::compute_plan_properties;
+use super::common::{compute_plan_properties, owner_of_engine_column};
 use super::scan::{DynamicVidFilter, GraphScanExec};
 
 /// The `GraphScanExec` a probe child reads: the child itself, or the scan an
@@ -751,13 +751,8 @@ fn locate_vid_column(schema: &SchemaRef) -> DFResult<usize> {
     schema
         .fields()
         .iter()
-        .enumerate()
-        .find_map(|(i, f)| {
-            if f.name() == "_vid" || f.name().ends_with("._vid") {
-                Some(i)
-            } else {
-                None
-            }
+        .position(|f| {
+            f.name() == "_vid" || owner_of_engine_column(f, "_vid", &DataType::UInt64).is_some()
         })
         .ok_or_else(|| {
             datafusion::error::DataFusionError::Plan(

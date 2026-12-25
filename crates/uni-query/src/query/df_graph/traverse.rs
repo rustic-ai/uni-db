@@ -36,6 +36,7 @@ use crate::query::df_graph::common::{
     append_traversed_edge, arrow_err, build_edge_list_field, build_node_list_field,
     build_path_struct_field, column_as_vid_array, compute_plan_properties, exec_err,
     is_flat_column, labels_data_type, new_edge_list_builder, new_node_list_builder,
+    owner_of_engine_column,
 };
 use crate::query::df_graph::nfa::{
     NfaStateId, PathNfa, PathSelector, QppGroupBinding, QppGroupKind, VlpOutputMode,
@@ -1787,7 +1788,7 @@ fn source_group_key_columns(
         if idx >= input.num_columns() || is_optional_column_for_vars(field.name(), optional_vars) {
             continue;
         }
-        if let Some(var) = field.name().strip_suffix("._vid") {
+        if let Some(var) = owner_of_engine_column(field, "_vid", &DataType::UInt64) {
             cols.push(OptionalGroupKeyColumn::FlatVid(idx));
             covered.insert(var.to_string());
         }

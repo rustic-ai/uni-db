@@ -32,7 +32,8 @@
 //!      and optional columns set to NULL
 
 use crate::query::df_graph::common::{
-    arrow_err, batch_bytes, compute_plan_properties, is_flat_column,
+    arrow_err, batch_bytes, compute_plan_properties, is_flat_column, is_identity_column,
+    owner_of_engine_column,
 };
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -164,7 +165,7 @@ impl OptionalFilterExec {
             .copied()
             .filter(|&idx| {
                 let field = input_schema.field(idx);
-                is_evidence_column(field.name())
+                is_evidence_column(field)
                     && (*field.data_type() == DataType::UInt64
                         || input_schema.index_of(field.name()).ok() == Some(idx))
             })
@@ -236,11 +237,9 @@ impl OptionalFilterExec {
             if self.is_optional_column(field.name()) {
                 continue;
             }
-            if field.name().ends_with("._vid") {
+            if let Some(var_name) = owner_of_engine_column(field, "_vid", &DataType::UInt64) {
                 result.push(SourceKeyColumn::FlatVid(idx));
-                if let Some(var_name) = field.name().strip_suffix("._vid") {
-                    covered_vars.insert(var_name.to_string());
-                }
+                covered_vars.insert(var_name.to_string());
             } else if let DataType::Struct(struct_fields) = field.data_type() {
                 // Look for `_vid` field within struct (e.g., variable `a` has field `_vid`)
                 for (fi, sf) in struct_fields.iter().enumerate() {
@@ -640,10 +639,13 @@ impl OptionalFilterStream {
 /// producer of that suffix. Inside an OPTIONAL MATCH the operator keeps a pair
 /// with no path as a row whose path is NULL but whose target is a real node, so
 /// the target's `._vid` alone would take that row for a match.
-fn is_evidence_column(name: &str) -> bool {
-    name.ends_with("._vid")
-        || name.ends_with("._eid")
-        || name.ends_with("._path")
+///
+/// `_path` is no reserved name: a property can be called so, and only the vid
+/// list is evidence.
+fn is_evidence_column(field: &Field) -> bool {
+    let name = field.name();
+    is_identity_column(field)
+        || (name.ends_with("._path") && matches!(field.data_type(), DataType::List(_)))
         || name.starts_with("__eid_to_")
         || name == "_hop_count"
 }
