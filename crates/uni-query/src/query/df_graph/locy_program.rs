@@ -1524,6 +1524,11 @@ async fn run_program(
             break;
         }
         match cmd {
+            // `EXPLAIN` and `SHOW` have no operator tree to run here; the
+            // orchestrator runs them as statements of their own.
+            LocyCommand::Cypher {
+                query: uni_cypher::ast::Query::Explain(_) | uni_cypher::ast::Query::Schema(_),
+            } => {}
             LocyCommand::Cypher { query } => {
                 let rows = execute_cypher_inline(
                     query,
