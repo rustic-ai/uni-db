@@ -101,18 +101,10 @@ impl RuleStats {
 }
 
 /// Configuration options for query rewriting
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RewriteConfig {
     /// Enable verbose logging of rewrite operations
     pub verbose_logging: bool,
-}
-
-impl Default for RewriteConfig {
-    fn default() -> Self {
-        Self {
-            verbose_logging: false,
-        }
-    }
 }
 
 impl RewriteConfig {
