@@ -1433,7 +1433,14 @@ impl Expr {
         }
     }
 
-    /// Generate a string representation of this expression for debugging/display
+    /// The text of this expression in a message, a name shown or an `EXPLAIN`.
+    ///
+    /// Different expressions can have one such text: `(a + b) * c` is
+    /// `a + b * c`. To tell expressions apart use [`identity`], and to name
+    /// the column of a plan [`column_name`].
+    ///
+    /// [`identity`]: Self::identity
+    /// [`column_name`]: Self::column_name
     pub fn to_string_repr(&self) -> String {
         match self {
             Expr::Literal(v) => v.to_string(),

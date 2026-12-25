@@ -168,6 +168,27 @@ pub fn in_plan(name: &str) -> Cow<'_, str> {
     name.replace(DOT, "\u{1}1").replace('.', "\u{1}0").into()
 }
 
+/// What the name of a computed column starts with; no [`in_plan`] name does.
+const COMPUTED: &str = "\u{1}2";
+
+/// The name a plan has for the column that holds the value of an expression.
+///
+/// `text` identifies the expression. A variable can be called `` `count(*)` ``
+/// and a property `x + 1`, so the name also says that it is of neither.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::core::names::{as_written, computed_column, in_plan};
+///
+/// assert_ne!(computed_column("count(*)"), in_plan("count(*)"));
+/// assert_eq!(as_written(&computed_column("count(*)")), "count(*)");
+/// ```
+#[must_use]
+pub fn computed_column(text: &str) -> String {
+    format!("{COMPUTED}{text}")
+}
+
 /// `text`, a name from a plan or a message about one, with every variable
 /// called as in the statement.
 #[must_use]
@@ -175,7 +196,8 @@ pub fn as_written(text: &str) -> Cow<'_, str> {
     if !text.contains(DOT) {
         return text.into();
     }
-    text.replace("\u{1}0", ".")
+    text.replace(COMPUTED, "")
+        .replace("\u{1}0", ".")
         .replace("\u{1}1", "\u{1}")
         .into()
 }
@@ -189,7 +211,9 @@ pub fn plan_as_written(plan: &impl fmt::Debug) -> String {
     if !text.contains("\\u{1}") {
         return text;
     }
-    text.replace("\\u{1}0", ".").replace("\\u{1}1", "\\u{1}")
+    text.replace("\\u{1}2", "")
+        .replace("\\u{1}0", ".")
+        .replace("\\u{1}1", "\\u{1}")
 }
 
 /// What an [`escaped`] name starts with.
