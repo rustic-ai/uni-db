@@ -49,22 +49,11 @@ pub struct PoolConfig {
     /// as a concurrency semaphore: at most this many instances may be
     /// in flight at once.
     pub max_instances: usize,
-    /// Retained for API compatibility; no longer pre-warms anything.
-    ///
-    /// Instances are now built fresh per [`InstancePool::acquire`] (so a
-    /// reused store can't leak guest state across calls), so there is no
-    /// warm pool to populate. The field stays so existing
-    /// `PoolConfig { max_instances, warm_count }` construction sites keep
-    /// compiling and downstream config surfaces keep their shape.
-    pub warm_count: usize,
 }
 
 impl Default for PoolConfig {
     fn default() -> Self {
-        Self {
-            max_instances: 4,
-            warm_count: 1,
-        }
+        Self { max_instances: 4 }
     }
 }
 
@@ -143,8 +132,7 @@ where
 {
     /// Construct a pool that builds fresh instances via `factory`.
     ///
-    /// `cfg.warm_count` is accepted for API compatibility but ignored:
-    /// nothing is pre-warmed, because instances are never reused.
+    /// Nothing is pre-warmed, because instances are never reused.
     ///
     /// # Errors
     ///
@@ -392,13 +380,9 @@ mod tests {
     fn acquire_constructs_fresh_each_time() {
         let n = Arc::new(AtomicU64::new(0));
         let nc = Arc::clone(&n);
-        let pool = TestPool::new(
-            PoolConfig {
-                max_instances: 4,
-                warm_count: 1,
-            },
-            move || Ok(Dummy(nc.fetch_add(1, Ordering::SeqCst) as u32)),
-        )
+        let pool = TestPool::new(PoolConfig { max_instances: 4 }, move || {
+            Ok(Dummy(nc.fetch_add(1, Ordering::SeqCst) as u32))
+        })
         .unwrap();
 
         // Nothing pre-warmed: live starts at zero.
@@ -415,16 +399,8 @@ mod tests {
 
     #[test]
     fn release_frees_the_slot() {
-        let pool = Arc::new(
-            TestPool::new(
-                PoolConfig {
-                    max_instances: 1,
-                    warm_count: 0,
-                },
-                || Ok(Dummy(0)),
-            )
-            .unwrap(),
-        );
+        let pool =
+            Arc::new(TestPool::new(PoolConfig { max_instances: 1 }, || Ok(Dummy(0))).unwrap());
         {
             let _h = PooledInstance::acquire(Arc::clone(&pool)).unwrap();
             assert_eq!(pool.metrics.live.load(Ordering::SeqCst), 1);
@@ -438,14 +414,7 @@ mod tests {
 
     #[test]
     fn exhaustion_returns_resource_limit() {
-        let pool = TestPool::new(
-            PoolConfig {
-                max_instances: 1,
-                warm_count: 0,
-            },
-            || Ok(Dummy(0)),
-        )
-        .unwrap();
+        let pool = TestPool::new(PoolConfig { max_instances: 1 }, || Ok(Dummy(0))).unwrap();
         let _held = pool.acquire().unwrap();
         let err = pool.acquire().unwrap_err();
         assert!(matches!(err, TestErr::ResourceLimit(_)));
@@ -454,16 +423,8 @@ mod tests {
 
     #[test]
     fn pooled_instance_take_does_not_double_free() {
-        let pool = Arc::new(
-            TestPool::new(
-                PoolConfig {
-                    max_instances: 2,
-                    warm_count: 0,
-                },
-                || Ok(Dummy(7)),
-            )
-            .unwrap(),
-        );
+        let pool =
+            Arc::new(TestPool::new(PoolConfig { max_instances: 2 }, || Ok(Dummy(7))).unwrap());
         let h = PooledInstance::acquire(Arc::clone(&pool)).unwrap();
         assert_eq!(pool.metrics.live.load(Ordering::SeqCst), 1);
         let taken = h.take();
@@ -476,7 +437,6 @@ mod tests {
     fn config_default_matches_proposal() {
         let c = PoolConfig::default();
         assert_eq!(c.max_instances, 4);
-        assert_eq!(c.warm_count, 1);
     }
 
     /// The concurrency cap holds even under contention: at most
@@ -491,16 +451,8 @@ mod tests {
         const MAX: usize = 4;
         const THREADS: usize = 32;
 
-        let pool = Arc::new(
-            TestPool::new(
-                PoolConfig {
-                    max_instances: MAX,
-                    warm_count: 0,
-                },
-                || Ok(Dummy(0)),
-            )
-            .unwrap(),
-        );
+        let pool =
+            Arc::new(TestPool::new(PoolConfig { max_instances: MAX }, || Ok(Dummy(0))).unwrap());
 
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handles = Vec::with_capacity(THREADS);

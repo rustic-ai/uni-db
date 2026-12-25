@@ -273,7 +273,8 @@ pub trait LocyAggState: Send + 'static {
     /// Fixpoint shortcut: `true` once no further `ingest` can change state.
     ///
     /// `MAX` over a bounded domain returns `true` at the top; `SUM` never
-    /// returns `true`. The fixpoint engine uses this to terminate early.
+    /// returns `true`. The engine does not ask: a fixpoint ends when an
+    /// iteration derives nothing new.
     fn is_at_top(&self) -> bool {
         false
     }
@@ -293,14 +294,16 @@ pub use uni_common::locy::FoldDirection;
 /// `monotone_join` decides whether a recursive rule may use the aggregate.
 /// `commutative` and `associative` must both be true: a `FOLD` accumulates its
 /// rows in no particular order, so [`PluginRegistrar::locy_aggregate`] refuses
-/// an aggregate whose result depends on one. `idempotent` and `has_top`
-/// describe the aggregate only; the engine does nothing different for them.
+/// an aggregate whose result depends on one.
+///
+/// An aggregate need not be idempotent: a recursive rule folds each distinct
+/// row once, however many iterations derive it. One whose value has no bound
+/// may keep a recursive rule from converging; it then ends at its iteration
+/// limit, with an error unless partial results are allowed.
 ///
 /// [`PluginRegistrar::locy_aggregate`]: crate::PluginRegistrar::locy_aggregate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Semilattice {
-    /// `f(x, x) == x`.
-    pub idempotent: bool,
     /// `f(x, y) == f(y, x)`. Required.
     pub commutative: bool,
     /// `f(f(x, y), z) == f(x, f(y, z))`. Required.
@@ -309,8 +312,6 @@ pub struct Semilattice {
     /// produce sound fixpoints; non-monotone ones cannot be used inside
     /// recursive Locy clauses.
     pub monotone_join: bool,
-    /// Bounded domain — `is_at_top()` may return `true`.
-    pub has_top: bool,
 }
 
 impl Semilattice {
@@ -318,29 +319,23 @@ impl Semilattice {
     ///
     /// Such aggregates may not appear inside recursive Locy clauses.
     pub const NON_MONOTONE: Self = Self {
-        idempotent: false,
         commutative: true,
         associative: true,
         monotone_join: false,
-        has_top: false,
     };
 
     /// Properties of `MIN` / `MAX` over a bounded domain — fully monotone.
     pub const BOUNDED_MIN_MAX: Self = Self {
-        idempotent: true,
         commutative: true,
         associative: true,
         monotone_join: true,
-        has_top: true,
     };
 
     /// Properties of `COUNT` — monotone but unbounded.
     pub const COUNT: Self = Self {
-        idempotent: false,
         commutative: true,
         associative: true,
         monotone_join: true,
-        has_top: false,
     };
 }
 
@@ -450,10 +445,8 @@ mod tests {
     fn semilattice_constants() {
         const {
             assert!(Semilattice::BOUNDED_MIN_MAX.monotone_join);
-            assert!(Semilattice::BOUNDED_MIN_MAX.has_top);
             assert!(!Semilattice::NON_MONOTONE.monotone_join);
             assert!(Semilattice::COUNT.monotone_join);
-            assert!(!Semilattice::COUNT.has_top);
         }
     }
 }

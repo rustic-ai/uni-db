@@ -561,10 +561,7 @@ impl SupportsFilterPushdown for StorageFilterPushdown {
             .filter(|(_, expr)| datafusion::sql::unparser::expr_to_sql(expr).is_ok())
             .map(|(idx, _)| idx)
             .collect();
-        FilterApplication {
-            fully_handled,
-            partially_handled: Vec::new(),
-        }
+        FilterApplication { fully_handled }
     }
 }
 

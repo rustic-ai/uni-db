@@ -288,10 +288,7 @@ impl uni_plugin::traits::pushdown::SupportsFilterPushdown for LanceFilterPushdow
             .filter(|(_, expr)| expr_to_lance_filter(expr).is_ok())
             .map(|(idx, _)| idx)
             .collect();
-        uni_plugin::traits::pushdown::FilterApplication {
-            fully_handled,
-            partially_handled: Vec::new(),
-        }
+        uni_plugin::traits::pushdown::FilterApplication { fully_handled }
     }
 }
 
@@ -394,10 +391,6 @@ mod tests {
             app.fully_handled,
             vec![0],
             "only the encodable predicate (index 0) should be fully_handled"
-        );
-        assert!(
-            app.partially_handled.is_empty(),
-            "LanceFilterPushdown never reports partial handling"
         );
     }
 }

@@ -47,8 +47,8 @@ pub(crate) fn scalar_export_name(qname: &QName) -> String {
 /// Each adapter holds an `Arc<ExtismInstancePool<extism::Plugin>>`
 /// shared across all adapters bound to the same plugin manifest.
 /// `invoke()` acquires a `PooledInstance`, runs the call, and releases
-/// on drop — wait-free in steady state when `warm_count > 0`. The
-/// pool's `max_instances` config bounds peak wasmtime memory.
+/// on drop. The pool's `max_instances` config bounds peak wasmtime
+/// memory.
 pub struct ExtismScalarFn {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
     qname: QName,

@@ -20,21 +20,6 @@ pub struct WriteHandle {
     pub id: u64,
 }
 
-/// Metadata returned by [`Storage::fork`] describing the newly-created branch.
-///
-/// `parent_version` is the backend version pinned as the fork-point, so
-/// callers orchestrating nested forks can chain `create_branch_from`-style
-/// calls without re-querying the backend. `branch_name` echoes the
-/// `dst_branch` argument, surfaced explicitly so backends with name
-/// canonicalization can return the resolved form.
-#[derive(Clone, Debug)]
-pub struct BranchMetadata {
-    /// Backend version pinned as the new branch's fork-point.
-    pub parent_version: u64,
-    /// Branch identifier as registered on the backend.
-    pub branch_name: String,
-}
-
 /// Per-instance storage interface.
 #[async_trait]
 pub trait Storage: Send + Sync {
@@ -94,7 +79,7 @@ pub trait Storage: Send + Sync {
         _table: &str,
         _src_branch: &str,
         _dst_branch: &str,
-    ) -> Result<BranchMetadata, FnError> {
+    ) -> Result<(), FnError> {
         Err(FnError::new(
             0x10,
             "storage backend does not support branching",

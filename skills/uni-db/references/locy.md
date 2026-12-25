@@ -298,8 +298,8 @@ Recursive use is decided by the monotonicity oracle, which reads each aggregate'
 and are rejected in a recursive stratum with `NonMonotonicInRecursion`; the others
 are monotone and compile.
 
-`COUNT`, `COUNT(*)` and `COLLECT` are monotone but **unbounded** (`has_top: false`);
-`MIN` and `MAX` are bounded (`has_top: true`). Unboundedness only bites for the
+`COUNT`, `COUNT(*)` and `COLLECT` are monotone but **unbounded**;
+`MIN` and `MAX` are bounded. Unboundedness only bites for the
 aggregates the fixpoint loop actually tracks: `COUNT` / `COUNT(*)` carry a row-level
 accumulator, so a recursive rule folding over them may never reach a fixpoint and
 instead runs out at `max_iterations` -- which surfaces as `UniError::LocyIncomplete`

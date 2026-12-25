@@ -84,7 +84,7 @@ fn downcast_state<S: LocyAggState + 'static>(other: &dyn LocyAggState) -> Result
 }
 
 // =========================================================================
-// MIN / MAX — idem ∧ comm ∧ assoc ∧ monotone ∧ has_top; input-type-preserving
+// MIN / MAX — comm ∧ assoc ∧ monotone; input-type-preserving
 // =========================================================================
 
 /// `MIN` aggregate — bounded floor with monotonic-decreasing semantics.
@@ -362,7 +362,7 @@ impl LocyAggregate for SumAgg {
 /// Identical runtime to [`SumAgg`], numbers only, but declares
 /// [`Semilattice::monotone_join`] = `true` (the caller guarantees
 /// non-negative inputs, so the running sum is monotone across fixpoint
-/// iterations and sound in recursive Locy strata). `has_top` is `false`.
+/// iterations and sound in recursive Locy strata). It is unbounded.
 #[derive(Debug)]
 pub struct MSumAgg;
 
@@ -376,11 +376,9 @@ impl LocyAggregate for MSumAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: false,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: false,
         }
     }
     fn output_type(&self) -> DataType {
@@ -839,12 +837,10 @@ pub struct CollectAgg;
 impl LocyAggregate for CollectAgg {
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: false,
             commutative: true,
             associative: true,
             // Monotone under multiset inclusion — adding rows never shrinks.
             monotone_join: true,
-            has_top: false,
         }
     }
     fn output_type(&self) -> DataType {
@@ -910,11 +906,9 @@ impl LocyAggregate for MnorAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: true,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: true,
         }
     }
     fn output_type(&self) -> DataType {
@@ -1035,11 +1029,9 @@ impl LocyAggregate for MprodAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: true,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: true,
         }
     }
     fn output_type(&self) -> DataType {
@@ -1693,8 +1685,6 @@ mod tests {
         assert_eq!(CountAllAgg.semilattice(), Semilattice::COUNT);
         assert_eq!(AvgAgg.semilattice(), Semilattice::NON_MONOTONE);
         assert!(MnorAgg.semilattice().monotone_join);
-        assert!(MnorAgg.semilattice().has_top);
         assert!(MprodAgg.semilattice().monotone_join);
-        assert!(MprodAgg.semilattice().has_top);
     }
 }

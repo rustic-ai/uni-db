@@ -5,6 +5,14 @@ the workspace version unless an entry is annotated otherwise — the
 workspace stays on `1.3.x` while individual crates publish additive
 v1.4 minor bumps when their ABI grows.
 
+## Unreleased — Fields nothing read (breaking)
+
+- **Removed** `Semilattice::{idempotent, has_top}`, `FilterApplication::partially_handled` and
+  `BranchMetadata`; `Storage::fork` returns `Result<(), FnError>`. The engine folds each distinct
+  row once in a recursive rule, and checks again every filter that is not in `fully_handled`.
+- **`MutationBatch`** has a `changed_properties` column (`List<Utf8>`) in place of the always empty
+  `property`, and `new_value` is filled.
+
 ## Unreleased — Allow-lists (breaking)
 
 - **`AllowList<P>`** replaces `Vec<SmolStr>` in `Network`, `Filesystem`, `HostQuery`, `Kms`,

@@ -13,10 +13,10 @@ use datafusion::logical_expr::Expr;
 pub struct FilterApplication {
     /// Indices into the filter list the source handles completely (the
     /// planner removes the corresponding `Filter` ops).
+    ///
+    /// The planner keeps every other filter, so leave out one the source
+    /// applies only approximately.
     pub fully_handled: Vec<usize>,
-    /// Indices the source handles approximately (planner keeps a
-    /// verifying `Filter`).
-    pub partially_handled: Vec<usize>,
 }
 
 /// Result of consulting a projection-pushdown source.
