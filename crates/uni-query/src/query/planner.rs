@@ -258,21 +258,13 @@ fn collect_expr_parameters(expr: &Expr, names: &mut Vec<String>) {
 /// alias or its source reads, the part is left as written.
 fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Expr>) -> Expr {
     windows::rewrite_with_bound(expr.clone(), &[], &|part, bound| {
-        // A window is computed below the projection, so its aliases are
-        // resolved where it is planned (`ClauseWindows`).
-        if matches!(
-            part,
-            Expr::FunctionCall {
-                window_spec: Some(_),
-                ..
-            }
-        ) {
-            return Some(part.clone());
-        }
-        aliases
+        let named = aliases
             .get(&part.column_name())
             .filter(|source| !may_read(part, bound) && !may_read(source, bound))
-            .cloned()
+            .cloned();
+        // A window that is no column itself is computed below the projection,
+        // so its aliases are resolved where it is planned (`ClauseWindows`).
+        named.or_else(|| windows::is_window(part).then(|| part.clone()))
     })
 }
 

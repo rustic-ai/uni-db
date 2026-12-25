@@ -27,7 +27,7 @@ use super::required::Reads;
 use super::*;
 
 /// Whether `expr` is a window function, `f(...) OVER (...)`.
-fn is_window(expr: &Expr) -> bool {
+pub(super) fn is_window(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::FunctionCall {
