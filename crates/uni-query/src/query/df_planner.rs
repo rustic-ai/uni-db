@@ -8512,13 +8512,17 @@ impl HybridPhysicalPlanner {
         use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
 
         let input_schema = input.schema();
-        let df_schema = datafusion::common::DFSchema::try_from(input_schema.as_ref().clone())?;
-
         let session = self.session_ctx.read();
         let state = session.state();
 
         // Build translation context with variable kinds if we have a logical plan
         let tx_ctx = context_plan.map(|p| self.translation_context_for_plan(p));
+        // Every expression of a window is compiled as one of a `RETURN` is.
+        let compiler = self.expr_compiler(&state, tx_ctx.as_ref());
+        let compile = |expr: &Expr| {
+            let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &input_schema);
+            compiler.compile(&expr, &input_schema)
+        };
         // Each window with its OWN required input ordering. Two windows with
         // conflicting ORDER BY (e.g. one ASC, one DESC) cannot share a single
         // SortExec — evaluating the second over the first's ordering silently
@@ -8606,32 +8610,24 @@ impl HybridPhysicalPlanner {
                 }
             };
 
+            let row_args: &[Expr] = if matches!(args.as_slice(), [Expr::Wildcard]) {
+                &[]
+            } else {
+                args.as_slice()
+            };
+            let compiled_args = row_args.iter().map(compile).collect::<Result<Vec<_>>>()?;
+
             // `sum` over anything but a float column, and `avg` over anything
             // but a numeric one, fold by Cypher's rules, as the grouped
             // aggregates do: DataFusion's cast below summed the strings '12'
             // and '3' to 15, failed on durations and on every schemaless
             // (encoded) property, and wrapped an integer sum on overflow.
-            let cypher_sum = match (name_lower.as_str(), args.as_slice()) {
-                ("sum" | "avg", [arg]) if !matches!(arg, Expr::Wildcard) => {
-                    use datafusion::arrow::datatypes::DataType as D;
-                    let arg_type = cypher_expr_to_df(arg, tx_ctx.as_ref())?.get_type(&df_schema);
-                    let float = matches!(arg_type, Ok(D::Float16 | D::Float32 | D::Float64));
-                    let integer = matches!(
-                        arg_type,
-                        Ok(D::Int8
-                            | D::Int16
-                            | D::Int32
-                            | D::Int64
-                            | D::UInt8
-                            | D::UInt16
-                            | D::UInt32
-                            | D::UInt64)
-                    );
-                    if name_lower == "sum" {
-                        !float
-                    } else {
-                        !float && !integer
-                    }
+            let cypher_sum = match (name_lower.as_str(), compiled_args.as_slice()) {
+                ("sum" | "avg", [arg]) => {
+                    let arg_type = arg.data_type(&input_schema)?;
+                    let native =
+                        arg_type.is_floating() || (name_lower == "avg" && arg_type.is_integer());
+                    !native
                 }
                 _ => false,
             };
@@ -8652,69 +8648,30 @@ impl HybridPhysicalPlanner {
                 window_fn_def = WindowFunctionDefinition::AggregateUDF(Arc::new(udaf));
             }
 
-            // Translate argument expressions to physical expressions
-            let physical_args: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
-                if args.is_empty() || matches!(args.as_slice(), [Expr::Wildcard]) {
-                    // COUNT(*) or zero-arg functions (row_number, rank, dense_rank)
-                    if is_aggregate {
-                        vec![create_physical_expr(
-                            &datafusion::logical_expr::lit(1),
-                            &df_schema,
-                            state.execution_props(),
-                        )?]
-                    } else {
-                        // Manual window functions with no args (row_number, rank, dense_rank)
-                        vec![]
-                    }
-                } else {
-                    args.iter()
-                        .map(|arg| {
-                            let arg = crate::query::df_graph::raw_bytes_marker::encoded_input(
+            let physical_args = if compiled_args.is_empty() && is_aggregate {
+                // `count(*)` counts rows.
+                vec![datafusion::physical_expr::expressions::lit(1_i64)]
+            } else {
+                compiled_args
+                    .into_iter()
+                    .map(|arg| match name_lower.as_str() {
+                        // Only a float SUM and a numeric AVG reach DataFusion's
+                        // own, and both take Float64. (An integer SUM is Cypher's,
+                        // above: DataFusion's wraps on overflow.)
+                        "sum" | "avg" if !cypher_sum => {
+                            Ok(datafusion::physical_expr::expressions::cast(
                                 arg,
                                 &input_schema,
-                            );
-                            let df_expr = cypher_expr_to_df(&arg, tx_ctx.as_ref())?;
-                            let mut df_expr = Self::resolve_udfs(&df_expr, &state)?;
-
-                            // Cast numeric types only for SUM/AVG aggregate functions:
-                            // only a float SUM and a numeric AVG reach DataFusion's
-                            // own, and both take Float64. (An integer SUM is Cypher's,
-                            // above: DataFusion's wraps on overflow. Casting every
-                            // argument to Int64 also truncated each float before it
-                            // was added: `sum(0.5, 1.25) OVER ()` returned 1.)
-                            if is_aggregate && !cypher_sum {
-                                let cast_type = match name_lower.as_str() {
-                                    "sum" | "avg" => {
-                                        Some(datafusion::arrow::datatypes::DataType::Float64)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(target_type) = cast_type {
-                                    df_expr = DfExpr::Cast(datafusion::logical_expr::Cast::new(
-                                        Box::new(df_expr),
-                                        target_type,
-                                    ));
-                                }
-                            }
-
-                            let arg =
-                                create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                    .map_err(|e| {
-                                        crate::typed_error::anyhow_with(
-                                            format!("Failed to create physical expr: {}", e),
-                                            e,
-                                        )
-                                    })?;
-                            // `count` reads no value, only which are equal, so
-                            // it counts keys, as the grouped `count` does.
-                            if window_distinct && name_lower == "count" {
-                                float_equivalence_key(arg, df_schema.as_arrow())
-                            } else {
-                                Ok(arg)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                };
+                                datafusion::arrow::datatypes::DataType::Float64,
+                            )?)
+                        }
+                        // `count` reads no value, only which are equal, so
+                        // it counts keys, as the grouped `count` does.
+                        "count" if window_distinct => float_equivalence_key(arg, &input_schema),
+                        _ => Ok(arg),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
 
             // Over a column of any value, `min` and `max` order the values, where
             // DataFusion's own order their encodings.
@@ -8736,26 +8693,10 @@ impl HybridPhysicalPlanner {
                 window_spec
                     .partition_by
                     .iter()
-                    .map(|e| {
-                        let e = crate::query::df_graph::raw_bytes_marker::encoded_input(
-                            e,
-                            &input_schema,
-                        );
-                        let df_expr = cypher_expr_to_df(&e, tx_ctx.as_ref())?;
-                        let df_expr = Self::resolve_udfs(&df_expr, &state)?;
-                        let expr =
-                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| {
-                                    crate::typed_error::anyhow_with(
-                                        format!("Failed to create physical expr: {}", e),
-                                        e,
-                                    )
-                                })?;
-                        // Partitions are groups, so they are keyed as groups
-                        // are: a partition compares encoded bytes, in which
-                        // equal values may differ.
-                        float_equivalence_key(expr, df_schema.as_arrow())
-                    })
+                    // Partitions are groups, so they are keyed as groups
+                    // are: a partition compares encoded bytes, in which
+                    // equal values may differ.
+                    .map(|e| float_equivalence_key(compile(e)?, &input_schema))
                     .collect::<Result<Vec<_>>>()?;
 
             // Translate ORDER BY expressions to physical sort expressions
@@ -8764,23 +8705,9 @@ impl HybridPhysicalPlanner {
                     .order_by
                     .iter()
                     .map(|sort_item| {
-                        let e = crate::query::df_graph::raw_bytes_marker::encoded_input(
-                            &sort_item.expr,
-                            &input_schema,
-                        );
-                        let df_expr = cypher_expr_to_df(&e, tx_ctx.as_ref())?;
-                        let df_expr = Self::resolve_udfs(&df_expr, &state)?;
-                        let physical_expr =
-                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| {
-                                    crate::typed_error::anyhow_with(
-                                        format!("Failed to create physical expr: {}", e),
-                                        e,
-                                    )
-                                })?;
                         Ok(datafusion::physical_expr::PhysicalSortExpr {
                             // Peers are the rows whose keys are the same.
-                            expr: window_order_key(physical_expr, df_schema.as_arrow())?,
+                            expr: window_order_key(compile(&sort_item.expr)?, &input_schema)?,
                             options: datafusion::arrow::compute::SortOptions {
                                 descending: !sort_item.ascending,
                                 nulls_first: !sort_item.ascending, // SQL standard: nulls last for ASC

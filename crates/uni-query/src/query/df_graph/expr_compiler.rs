@@ -554,21 +554,14 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
     /// Compiles a Cypher expression used as a predicate (`WHERE`).
     ///
-    /// A dynamically typed (CypherValue) result is read as a boolean through
-    /// `_cv_to_bool`, as `NOT` and `CASE WHEN` already read one: true keeps the
-    /// row, false and NULL drop it, and anything else is a type error. Without
-    /// it, `WHERE n.b` over a schemaless property failed to plan even when
-    /// every `b` was a boolean.
+    /// True keeps the row, false and NULL drop it, and anything else is a type
+    /// error, as in every condition ([`Self::as_condition`]).
     pub fn compile_predicate(
         &self,
         expr: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let compiled = self.compile(expr, input_schema)?;
-        if matches!(compiled.data_type(input_schema), Ok(DataType::LargeBinary)) {
-            return self.wrap_with_cv_to_bool(compiled);
-        }
-        Ok(compiled)
+        self.as_condition(self.compile(expr, input_schema)?, input_schema)
     }
 
     /// Compile a Cypher expression into a DataFusion PhysicalExpr.
@@ -608,10 +601,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             }
             Expr::UnaryOp { op, expr: inner } => {
                 if matches!(op, UnaryOp::Not) {
-                    let mut inner_phy = self.compile(inner, input_schema)?;
-                    if let Ok(DataType::LargeBinary) = inner_phy.data_type(input_schema) {
-                        inner_phy = self.wrap_with_cv_to_bool(inner_phy)?;
-                    }
+                    let inner_phy = self.compile_predicate(inner, input_schema)?;
                     self.compile_unary_op(op, inner_phy, input_schema)
                 } else if Self::contains_custom_expr(inner) {
                     let inner_phy = self.compile(inner, input_schema)?;
@@ -1898,7 +1888,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         );
 
         let predicate_phy = if let Some(pred) = where_clause {
-            Some(inner_compiler.compile(pred, &inner_schema)?)
+            Some(inner_compiler.compile_predicate(pred, &inner_schema)?)
         } else {
             None
         };
@@ -2056,12 +2046,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let mut scoped_ctx = None;
         let pred_compiler = self.scoped_compiler(&[variable], &mut scoped_ctx);
 
-        let mut predicate_phy = pred_compiler.compile(predicate, &inner_schema)?;
-
-        // Wrap CypherValue predicates with _cv_to_bool for proper boolean evaluation
-        if let Ok(DataType::LargeBinary) = predicate_phy.data_type(&inner_schema) {
-            predicate_phy = self.wrap_with_cv_to_bool(predicate_phy)?;
-        }
+        let predicate_phy = pred_compiler.compile_predicate(predicate, &inner_schema)?;
 
         let qt = match quantifier {
             uni_cypher::ast::Quantifier::All => QuantifierType::All,
@@ -2199,7 +2184,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             self.entity_scoped_compiler(&entity_vars, &inner_names, &mut inner_ctx_slot);
 
         let pred_phy = where_clause
-            .map(|p| inner_compiler.compile(p, &inner_schema))
+            .map(|p| inner_compiler.compile_predicate(p, &inner_schema))
             .transpose()?;
         let map_expr = raw_bytes_marker::encoded_if_raw(map_expr, &inner_schema);
         let map_phy = inner_compiler.compile(&map_expr, &inner_schema)?;
@@ -2348,7 +2333,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     /// branch, then builds a `CaseExpr` physical expression.
     ///
     /// Applies two fixes for TCK compliance:
-    /// 1. Wraps CypherValue WHEN conditions with `_cv_to_bool` for proper boolean evaluation
+    /// 1. Reads each WHEN as a condition ([`Self::as_condition`])
     /// 2. Unifies branch types when mixing LargeList and LargeBinary to avoid cast errors
     fn compile_case(
         &self,
@@ -2371,7 +2356,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let mut when_then_phy: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = when_then
             .iter()
             .map(|(w, t)| {
-                let w_phy = self.compile(&condition(w), input_schema)?;
+                let w_phy = self.compile_predicate(&condition(w), input_schema)?;
                 let t_phy = self.compile(t, input_schema)?;
                 Ok((w_phy, t_phy))
             })
@@ -2381,13 +2366,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             .as_deref()
             .map(|e| self.compile(e, input_schema))
             .transpose()?;
-
-        // Wrap CypherValue WHEN conditions with _cv_to_bool for proper boolean evaluation
-        for (w_phy, _) in &mut when_then_phy {
-            if matches!(w_phy.data_type(input_schema), Ok(DataType::LargeBinary)) {
-                *w_phy = self.wrap_with_cv_to_bool(w_phy.clone())?;
-            }
-        }
 
         // Unify branch types when mixing LargeList and LargeBinary
         let branch_types: Vec<DataType> = when_then_phy
@@ -2562,7 +2540,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let has_cv =
             is_cypher_value_type(left_type.as_ref()) || is_cypher_value_type(right_type.as_ref());
 
-        // AND/OR over a dynamically typed operand evaluate per row with
+        // AND/OR over an operand that may not be a boolean evaluate per row with
         // openCypher's rules. DataFusion's own operators take only booleans
         // (`n.b AND true` over a schemaless property failed to plan), and
         // reading the property through `_cv_to_bool` was not enough: their
@@ -2570,7 +2548,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         // decides every row, so `true OR n.i` answered true or a type error
         // depending on which rows shared a batch.
         if matches!(df_op, Operator::And | Operator::Or) {
-            if has_cv {
+            let boolean =
+                |t: &Option<DataType>| matches!(t, None | Some(DataType::Boolean | DataType::Null));
+            if !boolean(&left_type) || !boolean(&right_type) {
                 let name = if df_op == Operator::And {
                     "_cypher_and"
                 } else {
@@ -2796,10 +2776,17 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         })
     }
 
-    /// Wrap a LargeBinary (CypherValue) expression with `_cv_to_bool` conversion.
-    ///
-    /// Used when a CypherValue expression needs to be used as a boolean (e.g., in WHEN clauses).
-    fn wrap_with_cv_to_bool(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+    /// `expr` as a condition: true, false or NULL, and an error for a row where
+    /// it is anything else. A boolean column is taken as it is.
+    fn as_condition(
+        &self,
+        expr: Arc<dyn PhysicalExpr>,
+        input_schema: &Schema,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let found = expr.data_type(input_schema)?;
+        if found == DataType::Boolean {
+            return Ok(expr);
+        }
         let Some(udf) = self.state.scalar_functions().get("_cv_to_bool") else {
             return Err(anyhow!("_cv_to_bool UDF not found"));
         };
@@ -2815,12 +2802,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             },
         );
 
-        self.plan_udf_physical_expr(
-            &udf_expr,
-            &[("__cv__", DataType::LargeBinary)],
-            vec![expr],
-            "CypherValue to bool",
-        )
+        self.plan_udf_physical_expr(&udf_expr, &[("__cv__", found)], vec![expr], "condition")
     }
 
     /// Plan a binary UDF with the given name and operand types.

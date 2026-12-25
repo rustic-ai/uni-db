@@ -4309,18 +4309,7 @@ impl ScalarUDFImpl for CypherBooleanOpUdf {
         let op = self.op;
         let runtime = (op == BinaryOp::Regex).then(|| self.runtime());
         invoke_cypher_udf(args, &DataType::Boolean, |val_args| {
-            // A logical operator reads a string-encoded boolean (UNWIND over
-            // a Utf8 column) as the boolean, as the logical path's cast does.
-            let coerce_bool = |v: &Value| -> Value {
-                match v {
-                    Value::String(s) if op != BinaryOp::Regex && s == "true" => Value::Bool(true),
-                    Value::String(s) if op != BinaryOp::Regex && s == "false" => Value::Bool(false),
-                    other => other.clone(),
-                }
-            };
-            let left = coerce_bool(&val_args[0]);
-            let right = coerce_bool(&val_args[1]);
-            let eval = || crate::expr_eval::eval_binary_op(&left, &op, &right);
+            let eval = || crate::expr_eval::eval_binary_op(&val_args[0], &op, &val_args[1]);
             match &runtime {
                 Some(rt) => crate::expr_eval::REGEX_RUNTIME.sync_scope(rt.clone(), eval),
                 None => eval(),
@@ -4485,8 +4474,8 @@ impl ScalarUDFImpl for CypherPowUdf {
 
 // ============================================================================
 // _cv_to_bool(value) -> Boolean
-// Decode CypherValue (LargeBinary) to boolean for boolean context (WHERE, CASE WHEN).
-// This is the ONLY extract UDF we keep - all other operations route through Cypher UDFs.
+// A value of any type as a condition (WHERE, CASE WHEN, NOT): a boolean or NULL,
+// and an error for anything else.
 // ============================================================================
 
 pub fn create_cv_to_bool_udf() -> ScalarUDF {
@@ -4501,7 +4490,7 @@ struct CvToBoolUdf {
 impl CvToBoolUdf {
     fn new() -> Self {
         Self {
-            signature: Signature::exact(vec![DataType::LargeBinary], Volatility::Immutable),
+            signature: Signature::any(1, Volatility::Immutable),
         }
     }
 }
@@ -4531,17 +4520,32 @@ impl ScalarUDFImpl for CvToBoolUdf {
                 let b = cv_bool(bytes)?;
                 Ok(ColumnarValue::Scalar(ScalarValue::Boolean(b)))
             }
-            ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None))),
+            ColumnarValue::Scalar(ScalarValue::Boolean(b)) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(*b)))
+            }
+            ColumnarValue::Scalar(scalar) if scalar.is_null() => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)))
+            }
+            ColumnarValue::Scalar(scalar) => condition(&scalar_to_value(scalar)?)
+                .map(|b| ColumnarValue::Scalar(ScalarValue::Boolean(b))),
+            ColumnarValue::Array(arr) if *arr.data_type() == DataType::Boolean => {
+                Ok(ColumnarValue::Array(Arc::clone(arr)))
+            }
             ColumnarValue::Array(arr) => {
-                let lb_arr = arr
-                    .as_any()
-                    .downcast_ref::<arrow_array::LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "_cv_to_bool(): expected LargeBinary array, got {:?}",
-                            arr.data_type()
-                        ))
-                    })?;
+                let Some(lb_arr) = arr.as_any().downcast_ref::<arrow_array::LargeBinaryArray>()
+                else {
+                    // No value of another type is a boolean, so the first one
+                    // that is not null is the error.
+                    let nulls = arr.logical_nulls();
+                    let first =
+                        (0..arr.len()).find(|&i| nulls.as_ref().is_none_or(|n| n.is_valid(i)));
+                    if let Some(row) = first {
+                        condition(&get_value_from_array(arr, row, None)?)?;
+                    }
+                    return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new_null(
+                        arr.len(),
+                    ))));
+                };
 
                 let mut builder = arrow_array::builder::BooleanBuilder::with_capacity(lb_arr.len());
 
@@ -5035,14 +5039,19 @@ fn cv_bool(bytes: &[u8]) -> DFResult<Option<bool>> {
         _ => {
             let value =
                 uni_common::cypher_value_codec::decode(bytes).map_err(|e| cv_decode_error(&e))?;
-            uni_common::semantics::truth(&value).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "TypeError: expected a boolean, got {}",
-                    e.found()
-                ))
-            })
+            condition(&value)
         }
     }
+}
+
+/// `value` as a condition; `None` is null.
+fn condition(value: &Value) -> DFResult<Option<bool>> {
+    uni_common::semantics::truth(value).map_err(|e| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "InvalidArgumentType: expected a boolean, got {}",
+            e.found()
+        ))
+    })
 }
 
 // ============================================================================
@@ -7273,6 +7282,21 @@ mod tests {
             vec![Some(true), None, Some(false)]
         );
         assert!(array(&[Value::Bool(true), Value::Int(0)]).is_err());
+
+        // A column of another type holds no boolean, only nulls.
+        let texts = |vs: Vec<Option<&str>>| {
+            let len = vs.len();
+            call(
+                ColumnarValue::Array(Arc::new(arrow_array::StringArray::from(vs))),
+                len,
+            )
+        };
+        assert!(texts(vec![None, Some("true")]).is_err());
+        let ColumnarValue::Array(nulls) = texts(vec![None, None]).expect("nulls") else {
+            panic!("expected an array");
+        };
+        assert_eq!((nulls.len(), nulls.null_count()), (2, 2));
+        assert_eq!(*nulls.data_type(), DataType::Boolean);
     }
 
     /// A blob that does not decode became a NULL indistinguishable from a

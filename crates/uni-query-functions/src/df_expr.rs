@@ -2986,21 +2986,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         }
         DfExpr::Not(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
-            let inner_type = type_of(&coerced_inner, schema).ok();
-            let final_inner = if inner_type
-                .as_ref()
-                .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8))
-            {
-                datafusion::logical_expr::cast(coerced_inner, DataType::Boolean)
-            } else if inner_type
-                .as_ref()
-                .is_some_and(|t| matches!(t, DataType::LargeBinary))
-            {
-                dummy_udf_expr("_cv_to_bool", vec![coerced_inner])
-            } else {
-                coerced_inner
-            };
-            Ok(DfExpr::Not(Box::new(final_inner)))
+            Ok(DfExpr::Not(Box::new(as_condition(coerced_inner, schema))))
         }
         DfExpr::IsNull(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
@@ -3049,7 +3035,22 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
     }
 }
 
-/// Coerce AND/OR operands to Boolean when they are Null, Utf8, or LargeBinary.
+/// `expr` as a condition: true, false or null, and an error for a row where it
+/// is anything else. openCypher converts nothing to a boolean, a text least.
+///
+/// A type that is not known here is that of a comparison this pass made, which
+/// is a boolean, or null.
+fn as_condition(expr: DfExpr, schema: &datafusion::common::DFSchema) -> DfExpr {
+    use datafusion::arrow::datatypes::DataType;
+
+    match type_of(&expr, schema) {
+        Ok(DataType::Boolean) | Err(_) => expr,
+        Ok(DataType::Null) => datafusion::logical_expr::cast(expr, DataType::Boolean),
+        Ok(_) => dummy_udf_expr("_cv_to_bool", vec![expr]),
+    }
+}
+
+/// `AND` and `OR` over operands that are not both known to be booleans.
 fn coerce_logical_operands(
     left: DfExpr,
     right: DfExpr,
@@ -3057,58 +3058,36 @@ fn coerce_logical_operands(
     schema: &datafusion::common::DFSchema,
 ) -> Option<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::Operator;
 
-    if !matches!(
-        op,
-        datafusion::logical_expr::Operator::And | datafusion::logical_expr::Operator::Or
-    ) {
-        return None;
-    }
-    let left_type = type_of(&left, schema).ok();
-    let right_type = type_of(&right, schema).ok();
-    let left_needs_cast = left_type
-        .as_ref()
-        .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8));
-    let right_needs_cast = right_type
-        .as_ref()
-        .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8));
-    // A CypherValue, or a value no boolean cast reads (a temporal, a number
-    // from a function call): the per-row evaluator, which lets a dominating
-    // operand decide (`true OR date(..)` is true) and otherwise rejects it.
-    let dynamic = |t: &Option<DataType>| {
-        t.as_ref().is_some_and(|t| {
-            !t.is_null() && !matches!(t, DataType::Boolean | DataType::Utf8 | DataType::LargeUtf8)
-        })
+    let name = match op {
+        Operator::And => "_cypher_and",
+        Operator::Or => "_cypher_or",
+        _ => return None,
     };
-    let left_is_lb = dynamic(&left_type);
-    let right_is_lb = dynamic(&right_type);
-    if !(left_needs_cast || right_needs_cast || left_is_lb || right_is_lb) {
+    let types = [type_of(&left, schema).ok(), type_of(&right, schema).ok()];
+    if types.iter().flatten().all(|t| *t == DataType::Boolean) {
         return None;
     }
-    if left_is_lb || right_is_lb {
-        // A dynamically typed operand: evaluate per row with openCypher's
-        // rules. DataFusion's own `AND`/`OR` over `_cv_to_bool` skipped the
+    if types
+        .iter()
+        .flatten()
+        .any(|t| !t.is_null() && *t != DataType::Boolean)
+    {
+        // An operand of another type, or of one that is only known for each
+        // row: evaluate per row with openCypher's rules, where a deciding
+        // operand decides (`true OR date(..)` is true) and any other is an
+        // error. DataFusion's own `AND`/`OR` over `_cv_to_bool` skipped the
         // right operand when the left one decided the whole batch, so
         // `true OR n.i` answered true or a type error depending on which
         // rows shared a batch.
-        let name = if op == datafusion::logical_expr::Operator::And {
-            "_cypher_and"
-        } else {
-            "_cypher_or"
-        };
         return Some(dummy_udf_expr(name, vec![left, right]));
     }
-    let coerced_left = if left_needs_cast {
-        datafusion::logical_expr::cast(left, DataType::Boolean)
-    } else {
-        left
-    };
-    let coerced_right = if right_needs_cast {
-        datafusion::logical_expr::cast(right, DataType::Boolean)
-    } else {
-        right
-    };
-    Some(binary_expr(coerced_left, op, coerced_right))
+    Some(binary_expr(
+        as_condition(left, schema),
+        op,
+        as_condition(right, schema),
+    ))
 }
 
 /// Handle LargeBinary (CypherValue) operands in binary expressions.
@@ -4037,7 +4016,7 @@ fn coerce_case_expr(
         .map(|e| apply_type_coercion(e, schema).map(Box::new))
         .transpose()?;
     // A searched CASE (`CASE WHEN <bool> THEN ...`, no operand) has boolean WHEN
-    // conditions, so a schemaless LargeBinary CypherValue WHEN is coerced to bool.
+    // conditions, and one that is not is an error where a row reaches it.
     // A simple CASE (`CASE <operand> WHEN <value> THEN ...`) instead compares the
     // operand against each WHEN *value* — that value is NOT a boolean. Wrapping it
     // in `_cv_to_bool` (whose UDF return type is Null) makes the comparison the
@@ -4050,10 +4029,7 @@ fn coerce_case_expr(
         .map(|(w, t)| {
             let cw = apply_type_coercion(w, schema)?;
             let cw = if is_searched_case {
-                match type_of(&cw, schema).ok() {
-                    Some(DataType::LargeBinary) => dummy_udf_expr("_cv_to_bool", vec![cw]),
-                    _ => cw,
-                }
+                as_condition(cw, schema)
             } else {
                 cw
             };
