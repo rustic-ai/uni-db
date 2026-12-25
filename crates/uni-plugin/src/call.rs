@@ -105,6 +105,7 @@ impl fmt::Display for Arity {
         match (self.least, self.most) {
             (0, Some(0)) => f.write_str("no arguments"),
             (least, Some(most)) if least == most => write!(f, "{most} {}", noun(most)),
+            (least, Some(most)) if least + 1 == most => write!(f, "{least} or {most} arguments"),
             (least, Some(most)) => write!(f, "{least} to {most} arguments"),
             (least, None) => write!(f, "at least {least} {}", noun(least)),
         }
