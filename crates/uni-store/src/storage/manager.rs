@@ -1519,9 +1519,17 @@ impl StorageManager {
     }
 
     /// The newest version of every table and index dataset.
+    ///
+    /// A table listed under the name of its file, for want of its own, is left
+    /// out: a manifest names it once something is written to it by its name.
+    /// Until then it has no rows, as only a crash before its type was saved in
+    /// the catalog leaves one, and what that wrote is undone.
     async fn head_versions(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         let mut versions = std::collections::BTreeMap::new();
         for table in self.head.table_names().await? {
+            if table_names::is_cut(&table) {
+                continue;
+            }
             if let Some(version) = self.head.get_table_version(&table).await? {
                 versions.insert(table, version);
             }

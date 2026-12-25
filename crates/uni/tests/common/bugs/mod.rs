@@ -319,3 +319,6 @@ pub mod names_differing_in_case;
 
 // Equal values are one to MERGE, DISTINCT, joins, windows and CASE.
 pub mod equal_values_are_one;
+// A crash between a flush's tables and its manifest, for names no file name holds.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod long_names_crash_recovery;

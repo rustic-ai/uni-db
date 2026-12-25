@@ -288,7 +288,7 @@ pub(crate) fn cut(name: &str, readable: &str) -> String {
 const CUT_HASH: usize = 32;
 
 /// Whether `file` is what [`cut`] makes; the name of no table is.
-fn is_cut(file: &str) -> bool {
+pub(crate) fn is_cut(file: &str) -> bool {
     file.strip_prefix('h')
         .and_then(|rest| rest.split_once('-'))
         .is_some_and(|(hash, _)| {
