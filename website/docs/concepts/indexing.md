@@ -833,6 +833,8 @@ storage/
         └── Paper/index.lance        # UID → VID index
 ```
 
+Labels in another style than `Paper` have a hash in the names of their directories, and their index datasets are under `indexes_x/`; see [Schema Design](../guides/schema-design.md).
+
 ---
 
 ## Predicate Pushdown

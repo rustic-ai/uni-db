@@ -1133,6 +1133,7 @@ impl StorageBackend for LanceDbBackend {
     }
 
     fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>) {
+        cut.set_stored_names(Arc::clone(self.directory.stored_names()));
         let _ = self.read_cut.set(cut);
     }
 

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::backend::table_names::StoredNames;
 use crate::backend::types::{FilterExpr, Scalar};
+use crate::storage::read_cut::ReadCut;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
 use arrow_array::{Array, RecordBatch, StringArray, UInt64Array};
@@ -22,6 +24,7 @@ fn uid_to_hex(uid: &UniId) -> String {
 }
 
 pub struct UidIndex {
+    label: String,
     uri: String,
     /// The store's read cut: lookups read the version it publishes, writes
     /// record theirs.
@@ -30,22 +33,23 @@ pub struct UidIndex {
 
 impl UidIndex {
     pub fn new(base_uri: &str, label: &str) -> Self {
-        let (root, dir) = crate::backend::table_names::index_dir(label);
-        let dir = crate::location::uri_path(base_uri, &dir);
-        let uri = format!("{base_uri}/{root}/uni_id_to_vid/{dir}/index.lance");
         Self {
-            uri,
+            label: label.to_owned(),
+            uri: Self::uri(base_uri, label, &StoredNames::default()),
             cut: crate::storage::index_datasets::DatasetCut::none(),
         }
     }
 
+    fn uri(base_uri: &str, label: &str, names: &StoredNames) -> String {
+        let path = names.uid_index(label);
+        format!("{base_uri}/{}", crate::location::uri_path(base_uri, &path))
+    }
+
     /// The index under `base_uri`'s read cut `cut`.
     #[must_use]
-    pub fn with_read_cut(
-        mut self,
-        base_uri: &str,
-        cut: std::sync::Arc<crate::storage::read_cut::ReadCut>,
-    ) -> Self {
+    pub fn with_read_cut(mut self, base_uri: &str, cut: Arc<ReadCut>) -> Self {
+        let names = ReadCut::stored_names(Some(&cut));
+        self.uri = Self::uri(base_uri, &self.label, &names);
         self.cut =
             crate::storage::index_datasets::DatasetCut::new(Some(cut), base_uri, &self.uri, true);
         self

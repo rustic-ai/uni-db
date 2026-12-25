@@ -1181,7 +1181,7 @@ impl LanceBranching {
         if let Some(directory) = &self.directory {
             return directory.dataset_uri(table);
         }
-        let table = super::table_names::file_name(table);
+        let table = super::table_names::StoredNames::default().table(table);
         let table = crate::location::uri_path(&self.base_uri, &table);
         if self.base_uri.ends_with('/') {
             format!("{}{table}.lance", self.base_uri)

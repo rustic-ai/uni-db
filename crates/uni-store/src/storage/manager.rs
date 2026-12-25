@@ -8391,14 +8391,12 @@ mod indexed_entity_tests {
             indexed_entity_of("adjacency_HAS_PART_bwd").as_deref(),
             Some("HAS_PART")
         );
-        assert_eq!(
-            indexed_entity_of("indexes_x/x-a-20-b/content_inverted").as_deref(),
-            Some("a b")
-        );
-        assert_eq!(
-            indexed_entity_of("indexes_x/uni_id_to_vid/x-a-20-b/i"),
-            None
-        );
+        let names = crate::backend::table_names::StoredNames::default();
+        for label in ["a b", "doc", "Doc"] {
+            let postings = names.postings(label, "content", "inverted");
+            assert_eq!(indexed_entity_of(&postings).as_deref(), Some(label));
+            assert_eq!(indexed_entity_of(&names.uid_index(label)), None);
+        }
         assert_eq!(indexed_entity_of("vertices_a/b").as_deref(), Some("a/b"));
         assert_eq!(
             indexed_entity_of("indexes/Doc/content_inverted").as_deref(),

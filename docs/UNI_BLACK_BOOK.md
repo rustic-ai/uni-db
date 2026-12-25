@@ -2023,13 +2023,19 @@ The 3-tier design provides:
 ### Per-Label Vertex Tables (`vertices_{label}`)
 
 **File names.** A table is known by its logical name (`vertices_a b`) in the manifest, the read
-cut, the fork registry and every lock. `table_names::file_name` turns it into the name of its
-`.lance` directory, in `LanceDirectory` and `LanceBranching` only: unchanged, unless it holds
-whitespace, a control character, `/`, `\` or `?`, then `names::escaped` (`x-vertices_a-20-b`), which
-`table_of_file` reads back. No plain table starts with `x-`. A table with a `?` that already has a
-file under its plain name when the directory is opened keeps it. Index datasets of labels that need
-escaping live under `indexes_x/`, since a label may be called like an escaped one
-(`table_names::index_dir`); whatever lists `indexes/` goes through `INDEX_ROOTS`.
+cut, the fork registry and every lock. `table_names::StoredNames` turns it into the name of its
+`.lance` directory, and `table_of_file` reads it back. A file system may ignore case, so of the
+spellings of a name one at most is a file name as it is: `Paper` for a label, `KNOWS` for a
+relationship type, `title` for a property, in ASCII. Every other name is marked with 16 digits of
+its blake3 hash: `c<hash>-vertices_ResearchPaper`, and `x<hash>-vertices_a-20-b` (`names::escaped`)
+if it holds whitespace, a control character, `/`, `\` or `?`. The name alone decides, not which
+spelling came first, so a reopened store, a fork and a read-only handle that knows nothing of the
+other spelling agree. What earlier releases wrote under a plain name keeps it: `LanceDirectory`
+lists the files once when it connects, and a name that differs from one of them only in case is
+marked. Datasets of indexes (UID, inverted, sparse, JSON) follow the same rule, by label and by
+property; those of marked labels live under `indexes_x/`, since a label may be called like a marked
+one. They get the listing through `ReadCut::stored_names`; whatever lists `indexes/` goes through
+`INDEX_ROOTS`.
 
 Each label gets its own Lance table with typed columns:
 

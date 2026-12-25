@@ -622,3 +622,235 @@ async fn other_routes_take_the_name_as_written() -> anyhow::Result<()> {
     done(&wrong);
     Ok(())
 }
+
+/// Every directory under `root`.
+fn directories(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                open.push(entry.path());
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Fails if two directories are one where the file system ignores case.
+///
+/// This one may well tell them apart, so the names are compared in one case.
+fn assert_apart(root: &std::path::Path) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashMap::new();
+    for dir in directories(root)? {
+        let folded = dir.to_string_lossy().to_lowercase();
+        if let Some(other) = seen.insert(folded, dir.clone()) {
+            anyhow::bail!("{} and {}", other.display(), dir.display());
+        }
+    }
+    Ok(())
+}
+
+/// The directories of tables under `root`, by table.
+fn tables(root: &std::path::Path) -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
+    let mut tables = Vec::new();
+    for dir in directories(root)? {
+        let name = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if let Some(file) = name.strip_suffix(".lance")
+            && file != "index"
+        {
+            let table = uni_store::backend::table_names::table_of_file(file).into_owned();
+            tables.push((table, dir));
+        }
+    }
+    tables.sort();
+    Ok(tables)
+}
+
+const LABELS: [&str; 3] = ["paper", "Paper", "PAPER"];
+const TYPES: [&str; 3] = ["knows", "KNOWS", "Knows"];
+
+/// Declares `label` with an inverted index on each of two properties.
+async fn declare_indexed(db: &Uni, label: &str) -> anyhow::Result<()> {
+    let list = DataType::List(Box::new(DataType::String));
+    let mut schema = db
+        .schema()
+        .label(label)
+        .property_nullable("id", DataType::Int64);
+    for property in ["tags", "Tags"] {
+        schema = schema.property_nullable(property, list.clone()).index(
+            property,
+            uni_db::api::schema::IndexType::Inverted(
+                uni_common::core::schema::InvertedIndexConfig {
+                    name: format!("inv_{label}_{property}"),
+                    label: label.to_owned(),
+                    property: property.to_owned(),
+                    normalize: true,
+                    max_terms_per_doc: 100,
+                    metadata: Default::default(),
+                },
+            ),
+        );
+    }
+    schema.apply().await?;
+    Ok(())
+}
+
+/// Each label has the vertex `i` of its place in `LABELS`, and `extra` more.
+async fn check_labels(session: &Session, extra: i64, at: &str, wrong: &mut Vec<String>) {
+    for (i, label) in LABELS.iter().enumerate() {
+        let all = format!("[Int({})]", 1 + extra);
+        let one = format!("[Int({i})]");
+        let statements = [
+            (format!("MATCH (n:{label}) RETURN count(n) AS c"), &all),
+            (
+                format!(
+                    "MATCH (n:{label}) WHERE ANY(t IN n.tags WHERE t IN ['{label}']) RETURN n.id"
+                ),
+                &one,
+            ),
+            (
+                format!(
+                    "MATCH (n:{label}) WHERE ANY(t IN n.Tags WHERE t IN ['x{label}']) RETURN n.id"
+                ),
+                &one,
+            ),
+        ];
+        let cases: Vec<(&str, &str)> = statements
+            .iter()
+            .map(|(statement, expected)| (statement.as_str(), expected.as_str()))
+            .collect();
+        check(session, &cases, at, wrong).await;
+    }
+    for (i, name) in TYPES.iter().enumerate() {
+        let statement = format!("MATCH ()-[r:{name}]->() RETURN r.i AS i");
+        let expected = format!("[Int({i})]");
+        check(
+            session,
+            &[(statement.as_str(), expected.as_str())],
+            at,
+            wrong,
+        )
+        .await;
+    }
+}
+
+/// `Paper` and `paper` have files of their own also where a file system
+/// ignores case, whichever came first and whoever looks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_that_differ_in_case_never_share_a_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let uri = root.display().to_string();
+    let mut wrong = Vec::new();
+    for (i, (label, name)) in LABELS.iter().zip(TYPES).enumerate() {
+        // Each comes to a store that has the ones before.
+        let db = Uni::open(&uri).build().await?;
+        declare_indexed(&db, label).await?;
+        db.session()
+            .run(&format!(
+                "CREATE (:{label} {{id: {i}, tags: ['{label}'], Tags: ['x{label}']}})\
+                 -[:{name} {{i: {i}}}]->(:Other)"
+            ))
+            .await?;
+        db.flush().await?;
+        db.shutdown().await?;
+        assert_apart(root)?;
+    }
+    let before = tables(root)?;
+
+    let db = Uni::open(&uri).build().await?;
+    check_labels(&db.session(), 0, "reopened", &mut wrong).await;
+    let reader = Uni::open(&uri).read_only().build().await?;
+    check_labels(&reader.session(), 0, "read-only", &mut wrong).await;
+    reader.shutdown().await?;
+
+    let fork = db.session().fork("f").await?;
+    for label in LABELS {
+        fork.run(&format!("CREATE (:{label} {{id: 9}})")).await?;
+    }
+    // Known to the fork alone.
+    fork.run("CREATE (:Other)-[:kNOWS {i: 8}]->(:Other)")
+        .await?;
+    fork.run("CREATE (:Other)-[:kNOWs {i: 9}]->(:Other)")
+        .await?;
+    fork.flush().await?;
+    check_labels(&fork, 1, "fork", &mut wrong).await;
+    let own = [
+        ("MATCH ()-[r:kNOWS]->() RETURN r.i AS i", "[Int(8)]"),
+        ("MATCH ()-[r:kNOWs]->() RETURN r.i AS i", "[Int(9)]"),
+    ];
+    check(&fork, &own, "fork", &mut wrong).await;
+    drop(fork);
+    check_labels(&db.session(), 0, "beside the fork", &mut wrong).await;
+    db.shutdown().await?;
+    assert_apart(root)?;
+
+    let after = tables(root)?;
+    for table in &before {
+        assert!(after.contains(table), "{table:?} moved");
+    }
+    let mut names: Vec<&String> = after.iter().map(|(table, _)| table).collect();
+    names.dedup();
+    assert_eq!(names.len(), after.len(), "a table has two files: {after:?}");
+    done(&wrong);
+    Ok(())
+}
+
+/// Stores of earlier releases have files named like their tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_table_keeps_its_file_beside_another_spelling() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let uri = root.display().to_string();
+    let db = Uni::open(&uri).build().await?;
+    declare_indexed(&db, "paper").await?;
+    db.session()
+        .run("CREATE (:paper {id: 1})-[:knows {i: 1}]->(:paper {id: 2})")
+        .await?;
+    db.flush().await?;
+    db.shutdown().await?;
+    let mut old = Vec::new();
+    for (table, path) in tables(root)? {
+        let plain = path.with_file_name(format!("{table}.lance"));
+        std::fs::rename(path, &plain)?;
+        old.push((table, plain));
+    }
+    assert!(old.iter().any(|(table, _)| table == "vertices_paper"));
+    assert!(old.iter().any(|(table, _)| table == "deltas_knows_fwd"));
+
+    let mut wrong = Vec::new();
+    for round in 0..3 {
+        let db = Uni::open(&uri).build().await?;
+        let session = db.session();
+        if round == 1 {
+            declare_indexed(&db, "Paper").await?;
+            session
+                .run("CREATE (:Paper {id: 3})-[:KNOWS {i: 3}]->(:Paper {id: 4})")
+                .await?;
+            db.flush().await?;
+        }
+        let new = if round == 0 { ZERO } else { TWO };
+        let cases = [
+            ("MATCH (n:paper) RETURN count(n) AS c", TWO),
+            ("MATCH (n:Paper) RETURN count(n) AS c", new),
+            ("MATCH ()-[r:knows]->() RETURN r.i AS i", ONE),
+        ];
+        check(&session, &cases, &format!("round {round}"), &mut wrong).await;
+        db.shutdown().await?;
+        assert_apart(root)?;
+        let now = tables(root)?;
+        for table in &old {
+            assert!(now.contains(table), "round {round}: {table:?} moved");
+        }
+    }
+    done(&wrong);
+    Ok(())
+}

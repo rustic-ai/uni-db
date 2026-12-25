@@ -1601,8 +1601,8 @@ const MAX_SCHEMA_NAME_LEN: usize = 255;
 
 /// Maximum length of the escaped name of a table ([`names::escaped`]).
 ///
-/// The name of a file has at most 255 bytes, and a fork calls its branch of
-/// the table `fork_{uuid}_{table}`.
+/// The name of a file has at most 255 bytes, a fork calls its branch of the
+/// table `fork_{uuid}_{table}`, and a hash of 17 bytes marks the file.
 const MAX_ESCAPED_TABLE_LEN: usize = 200;
 
 /// Returns `true` if `id` is in the virtual (catalog-resolved) range.

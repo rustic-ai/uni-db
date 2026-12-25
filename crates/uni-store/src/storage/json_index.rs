@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::backend::table_names::StoredNames;
 use crate::backend::types::{FilterExpr, Scalar};
+use crate::storage::read_cut::ReadCut;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::{ListBuilder, StringBuilder, UInt64Builder};
 use arrow_array::{Array, ListArray, RecordBatch, UInt64Array};
@@ -12,6 +14,9 @@ use std::sync::Arc;
 use uni_common::core::id::Vid;
 
 pub struct JsonPathIndex {
+    label: String,
+    /// The path in letters, digits and `_`.
+    path: String,
     uri: String,
     /// The store's read cut: lookups read the version it publishes, writes
     /// record theirs (an unrecorded dataset under `indexes/` is deleted by
@@ -23,22 +28,24 @@ impl JsonPathIndex {
     pub fn new(base_uri: &str, label: &str, path: &str) -> Self {
         // Path might contain special chars like $.title -> idx_label_title
         let safe_path = path.replace(|c: char| !c.is_alphanumeric(), "_");
-        let (root, dir) = crate::backend::table_names::index_dir(label);
-        let dir = crate::location::uri_path(base_uri, &dir);
-        let uri = format!("{base_uri}/{root}/idx_{dir}_{safe_path}");
         Self {
-            uri,
+            label: label.to_owned(),
+            uri: Self::uri(base_uri, label, &safe_path, &StoredNames::default()),
+            path: safe_path,
             cut: crate::storage::index_datasets::DatasetCut::none(),
         }
     }
 
+    fn uri(base_uri: &str, label: &str, path: &str, names: &StoredNames) -> String {
+        let path = names.json_index(label, path);
+        format!("{base_uri}/{}", crate::location::uri_path(base_uri, &path))
+    }
+
     /// The index under `base_uri`'s read cut `cut`.
     #[must_use]
-    pub fn with_read_cut(
-        mut self,
-        base_uri: &str,
-        cut: Arc<crate::storage::read_cut::ReadCut>,
-    ) -> Self {
+    pub fn with_read_cut(mut self, base_uri: &str, cut: Arc<ReadCut>) -> Self {
+        let names = ReadCut::stored_names(Some(&cut));
+        self.uri = Self::uri(base_uri, &self.label, &self.path, &names);
         self.cut =
             crate::storage::index_datasets::DatasetCut::new(Some(cut), base_uri, &self.uri, true);
         self

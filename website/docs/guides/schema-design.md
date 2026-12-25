@@ -250,6 +250,13 @@ name, in which every character but ASCII letters, digits and `_` takes 4 to 8 by
 One that would take more than about 180 bytes is refused with a schema error when it
 is declared or a relationship of it is written.
 
+**File names.** Some file systems ignore case, so only one spelling of a name is
+used for a file as it is: `Paper` for labels, `KNOWS` for relationship types and
+`title` for indexed properties. The table of any other name, such as
+`ResearchPaper` or `knows`, has a hash before its name
+(`c<hash>-vertices_ResearchPaper.lance`). Tables written by releases before 7.0.0
+keep their files.
+
 ### Avoid Property Bloat
 
 ```

@@ -58,6 +58,8 @@ pub struct InvertedIndex {
     dataset: Option<Dataset>,
     /// The postings dataset under the store's read cut.
     cut: crate::storage::index_datasets::DatasetCut,
+    /// Where the postings are.
+    path: String,
     base_uri: String,
     label: String,
     property: String,
@@ -77,13 +79,15 @@ impl std::fmt::Debug for InvertedIndex {
 
 impl InvertedIndex {
     /// The location of the postings of the index on `label`'s `property`.
-    pub(crate) fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
-        let (root, dir) = crate::backend::table_names::index_dir(label);
-        let rel = format!("{dir}/{property}");
-        format!(
-            "{base_uri}/{root}/{}_inverted",
-            crate::location::uri_path(base_uri, &rel)
-        )
+    pub(crate) fn postings_path(
+        base_uri: &str,
+        label: &str,
+        property: &str,
+        cut: Option<&Arc<crate::storage::read_cut::ReadCut>>,
+    ) -> String {
+        let names = crate::storage::read_cut::ReadCut::stored_names(cut);
+        let path = names.postings(label, property, "inverted");
+        format!("{base_uri}/{}", crate::location::uri_path(base_uri, &path))
     }
 
     /// Whether the postings dataset exists: a build (even over no rows)
@@ -110,7 +114,8 @@ impl InvertedIndex {
         read_cut: Option<Arc<crate::storage::read_cut::ReadCut>>,
         at_cut: bool,
     ) -> Result<Self> {
-        let path = Self::postings_path(base_uri, &config.label, &config.property);
+        let path =
+            Self::postings_path(base_uri, &config.label, &config.property, read_cut.as_ref());
 
         // #233 Tier 1: `.ok()` mapped every open failure — permissions, a
         // corrupt manifest, IO — to "index not initialized", which a full-text
@@ -134,6 +139,7 @@ impl InvertedIndex {
         Ok(Self {
             dataset,
             cut,
+            path,
             base_uri: base_uri.to_string(),
             label: config.label.clone(),
             property: config.property.clone(),
@@ -301,7 +307,6 @@ impl InvertedIndex {
             ),
         ])?;
 
-        let path = Self::postings_path(&self.base_uri, &self.label, &self.property);
         let write_params = lance::dataset::WriteParams {
             mode: lance::dataset::WriteMode::Overwrite,
             ..Default::default()
@@ -319,7 +324,7 @@ impl InvertedIndex {
         // Retried: a losing Lance commit is retryable, and this writer used to
         // propagate it.
         let ds = crate::storage::manager::write_dataset_with_lance_conflict_retry(
-            &path,
+            &self.path,
             iter_schema,
             vec![batch],
             write_params.mode,

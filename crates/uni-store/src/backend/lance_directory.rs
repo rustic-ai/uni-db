@@ -18,7 +18,8 @@
 //!
 //! # The layout contract
 //!
-//! A table named `vertices_Person` lives at `{base_uri}/vertices_Person.lance`.
+//! A table named `vertices_Person` lives at `{base_uri}/vertices_Person.lance`;
+//! [`StoredNames`] says which names are marked instead of taken as they are.
 //! This is not an API we are given; it is a convention we must match exactly,
 //! because it is what makes primary reads and fork branch reads resolve to the
 //! same dataset. Verified against `lancedb-0.30.0`:
@@ -33,8 +34,7 @@
 
 // Rust guideline compliant
 
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -47,7 +47,7 @@ use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOpti
 use lance::session::{CacheSpec, Session};
 use lance_object_store::path::Path as ObjectPath;
 
-use super::table_names;
+use super::table_names::{self, StoredNames};
 use super::types::BackendCacheUsage;
 
 /// Keep newly created or rebuilt Uni datasets on the Lance 11 stable format.
@@ -188,9 +188,9 @@ pub struct LanceDirectory {
     store: Arc<ObjectStore>,
     /// `base_uri`'s path within `store`, as returned by `ObjectStore::from_uri`.
     base_path: ObjectPath,
-    /// The tables with a `?` that were here under their plain names when the
-    /// directory was opened, and keep them; see [`table_names::file_name`].
-    plain: Arc<HashSet<String>>,
+    /// What was here when the directory was opened, which decides what the
+    /// dataset of a table is called.
+    stored: Arc<StoredNames>,
     /// Cloud credentials / tuning knobs, re-applied on every dataset open.
     storage_options: Option<HashMap<String, String>>,
     /// Keeps `storage_options` findable by URI while this directory (or a
@@ -295,12 +295,14 @@ impl LanceDirectory {
         let (store, base_path) = ObjectStore::from_uri_and_params(registry, base_uri, &params)
             .await
             .with_context(|| format!("open object store for '{base_uri}'"))?;
-        let plain = dataset_files(&store, &base_path)
+        let mut stored = dataset_files(&store, &base_path)
             .await
-            .with_context(|| format!("list tables under '{base_uri}'"))?
-            .into_iter()
-            .filter(|file| table_names::may_have_a_plain_file(file))
-            .collect();
+            .with_context(|| format!("list tables under '{base_uri}'"))?;
+        stored.extend(
+            index_paths(&store, &base_path)
+                .await
+                .with_context(|| format!("list indexes under '{base_uri}'"))?,
+        );
         let cache_sizes = ResolvedCacheSizes {
             index_bytes: cache_sizes.index_bytes.unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
             metadata_bytes: cache_sizes
@@ -324,7 +326,7 @@ impl LanceDirectory {
             base_uri: base_uri.to_string(),
             store,
             base_path,
-            plain: Arc::new(plain),
+            stored: Arc::new(StoredNames::new(stored)),
             storage_options,
             _options_registration: options_registration,
             session: Arc::new(session),
@@ -360,7 +362,7 @@ impl LanceDirectory {
     /// lancedb-written data and with `lance_branch`, not a free choice.
     #[must_use]
     pub fn dataset_uri(&self, table: &str) -> String {
-        let table = self.file_name(table);
+        let table = self.stored.table(table);
         let table = crate::location::uri_path(&self.base_uri, &table);
         if self.base_uri.ends_with('/') {
             format!("{}{table}.{LANCE_EXTENSION}", self.base_uri)
@@ -369,13 +371,9 @@ impl LanceDirectory {
         }
     }
 
-    /// What `table`'s dataset is called here, without the extension.
-    fn file_name<'a>(&self, table: &'a str) -> Cow<'a, str> {
-        if self.plain.contains(table) {
-            table.into()
-        } else {
-            table_names::file_name(table)
-        }
+    /// The names of the files here.
+    pub(crate) fn stored_names(&self) -> &Arc<StoredNames> {
+        &self.stored
     }
 
     /// Every table in the directory, sorted.
@@ -418,7 +416,7 @@ impl LanceDirectory {
     ///
     /// Returns an error if the name is no single path segment.
     fn table_path(&self, table: &str) -> Result<ObjectPath> {
-        let file = self.file_name(table);
+        let file = self.stored.table(table);
         let segment = object_store::path::PathPart::parse(&file)
             .with_context(|| format!("table name '{table}' is no path segment"))?;
         ObjectPath::parse(format!(
@@ -543,21 +541,59 @@ impl LanceDirectory {
 }
 
 /// The names of the datasets in the directory `base`, without the extension.
-///
-/// A directory that does not exist yet has none. Treating this as an error
-/// would make `table_exists` fail on a fresh database instead of answering
-/// "no".
 async fn dataset_files(store: &ObjectStore, base: &ObjectPath) -> lance::Result<Vec<String>> {
-    let entries = match store.read_dir(base.clone()).await {
-        Ok(entries) => entries,
-        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
+    let entries = entries(store, base.clone()).await?;
     Ok(entries
         .iter()
         .filter_map(|entry| entry.strip_suffix(&format!(".{LANCE_EXTENSION}")))
         .map(str::to_owned)
         .collect())
+}
+
+/// What is in the directory `dir`.
+///
+/// A directory that does not exist yet has nothing. Treating this as an error
+/// would make `table_exists` fail on a fresh database instead of answering
+/// "no".
+async fn entries(store: &ObjectStore, dir: ObjectPath) -> lance::Result<Vec<String>> {
+    match store.read_dir(dir).await {
+        Err(e) if is_not_found(&e) => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// The paths under `base` of the directories of indexes, down to the datasets.
+///
+/// Those with postings are at `{root}/{label}/{property}_{kind}`, and a
+/// property may hold a `/`.
+async fn index_paths(store: &ObjectStore, base: &ObjectPath) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut dirs: Vec<String> = table_names::INDEX_ROOTS.map(str::to_owned).into();
+    while !dirs.is_empty() {
+        let read = std::mem::take(&mut dirs).into_iter().map(|dir| async move {
+            // As it is: `join` would percent-encode it.
+            let path = ObjectPath::parse(format!("{base}/{dir}"))
+                .with_context(|| format!("path of '{dir}'"))?;
+            anyhow::Ok((dir, entries(store, path).await?))
+        });
+        let mut below = Vec::new();
+        for (dir, entries) in futures::future::try_join_all(read).await? {
+            // Itself a dataset.
+            if entries.iter().any(|entry| entry == "_versions") {
+                continue;
+            }
+            let of_uids = dir.ends_with(&format!("/{}", table_names::UID_INDEXES));
+            for entry in entries {
+                let path = format!("{dir}/{entry}");
+                if !of_uids && !entry.ends_with("_inverted") && !entry.ends_with("_sparse") {
+                    below.push(path.clone());
+                }
+                paths.push(path);
+            }
+        }
+        dirs = below;
+    }
+    Ok(paths)
 }
 
 /// Whether a Lance error is a "not found", so a missing base directory can be

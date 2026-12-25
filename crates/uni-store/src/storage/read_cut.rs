@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 
+use crate::backend::table_names::StoredNames;
+
 tokio::task_local! {
     /// The unit the running task's commits belong to.
     static UNIT: String;
@@ -169,6 +171,8 @@ pub struct ReadCut {
     /// stream's timeout watches (#355).
     commits: std::sync::atomic::AtomicU64,
     fence: std::sync::OnceLock<Arc<crate::lease::WriteFence>>,
+    /// The names of the store's files, which decide where an index is.
+    stored_names: std::sync::OnceLock<Arc<StoredNames>>,
     last_refresh: Mutex<Option<Instant>>,
     /// Serializes standalone publishes.
     publishing: tokio::sync::Mutex<()>,
@@ -215,6 +219,7 @@ impl ReadCut {
             units_closed: tokio::sync::Notify::new(),
             commits: std::sync::atomic::AtomicU64::new(0),
             fence: std::sync::OnceLock::new(),
+            stored_names: std::sync::OnceLock::new(),
             last_refresh: Mutex::new(None),
             publishing: tokio::sync::Mutex::new(()),
             stream: Arc::new(tokio::sync::Mutex::new(())),
@@ -223,6 +228,27 @@ impl ReadCut {
             done_out_of_turn: Mutex::new(BTreeSet::new()),
             turn_changed: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Sets the names of the store's files; only the first call counts.
+    #[cfg_attr(
+        not(feature = "lance-backend"),
+        allow(dead_code, reason = "only Lance datasets are files")
+    )]
+    pub(crate) fn set_stored_names(&self, names: Arc<StoredNames>) {
+        let _ = self.stored_names.set(names);
+    }
+
+    /// The names of the files of the store under `cut`: those of a store
+    /// without any if there is no cut, or no backend named them.
+    #[cfg_attr(
+        not(feature = "lance-backend"),
+        allow(dead_code, reason = "only Lance datasets are files")
+    )]
+    pub(crate) fn stored_names(cut: Option<&Arc<Self>>) -> Arc<StoredNames> {
+        cut.and_then(|cut| cut.stored_names.get())
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// How many table commits this cut has recorded. It only grows; a flush
