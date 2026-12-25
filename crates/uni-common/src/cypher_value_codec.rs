@@ -482,40 +482,6 @@ pub fn materialize(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, UniError>
     Ok(std::borrow::Cow::Owned(encode(&decode(bytes)?)))
 }
 
-/// Decode `bytes`, or take them as opaque bytes if they are no codec value.
-///
-/// For a column nothing marks as holding one or the other. A blob of a
-/// handle's shape is an error, not opaque bytes: read as such, a list that had
-/// outlived its scope came back as the bytes of its handle, and a write stored
-/// them.
-///
-/// # Errors
-///
-/// For a blob of the shape of a handle that does not resolve, and as
-/// [`decode`] for a value nested past [`MAX_VALUE_DEPTH`].
-pub fn decode_or_opaque(bytes: &[u8]) -> Result<Value, UniError> {
-    match decode(bytes) {
-        Ok(value) => Ok(value),
-        Err(e) if is_too_deep(&e) => Err(e),
-        Err(e)
-            if bytes.first() == Some(&TAG_HANDLE)
-                && matches!(bytes.len(), HANDLE_LEN | LEGACY_HANDLE_LEN) =>
-        {
-            Err(e)
-        }
-        Err(_) => Ok(Value::Bytes(bytes.to_vec())),
-    }
-}
-
-/// Whether [`decode`] failed on a value that nests too deep, not on bytes that
-/// are no encoding.
-///
-/// What tries another reading of undecodable bytes must not try it for these.
-#[must_use]
-pub fn is_too_deep(error: &UniError) -> bool {
-    matches!(error, UniError::InvalidArgument { .. })
-}
-
 /// Decode tagged MessagePack bytes to a Value.
 ///
 /// # Errors
@@ -1941,27 +1907,6 @@ mod handle_tests {
             let err = decode(&blob).expect_err("must not resolve");
             assert!(err.to_string().contains(says), "{blob:?}: {err}");
         }
-    }
-
-    /// Opaque bytes stay readable, a handle's shape does not pass for them.
-    #[test]
-    fn a_dead_handle_is_not_opaque_bytes() {
-        let dead = {
-            let scope = HandleScope::new();
-            encode_handle(scope.register(Arc::new(list_of(8))))
-        };
-        assert!(decode_or_opaque(&dead).is_err());
-        let mut legacy = vec![TAG_HANDLE];
-        legacy.extend_from_slice(&3u64.to_le_bytes());
-        assert!(decode_or_opaque(&legacy).is_err());
-
-        for raw in [vec![0xFF, 0xFE], vec![TAG_HANDLE, 1, 2, 3]] {
-            assert_eq!(decode_or_opaque(&raw).unwrap(), Value::Bytes(raw));
-        }
-        assert_eq!(
-            decode_or_opaque(&encode(&Value::Int(3))).unwrap(),
-            Value::Int(3)
-        );
     }
 
     #[test]
