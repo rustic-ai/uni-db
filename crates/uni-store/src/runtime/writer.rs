@@ -6639,7 +6639,18 @@ impl Writer {
     /// began in is gone. The property is not declared, or cannot have the new
     /// name. Refused on a fork. Otherwise any failing step; from the intent on
     /// this handle serves nothing any more, and reopening settles the change.
-    pub async fn change_property(
+    pub fn change_property<'a>(
+        &'a self,
+        change: &'a PropertyChange,
+        running: &'a RunningStatement<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        // Boxed here, where the lifetimes are known: the compiler can't show
+        // that the bare future is `Send` inside the executor's own.
+        Box::pin(self.change_property_in_turn(change, running))
+    }
+
+    /// The steps of [`Self::change_property`].
+    async fn change_property_in_turn(
         &self,
         change: &PropertyChange,
         running: &RunningStatement<'_>,
