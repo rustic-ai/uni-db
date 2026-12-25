@@ -989,6 +989,8 @@ async fn authz_a_refused_endpoint_does_not_name_a_barred_label() -> Result<()> {
             let tx = session.tx().await?;
             let error = tx.bulk_insert_edges(ty, edge).await.unwrap_err();
             errors.push((format!("bulk_insert_edges {ty}"), error, declared.clone()));
+            // A session has one transaction at a time, and `let` ends none.
+            drop(tx);
             let tx = session.tx().await?;
             let mut bulk = tx.bulk_writer().build()?;
             let edge = uni_db::EdgeData::new(doc, plain, Default::default());

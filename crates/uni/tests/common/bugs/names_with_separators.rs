@@ -7,6 +7,8 @@
 
 use uni_db::api::schema::{IndexType, ScalarType};
 use uni_db::{DataType, Uni};
+use uni_store::backend::StorageBackend;
+use uni_store::backend::lance::LanceDbBackend;
 
 /// The rows of `statement`, each as text, sorted.
 async fn rows(session: &uni_db::Session, statement: &str) -> anyhow::Result<Vec<String>> {
@@ -406,16 +408,38 @@ async fn a_table_called_by_its_plain_name_is_still_read() -> anyhow::Result<()> 
         .await?;
     db.flush().await?;
     db.shutdown().await?;
+    // The tables of the store, each with its file.
+    let tables = || -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
+        let mut tables = Vec::new();
+        for entry in std::fs::read_dir(dir.path().join("storage"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|suffix| suffix == "lance") {
+                let file = path.file_stem().unwrap().to_string_lossy();
+                let table = uni_store::backend::table_names::table_of_file(&file);
+                tables.push((table.into_owned(), path.clone()));
+            }
+        }
+        tables.sort();
+        Ok(tables)
+    };
+    let mut plain = Vec::new();
     let mut renamed = 0;
-    for entry in std::fs::read_dir(dir.path().join("storage"))? {
-        let path = entry?.path();
-        let file = path.file_name().unwrap().to_string_lossy().into_owned();
-        if let Some(rest) = file.strip_prefix("x-") {
-            std::fs::rename(&path, path.with_file_name(rest.replace("-3f-", "?")))?;
+    for (table, path) in tables()? {
+        let old = path.with_file_name(format!("{table}.lance"));
+        if old != path {
+            std::fs::rename(&path, &old)?;
             renamed += 1;
         }
+        plain.push((table, old));
     }
     assert!(renamed >= 3, "{renamed} tables");
+    // The version of the label's table, opened beside the engine.
+    let version = || async {
+        let storage = dir.path().join("storage");
+        let backend = LanceDbBackend::connect(storage.to_str().unwrap(), None).await?;
+        backend.get_table_version("vertices_a?b").await
+    };
+    let mut stored = version().await?;
     for n in 1..=2 {
         let db = Uni::open(&uri).build().await?;
         let session = db.session();
@@ -425,6 +449,14 @@ async fn a_table_called_by_its_plain_name_is_still_read() -> anyhow::Result<()> 
         db.flush().await?;
         assert_eq!(count(&session, nodes).await?, 2 * n + 2);
         db.shutdown().await?;
+        let now = tables()?;
+        for (table, file) in &plain {
+            let files: Vec<_> = now.iter().filter(|(name, _)| name == table).collect();
+            assert_eq!(files, [&(table.clone(), file.clone())], "opened {n} times");
+        }
+        let written = version().await?;
+        assert!(written > stored, "nothing was written to the old file");
+        stored = written;
     }
     Ok(())
 }
