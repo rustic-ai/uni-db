@@ -243,9 +243,16 @@ fn _uni_db(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // BTIC temporal interval
     m.add_class::<btic::PyBtic>()?;
 
-    // The dates, times and durations Python's own types cannot hold
-    m.add_class::<temporal::PyTemporal>()?;
-    m.add_class::<temporal::PyDuration>()?;
+    // The text of durations, for `uni_db/_temporal.py`
+    // Set, not added: `add_function` would export them with `import *`.
+    m.setattr(
+        "_duration_to_text",
+        wrap_pyfunction!(temporal::duration_to_text, m)?,
+    )?;
+    m.setattr(
+        "_duration_from_text",
+        wrap_pyfunction!(temporal::duration_from_text, m)?,
+    )?;
 
     // Learned-sparse (SPLADE) vector
     m.add_class::<sparse::PySparseVector>()?;

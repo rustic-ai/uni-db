@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**223 classes, 6 module functions.**
+**228 classes, 6 module functions.**
 
 ---
 
@@ -761,6 +761,23 @@ High-performance bulk data loader.
 
 ---
 
+## `CalendarDuration`
+
+A duration with months, or one too long for a ``timedelta``.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | timedelta | CalendarDuration) -> Self` | — |
+| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `isoformat() -> str` | — |
+| `months() -> int` *(property)* | — |
+| `days() -> int` *(property)* | — |
+| `seconds() -> int` *(property)* | — |
+| `nanoseconds() -> int` *(property)* | — |
+| `parts() -> DurationParts` *(property)* | — |
+
+---
+
 ## `Calibrator`
 
 Probability calibration function (e.g. Platt scaling) for Locy scores.
@@ -1015,6 +1032,22 @@ Database-wide metrics snapshot.
 
 ---
 
+## `DateTime` — extends `datetime`
+
+A ``datetime.datetime`` with nanoseconds.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | datetime) -> Self` | — |
+| `fromisoformat(cls, date_string: str, /) -> Self` | — |
+| `nanosecond() -> int` *(property)* | — |
+| `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
+| `time() -> Time` | — |
+| `timetz() -> Time` | — |
+| `combine(cls, date: _Date, time: _Time, tzinfo: tzinfo | Literal[True] | None=True) -> Self` | — |
+
+---
+
 ## `DeriveCommandResult`
 
 Result from a Locy DERIVE command.
@@ -1079,18 +1112,32 @@ A vertex row from one side of a fork diff.
 
 ---
 
-## `Duration`
+## `Duration` — extends `timedelta`
 
-A duration of months, days and nanoseconds, each counted on its own.
+A ``timedelta`` that keeps nanoseconds, and its days apart from its hours.
 
 | Signature | Description |
 |---|---|
-| `from_parts(*, months: int=0, days: int=0, nanoseconds: int=0) -> Duration` *(static)* | — |
-| `months() -> int` *(property)* | — |
-| `days() -> int` *(property)* | — |
+| `of(cls, value: str | timedelta) -> Self` | — |
+| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `isoformat() -> str` | — |
+| `parts() -> DurationParts` *(property)* | — |
 | `nanoseconds() -> int` *(property)* | — |
-| `to_timedelta() -> timedelta` | — |
-| `total_seconds() -> float` | — |
+
+---
+
+## `DurationParts` — extends `NamedTuple`
+
+The counts a duration was written with, each on its own.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `months` | `int` |
+| `days` | `int` |
+| `seconds` | `int` |
+| `nanoseconds` | `int` |
 
 ---
 
@@ -2251,23 +2298,16 @@ Streaming data appender for a single label.
 
 ---
 
-## `Temporal`
+## `Time` — extends `time`
 
-A date, time or datetime, in every range and precision the database has.
+A ``datetime.time`` with nanoseconds.
 
 | Signature | Description |
 |---|---|
-| `kind() -> str` *(property)* | — |
-| `year() -> int | None` *(property)* | — |
-| `month() -> int | None` *(property)* | — |
-| `day() -> int | None` *(property)* | — |
-| `hour() -> int | None` *(property)* | — |
-| `minute() -> int | None` *(property)* | — |
-| `second() -> int | None` *(property)* | — |
-| `nanosecond() -> int | None` *(property)* | — |
-| `offset_seconds() -> int | None` *(property)* | — |
-| `timezone() -> str | None` *(property)* | — |
-| `to_python(*, lossy: bool=False) -> date | time` | — |
+| `of(cls, value: str | time) -> Self` | — |
+| `fromisoformat(cls, time_string: str, /) -> Self` | — |
+| `nanosecond() -> int` *(property)* | — |
+| `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
 
 ---
 
@@ -3334,6 +3374,23 @@ Builder for configuring a commit watch stream.
 
 ---
 
+## `WideDate`
+
+A date whose year no ``datetime.date`` has: before 1 or after 9999.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | date | WideDate) -> Self` | — |
+| `fromisoformat(cls, date_string: str, /) -> Self` | — |
+| `fromordinal(cls, ordinal: int, /) -> Self` | — |
+| `year() -> int` *(property)* | — |
+| `month() -> int` *(property)* | — |
+| `day() -> int` *(property)* | — |
+| `toordinal() -> int` | — |
+| `isoformat() -> str` | — |
+
+---
+
 ## `WriteLease`
 
 Write lease configuration for multi-agent coordination.
@@ -3363,6 +3420,19 @@ Synchronous facade for embedding and text generation.
 | `extract_entities(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None, entity_types: list[str | dict[str, str | None]] | None=None, schema: str | dict[str, list[str]] | None=None) -> list[ExtractedEntity]` | Extract typed entities with a kniv v7 model (the rows of ``uni.nlp.entities``). |
 | `analyze_words(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None) -> list[AnalyzedWord]` | Analyse text word by word with a kniv v7 model (the rows of ``uni.nlp.words``). |
 | `analyze_sentences(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None) -> list[AnalyzedSentence]` | Analyse text sentence by sentence with a kniv v7 model (the rows of ``uni.nlp.sentences``). |
+
+---
+
+## `ZoneOffset` — extends `tzinfo`
+
+The offset of a named zone, where this Python has no rules for it.
+
+| Signature | Description |
+|---|---|
+| `key() -> str` *(property)* | — |
+| `utcoffset(dt: datetime | None, /) -> timedelta` | — |
+| `dst(dt: datetime | None, /) -> None` | — |
+| `tzname(dt: datetime | None, /) -> str` | — |
 
 ---
 

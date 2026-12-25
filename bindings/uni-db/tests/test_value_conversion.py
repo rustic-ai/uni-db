@@ -100,6 +100,11 @@ EVERY_VALUE = [
         2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=1))
     ),
     datetime.timedelta(days=1, seconds=2, microseconds=3),
+    uni_db.Duration(hours=24),
+    uni_db.CalendarDuration(months=1, days=2, nanoseconds=3),
+    uni_db.DateTime(2024, 1, 1, 12, 0, 0, 1, nanosecond=2),
+    uni_db.Time(12, 30, nanosecond=1),
+    uni_db.WideDate(12024, 1, 1),
 ]
 
 
@@ -153,6 +158,4 @@ def test_a_map_with_the_keys_of_a_path_is_a_dict():
 def test_a_duration_beyond_a_timedelta_is_kept():
     session = uni_db.UniBuilder.temporary().build().session()
     got = session.query("RETURN duration({months: 2147483647}) AS d")[0]["d"]
-    assert got == uni_db.Duration.from_parts(months=2147483647)
-    with pytest.raises(ValueError, match="months"):
-        got.to_timedelta()
+    assert got == uni_db.CalendarDuration(months=2147483647)

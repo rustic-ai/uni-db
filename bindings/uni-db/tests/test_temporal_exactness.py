@@ -3,9 +3,10 @@
 
 """No date, time or duration changes on its way to Python or back.
 
-Python's own types count microseconds, end at the year 9999 and have no months.
-Whatever they cannot hold comes back as ``uni_db.Temporal`` or
-``uni_db.Duration``, never rounded.
+A value Python's own type holds exactly is of that type. A finer one is of a
+subclass of it (``Duration``, ``Time``, ``DateTime``), so the type a caller
+tests for does not depend on the value. Only a duration with months and a date
+past the year 9999 are of types of their own.
 """
 
 import datetime as dt
@@ -14,7 +15,14 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import uni_db
-from uni_db import Duration, Temporal
+from uni_db import (
+    CalendarDuration,
+    DateTime,
+    Duration,
+    Time,
+    WideDate,
+    ZoneOffset,
+)
 
 UTC = dt.timezone.utc
 
@@ -58,60 +66,82 @@ def test_what_python_holds_is_pythons_own(session, expression, expected):
 
 
 @pytest.mark.parametrize(
-    ("constructor", "text"),
+    ("constructor", "expected"),
     [
-        ("localtime", "12:30:00.000000001"),
-        ("time", "12:30:00.000000001+01:00"),
-        ("localdatetime", "2024-05-06T12:30:00.123456789"),
-        ("datetime", "2024-05-06T12:30:00.123456789Z"),
-        ("datetime", "2024-05-06T12:30:00.123456789+02:00[Europe/Paris]"),
-        ("datetime", "1969-12-31T23:59:59.999999999Z"),
+        ("localtime", Time(12, 30, nanosecond=1)),
+        ("time", Time(12, 30, 0, 5, dt.timezone(dt.timedelta(hours=1)), nanosecond=1)),
+        ("localdatetime", DateTime(2024, 5, 6, 12, 30, 0, 123456, nanosecond=789)),
+        ("datetime", DateTime(2024, 5, 6, 12, tzinfo=UTC, nanosecond=789)),
+        ("datetime", DateTime(1969, 12, 31, 23, 59, 59, 999999, UTC, nanosecond=999)),
     ],
 )
-def test_nanoseconds_come_back(session, constructor, text):
-    got = ask(session, f"{constructor}($t)", t=text)
-    assert isinstance(got, Temporal)
-    assert str(got) == text
-    assert got == Temporal(text)
+def test_nanoseconds_come_back(session, constructor, expected):
+    got = ask(session, f"{constructor}($t)", t=expected.isoformat())
+    assert type(got) is type(expected)
+    assert isinstance(got, (dt.time, dt.datetime))
+    assert (got, got.nanosecond) == (expected, expected.nanosecond)
     assert ask(session, "$v", v=got) == got
-    assert ask(session, f"$v = {constructor}($t)", v=got, t=text) is True
-    with pytest.raises(ValueError, match="lossy"):
-        got.to_python()
-    assert got.to_python(lossy=True).microsecond == got.nanosecond // 1000
+    assert ask(session, "$v", v=got).nanosecond == expected.nanosecond
+    query = f"$v = {constructor}($t)"
+    assert ask(session, query, v=got, t=expected.isoformat()) is True
+
+
+def test_a_named_zone_and_nanoseconds_come_back(session):
+    paris = ZoneInfo("Europe/Paris")
+    # The hour that comes twice, both times.
+    for fold in (0, 1):
+        value = DateTime(2024, 10, 27, 2, 30, tzinfo=paris, fold=fold, nanosecond=1)
+        got = ask(session, "$v", v=value)
+        assert got == value
+        assert (got.tzinfo, got.fold, got.nanosecond) == (paris, fold, 1)
 
 
 @pytest.mark.parametrize(
-    ("text", "parts"),
+    ("text", "class_", "parts"),
     [
-        ("P1M", (1, 0, 0)),
-        ("P1Y2M3DT4S", (14, 3, 4_000_000_000)),
+        ("PT23H", dt.timedelta, None),
         # A day and 24 hours are two durations to the database.
-        ("PT24H", (0, 0, 86_400_000_000_000)),
-        ("PT0.000000001S", (0, 0, 1)),
-        ("P1DT-1H", (0, 1, -3_600_000_000_000)),
-        ("P2147483647M", (2147483647, 0, 0)),
+        ("PT24H", Duration, (0, 0, 86_400, 0)),
+        ("PT25H", Duration, (0, 0, 90_000, 0)),
+        ("P1DT-1H", Duration, (0, 1, -3_600, 0)),
+        ("PT0.000000001S", Duration, (0, 0, 0, 1)),
+        ("PT-0.000000001S", Duration, (0, 0, 0, -1)),
+        ("P1M", CalendarDuration, (1, 0, 0, 0)),
+        ("P1Y2M3DT4S", CalendarDuration, (14, 3, 4, 0)),
+        ("P2147483647M", CalendarDuration, (2147483647, 0, 0, 0)),
+        # Three million years.
+        ("P1000000000D", CalendarDuration, (0, 1_000_000_000, 0, 0)),
     ],
 )
-def test_a_duration_keeps_its_parts(session, text, parts):
+def test_a_duration_keeps_its_parts(session, text, class_, parts):
     got = ask(session, "duration($t)", t=text)
-    assert isinstance(got, Duration)
-    assert (got.months, got.days, got.nanoseconds) == parts
-    months, days, nanoseconds = parts
-    assert got == Duration.from_parts(months=months, days=days, nanoseconds=nanoseconds)
-    assert hash(got) == hash(Duration(text))
+    assert type(got) is class_
+    # Whatever Python can measure is a timedelta, however it was written.
+    assert isinstance(got, dt.timedelta) == (class_ is not CalendarDuration)
+    if parts is not None:
+        assert got.parts == parts
+        assert got.isoformat() == ask(session, "toString(duration($t))", t=text)
+        assert class_.fromisoformat(text).parts == parts
     assert ask(session, "$v = duration($t)", v=got, t=text) is True
+    assert text_of(session, got) == ask(session, "toString(duration($t))", t=text)
 
 
-def test_a_month_has_no_length_in_days(session):
-    month = ask(session, "duration('P1M')")
-    with pytest.raises(ValueError, match="months"):
-        month.to_timedelta()
-    with pytest.raises(ValueError, match="microsecond"):
-        Duration("PT0.000000001S").to_timedelta()
-    with pytest.raises(OverflowError):
-        Duration.from_parts(days=10**12).to_timedelta()
-    assert Duration("PT25H").to_timedelta() == dt.timedelta(hours=25)
-    assert Duration("PT25H").total_seconds() == 90_000.0
+def test_hours_are_a_timedelta_on_both_sides_of_a_day(session):
+    for hours in (23, 24, 25, 48):
+        got = ask(session, "duration({hours: $h})", h=hours)
+        assert isinstance(got, dt.timedelta)
+        assert got == dt.timedelta(hours=hours)
+        assert hash(got) == hash(dt.timedelta(hours=hours))
+        assert got.total_seconds() == hours * 3600
+        assert dt.datetime(2024, 1, 1) + got == dt.datetime(2024, 1, 1) + (
+            dt.timedelta(hours=hours)
+        )
+
+
+def test_months_are_added_by_the_database(session):
+    month = CalendarDuration(months=1)
+    got = ask(session, "$d + $m", d=dt.date(2024, 1, 31), m=month)
+    assert got == dt.date(2024, 2, 29)
 
 
 @pytest.mark.parametrize(
@@ -130,7 +160,7 @@ def test_a_timedelta_is_a_duration(session, delta, text):
     if text is not None:
         assert text_of(session, delta) == text
     assert ask(session, "$v", v=delta) == delta
-    assert Duration(delta).to_timedelta() == delta
+    assert ask(session, "$v", v=Duration.of(delta)) == delta
 
 
 def test_a_zone_keeps_its_name(session):
@@ -192,9 +222,12 @@ def test_nanoseconds_of_a_subclass_are_kept(session):
 def test_exact_values_survive_storage(declared, flushed):
     db = uni_db.Uni.in_memory()
     values = {
-        "at": Temporal("2024-05-06T12:30:00.123456789+02:00[Europe/Paris]"),
-        "clock": Temporal("12:30:00.000000001+01:00"),
-        "every": Duration("P1Y2M3DT0.000000001S"),
+        "at": DateTime(
+            2024, 5, 6, 12, 30, 0, 123456, ZoneInfo("Europe/Paris"), nanosecond=789
+        ),
+        "clock": Time(12, 30, tzinfo=dt.timezone(dt.timedelta(hours=1)), nanosecond=1),
+        "every": CalendarDuration(years=1, months=2, days=3, nanoseconds=1),
+        "day": Duration(hours=24),
     }
     if declared:
         (
@@ -203,50 +236,41 @@ def test_exact_values_survive_storage(declared, flushed):
             .property_nullable("at", "datetime")
             .property_nullable("clock", "time")
             .property_nullable("every", "duration")
+            .property_nullable("day", "duration")
             .apply()
         )
     tx = db.session().tx()
-    tx.execute("CREATE (:E {at: $at, clock: $clock, every: $every})", values)
+    tx.execute("CREATE (:E {at: $at, clock: $clock, every: $every, day: $day})", values)
     tx.commit()
     if flushed:
         db.flush()
     row = db.session().query(
-        "MATCH (e:E) RETURN e.at AS at, e.every AS every, e.clock AS clock"
+        "MATCH (e:E) RETURN e.at AS at, e.every AS every, e.clock AS clock, e.day AS day"
     )[0]
-    assert row["at"] == values["at"]
-    assert row["every"] == values["every"]
-    assert row["clock"].nanosecond == 1
-
-
-def test_a_temporal_reads_text_and_pythons_types():
-    assert Temporal(dt.date(2024, 5, 6)) == Temporal("2024-05-06")
-    assert Temporal(dt.time(12, 30)).kind == "LOCAL TIME"
-    at = Temporal("2024-05-06T12:30:00.5+02:00[Europe/Paris]")
-    assert (at.kind, at.year, at.month, at.day) == ("DATETIME", 2024, 5, 6)
-    assert (at.hour, at.minute, at.second, at.nanosecond) == (12, 30, 0, 500_000_000)
-    assert (at.offset_seconds, at.timezone) == (7200, "Europe/Paris")
-    assert repr(at) == 'Temporal("2024-05-06T12:30:00.5+02:00[Europe/Paris]")'
-    assert at.to_python() == dt.datetime(
-        2024, 5, 6, 12, 30, 0, 500_000, ZoneInfo("Europe/Paris")
-    )
-    for text in ("tomorrow", "P1D", "2024-02-30", "12:00[Europe/Paris]"):
-        with pytest.raises(ValueError):
-            Temporal(text)
-    with pytest.raises(OverflowError):
-        Temporal("1600-01-01T00:00Z")
-    for value in (1, None, dt.timedelta(1)):
-        with pytest.raises(TypeError):
-            Temporal(value)
-    with pytest.raises(TypeError):
-        Duration(dt.date(2024, 5, 6))
+    for name, value in values.items():
+        assert type(row[name]) is type(value), name
+        assert row[name] == value, name
+    assert row["day"].parts == values["day"].parts
+    assert row["at"].tzinfo is values["at"].tzinfo
 
 
 def test_a_date_python_has_no_year_for(session):
     got = ask(session, "date({year: 12024, month: 1, day: 1})")
-    assert isinstance(got, Temporal)
-    assert (got.kind, got.year) == ("DATE", 12024)
-    with pytest.raises(OverflowError):
-        got.to_python(lossy=True)
+    assert got == WideDate(12024, 1, 1)
+    assert str(got) == ask(session, "toString(date({year: 12024, month: 1, day: 1}))")
+    assert ask(session, "$v", v=got) == got
+    assert ask(session, "$v", v=WideDate(2024, 5, 6)) == dt.date(2024, 5, 6)
+    before = ask(session, "date({year: 0, month: 2, day: 29})")
+    assert before == WideDate(0, 2, 29)
+    assert str(before) == ask(session, "toString($v)", v=before)
+
+
+def test_an_offset_pythons_rules_do_not_have(session):
+    odd = ZoneOffset("Europe/Paris", dt.timedelta(hours=5))
+    got = ask(session, "$v", v=dt.datetime(2024, 5, 6, 12, tzinfo=odd))
+    assert type(got) is dt.datetime
+    assert got.tzinfo == odd
+    assert (got.hour, got.utcoffset()) == (12, dt.timedelta(hours=5))
 
 
 def test_text_that_looks_like_a_date_is_text(session):
@@ -265,8 +289,14 @@ async def test_the_async_api_answers_the_same():
     db = await uni_db.AsyncUni.in_memory()
     session = db.session()
     paris = dt.datetime(2024, 7, 1, tzinfo=ZoneInfo("Europe/Paris"))
-    params = {"d": Duration("P1M"), "t": Temporal("12:00:00.000000001"), "p": paris}
-    row = (await session.query("RETURN $d AS d, $t AS t, $p AS p", params))[0]
-    assert row["d"] == params["d"]
+    params = {
+        "m": CalendarDuration(months=1),
+        "d": Duration(hours=24),
+        "t": Time(12, nanosecond=1),
+        "p": paris,
+    }
+    row = (await session.query("RETURN $m AS m, $d AS d, $t AS t, $p AS p", params))[0]
+    assert row["m"] == params["m"]
+    assert row["d"].parts == params["d"].parts
     assert row["t"] == params["t"]
     assert row["p"] == paris and row["p"].tzinfo is paris.tzinfo

@@ -73,6 +73,10 @@ pub mod plugin_handle;
 #[cfg(feature = "pyo3")]
 pub mod runtime;
 #[cfg(feature = "pyo3")]
+pub mod temporal;
+#[cfg(all(test, feature = "pyo3"))]
+mod test_types;
+#[cfg(feature = "pyo3")]
 pub(crate) mod watchdog;
 
 #[doc(inline)]
