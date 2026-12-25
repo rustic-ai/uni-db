@@ -343,3 +343,39 @@ async fn locy_yield_classifies_a_session_aggregate_by_session() -> Result<()> {
     );
     Ok(())
 }
+
+/// A prepared program is compiled again once a plugin comes, in the session's
+/// registry or the database's: the compiler asks both what a name is.
+#[tokio::test]
+async fn a_prepared_program_is_compiled_against_the_plugins_there_are() -> Result<()> {
+    let program = "CREATE RULE r AS MATCH (n:N) YIELD KEY n, inst.f(n.k) AS t\nQUERY r RETURN t";
+    for in_session in [true, false] {
+        let db = Uni::in_memory().build().await?;
+        let session = db.session();
+        let tx = session.tx().await?;
+        tx.execute("CREATE (:N {k: 1})").await?;
+        let on_session = session.prepare_locy(program).await?;
+        let on_tx = tx.prepare_locy(program).await?;
+
+        if in_session {
+            register_session_aggregate(&session, "inst", "f")?;
+        } else {
+            db.add_plugin(InstanceAggregate {
+                manifest: OnceLock::new(),
+            })?;
+        }
+        for (route, prepared) in [("session", &on_session), ("transaction", &on_tx)] {
+            let err = prepared
+                .execute(&[])
+                .await
+                .expect_err("a plugin aggregate in YIELD must be refused");
+            let msg = text(&err);
+            assert!(
+                msg.contains("InvalidAggregation") && msg.contains("YIELD column 't'"),
+                "{route}, in the session's registry: {in_session}: {msg}"
+            );
+        }
+        tx.rollback();
+    }
+    Ok(())
+}

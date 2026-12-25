@@ -214,8 +214,9 @@
   everything else through `SchemaManager::refuse_claimed`. Ask for all names of an
   operation at once, before its first row; a provider may be remote. Never decide by
   `virtual_label_by_name` alone: it knows only names a query has read.
-- **A plan is reused only under the same `PlanVersion`** (schema version and plugin
-  registry revision).
+- **A plan is reused only under the same `PlanVersion`** (schema version, and the
+  revisions of the database's and the session's plugin registry), a prepared Locy
+  program's compiled form too.
 
 ## Interned values — invariants
 - **A handle (`TAG_HANDLE`) lives inside one plan's execution and nowhere else.**

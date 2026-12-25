@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::api::UniInner;
 use crate::api::hooks::QueryType;
 use crate::api::impl_locy::{
     LocyEngine, LocyRuleRegistry, map_compile_error, merge_registered_rules,
@@ -21,6 +20,7 @@ use crate::api::statement::{CacheUse, StatementRun};
 use crate::api::statement_hooks::{ProgramObservation, StatementObserver};
 use crate::api::statement_stack::{stack_for, stack_for_locy};
 use crate::api::tx_gate::{Statement, TxGate};
+use crate::api::{PlanVersion, UniInner};
 use uni_common::{Result, UniError, Value};
 use uni_locy::LocyConfig;
 use uni_query::QueryResult;
@@ -28,7 +28,7 @@ use uni_query::deep_stack::{self, DropOnStack};
 
 // ── PreparedQuery ─────────────────────────────────────────────────
 
-/// Interior state for schema-staleness detection.
+/// Interior state, and what it was made against.
 struct PreparedQueryInner {
     ast: uni_query::CypherQuery,
     /// Planned under `env`, before the statement-level rewrites (applied per
@@ -39,7 +39,7 @@ struct PreparedQueryInner {
     /// Each execution binds its parameters into a copy of it, so the
     /// executor, PROFILE and every subquery plan under the same settings.
     env: uni_query::PlannerEnv,
-    version: crate::api::PlanVersion,
+    version: PlanVersion,
 }
 
 /// A prepared Cypher query with a cached logical plan.
@@ -404,13 +404,13 @@ fn parse_cypher_with_parameters(cypher: &str) -> Result<(uni_query::CypherQuery,
 
 // ── PreparedLocy ──────────────────────────────────────────────────
 
-/// Interior state for schema-staleness detection.
+/// Interior state, and what it was made against.
 struct PreparedLocyInner {
     compiled: uni_locy::CompiledProgram,
     /// Every parameter the program's text references, in order of first
     /// appearance.
     parameters: Vec<String>,
-    schema_version: u32,
+    version: PlanVersion,
 }
 
 /// A prepared Locy program with a cached compiled program.
@@ -418,7 +418,7 @@ struct PreparedLocyInner {
 /// Created via [`Session::prepare_locy()`](crate::api::session::Session::prepare_locy)
 /// or [`Transaction::prepare_locy()`](crate::api::transaction::Transaction::prepare_locy).
 /// The compiled program is cached and reused across executions. If the database
-/// schema changes, the program is automatically recompiled.
+/// schema or a registered plugin changes, the program is recompiled.
 ///
 /// A session-prepared program runs as `session.locy` does: it reads the
 /// shared graph and returns its writes as a `DerivedFactSet`. A
@@ -502,8 +502,9 @@ impl PreparedLocy {
         (plugins, observer): (uni_query::PluginContext, StatementObserver),
         (cancel, query_timeout): (CancelScope, Option<std::time::Duration>),
     ) -> Result<Self> {
+        // Read before compiling, so a change made meanwhile compiles it again.
+        let version = db.plan_version(&plugins);
         let (compiled, parameters) = compile_locy_with_registry(program, &rule_registry, &plugins)?;
-        let schema_version = db.schema.schema().schema_version;
 
         Ok(Self {
             db,
@@ -517,15 +518,15 @@ impl PreparedLocy {
             inner: std::sync::RwLock::new(PreparedLocyInner {
                 compiled,
                 parameters,
-                schema_version,
+                version,
             }),
         })
     }
 
     /// Execute the prepared Locy program with the given parameters.
     ///
-    /// Uses the cached compiled program. If the schema has changed since
-    /// preparation, the program is automatically recompiled before execution.
+    /// Uses the cached compiled program. If the schema or a plugin has changed
+    /// since preparation, the program is recompiled before execution.
     pub async fn execute(&self, params: &[(&str, Value)]) -> Result<LocyResult> {
         let param_map: HashMap<String, Value> = params
             .iter()
@@ -620,27 +621,27 @@ impl PreparedLocy {
             .await
     }
 
-    /// Re-compile if the schema has changed.
+    /// Re-compile if the schema or a plugin has changed.
     fn ensure_compiled_fresh(&self) -> Result<()> {
-        let current_version = self.db.schema.schema().schema_version;
+        let current = self.db.plan_version(&self.plugins);
 
         // Fast path: read lock only
         {
             let inner = self.inner.read().unwrap();
-            if inner.schema_version == current_version {
+            if inner.version == current {
                 return Ok(());
             }
         }
 
         // Slow path: write lock with double-check
         let mut inner = self.inner.write().unwrap();
-        if inner.schema_version == current_version {
+        if inner.version == current {
             return Ok(());
         }
 
         (inner.compiled, inner.parameters) =
             compile_locy_with_registry(&self.program_text, &self.rule_registry, &self.plugins)?;
-        inner.schema_version = current_version;
+        inner.version = current;
         Ok(())
     }
 }
