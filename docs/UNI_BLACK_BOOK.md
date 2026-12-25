@@ -1640,7 +1640,8 @@ label's table (or both delta tables), in `props_json` of the main table, in
 `overflow_json` of the tables of a node's *other* labels, and in L0.
 
 `Schema::properties` is keyed by name alone, so a label and an edge type of one
-name share one set of properties, and every step below covers the rows of both,
+name share one set of properties (while only the type is declared, they say nothing
+about nodes: `Schema::label_properties`), and every step below covers the rows of both,
 whichever the statement names. Relationships are covered even when only the
 label is declared (a flush gives the delta tables of a schemaless type the
 columns of that set); nodes only when the label is declared, since they have no

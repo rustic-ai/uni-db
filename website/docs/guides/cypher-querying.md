@@ -2288,7 +2288,7 @@ ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
 `RENAME PROPERTY` and `DROP PROPERTY` change the stored nodes or relationships with the schema: after a rename every value is under the new name, and after a drop it is gone, also if you add a property of that name later. A dropped value comes back only by restoring a snapshot taken before.
 
 - `NOT NULL`, `DEFAULT` and the description follow the new name.
-- A label and an edge type with the same name share their properties. Adding, renaming or dropping one with either `ALTER LABEL` or `ALTER EDGE TYPE` does it for the nodes and the relationships.
+- A label and an edge type with the same name share their properties. Adding, renaming or dropping one with either `ALTER LABEL` or `ALTER EDGE TYPE` does it for the nodes and the relationships. While only the edge type is declared, it says nothing about nodes with a label of that name; declaring the label checks their values.
 - Both are refused with `UniError::PropertyChangeBlocked` (Python `UniPropertyChangeBlockedError`), which names everything in the way, while:
     - an index, a constraint or a generated column uses the property; drop it first, and declare it again on the new name;
     - the database has a fork; drop it first, since a fork keeps the names it was created with;

@@ -1996,7 +1996,7 @@ pub async fn columnar_scan_vertex_batch(
         l0_prefilter,
     } = req;
     let uni_schema = storage.schema_manager().schema();
-    let label_props = uni_schema.properties.get(label);
+    let label_props = uni_schema.label_properties(label);
 
     // `build_all_props_column_for_schema_scan` assembles the whole-entity map
     // from `projected_properties` alone, so a narrowed projection yields a map

@@ -1354,7 +1354,7 @@ async fn build_search_result_batch(
     let retrieval_scores: Vec<f32> = distances.iter().map(|raw| scoring.to_score(*raw)).collect();
 
     let uni_schema = batch_ctx.host.storage().schema_manager().schema();
-    let label_props = uni_schema.properties.get(label);
+    let label_props = uni_schema.label_properties(label);
 
     let owned_props = hydrate_node_props(&vids, label, batch_ctx).await?;
     let props_map = batch_ctx.rerank_ctx.map_or(&owned_props, |r| &r.props);
@@ -1435,7 +1435,7 @@ async fn build_hybrid_search_batch(
     let fused_scores: Vec<f32> = results.iter().map(|(_, s)| *s).collect();
 
     let uni_schema = batch_ctx.host.storage().schema_manager().schema();
-    let label_props = uni_schema.properties.get(label);
+    let label_props = uni_schema.label_properties(label);
 
     let owned_props = hydrate_node_props(&vids, label, batch_ctx).await?;
     let props_map = batch_ctx.rerank_ctx.map_or(&owned_props, |r| &r.props);

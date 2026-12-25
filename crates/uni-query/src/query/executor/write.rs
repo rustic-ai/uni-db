@@ -532,7 +532,8 @@ impl Executor {
         let before = current.clone();
         let mut touched: HashSet<String> = new_props.keys().cloned().collect();
         let write_props = Self::merge_props(current, new_props, replace);
-        let mut write_props = Self::coerce_and_validate_props(write_props, schema, labels)?;
+        let mut write_props =
+            Self::coerce_and_validate_props(write_props, schema, &schema.typing_labels(labels))?;
         let effects = row_property_effects(&before, &write_props);
         // As a SET of single properties does: a map that names an auto-embed
         // source must not leave the embedding of the text before.
@@ -2761,7 +2762,7 @@ impl Executor {
     /// (normalization is a no-op without schema CRDT entries).
     fn merge_label_prefetch_safe(&self, label: &str) -> bool {
         let schema = self.storage.schema_manager().schema();
-        schema.properties.get(label).is_none_or(|props| {
+        schema.label_properties(label).is_none_or(|props| {
             !props
                 .values()
                 .any(|pm| matches!(pm.r#type, DataType::Crdt(_)))
@@ -3824,15 +3825,16 @@ impl Executor {
 
                             // DDL `DEFAULT`s for properties the pattern does not
                             // name. The writer fills the generated columns.
+                            let typing = schema.typing_labels(&n.labels);
                             schema.apply_property_defaults(
-                                n.labels.iter().map(String::as_str),
+                                typing.iter().map(String::as_str),
                                 &mut props,
                             );
 
                             // Validate/coerce against declared types, so
                             // a type mismatch is rejected here rather than silently nulled
                             // (and the row dropped) at flush — issue #68.
-                            let props = Self::coerce_and_validate_props(props, &schema, &n.labels)?;
+                            let props = Self::coerce_and_validate_props(props, &schema, &typing)?;
 
                             // Insert vertex and get back final properties (includes auto-generated embeddings)
                             let final_props = writer
@@ -4377,7 +4379,10 @@ impl Executor {
                                 .evaluate_expr(value, row, prop_manager, params, ctx)
                                 .await?;
                             let val = Self::coerce_and_validate_property_value(
-                                prop_name, val, &schema, &labels,
+                                prop_name,
+                                val,
+                                &schema,
+                                &schema.typing_labels(&labels),
                             )?;
 
                             let pv = pending_v

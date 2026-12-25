@@ -177,7 +177,7 @@ impl GraphVectorKnnExec {
 
         // Resolve property types from schema
         let uni_schema = graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(label_name.as_str());
+        let label_props = uni_schema.label_properties(label_name.as_str());
 
         let schema = Self::build_schema(&variable, &target_properties, label_props, false);
         let properties = compute_plan_properties(schema.clone());
@@ -254,7 +254,7 @@ impl GraphVectorKnnExec {
     pub fn with_optional(mut self, optional: bool) -> Self {
         if optional != self.optional {
             let uni_schema = self.graph_ctx.storage().schema_manager().schema();
-            let label_props = uni_schema.properties.get(self.label_name.as_str());
+            let label_props = uni_schema.label_properties(self.label_name.as_str());
             self.schema = Self::build_schema(
                 &self.variable,
                 &self.target_properties,
@@ -369,7 +369,7 @@ impl GraphVectorKnnExec {
     /// Whether the queried property is a multi-vector (`List<FixedSizeList>`) column.
     fn is_multivector_property(&self) -> bool {
         let uni_schema = self.graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(self.label_name.as_str());
+        let label_props = uni_schema.label_properties(self.label_name.as_str());
         matches!(
             resolve_property_type(&self.property, label_props),
             DataType::List(ref inner)
@@ -941,7 +941,7 @@ async fn build_result_batch(
             .map_err(exec_err)?;
 
         let uni_schema = graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(label_name);
+        let label_props = uni_schema.label_properties(label_name);
 
         for prop_name in target_properties {
             let data_type = resolve_property_type(prop_name, label_props);

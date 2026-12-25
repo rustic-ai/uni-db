@@ -2638,7 +2638,7 @@ impl HybridPhysicalPlanner {
         // outer FilterExec already handles them, so keeping the boundary
         // simple keeps the merge behaviour obvious.
         let label_name = self.schema.label_name_by_id(label_id)?;
-        let label_props = self.schema.properties.get(label_name);
+        let label_props = self.schema.label_properties(label_name);
         let column_type_of = |col: &str| label_props.and_then(|p| p.get(col)).map(|m| &m.r#type);
         let mut indexed_preds: Vec<Expr> = Vec::new();
         for pred in &strategy.lance_predicates {
@@ -3706,7 +3706,7 @@ impl HybridPhysicalPlanner {
         let mut properties = self.resolve_properties(variable, label_name, all_properties);
 
         // Check if any projected property is NOT in the schema (needs overflow_json)
-        let label_props = self.schema.properties.get(label_name);
+        let label_props = self.schema.label_properties(label_name);
         let has_projection_overflow = properties.iter().any(|p| {
             p != "overflow_json"
                 && !uni_common::core::schema::is_reserved_property_name(p)
@@ -5094,7 +5094,7 @@ impl HybridPhysicalPlanner {
             // For the traverse path, always use _all_props (not overflow_json) as
             // the CypherValue source since get_property_value handles _all_props directly.
             let target_label_props = if !target_label_name_str.is_empty() {
-                self.schema.properties.get(target_label_name_str)
+                self.schema.label_properties(target_label_name_str)
             } else {
                 None
             };

@@ -15,6 +15,7 @@ use object_store::ObjectStoreExt;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectStorePath;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1717,6 +1718,34 @@ impl Default for Schema {
 }
 
 impl Schema {
+    /// What the schema declares for the nodes that carry `label`.
+    ///
+    /// A label and an edge type of one name share an entry in
+    /// [`Self::properties`]. While only the edge type is declared, that entry
+    /// is not about nodes: they are of an undeclared label, hold whatever was
+    /// written, and are judged when the label is declared.
+    #[must_use]
+    pub fn label_properties(&self, label: &str) -> Option<&HashMap<String, PropertyMeta>> {
+        self.types_nodes(label)
+            .then(|| self.properties.get(label))
+            .flatten()
+    }
+
+    /// Those of a node's `labels` whose entry in [`Self::properties`] is about
+    /// nodes; see [`Self::label_properties`].
+    #[must_use]
+    pub fn typing_labels<'a>(&self, labels: &'a [String]) -> Cow<'a, [String]> {
+        if labels.iter().all(|label| self.types_nodes(label)) {
+            return Cow::Borrowed(labels);
+        }
+        let typing = labels.iter().filter(|label| self.types_nodes(label));
+        Cow::Owned(typing.cloned().collect())
+    }
+
+    fn types_nodes(&self, label: &str) -> bool {
+        self.labels.contains_key(label) || !self.edge_types.contains_key(label)
+    }
+
     /// The first property `entity` declares `NOT NULL` that `props` lacks or
     /// holds as null, in name order.
     ///
@@ -1837,6 +1866,8 @@ impl Schema {
     /// - [`EntityScope::OneOf`]: the entity carries exactly one of them. Every
     ///   alternative must declare `prop` at the same type, since a single
     ///   alternative that does not leaves its values untyped.
+    ///
+    /// For a node, pass those of its labels that [`Self::typing_labels`] gives.
     ///
     /// `None` when the scope is empty, no label in it declares `prop`, or the
     /// declarations disagree. The caller then types the column as the
@@ -4031,6 +4062,15 @@ impl<'a> SchemaDraft<'a> {
                 description,
             },
         );
+        // What an edge type of the name declares was not asked of the nodes
+        // that carry the label already: `NOT NULL` holds for writes from now
+        // on, over a column that takes the rows without a value.
+        for (_, meta) in schema.properties.get_mut(name).into_iter().flatten() {
+            if !meta.nullable {
+                meta.nullable = true;
+                meta.required_for_writes = true;
+            }
+        }
         schema.bump_version();
         Ok(id)
     }
@@ -6798,6 +6838,21 @@ mod missing_required_property_tests {
         );
         props.insert("since".into(), Value::Int(2));
         assert_eq!(schema.missing_required_property("KNOWS", &props), None);
+    }
+
+    /// What an edge type declares is not about nodes of an undeclared label of
+    /// its name, until that label is declared.
+    #[test]
+    fn an_edge_type_types_no_nodes() {
+        let mut schema = schema();
+        let labels = ["KNOWS".to_string(), "Other".to_string()];
+        assert!(schema.label_properties("KNOWS").is_none());
+        assert_eq!(*schema.typing_labels(&labels), labels[1..]);
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("KNOWS").unwrap();
+        let since = &schema.label_properties("KNOWS").unwrap()["since"];
+        assert!(since.nullable && since.required_on_write());
+        assert_eq!(*schema.typing_labels(&labels), labels);
     }
 
     #[test]

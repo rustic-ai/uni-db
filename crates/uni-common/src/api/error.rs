@@ -45,7 +45,8 @@ pub enum UniError {
     /// committable (rollback-only semantics). All further statements
     /// and `commit()` are rejected with this error; only `rollback()` (or drop)
     /// succeeds, discarding the partial writes. Start a fresh transaction to
-    /// retry.
+    /// retry. If a restore or the change of a property replaced the state of the
+    /// store meanwhile, that error ([`Self::StoreRestored`]) comes instead.
     #[error(
         "Transaction is rollback-only: a previous statement failed; the transaction can no longer be committed and must be rolled back"
     )]

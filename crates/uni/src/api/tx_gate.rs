@@ -138,7 +138,9 @@ impl TxGate {
     ///
     /// [`UniError::TransactionAlreadyCompleted`] once the transaction ended or
     /// is committing, [`UniError::TransactionRollbackOnly`] after a failed
-    /// statement, [`UniError::TransactionExpired`] past its deadline.
+    /// statement ([`UniError::StoreRestored`] if a restore or the change of a
+    /// property replaced the state it began in),
+    /// [`UniError::TransactionExpired`] past its deadline.
     pub(crate) fn check(&self) -> Result<()> {
         self.check_state(&self.state.lock())
     }
@@ -148,7 +150,7 @@ impl TxGate {
             return Err(UniError::TransactionAlreadyCompleted);
         }
         if state.rollback_only {
-            return Err(UniError::TransactionRollbackOnly);
+            return Err(self.rollback_only());
         }
         if self.deadline.is_some_and(|at| Instant::now() > at) {
             return Err(UniError::TransactionExpired {
@@ -249,9 +251,20 @@ impl TxGate {
             });
         }
         if self.state.lock().rollback_only {
-            return Err(UniError::TransactionRollbackOnly);
+            return Err(self.rollback_only());
         }
         Ok(())
+    }
+
+    /// Why only a rollback is left after a failed statement: whatever failed,
+    /// a transaction whose state of the store was replaced is to be begun
+    /// again, which is what its next statement or commit says without one.
+    fn rollback_only(&self) -> UniError {
+        let replaced = self.l0.read().state_seen.as_ref().map(|seen| seen.check());
+        match replaced {
+            Some(Err(replaced)) => replaced,
+            _ => UniError::TransactionRollbackOnly,
+        }
     }
 
     /// End the transaction; `false` when it had already ended.

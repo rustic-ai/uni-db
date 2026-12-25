@@ -131,7 +131,7 @@ type EntityScopes = HashMap<String, Option<PatternScope>>;
 ///
 /// Used to resolve a property-access expression's declared type from the graph
 /// schema (e.g. `a.id` where `a` is `(:Node)` → `Node.id`).
-fn clause_var_labels(clause: &CompiledClause) -> EntityScopes {
+fn clause_var_labels(clause: &CompiledClause, schema: &Schema) -> EntityScopes {
     use uni_cypher::ast::LabelExpr;
     fn bind(scopes: &mut EntityScopes, var: &str, scope: Option<PatternScope>) {
         let Some(existing) = scopes.get_mut(var) else {
@@ -153,6 +153,14 @@ fn clause_var_labels(clause: &CompiledClause) -> EntityScopes {
     let scope_of = |labels: &LabelExpr, node: bool| match labels {
         LabelExpr::Empty if node => PatternScope::AllOf(Vec::new()),
         LabelExpr::Empty => PatternScope::OneOf(Vec::new()),
+        // A label that types no nodes adds no type, and as one of several
+        // leaves none.
+        LabelExpr::Conjunction(v) if node => {
+            PatternScope::AllOf(schema.typing_labels(v).into_owned())
+        }
+        LabelExpr::Disjunction(v) if node && schema.typing_labels(v).len() < v.len() => {
+            PatternScope::OneOf(Vec::new())
+        }
         LabelExpr::Conjunction(v) => PatternScope::AllOf(v.clone()),
         LabelExpr::Disjunction(v) => PatternScope::OneOf(v.clone()),
     };
@@ -268,7 +276,7 @@ fn along_column_types(clauses: &[CompiledClause], schema: &Schema) -> HashMap<St
         .collect();
     let mut kinds: HashMap<String, Kind> = HashMap::new();
     for clause in clauses {
-        let labels = clause_var_labels(clause);
+        let labels = clause_var_labels(clause, schema);
         for binding in &clause.along {
             let k = kind(&binding.expr, schema, &labels);
             let slot = kinds.entry(binding.name.clone()).or_insert(Kind::Neutral);
@@ -844,7 +852,7 @@ fn infer_is_ref_value_col_type(
                 rule_catalog,
                 is_key,
                 schema,
-                &clause_var_labels(src_clause),
+                &clause_var_labels(src_clause, schema),
                 visited,
             )
         })
@@ -1948,7 +1956,7 @@ fn clause_column_types(
             continue;
         };
         let fold_names: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
-        let var_labels = clause_var_labels(clause);
+        let var_labels = clause_var_labels(clause, schema);
         let infer = |name: &str, is_key: bool| {
             infer_yield_type(
                 name,
@@ -2021,7 +2029,7 @@ fn fold_input_column_types(
     let fold_names: HashSet<&str> = fold_clause.fold.iter().map(|f| f.name.as_str()).collect();
     let mut node_vars = HashSet::new();
     collect_match_node_vars(fold_clause, &mut node_vars);
-    let var_labels = clause_var_labels(fold_clause);
+    let var_labels = clause_var_labels(fold_clause, schema);
     // By name: the rule's schema is in binding order, the clause's items in
     // YIELD order.
     let item_by_name: HashMap<String, &uni_cypher::locy_ast::LocyYieldItem> =
@@ -3339,8 +3347,8 @@ impl<'a> LocyPlanBuilder<'a> {
 
         let mut projections = Vec::new();
         let mut target_types = Vec::new();
-        let var_labels = clause_var_labels(clause);
         let graph_schema = self.planner.schema();
+        let var_labels = clause_var_labels(clause, graph_schema);
         // A clause that seeds a sibling FOLD lays its columns out as the FOLD
         // clause does: the other YIELD columns in order, then each seeded
         // column under its FOLD variable, in FOLD order (`rule_fold_layout`).

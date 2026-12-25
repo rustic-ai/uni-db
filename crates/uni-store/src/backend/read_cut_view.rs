@@ -106,7 +106,13 @@ impl StorageBackend for ReadCutBackend {
         self.inner.table_names().await
     }
 
+    /// A table the cut names exists. The inner backend remembers that a table
+    /// did not, and another handle may have created it since.
     async fn table_exists(&self, name: &str) -> Result<bool> {
+        let named = |cut: Published| cut.tables.contains_key(name);
+        if self.cut.view().is_some_and(named) {
+            return Ok(true);
+        }
         self.inner.table_exists(name).await
     }
 

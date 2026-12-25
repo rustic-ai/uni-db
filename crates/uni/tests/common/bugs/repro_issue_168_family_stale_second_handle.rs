@@ -77,6 +77,52 @@ async fn second_handle_observes_updated_property_value() -> Result<()> {
     Ok(())
 }
 
+/// The first rows of a declared label and relationship type, flushed by another
+/// handle, must be visible to a reader that asked for them before.
+///
+/// The storage backend remembers that a table does not exist, and the reader
+/// went by that after a manifest named the table.
+#[tokio::test]
+async fn second_handle_observes_tables_created_after_it_looked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().unwrap();
+    let writer = Uni::open(path).build().await?;
+    writer
+        .schema()
+        .label("Thing")
+        .property("n", DataType::String)
+        .edge_type("NEXT", &["Thing"], &["Thing"])
+        .property("w", DataType::Int64)
+        .apply()
+        .await?;
+
+    let reader = Uni::open_existing(path).read_only().build().await?;
+    let session = reader.session();
+    let patterns = [
+        "(t:Thing)",
+        "(t) WHERE t.n = 'v1'",
+        "(:Thing)-[t:NEXT]->(:Thing)",
+        "()-[t]->() WHERE t.w = 1",
+    ];
+    for (rows, at) in [(0, "before"), (1, "after")] {
+        for pattern in patterns {
+            let statement = format!("MATCH {pattern} RETURN properties(t) AS p");
+            let found = session.query(&statement).await?;
+            assert_eq!(found.len(), rows, "{at}: {pattern}");
+        }
+        if rows == 0 {
+            let tx = writer.session().tx().await?;
+            tx.execute("CREATE (t:Thing {n: 'v1'})-[:NEXT {w: 1}]->(t)")
+                .await?;
+            tx.commit().await?;
+            writer.flush().await?;
+        }
+    }
+    reader.shutdown().await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
 /// A label added by an independent writer must become visible to a reader that
 /// has already loaded the schema.
 ///

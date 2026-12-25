@@ -523,16 +523,30 @@ pub(crate) fn constraint_violation(message: String) -> anyhow::Error {
     anyhow::Error::new(uni_common::UniError::Constraint { message })
 }
 
+/// What a label or an edge type declares, by property.
+type Declared = HashMap<String, uni_common::core::schema::PropertyMeta>;
+
+/// The CRDT properties among the `declared` ones.
+fn declared_crdts(
+    declared: Option<&Declared>,
+) -> impl Iterator<Item = (&str, &uni_common::core::schema::CrdtType)> {
+    let declared = declared.into_iter().flatten();
+    declared.filter_map(|(name, meta)| match &meta.r#type {
+        uni_common::core::schema::DataType::Crdt(ct) => Some((name.as_str(), ct)),
+        _ => None,
+    })
+}
+
 /// The part of `Writer::null_replayed_unstorable_values` for one row: nulls the
-/// values of `props` that `owner` declares a type for that cannot store them.
+/// values of `props` that `owner` has `declared` a type for that cannot store them.
 fn null_unstorable(
-    schema: &uni_common::core::schema::Schema,
+    declared: Option<&Declared>,
     owner: &str,
     props: &mut Properties,
     kind: &'static str,
     id: u64,
 ) {
-    for (name, meta) in schema.properties.get(owner).into_iter().flatten() {
+    for (name, meta) in declared.into_iter().flatten() {
         let Some(value) = props.get_mut(name) else {
             continue;
         };
@@ -624,8 +638,8 @@ fn restore_replayed_bytes(
 ) {
     use crate::runtime::wal::Mutation;
 
-    let restore = |owner: &str, properties: &mut Properties| {
-        let Some(declared) = schema.properties.get(owner) else {
+    let restore = |declared: Option<&Declared>, properties: &mut Properties| {
+        let Some(declared) = declared else {
             return;
         };
         for (key, value) in properties {
@@ -648,14 +662,14 @@ fn restore_replayed_bytes(
                 labels, properties, ..
             } => {
                 for label in labels.iter() {
-                    restore(label, properties);
+                    restore(schema.label_properties(label), properties);
                 }
             }
             Mutation::InsertEdge {
                 edge_type_name: Some(name),
                 properties,
                 ..
-            } => restore(name, properties),
+            } => restore(schema.properties.get(name), properties),
             Mutation::InsertEdge { .. }
             | Mutation::DeleteEdge { .. }
             | Mutation::DeleteVertex { .. }
@@ -1544,11 +1558,8 @@ impl Writer {
         let l0 = l0.read();
         let mut found: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
-        let mut check = |entity: &str, props: &Properties| {
-            let Some(declared) = schema.properties.get(entity) else {
-                return;
-            };
-            for (name, meta) in declared {
+        let mut check = |entity: &str, declared: Option<&Declared>, props: &Properties| {
+            for (name, meta) in declared.into_iter().flatten() {
                 if !meta.nullable && props.get(name).is_none_or(Value::is_null) {
                     found.insert((entity.to_string(), name.clone()));
                 }
@@ -1561,7 +1572,7 @@ impl Writer {
             }
             let props = l0.vertex_properties.get(vid).unwrap_or(&none_v);
             for label in labels {
-                check(label, props);
+                check(label, schema.label_properties(label), props);
             }
         }
         // Keyed by `edge_types`: an edge inserted with no properties has no
@@ -1571,7 +1582,8 @@ impl Writer {
             if l0.tombstones.contains_key(eid) {
                 continue;
             }
-            check(edge_type, l0.edge_properties.get(eid).unwrap_or(&none));
+            let props = l0.edge_properties.get(eid).unwrap_or(&none);
+            check(edge_type, schema.properties.get(edge_type), props);
         }
         found.into_iter().collect()
     }
@@ -2010,14 +2022,6 @@ impl Writer {
     /// configured decode mode. Refusing it here would make the WAL unopenable.
     fn canonicalize_replayed_crdts(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
-        let declared_crdts = |owner: &str| {
-            schema.properties.get(owner).into_iter().flat_map(|props| {
-                props.iter().filter_map(|(name, meta)| match &meta.r#type {
-                    uni_common::core::schema::DataType::Crdt(ct) => Some((name.as_str(), ct)),
-                    _ => None,
-                })
-            })
-        };
         let rewrite = |props: &mut Properties,
                        name: &str,
                        ct: &uni_common::core::schema::CrdtType| {
@@ -2038,14 +2042,14 @@ impl Writer {
         } = l0_guard;
         for (vid, props) in vertex_properties.iter_mut() {
             for label in vertex_labels.get(vid).into_iter().flatten() {
-                for (name, ct) in declared_crdts(label) {
+                for (name, ct) in declared_crdts(schema.label_properties(label)) {
                     rewrite(props, name, ct);
                 }
             }
         }
         for (eid, props) in edge_properties.iter_mut() {
             if let Some(type_name) = edge_types.get(eid) {
-                for (name, ct) in declared_crdts(type_name) {
+                for (name, ct) in declared_crdts(schema.properties.get(type_name)) {
                     rewrite(props, name, ct);
                 }
             }
@@ -2078,12 +2082,14 @@ impl Writer {
         } = l0_guard;
         for (vid, props) in vertex_properties.iter_mut() {
             for label in vertex_labels.get(vid).into_iter().flatten() {
-                null_unstorable(&schema, label, props, "vertex", vid.as_u64());
+                let declared = schema.label_properties(label);
+                null_unstorable(declared, label, props, "vertex", vid.as_u64());
             }
         }
         for (eid, props) in edge_properties.iter_mut() {
             if let Some(type_name) = edge_types.get(eid) {
-                null_unstorable(&schema, type_name, props, "edge", eid.as_u64());
+                let declared = schema.properties.get(type_name);
+                null_unstorable(declared, type_name, props, "edge", eid.as_u64());
             }
         }
     }
@@ -2190,8 +2196,7 @@ impl Writer {
             // In name order, so that a row with two failures always reports
             // the same one.
             let columns: BTreeMap<&str, &str> = schema
-                .properties
-                .get(label)
+                .label_properties(label)
                 .into_iter()
                 .flatten()
                 .filter_map(|(name, meta)| {
@@ -2222,8 +2227,7 @@ impl Writer {
     /// Whether a vertex of `label` has columns computed when it is written.
     fn fills_columns_of(schema: &uni_common::core::schema::Schema, label: &str) -> bool {
         schema
-            .properties
-            .get(label)
+            .label_properties(label)
             .is_some_and(|props| props.values().any(|m| m.generation_expression.is_some()))
             || !crate::storage::muvera_index::fde_specs_for_label(schema, label).is_empty()
     }
@@ -3545,7 +3549,9 @@ impl Writer {
             |label: &str| {
                 schema.constraints.iter().any(|c| {
                     c.enabled && matches!(&c.target, ConstraintTarget::Label(t) if t == label)
-                }) || schema.properties.get(label).is_some_and(|p| !p.is_empty())
+                }) || schema
+                    .label_properties(label)
+                    .is_some_and(|p| !p.is_empty())
             };
         labels
             .iter()
@@ -3580,7 +3586,7 @@ impl Writer {
         let props = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
         let schema = self.schema_manager.schema();
         for label in gained {
-            let Some(declared) = schema.properties.get(label) else {
+            let Some(declared) = schema.label_properties(label) else {
                 continue;
             };
             // In name order, so that a row with two always reports the same.
@@ -3860,12 +3866,15 @@ impl Writer {
             labels
         };
 
+        let typing = schema.typing_labels(labels);
         // A CRDT declared on any label of the vertex merges; checking only
         // the first label overwrote one declared on another.
         // A null removes the property; merged with what is there, it did not.
         let crdt_keys: Vec<String> = properties
             .iter()
-            .filter(|(key, value)| !value.is_null() && Self::is_declared_crdt(&schema, labels, key))
+            .filter(|(key, value)| {
+                !value.is_null() && Self::is_declared_crdt(&schema, &typing, key)
+            })
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -4180,17 +4189,15 @@ impl Writer {
 
         // A created row gets the DDL `DEFAULT` of each property it does not
         // name, before the NOT NULL check and the embedding of its sources.
-        if create {
-            self.schema_manager
-                .schema()
-                .apply_property_defaults(labels.iter().map(String::as_str), &mut properties);
+        {
+            let schema = self.schema_manager.schema();
+            let typing = schema.typing_labels(labels);
+            let typing = || typing.iter().map(String::as_str);
+            if create {
+                schema.apply_property_defaults(typing(), &mut properties);
+            }
+            Self::put_in_declared_form(&schema, typing(), &mut properties)?;
         }
-
-        Self::put_in_declared_form(
-            &self.schema_manager.schema(),
-            labels.iter().map(String::as_str),
-            &mut properties,
-        )?;
 
         let defer_embedding = self.defers_embedding(labels, &properties);
         if !defer_embedding {
@@ -4521,9 +4528,10 @@ impl Writer {
             // DDL `DEFAULT`s for properties a row does not name.
             {
                 let schema = self.schema_manager.schema();
-                if schema.has_property_defaults(labels.iter().map(String::as_str)) {
+                let typing = schema.typing_labels(&labels);
+                if schema.has_property_defaults(typing.iter().map(String::as_str)) {
                     for props in properties_batch.iter_mut() {
-                        schema.apply_property_defaults(labels.iter().map(String::as_str), props);
+                        schema.apply_property_defaults(typing.iter().map(String::as_str), props);
                     }
                 }
             }
@@ -4531,8 +4539,9 @@ impl Writer {
             // Every declared CRDT in its declared form, before anything reads it.
             {
                 let schema = self.schema_manager.schema();
+                let typing = schema.typing_labels(&labels);
                 for props in properties_batch.iter_mut() {
-                    Self::put_in_declared_form(&schema, labels.iter().map(String::as_str), props)?;
+                    Self::put_in_declared_form(&schema, typing.iter().map(String::as_str), props)?;
                 }
             }
 
@@ -5997,8 +6006,7 @@ impl Writer {
             for (name, value) in props.iter_mut() {
                 let Some(declared) = labels.iter().find_map(|l| {
                     schema
-                        .properties
-                        .get(l)
+                        .label_properties(l)
                         .and_then(|p| p.get(name))
                         .map(|m| &m.r#type)
                 }) else {

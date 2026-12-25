@@ -890,7 +890,7 @@ impl ProjectionBuilder {
         let raw_vids: Vec<u64> = vids.iter().map(|v| v.as_u64()).collect();
 
         for label in self.scoped_label_names(&schema) {
-            let label_props = schema.properties.get(&label);
+            let label_props = schema.label_properties(&label);
             // Only the requested names this label actually declares; a name it
             // does not have simply leaves NaN in place, as before.
             let wanted: Vec<String> = names

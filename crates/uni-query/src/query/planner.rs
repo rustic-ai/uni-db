@@ -8770,11 +8770,11 @@ impl QueryPlanner {
         }
         let mut iter = labels.iter();
         let first = iter.next().expect("len >= 2");
-        let Some(first_props) = self.env.schema.properties.get(first) else {
+        let Some(first_props) = self.env.schema.label_properties(first) else {
             return false;
         };
         for label in iter {
-            let Some(props) = self.env.schema.properties.get(label) else {
+            let Some(props) = self.env.schema.label_properties(label) else {
                 return false;
             };
             if props.len() != first_props.len() {
@@ -9198,7 +9198,7 @@ impl QueryPlanner {
                     .map(str::to_owned);
 
                 if let Some(label) = label_name
-                    && let Some(props) = self.env.schema.properties.get(&label)
+                    && let Some(props) = self.env.schema.label_properties(&label)
                 {
                     for (gen_col, meta) in props {
                         if meta.generation_expression.is_some() {
@@ -10717,7 +10717,7 @@ impl QueryPlanner {
         filter: &Expr,
         out: &mut Vec<crate::QueryWarning>,
     ) {
-        let declared = self.env.schema.properties.get(label);
+        let declared = self.env.schema.label_properties(label);
         for property in indexable_filter_properties(filter, variable) {
             if !declared.is_some_and(|p| p.contains_key(&property)) {
                 continue;

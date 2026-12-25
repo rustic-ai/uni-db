@@ -7435,7 +7435,7 @@ impl StorageManager {
             &l0_ctx,
             label,
             &table,
-            schema.properties.get(label),
+            schema.label_properties(label),
             crate::runtime::columnar_scan::L0VertexTargets::All,
             &label_only,
         )?;

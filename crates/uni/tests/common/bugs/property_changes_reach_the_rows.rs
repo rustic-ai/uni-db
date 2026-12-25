@@ -292,6 +292,7 @@ async fn the_transaction_that_changes_a_property_goes_on() -> Result<()> {
             matches!(read_late, Err(UniError::StoreRestored)),
             "{change}"
         );
+        // For the reason the statement gave, which says to begin again.
         let committed = other.commit().await;
         assert!(
             matches!(committed, Err(UniError::StoreRestored)),
@@ -334,12 +335,12 @@ async fn what_is_declared_on_a_property_is_in_the_way() -> Result<()> {
             "index 'words'",
         ),
         (
-            "CREATE CONSTRAINT one FOR (d:Doc) REQUIRE d.a IS UNIQUE",
+            "CREATE CONSTRAINT one ON (d:Doc) ASSERT d.a IS UNIQUE",
             "DROP CONSTRAINT one",
             "constraint 'one'",
         ),
         (
-            "CREATE CONSTRAINT given FOR (d:Doc) REQUIRE d.a IS NOT NULL",
+            "CREATE CONSTRAINT given ON (d:Doc) ASSERT EXISTS(d.a)",
             "DROP CONSTRAINT given",
             "constraint 'given'",
         ),
@@ -1073,7 +1074,7 @@ async fn rows_of_either_kind_of_one_name_can_be_in_the_way() -> Result<()> {
         }
     }
     session
-        .run("CREATE CONSTRAINT one FOR (d:Same) REQUIRE d.a IS UNIQUE")
+        .run("CREATE CONSTRAINT one ON (d:Same) ASSERT d.a IS UNIQUE")
         .await?;
     let refused = session.run("ALTER EDGE TYPE Same DROP PROPERTY a").await;
     assert_eq!(blockers(refused), ["constraint 'one'"]);
@@ -1225,7 +1226,8 @@ async fn what_an_added_property_requires_of_one_name() -> Result<()> {
 }
 
 /// A label declared after a relationship type of its name gets the properties
-/// of that type, so its nodes must hold values that fit them.
+/// of that type, so its nodes must hold values that fit them. Until then the
+/// type says nothing about them: they could not be read once it was declared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_label_declared_later_shares_the_properties_of_a_type() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1234,8 +1236,32 @@ async fn a_label_declared_later_shares_the_properties_of_a_type() -> Result<()> 
     session.run("CREATE LABEL End (k INT)").await?;
     session.run("CREATE (:Same {k: 1, n: 'text'})").await?;
     session
-        .run("CREATE EDGE TYPE Same (k INT, n INT) FROM End TO End")
+        .run("CREATE EDGE TYPE Same (k INT, n INT, req INT NOT NULL DEFAULT 1) FROM End TO End")
         .await?;
+    session.run("CREATE (:Same {k: 2, n: 'more'})").await?;
+    session
+        .run("MATCH (x:Same {k: 2}) SET x.n = 'other'")
+        .await?;
+    let undeclared = |k, n| props(&[("k", Value::Int(k)), ("n", text(n))]);
+    let expected = [undeclared(1, "text"), undeclared(2, "other")];
+    for at in ["unflushed", "flushed"] {
+        assert_eq!(read(&session, SAME_NODES).await?, expected, "{at}");
+        let one = "(x:Same) WHERE x.n = 'other'";
+        assert_eq!(read(&session, one).await?, expected[1..], "{at}");
+        db.flush().await?;
+    }
+    session.run("MATCH (x:Same {k: 2}) DELETE x").await?;
+
+    // `NOT NULL` is for writes after the label's declaration.
+    session
+        .run("CREATE EDGE TYPE Late (req INT NOT NULL) FROM End TO End")
+        .await?;
+    session.run("CREATE (:Late {k: 1})").await?;
+    session.run("CREATE LABEL Late (k INT)").await?;
+    let late = props(&[("k", Value::Int(1))]);
+    assert_eq!(read(&session, "(x:Late)").await?, [late]);
+    assert!(session.run("CREATE (:Late {k: 2})").await.is_err());
+
     let declare_it = "CREATE LABEL Same (b INT)";
     let refused = session.run(declare_it).await;
     assert!(

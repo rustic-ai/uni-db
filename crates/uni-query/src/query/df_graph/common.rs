@@ -2223,7 +2223,10 @@ fn entity_scopes(plan: &LogicalPlan, schema_info: &UniSchema) -> HashMap<String,
             }
             | LogicalPlan::ScanMainByLabels {
                 labels, variable, ..
-            } => bind(scopes, variable, Some(VarScope::AllOf(labels.clone()))),
+            } => {
+                let labels = schema_info.typing_labels(labels).into_owned();
+                bind(scopes, variable, Some(VarScope::AllOf(labels)));
+            }
             LogicalPlan::ScanAll { variable, .. } | LogicalPlan::ExtIdLookup { variable, .. } => {
                 bind(scopes, variable, None)
             }
@@ -2578,7 +2581,7 @@ pub fn merged_label_props(
     for prop in properties {
         let mut agreed: Option<uni_common::core::schema::PropertyMeta> = None;
         for label in labels {
-            let meta = uni_schema.properties.get(label.as_str())?.get(prop)?;
+            let meta = uni_schema.label_properties(label)?.get(prop)?;
             match &mut agreed {
                 Some(acc) => {
                     if acc.r#type != meta.r#type {

@@ -622,6 +622,9 @@ from each phase for deeper context.
   (`recover_interrupted_change`). A new place that stores properties by name
   must be added to `property_change::change_tables`. A label and an edge type
   of one name share their properties: handle both, never pick one kind by name
+  (what is declared about a node comes from `Schema::label_properties` /
+  `typing_labels`, not `schema.properties` by the name of a label that may be
+  undeclared)
   (`StorageManager::property_tables_for`). It is refused while any
   fork exists: a branch keeps the columns it was created with. It and a
   restore run in a task of their own (`runtime::attended`): from

@@ -547,7 +547,7 @@ impl PropertyManager {
         for label_name in &labels_to_scan {
             // Filter to properties that exist in this label's schema. Under the
             // `_all_props` wildcard, request every declared column for the label.
-            let label_schema_props = schema.properties.get(label_name);
+            let label_schema_props = schema.label_properties(label_name);
             let valid_props: Vec<&str> = if wants_all {
                 label_schema_props
                     .map(|props| props.keys().map(String::as_str).collect())
@@ -640,7 +640,7 @@ impl PropertyManager {
 
                     // A newer live row un-tombstones the vid.
                     tombstoned.remove(&vid);
-                    let label_props = schema.properties.get(label_name);
+                    let label_props = schema.label_properties(label_name);
                     let mut props = Self::extract_row_properties(
                         &batch,
                         row,
@@ -757,8 +757,7 @@ impl PropertyManager {
                             .and_then(|label_list| {
                                 label_list.iter().find_map(|ln| {
                                     schema
-                                        .properties
-                                        .get(ln)
+                                        .label_properties(ln)
                                         .and_then(|lp| lp.get(k))
                                         .filter(|pm| matches!(pm.r#type, DataType::Crdt(_)))
                                 })
@@ -1398,7 +1397,7 @@ impl PropertyManager {
 
         // Phase 2: Batch-fetch from LanceDB for remaining VIDs.
         let schema = self.schema_manager.schema();
-        let label_props = schema.properties.get(label);
+        let label_props = schema.label_properties(label);
 
         let mut prop_names: Vec<String> = Vec::new();
         if let Some(props) = label_props {
@@ -1764,7 +1763,7 @@ impl PropertyManager {
     /// as `Value::String("{\"t\": \"gc\", ...}")` and need to be parsed into objects.
     fn normalize_crdt_properties(&self, props: &mut Properties, label: &str) -> Result<()> {
         let schema = self.schema_manager.schema();
-        let label_props = match schema.properties.get(label) {
+        let label_props = match schema.label_properties(label) {
             Some(p) => p,
             None => return Ok(()),
         };
@@ -2051,7 +2050,7 @@ impl PropertyManager {
                 version = Some(row.version);
                 plain.clear();
             }
-            let declared = schema.properties.get(&row.label);
+            let declared = schema.label_properties(&row.label);
             let is_crdt = |key: &str| {
                 declared
                     .and_then(|d| d.get(key))
@@ -2095,7 +2094,7 @@ impl PropertyManager {
         };
 
         for label_name in &label_names {
-            let label_props = schema.properties.get(label_name);
+            let label_props = schema.label_properties(label_name);
 
             // Get property names from schema
             // Derived columns (`__jfts_`, `__key_`) are not properties: a
@@ -2213,8 +2212,7 @@ impl PropertyManager {
             // Check labels from context
             labels.iter().any(|ln| {
                 schema
-                    .properties
-                    .get(ln)
+                    .label_properties(ln)
                     .and_then(|lp| lp.get(prop))
                     .map(|pm| matches!(pm.r#type, DataType::Crdt(_)))
                     .unwrap_or(false)
@@ -2442,8 +2440,7 @@ impl PropertyManager {
         for label_name in &label_names {
             // Check if property is defined in schema for this label
             let prop_meta = schema
-                .properties
-                .get(label_name)
+                .label_properties(label_name)
                 .and_then(|props| props.get(prop));
 
             // Even if property is not in schema, we still check overflow_json

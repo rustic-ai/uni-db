@@ -1108,7 +1108,7 @@ where
                 let fork_point = baseline.and_then(|b| b.ext.get(label));
                 let label_baseline = fork_point.filter(|_| baseline.is_some_and(|b| !b.crdt_only));
                 let primary_schema = primary.schema().schema();
-                let declared = primary_schema.properties.get(label);
+                let declared = primary_schema.label_properties(label);
                 if !ext_resolved.is_empty() {
                     let vids: Vec<Vid> = ext_resolved.values().map(|(vid, _)| *vid).collect();
                     primary_tx.prepare_vertex_updates(&vids).await?;

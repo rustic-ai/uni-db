@@ -474,7 +474,7 @@ impl GraphTraverseExec {
         };
         let target_label_candidates = uniform_target.as_ref().map(|(labels, _)| labels.clone());
         let label_props = match (target_label_name.as_deref(), uniform_target.as_ref()) {
-            (Some(ln), _) => uni_schema.properties.get(ln),
+            (Some(ln), _) => uni_schema.label_properties(ln),
             (None, Some((_, merged))) => Some(merged),
             (None, None) => None,
         };
@@ -1199,7 +1199,7 @@ async fn build_target_property_columns(
             .map_err(exec_err)?;
 
         let uni_schema = graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(label_name.as_str());
+        let label_props = uni_schema.label_properties(label_name);
 
         for prop_name in target_properties {
             let data_type = resolve_property_type(prop_name, label_props);
@@ -4702,7 +4702,7 @@ impl GraphVariableLengthTraverseExec {
         let uni_schema = graph_ctx.storage().schema_manager().schema();
         let label_props = target_label_name
             .as_deref()
-            .and_then(|ln| uni_schema.properties.get(ln));
+            .and_then(|ln| uni_schema.label_properties(ln));
 
         // Build output schema
         let schema = Self::build_schema(
@@ -6761,7 +6761,7 @@ async fn hydrate_vlp_target_properties(
                 .map_err(exec_err)?;
 
             let uni_schema = graph_ctx.storage().schema_manager().schema();
-            let label_props = uni_schema.properties.get(label_name.as_str());
+            let label_props = uni_schema.label_properties(label_name);
 
             for prop_name in &target_properties {
                 let data_type = resolve_property_type(prop_name, label_props);

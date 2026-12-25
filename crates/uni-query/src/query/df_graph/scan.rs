@@ -581,9 +581,13 @@ impl GraphScanExec {
         properties: &[String],
         uni_schema: &uni_common::core::schema::Schema,
     ) -> SchemaRef {
+        let scanned: Vec<String> = scanned.iter().map(|label| (*label).to_string()).collect();
+        let scanned = uni_schema.typing_labels(&scanned);
         let declared = |prop: &str| {
-            uni_schema
-                .scoped_property_meta(uni_common::core::schema::EntityScope::AllOf(scanned), prop)
+            uni_schema.scoped_property_meta(
+                uni_common::core::schema::EntityScope::AllOf(&scanned[..]),
+                prop,
+            )
         };
 
         let mut fields = vec![
@@ -619,7 +623,7 @@ impl GraphScanExec {
             Field::new(format!("{}._vid", variable), DataType::UInt64, false),
             Field::new(format!("{}._labels", variable), labels_data_type(), true),
         ];
-        let label_props = uni_schema.properties.get(label);
+        let label_props = uni_schema.label_properties(label);
         for prop in properties {
             let col_name = format!("{}.{}", variable, prop);
             let arrow_type = resolve_property_type(prop, label_props);

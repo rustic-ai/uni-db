@@ -687,7 +687,7 @@ impl Uni {
         // An upsert needs it for one thing: a CRDT the fork removed and wrote
         // again looks like an ordinary addition without the state it had.
         let has_crdt = |label: &str| {
-            primary_schema.properties.get(label).is_some_and(|props| {
+            primary_schema.label_properties(label).is_some_and(|props| {
                 props
                     .values()
                     .any(|m| matches!(m.r#type, uni_common::core::schema::DataType::Crdt(_)))
