@@ -653,6 +653,12 @@ fn vid_in_list(vids: impl IntoIterator<Item = u64>) -> String {
 /// which reads L0 as well; without it a second promote before primary's
 /// flush inserted every such vertex again.
 ///
+/// A flushed row of an older binary can be missing too: it is registered under
+/// a UID that also covered its nulls and the engine's columns, which the row's
+/// content does not tell. On a store that may hold such rows
+/// (`StorageManager::uid_index_is_complete`) the misses are looked up in the
+/// whole label.
+///
 /// # Errors
 ///
 /// When any of the lookups fails. An absent UID in the answer means primary
@@ -692,8 +698,18 @@ async fn batch_resolve_primary_vids<Q: ForkQueryHost + ?Sized>(
     // The index holds flushed rows only, so a miss may still be a row primary
     // has not flushed. Only those rows are scanned: a promote of new vertices
     // into a large label must not read the whole label. A host that cannot
-    // list its unflushed rows gets the full scan.
-    match primary.unflushed_vids(label) {
+    // list its unflushed rows gets the full scan, and so does a store with rows
+    // an older binary registered under another UID.
+    let complete = primary_storage
+        .uid_index_is_complete()
+        .await
+        .map_err(UniError::Internal)?;
+    let unflushed = if complete {
+        primary.unflushed_vids(label)
+    } else {
+        None
+    };
+    match unflushed {
         Some(unflushed) if unflushed.is_empty() => {}
         Some(unflushed) => {
             out.extend(
@@ -792,10 +808,10 @@ async fn resolve_primary_vids_by_index<Q: ForkQueryHost + ?Sized>(
 ///
 /// The fallback of [`batch_resolve_primary_vids`] for a label with no
 /// UidIndex (undeclared on primary), and for the UIDs the index misses
-/// (rows primary has not flushed yet). Hashes every live primary vertex of
-/// the label exactly as the index path re-verifies a candidate, so the
-/// two paths agree on what "present" means. One primary query, linear in
-/// the label's size.
+/// (rows primary has not flushed yet, or an older binary flushed). Hashes
+/// every live primary vertex of the label exactly as the index path
+/// re-verifies a candidate, so the two paths agree on what "present" means.
+/// One primary query, linear in the label's size.
 async fn resolve_primary_vids_by_scan<Q: ForkQueryHost + ?Sized>(
     primary: &Q,
     label: &str,

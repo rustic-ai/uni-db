@@ -19,8 +19,9 @@ pub struct SnapshotManifest {
     pub edges: HashMap<String, EdgeSnapshot>,
     /// Writer features of the binary that saved this manifest
     /// (`uni_common::core::schema::WRITER_FEATURES`); stamped by
-    /// `SnapshotManager::save_snapshot`. Empty in a manifest an older binary
-    /// wrote.
+    /// `SnapshotManager::save_snapshot`, which does not add
+    /// `WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS` to one that lacks it. Empty
+    /// in a manifest an older binary wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writer_features: Vec<String>,
     /// Bulk-load versions at or below `version_high_water_mark` that were

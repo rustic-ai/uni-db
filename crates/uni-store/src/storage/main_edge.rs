@@ -143,7 +143,9 @@ impl MainEdgeDataset {
     /// when their property bags differ (multi-edge support).
     ///
     /// Property iteration is sorted by key for deterministic hashing
-    /// across machines and runs.
+    /// across machines and runs, and leaves out nulls and the engine's
+    /// columns, as a vertex's UID does (`uid_properties`). An edge's UID is
+    /// never stored, only computed for both sides of a comparison.
     pub fn compute_edge_uid(
         src_uid: &UniId,
         dst_uid: &UniId,
@@ -166,16 +168,11 @@ impl MainEdgeDataset {
         hasher.update(edge_type.as_bytes());
         hasher.update(b"\0");
 
-        // Properties sorted by key (matches compute_vertex_uid).
-        let mut sorted_keys: Vec<_> = props.keys().collect();
-        sorted_keys.sort();
-        for key in sorted_keys {
-            if let Some(val) = props.get(key) {
-                hasher.update(key.as_bytes());
-                hasher.update(b":");
-                hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
-                hasher.update(b"\0");
-            }
+        for (key, val) in crate::storage::vertex::uid_properties(props) {
+            hasher.update(key.as_bytes());
+            hasher.update(b":");
+            hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
+            hasher.update(b"\0");
         }
 
         let result = hasher.finalize();

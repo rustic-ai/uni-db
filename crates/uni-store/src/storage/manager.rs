@@ -6244,6 +6244,30 @@ impl StorageManager {
         Ok(missing.len())
     }
 
+    /// Whether every flushed vertex of a declared label is registered in its
+    /// [`UidIndex`] under the UID [`VertexDataset::compute_vertex_uid`] gives.
+    ///
+    /// Not so once the store holds rows of a binary that hashed nulls and the
+    /// engine's columns: such a row keeps the UID it was registered under, and
+    /// that UID cannot be computed from the row's content. A lookup by content
+    /// UID must then read the label for what the index lacks. The latest
+    /// manifest says which
+    /// ([`uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS`]);
+    /// without a manifest nothing was flushed.
+    ///
+    /// # Errors
+    ///
+    /// Reading the latest manifest failed.
+    pub async fn uid_index_is_complete(&self) -> Result<bool> {
+        Ok(self
+            .snapshot_manager
+            .load_latest_snapshot()
+            .await?
+            .is_none_or(|m| {
+                uni_common::core::schema::content_uids_leave_out_nulls(&m.writer_features)
+            }))
+    }
+
     #[cfg(feature = "lance-backend")]
     pub fn uid_index(&self, label: &str) -> Result<UidIndex> {
         Ok(UidIndex::new(&self.base_uri, label)
@@ -7490,6 +7514,14 @@ impl StorageManager {
             })
     }
 
+    /// A vertex registered under `uid`, dead or alive, by its stored UID.
+    ///
+    /// Finds a row of an older binary by the UID it was stored with, not by
+    /// one computed now; see [`Self::uid_index_is_complete`].
+    ///
+    /// # Errors
+    ///
+    /// Reading the index failed.
     #[cfg(feature = "lance-backend")]
     pub async fn get_vertex_by_uid(&self, uid: &UniId, label: &str) -> Result<Option<Vid>> {
         let index = self.uid_index(label)?;

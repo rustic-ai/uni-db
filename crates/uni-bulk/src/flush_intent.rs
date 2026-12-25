@@ -871,10 +871,17 @@ pub(crate) async fn raise_snapshot_hwm(storage: &StorageManager, version: u64) -
             latest.parent_snapshot = Some(latest.snapshot_id.clone());
             latest
         }
-        None => uni_common::core::snapshot::SnapshotManifest::new(
-            String::new(),
-            storage.schema_manager().schema().schema_version,
-        ),
+        None => {
+            let mut first = uni_common::core::snapshot::SnapshotManifest::new(
+                String::new(),
+                storage.schema_manager().schema().schema_version,
+            );
+            // An older binary may have staged the load, with its own UIDs.
+            first.writer_features.retain(|f| {
+                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
+            });
+            first
+        }
     };
     manifest.snapshot_id = uuid::Uuid::new_v4().to_string();
     manifest.name = None;

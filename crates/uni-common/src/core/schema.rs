@@ -1170,11 +1170,23 @@ pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
 /// ([`SchemaManager::unrecorded_not_null_candidates`]).
 pub const WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED: &str = "not_null_declarations_recorded";
 
+/// Writer feature: every flushed vertex's registered content UID leaves out
+/// nulls and the columns the engine fills.
+///
+/// Older binaries hashed both, so the UID index may hold such a vertex under a
+/// UID nothing computes any more. Unlike the other features this one describes
+/// the stored rows, not the last writer: a manifest made from one without it
+/// does not gain it (`SnapshotManager::save_snapshot`). While the latest
+/// manifest lacks it, a UID the index does not hold is looked up by content
+/// (`StorageManager::uid_index_is_complete`).
+pub const WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS: &str = "content_uids_without_nulls";
+
 /// The writer features this binary records on what it writes.
 pub const WRITER_FEATURES: &[&str] = &[
     WRITER_FEATURE_ENDPOINT_ENFORCEMENT,
     WRITER_FEATURE_BULK_UID_INDEX,
     WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
+    WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS,
 ];
 
 /// The writer features this binary records, as owned strings.
@@ -1197,6 +1209,16 @@ pub fn writer_enforces_endpoints(features: &[String]) -> bool {
 #[must_use]
 pub fn writer_registers_bulk_uids(features: &[String]) -> bool {
     features.iter().any(|f| f == WRITER_FEATURE_BULK_UID_INDEX)
+}
+
+/// `true` when `features` (read from a snapshot manifest) says no vertex the
+/// manifest covers was registered under a content UID that hashed nulls or the
+/// engine's columns.
+#[must_use]
+pub fn content_uids_leave_out_nulls(features: &[String]) -> bool {
+    features
+        .iter()
+        .any(|f| f == WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS)
 }
 
 impl EndpointConformance {

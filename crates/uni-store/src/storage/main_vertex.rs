@@ -138,6 +138,10 @@ impl MainVertexDataset {
     }
 
     /// Compute the UniId (content-addressed hash) for a vertex.
+    ///
+    /// Covers the properties the per-label UID covers (`uid_properties`).
+    /// Nothing looks a vertex up by the main table's `_uid`, so rows stored
+    /// with an earlier form need no second lookup.
     fn compute_vertex_uid(labels: &[String], ext_id: Option<&str>, props: &Properties) -> UniId {
         let mut hasher = Sha3_256::new();
 
@@ -156,19 +160,14 @@ impl MainVertexDataset {
             hasher.update(b"\0");
         }
 
-        // Hash properties (sorted by key for deterministic hashing)
-        let mut sorted_keys: Vec<_> = props.keys().collect();
-        sorted_keys.sort();
-        for key in sorted_keys {
+        for (key, val) in crate::storage::vertex::uid_properties(props) {
             if key == "ext_id" {
                 continue; // Already handled above
             }
-            if let Some(val) = props.get(key) {
-                hasher.update(key.as_bytes());
-                hasher.update(b":");
-                hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
-                hasher.update(b"\0");
-            }
+            hasher.update(key.as_bytes());
+            hasher.update(b":");
+            hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
+            hasher.update(b"\0");
         }
 
         let result = hasher.finalize();

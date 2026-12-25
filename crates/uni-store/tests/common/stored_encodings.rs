@@ -10,7 +10,15 @@
 //! to either makes stored data disagree with new data, silently. If this test
 //! fails, the change needs a migration, not new expectations.
 //!
-//! The expected values were computed at commit 6a041ac66.
+//! The expected values were computed at commit 6a041ac66, except the UIDs of
+//! `null`. Until then a UID covered a null and the columns the engine fills.
+//! No query result shows either, so the UID promote computed never matched the
+//! registered one and each promote inserted the row again; now a UID leaves
+//! both out. Vertices stored before keep the UID they have, pinned here as the
+//! legacy form. No table is rewritten: a store that may hold them says so in
+//! its manifest (`content_uids_without_nulls` is missing), and promote then
+//! looks for what the index lacks by content (`fork::legacy_uid_rows`). An
+//! edge's UID is never stored, so its change needs nothing.
 
 // Rust guideline compliant
 
@@ -149,8 +157,8 @@ fn content_uids_are_pinned() {
     const EXPECTED: &[(&str, &str, &str)] = &[
         (
             "null",
-            "03416bfaeada17c88d977dffc1e3bb80",
-            "e9bad67ac5a131c4c975454d6c5168c5",
+            "2df5ee4c45b26935478521c8ad4fae4f",
+            "7a1d67e30ca8793341e3927e87c2aa56",
         ),
         (
             "true",
@@ -296,6 +304,34 @@ fn content_uids_are_pinned() {
         .map(|(n, v, e)| (*n, (*v).to_string(), (*e).to_string()))
         .collect();
     assert_eq!(found, expected, "(value, vertex UID, edge UID)\n{found:#?}");
+}
+
+/// The UIDs rows of 6.x hold: a null and the engine's columns are hashed, a
+/// key column is not, and everything else hashes as it does now.
+#[test]
+fn legacy_vertex_uids_are_pinned() {
+    let legacy = |props: &Properties| VertexDataset::legacy_vertex_uid("L", Some("e1"), props);
+    let current = |props: &Properties| VertexDataset::compute_vertex_uid("L", Some("e1"), props);
+    let with = |name: &str, value: Value| {
+        HashMap::from([(name.to_string(), value), ("w".into(), Value::Int(7))])
+    };
+    let bare = HashMap::from([("w".to_string(), Value::Int(7))]);
+
+    let null = with("v", Value::Null);
+    assert_eq!(hex(&legacy(&null)), "03416bfaeada17c88d977dffc1e3bb80");
+    assert_eq!(current(&null), current(&bare));
+
+    let generated = with("_gen_v", Value::Int(1));
+    assert_ne!(legacy(&generated), legacy(&bare));
+    assert_eq!(current(&generated), current(&bare));
+
+    let key = with("__key_v", Value::Int(1));
+    assert_eq!(legacy(&key), current(&bare));
+
+    for (name, value) in values().into_iter().filter(|(_, v)| !v.is_null()) {
+        let props = with("v", value);
+        assert_eq!(legacy(&props), current(&props), "{name}");
+    }
 }
 
 #[test]

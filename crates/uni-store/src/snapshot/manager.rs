@@ -355,6 +355,8 @@ impl SnapshotManager {
         // Every manifest this binary writes records its writer features, also
         // one cloned from a manifest an older binary wrote: an open that finds
         // a latest manifest without them knows an older binary flushed last.
+        // What an older binary registered in the UID index stays there, so a
+        // manifest that covers such rows never gains that one feature.
         //
         // It also records the end of the ID allocator's reserved ranges, never
         // lower than what the manifest already carries.
@@ -390,6 +392,11 @@ impl SnapshotManager {
                 stamped.tables = tables.clone();
             }
             stamped.writer_features = uni_common::core::schema::current_writer_features();
+            if !uni_common::core::schema::content_uids_leave_out_nulls(&manifest.writer_features) {
+                stamped.writer_features.retain(|f| {
+                    f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
+                });
+            }
             if let Some((v, e)) = marks {
                 stamped.next_vid = Some(stamped.next_vid.unwrap_or(0).max(v));
                 stamped.next_eid = Some(stamped.next_eid.unwrap_or(0).max(e));

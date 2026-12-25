@@ -35,7 +35,7 @@ fn config() -> UniConfig {
     }
 }
 
-async fn open(path: &Path) -> Result<Uni> {
+pub(super) async fn open(path: &Path) -> Result<Uni> {
     Ok(Uni::open(path.to_str().context("utf-8 path")?)
         .config(config())
         .build()
@@ -63,7 +63,7 @@ fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// The latest manifest's path and body.
-fn latest_manifest(path: &Path) -> Result<(PathBuf, serde_json::Value)> {
+pub(super) fn latest_manifest(path: &Path) -> Result<(PathBuf, serde_json::Value)> {
     let catalog = find_dir(path, "manifests")
         .ok_or_else(|| anyhow!("no manifests"))?
         .parent()
@@ -88,8 +88,8 @@ fn latest_manifest_registers_bulk_uids(path: &Path) -> Result<bool> {
 
 /// Turns the store at `path` into one the pre-fix binary would have left:
 /// no `Doc` UID index, and a latest manifest without the fix's writer
-/// feature or a read-cut entry for the index.
-fn strip_to_pre_fix(path: &Path) -> Result<()> {
+/// `feature` or a read-cut entry for the index.
+pub(super) fn strip_to_pre_fix(path: &Path, feature: &str) -> Result<()> {
     let uid_root = find_dir(path, "uni_id_to_vid").ok_or_else(|| anyhow!("no UID indexes"))?;
     let doc_index = uid_root.join("Doc");
     anyhow::ensure!(doc_index.is_dir(), "premise: the bulk load registered Doc");
@@ -106,7 +106,7 @@ fn strip_to_pre_fix(path: &Path) -> Result<()> {
         .get_mut("writer_features")
         .and_then(serde_json::Value::as_array_mut)
     {
-        features.retain(|f| f.as_str() != Some("bulk_uid_index"));
+        features.retain(|f| f.as_str() != Some(feature));
     }
     std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
     Ok(())
@@ -134,7 +134,7 @@ async fn uid_index_backfill_at_open_keeps_promote_from_duplicating() -> Result<(
         db.flush().await?;
         db.shutdown().await?;
     }
-    strip_to_pre_fix(dir.path())?;
+    strip_to_pre_fix(dir.path(), "bulk_uid_index")?;
     assert!(!latest_manifest_registers_bulk_uids(dir.path())?, "premise");
 
     for round in 0..2 {

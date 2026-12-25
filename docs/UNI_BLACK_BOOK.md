@@ -739,7 +739,11 @@ columns is written again whole (`hold_to_labels`). The expression language is ab
 database installs an evaluator (`GeneratedColumnEvaluator`, `Writer::set_generated_columns`) at open
 and for each fork, before the log is replayed; without one a write to such a label fails. WAL replay
 and compaction carry the stored values. A content UID covers neither these columns nor a null
-(`compute_vertex_uid`), since a query result, from which promote recomputes it, shows neither.
+(`uid_properties`, for vertices and edges alike), since a query result, from which promote
+recomputes it, shows neither. 6.x hashed both, and its rows keep that UID in `_uid` and in the UID
+index: a manifest covering such rows lacks the writer feature `content_uids_without_nulls` and never
+gains it, and while it does, promote looks for the UIDs the index lacks in the whole label
+(`StorageManager::uid_index_is_complete`) instead of among the unflushed rows.
 
 Writes (`check_written_property_names`, which refuses every reserved name, declared or not): checked
 on every vertex and edge insert path in `Writer`, in
@@ -4718,7 +4722,8 @@ writer features: every enforcing binary stamps `WRITER_FEATURES`
 `SchemaManager::loaded_writer_features` keeps what disk held), each snapshot
 manifest (`SnapshotManifest::writer_features`, stamped by
 `SnapshotManager::save_snapshot` -- the one choke point, since flushes clone
-the previous manifest) and each WAL segment (`WalSegment::writer_features`;
+the previous manifest; `content_uids_without_nulls`, which describes the stored
+rows, is carried over but never added) and each WAL segment (`WalSegment::writer_features`;
 `WriteAheadLog::without_writer_features` exists only to simulate an older
 binary in tests). After `replay_wal`, `UniInner` open calls
 `Writer::distrust_conformance_after_unmarked_writes(persist = !read_only)`:
@@ -11212,7 +11217,9 @@ it the helper hashes a content scan of the label on primary instead.
 The index also holds flushed rows only, so the UIDs it does not resolve
 are looked up again by the same content scan, which reads primary's L0:
 otherwise a vertex primary committed after the fork point and has not
-flushed was promoted a second time.
+flushed was promoted a second time. On a store with rows of 6.x the scan
+reads the whole label, since such a row may be registered under a UID that
+also covered its nulls and the engine's columns.
 
 **Schema growth interaction.** Promote does *not* auto-declare
 labels or edge types. A target declared on primary is inserted as

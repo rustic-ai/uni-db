@@ -129,7 +129,8 @@ The UniId is a content-addressed identifier for distributed systems and provenan
 
 UniId is computed by `VertexDataset::compute_vertex_uid` in
 `crates/uni-store/src/storage/vertex.rs`: SHA3-256 over the label, optional
-external id, and properties sorted by name, with explicit separators. Hashing
+external id, and properties sorted by name, with explicit separators. Null
+properties and the columns the engine fills are left out. Hashing
 an arbitrary JSON object's serialization does not reproduce this format.
 
 ```rust
