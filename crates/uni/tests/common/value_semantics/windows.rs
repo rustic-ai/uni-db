@@ -219,6 +219,33 @@ async fn a_window_over_groups_stands_in_an_expression() -> Result<()> {
             "CASE WHEN rank() OVER (ORDER BY count(*) DESC) = 1 THEN 7 ELSE n.g END",
             [0, 7],
         ),
+        // The grouping key inside each scope of a window's parts.
+        (
+            "max(reduce(t = n.g, x IN collect(n.i) | t + x)) OVER (PARTITION BY n.g)",
+            [2, 5],
+        ),
+        (
+            "count(*) OVER (PARTITION BY any(x IN collect(n.i) WHERE x = n.g))",
+            [1, 1],
+        ),
+        (
+            "count(*) OVER (PARTITION BY [x IN [1, 2] | x + n.g])",
+            [1, 1],
+        ),
+        (
+            "rank() OVER (ORDER BY size([x IN collect(n.i) WHERE x > n.g]) DESC, n.g DESC)",
+            [2, 1],
+        ),
+        (
+            "rank() OVER (ORDER BY CASE WHEN none(x IN collect(n.i) WHERE x = n.g) \
+             THEN n.g + 2 ELSE n.g END)",
+            [2, 1],
+        ),
+        // The name of the key bound anew is not the key.
+        (
+            "max(size([n IN collect({g: n.i}) WHERE n.g > 1])) OVER (PARTITION BY n.g)",
+            [1, 1],
+        ),
     ] {
         for query in [
             format!("MATCH (n:W) RETURN {expr} AS v, n.g AS g, count(*) AS c ORDER BY g"),
@@ -233,6 +260,90 @@ async fn a_window_over_groups_stands_in_an_expression() -> Result<()> {
                 "{query}"
             );
         }
+    }
+    Ok(())
+}
+
+/// An expression with an aggregate and no window reads the groups' columns too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let maps = "UNWIND [{i: 1, g: 1}, {i: 2, g: 0}, {i: 3, g: 1}] AS n";
+    let row_plan = format!("CALL uni.admin.compactionStatus() YIELD l1_runs {maps}");
+    for (expr, want) in [
+        ("size([x IN collect(n.i) WHERE x > n.g | x])", [1, 1]),
+        ("reduce(t = n.g, x IN collect(n.i) | t + x)", [2, 5]),
+        ("size([x IN [0, 1] WHERE x = n.g]) + count(*)", [2, 3]),
+        (
+            "CASE WHEN any(x IN collect(n.i) WHERE x = n.g) THEN n.g ELSE -1 END",
+            [-1, 1],
+        ),
+        (
+            "CASE n.g WHEN 0 THEN count(*) ELSE n.g + count(*) END",
+            [1, 3],
+        ),
+        ("size([n IN collect({g: n.i}) WHERE n.g > 1])", [1, 1]),
+    ] {
+        for rows in ["MATCH (n:W)", maps, &row_plan] {
+            for clause in [
+                format!("RETURN {expr} AS v, n.g AS g, count(*) AS c ORDER BY g"),
+                format!("RETURN {expr} AS v, n.g ORDER BY n.g"),
+                format!("RETURN {expr} AS v, n.g AS g ORDER BY {expr} * 0, n.g * 2"),
+                format!("WITH {expr} AS v, n.g AS g RETURN v ORDER BY g"),
+            ] {
+                let query = format!("{rows} {clause}");
+                assert_eq!(
+                    values(&session, &query).await?,
+                    want.map(Value::Int),
+                    "{query}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A subquery beside an aggregate is evaluated for each group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subquery_stands_beside_an_aggregate() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    for (clause, want) in [
+        (
+            "RETURN count(*) + COUNT { MATCH (m:W) WHERE m.g = 1 } AS v, n.g AS g ORDER BY g",
+            vec![3, 4],
+        ),
+        (
+            "RETURN count(*) + COUNT { MATCH (n)-[:R]->() } AS v, n.i AS i, n ORDER BY i",
+            vec![3, 2, 1],
+        ),
+        (
+            "RETURN count(*) + size(COLLECT { MATCH (n)-[:R]->(m) RETURN m.i }) AS v, \
+             n.i AS i, n ORDER BY i",
+            vec![3, 2, 1],
+        ),
+        (
+            "RETURN CASE WHEN EXISTS { MATCH (n)-[:R]->() } THEN count(*) ELSE 7 END AS v, \
+             n.i AS i, n ORDER BY i",
+            vec![1, 1, 7],
+        ),
+    ] {
+        let query = format!("MATCH (n:W) {clause}");
+        let want: Vec<Value> = want.into_iter().map(Value::Int).collect();
+        assert_eq!(values(&session, &query).await?, want, "{query}");
+    }
+    for expr in [
+        "count(*) + COUNT { MATCH (n)-[:R]->() }",
+        "count(*) + size(COLLECT { MATCH (m:W) WHERE m.i > n.g RETURN m.i })",
+        "CASE WHEN EXISTS { MATCH (n)-[:R]->() } THEN count(*) END",
+    ] {
+        let query = format!("MATCH (n:W) RETURN {expr} AS v, n.g AS g");
+        let got = column(&session, &query, &Params::new()).await;
+        assert!(
+            matches!(&got, Err(e) if e.contains("AmbiguousAggregationExpression")),
+            "{query}: {got:?}"
+        );
     }
     Ok(())
 }

@@ -322,7 +322,10 @@ impl Executor {
                     // Fast path: if the base is a Variable, try flat-key lookup first.
                     // DataFusion scan results use flat keys like "d.embedding" rather than
                     // nested maps, so "d.embedding" won't be found via Variable("d") -> Property.
-                    if let Expr::Variable(var_name) = var_expr.as_ref() {
+                    // A loop variable `d` is another `d` than the one of the column.
+                    if let Expr::Variable(var_name) = var_expr.as_ref()
+                        && !scope.locals().any(|local| local.name == var_name)
+                    {
                         let flat_key = format!("{}.{}", var_name, prop_name);
                         if let Some(val) = scope.get(&flat_key) {
                             return Ok(Cow::Borrowed(val));

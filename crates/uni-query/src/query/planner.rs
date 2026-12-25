@@ -555,7 +555,7 @@ fn is_plugin_aggregate(name: &str) -> bool {
 }
 
 /// Returns true when `expr` reports `is_aggregate(..)` but is NOT itself a bare
-/// aggregate FunctionCall (or CountSubquery/CollectSubquery). In other words,
+/// aggregate FunctionCall. In other words,
 /// the aggregate lives *inside* a wrapper expression (e.g. a ListComprehension,
 /// size() call, BinaryOp, etc.).
 fn is_compound_aggregate(expr: &Expr) -> bool {
@@ -601,9 +601,7 @@ fn extract_inner_aggregates_rec(expr: &Expr, out: &mut Vec<Expr>) {
         } if window_spec.is_none() && is_aggregate_function_name(name) => {
             out.push(expr.clone());
         }
-        // Subquery aggregates count as aggregates at this node. `for_each_child`
-        // never descends into them, so they must be collected here or not at all.
-        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => out.push(expr.clone()),
+        // `COUNT { .. }` is no aggregate: it is evaluated for each group.
         other => other.for_each_child_in_scope(&mut |child| {
             extract_inner_aggregates_rec(child, out);
         }),
@@ -624,9 +622,6 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
         } if window_spec.is_none() && is_aggregate_function_name(name) => {
             Expr::Variable(expr.column_name())
         }
-        // Subquery aggregates likewise. `map_children` never descends into
-        // them, so they must be rewritten here or not at all.
-        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => Expr::Variable(expr.column_name()),
         // Everything else rewrites its in-scope children. The scoped map leaves
         // comprehension bodies alone — they reference the loop variable, not a
         // column the aggregation stage emits.
@@ -656,6 +651,20 @@ fn over_groups(expr: &Expr, keys: &[Expr]) -> Expr {
         (is_key && !windows::reads_any(part, bound)).then(|| Expr::Variable(part.column_name()))
     });
     replace_aggregates_with_columns(&over_keys)
+}
+
+/// `expr` with each property that is one of `keys` read from its column.
+///
+/// The rows of a grouping hold the column `n.g` and no `n`: a sort that took it
+/// for a property of a map looked for the map.
+fn property_keys_as_columns(expr: Expr, keys: &[Expr]) -> Expr {
+    windows::rewrite_with_bound(expr, &[], &|part, bound| {
+        (matches!(part, Expr::Property(..))
+            && part.is_named_column()
+            && keys.iter().any(|key| key.is_same(part))
+            && !windows::reads_any(part, bound))
+        .then(|| Expr::Variable(part.column_name()))
+    })
 }
 
 /// Check if an expression contains any aggregate function (recursively).
@@ -765,7 +774,15 @@ fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
 
 /// Validate compound aggregate expressions: non-aggregate refs must be
 /// individually present in the group_by as simple variables or properties.
-fn validate_compound_aggregates(compound_agg_exprs: &[Expr], group_by: &[Expr]) -> Result<()> {
+///
+/// A subquery beside an aggregate runs for a group, so a variable of `scope`
+/// that it mentions must be a grouping key itself: the column of `n.g` does not
+/// tell the subquery which `n` it is about.
+fn validate_compound_aggregates(
+    compound_agg_exprs: &[Expr],
+    group_by: &[Expr],
+    scope: &[VariableInfo],
+) -> Result<()> {
     let group_by_reprs: HashSet<String> = group_by.iter().map(Expr::column_name).collect();
     for expr in compound_agg_exprs {
         let mut refs = Vec::new();
@@ -781,8 +798,38 @@ fn validate_compound_aggregates(compound_agg_exprs: &[Expr], group_by: &[Expr]) 
                 ));
             }
         }
+        let mut mentioned = HashSet::new();
+        mentioned_by_subqueries(expr, &mut mentioned);
+        if let Some(variable) = scope.iter().find(|variable| {
+            mentioned.contains(&variable.name) && !group_by_reprs.contains(&variable.name)
+        }) {
+            return Err(anyhow!(
+                "SyntaxError: AmbiguousAggregationExpression - a subquery beside an aggregate \
+                 reads `{}`, which is not a grouping key; compute it in a WITH before",
+                variable.name
+            ));
+        }
     }
     Ok(())
+}
+
+/// Adds the names that the subqueries of `expr` mention to `names`.
+///
+/// The arguments of an aggregate are left out, as they are read below the
+/// grouping.
+fn mentioned_by_subqueries(expr: &Expr, names: &mut HashSet<String>) {
+    match expr {
+        Expr::FunctionCall {
+            name,
+            window_spec: None,
+            ..
+        } if is_aggregate_function_name(name) => {}
+        Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
+            let mentions = uni_cypher::visit::Mentions::of_query(query);
+            names.extend(mentions.names().iter().cloned());
+        }
+        other => other.for_each_child(&mut |child| mentioned_by_subqueries(child, names)),
+    }
 }
 
 fn validate_with_order_by_aggregate_item(
@@ -4056,7 +4103,7 @@ impl QueryPlanner {
         }
 
         if has_agg {
-            validate_compound_aggregates(&compound_agg_exprs, &group_by)?;
+            validate_compound_aggregates(&compound_agg_exprs, &group_by, vars_in_scope)?;
         }
 
         // `RETURN DISTINCT … ORDER BY` sorts the projected columns, a window
@@ -4192,7 +4239,7 @@ impl QueryPlanner {
                             expr = windows.output(&expr)?;
                         }
                         if has_agg {
-                            expr = over_groups(&expr, &keys);
+                            expr = property_keys_as_columns(over_groups(&expr, &keys), &keys);
                         }
                         Ok(SortItem {
                             expr,
@@ -9456,7 +9503,7 @@ impl QueryPlanner {
         }
 
         if has_agg {
-            validate_compound_aggregates(&compound_agg_exprs, &group_by)?;
+            validate_compound_aggregates(&compound_agg_exprs, &group_by, vars_in_scope)?;
         }
 
         if has_agg {

@@ -4380,7 +4380,10 @@ When the clause aggregates, the Window node runs over the output of the
 aggregates it reads (`count(*)` in `SUM(count(*)) OVER ()`) are added to the
 `Aggregate`, and aggregates and grouping keys around and inside the window become
 that node's columns. Whatever else such an item reads has no single value in a
-group and is refused (`AmbiguousAggregationExpression`). A window in `ORDER BY`
+group and is refused (`AmbiguousAggregationExpression`). A subquery beside an
+aggregate (`count(*) + COUNT { .. }`) is no aggregate and is evaluated for each
+group; it may mention a variable only if that is a grouping key itself, not just
+one of its properties, and cannot stand beside a window there. A window in `ORDER BY`
 runs before the projection, so the aliases it names are replaced by their
 expressions; in a `WITH` its column passes through the projection. After a
 `DISTINCT` only a window that is also projected can be sorted on.

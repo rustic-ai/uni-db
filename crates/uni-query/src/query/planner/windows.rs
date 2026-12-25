@@ -59,10 +59,7 @@ fn collect(expr: &Expr, windows: &mut Vec<Expr>) {
 ///
 /// The grouping computes them, and the windows run over the groups.
 pub(super) fn grouped_aggregates(expr: &Expr) -> Vec<Expr> {
-    let mut aggregates = extract_inner_aggregates(expr);
-    // A subquery is evaluated for a row, not by the grouping.
-    aggregates.retain(|aggregate| matches!(aggregate, Expr::FunctionCall { .. }));
-    aggregates
+    extract_inner_aggregates(expr)
 }
 
 /// Whether `expr` holds an expression with clauses or a pattern of its own.

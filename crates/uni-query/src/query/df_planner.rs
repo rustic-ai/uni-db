@@ -10295,17 +10295,30 @@ pub(crate) fn collect_variable_kinds(
                 }
             }
             // A projection of single columns (`n.g AS "n.g"`, below a window)
-            // passes on that property of `n` though not `n` itself.
+            // passes on that property of `n` though not `n` itself. Above a
+            // grouping it names the column `n.g`, not the property.
             for (expr, alias) in projections {
-                if let Expr::Property(base, property) = expr
-                    && let Expr::Variable(entity) = base.as_ref()
-                    && alias
-                        .as_ref()
-                        .is_none_or(|a| *a == format!("{entity}.{property}"))
+                let entity = match expr {
+                    Expr::Property(base, _) => match base.as_ref() {
+                        Expr::Variable(entity) => entity.as_str(),
+                        _ => continue,
+                    },
+                    Expr::Variable(column) if !below.contains_key(column) => {
+                        let is_entity = |name: &str| below.contains_key(name);
+                        match crate::query::df_expr::split_column(column, is_entity) {
+                            Some((entity, _)) => entity,
+                            None => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if alias.as_ref().is_none_or(|a| *a == expr.column_name())
                     && let Some(kind) = below.get(entity)
-                    && !projections.iter().any(|(_, a)| a.as_ref() == Some(entity))
+                    && !projections
+                        .iter()
+                        .any(|(_, a)| a.as_deref() == Some(entity))
                 {
-                    kinds.entry(entity.clone()).or_insert(*kind);
+                    kinds.entry(entity.to_owned()).or_insert(*kind);
                 }
             }
         }
