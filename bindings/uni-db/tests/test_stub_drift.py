@@ -93,6 +93,7 @@ _EXC_INSTANCE_ATTRS: dict[str, set[str]] = {
     "UniBulkLoadBlockedByTriggerError": {"trigger", "target"},
     "UniBulkLoadUnsupportedError": {"reason"},
     "UniPluginError": {"plugin", "reason"},
+    "UniPluginLimitError": {"plugin", "limit"},
     "UniGraphComputeIncompleteError": {
         "reason",
         "algorithm",

@@ -139,8 +139,18 @@ mod rhai {
 
     #[tokio::test]
     async fn exhausted_fuel_is_a_resource_limit() -> anyhow::Result<()> {
-        let text = call_err(&db().await?, "t.rg.spin").await;
-        assert_code(&text, 0x04, false);
+        let query = "CALL t.rg.spin({nodeLabels: ['Node'], edgeTypes: ['LINKS']}) \
+                     YIELD nodeId, score RETURN nodeId, score";
+        // Typed, with the plugin and the limit, where the text used to be all
+        // there was.
+        match db().await?.session().query(query).await {
+            Err(uni_db::UniError::PluginLimitExceeded { plugin, limit, .. }) => {
+                assert_eq!(plugin, "t.rg");
+                assert_eq!(limit, uni_db::PluginLimit::Fuel);
+            }
+            Err(e) => panic!("exhausted fuel is not a limit: {e:?}"),
+            Ok(_) => panic!("a script without end returned"),
+        }
         Ok(())
     }
 }

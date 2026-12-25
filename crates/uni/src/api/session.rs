@@ -578,7 +578,11 @@ impl Session {
     /// - [`UniError::AuthorizationDenied`] when a policy refuses the
     ///   session's principal `dbms`.
     /// - [`UniError::InvalidArgument`] for plugin-side faults (parse,
-    ///   manifest, unknown type name).
+    ///   manifest, unknown type name), and for a limit above
+    ///   [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits) or
+    ///   one Python cannot be held to (fuel, memory, call depth).
+    /// - [`UniError::PluginLimitExceeded`] when the module body itself runs
+    ///   over a limit.
     /// - [`UniError::Internal`] for host-side faults.
     ///
     /// # Feature
@@ -605,14 +609,16 @@ impl Session {
             .plugin_trust
             .enforce_artifact_pin(module_src.as_bytes())
             .map_err(crate::api::plugins::plugin_err_to_uni)?;
+        let grants =
+            uni_plugin::limits::within_policy(registrar_caps, &self.db.config.plugin_limits)?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             &self.db.custom_functions,
             "pyo3.session.loading",
-            registrar_caps,
+            &grants,
             |r| {
                 loader
-                    .load(py, module_src, module_name, r, registrar_caps)
+                    .load(py, module_src, module_name, r, &grants)
                     .map_err(|e| crate::api::py_plugin_err_to_uni("module_src", e))
             },
             |_| Ok(()),
@@ -647,14 +653,16 @@ impl Session {
             "<load-plugin>",
             &Default::default(),
         )?;
+        let grants =
+            uni_plugin::limits::within_policy(registrar_caps, &self.db.config.plugin_limits)?;
         crate::api::with_loading_registrar(
             &self.session_plugin_registry,
             &self.db.custom_functions,
             "pyo3.session.loading",
-            registrar_caps,
+            &grants,
             |r| {
                 loader
-                    .load_from_builder(builder, r, registrar_caps)
+                    .load_from_builder(builder, r, &grants)
                     .map_err(|e| match e {
                         uni_plugin_pyo3::PyPluginError::ManifestInvalid(m) => {
                             UniError::InvalidArgument {
@@ -662,6 +670,7 @@ impl Session {
                                 message: format!("python plugin manifest: {m}"),
                             }
                         }
+                        uni_plugin_pyo3::PyPluginError::Limits(e) => e,
                         other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                     })
             },

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use colored::Colorize;
 use prettytable::{Cell, Row, Table};
 use std::path::PathBuf;
+use uni_plugin::limits::GuestRuntime;
 use uni_plugin::{Capability, CapabilitySet};
 
 // Use mimalloc as the global allocator. Profile showed ~50% of CPU time in
@@ -110,7 +111,54 @@ enum PluginCmd {
         /// `ScalarFn,AggregateFn,Procedure`.
         #[arg(long)]
         grants: Option<String>,
+        #[command(flatten)]
+        limits: PluginLimitArgs,
     },
+}
+
+// The limits of one plugin load; the runtime's default holds for each one left
+// out. Not a doc comment: clap would show it as the help of `install`.
+#[derive(clap::Args, Debug, Default)]
+struct PluginLimitArgs {
+    /// Longest a call may run, in milliseconds [default: 30000]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    call_timeout_ms: Option<u64>,
+    /// Operations one script function call may use [default: 10000000]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    fuel_per_call: Option<u64>,
+    /// Bytes one value of a script may grow to
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_memory_bytes: Option<u64>,
+    /// Bytes a call may return [default: 1073741824]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_output_bytes: Option<u64>,
+    /// Script functions that may call each other at once, at most 64 [default: 64]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_call_depth: Option<u32>,
+    /// Calls of the plugin that may run at once [default: not limited]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_concurrent_calls: Option<u32>,
+}
+
+impl From<PluginLimitArgs> for uni_db::PluginLimits {
+    fn from(args: PluginLimitArgs) -> Self {
+        let PluginLimitArgs {
+            call_timeout_ms,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = args;
+        Self {
+            call_timeout: call_timeout_ms.map(std::time::Duration::from_millis),
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -181,9 +229,11 @@ async fn main() -> Result<()> {
         Commands::Plugin { command, path } => {
             let db = open_db(&path, &storage_options).await?;
             let outcome = match command {
-                PluginCmd::Install { source, grants } => {
-                    install_plugin(&db, &source, grants.as_deref()).await
-                }
+                PluginCmd::Install {
+                    source,
+                    grants,
+                    limits,
+                } => install_plugin(&db, &source, grants.as_deref(), &limits.into()).await,
             };
             close_db(db).await?;
             outcome?;
@@ -284,8 +334,14 @@ async fn open_db(path: &str, storage_options: &[(String, String)]) -> Result<uni
 }
 
 /// Dispatch `uni plugin install <source>` by extension / scheme.
-async fn install_plugin(db: &uni_db::Uni, source: &str, grants: Option<&str>) -> Result<()> {
-    let caps = parse_grants(grants);
+async fn install_plugin(
+    db: &uni_db::Uni,
+    source: &str,
+    grants: Option<&str>,
+    limits: &uni_db::PluginLimits,
+) -> Result<()> {
+    let mut caps = parse_grants(grants);
+    uni_plugin::limits::grant_limits(&mut caps, limits);
 
     // Scheme dispatch — OCI / extism Hub / HTTP land in M12; CLI rejects
     // them with a clear "not yet supported" message rather than silent
@@ -387,6 +443,8 @@ fn parse_grants(grants: Option<&str>) -> CapabilitySet {
             Ok(cap) => {
                 set.insert(cap);
             }
+            // A quota without a value asks for the default, which holds anyway.
+            Err(_) if GuestRuntime::Rhai.has_default_quota(n) => {}
             Err(e) => {
                 eprintln!("{} {e}", "warn:".yellow());
             }
@@ -445,6 +503,61 @@ mod storage_option_tests {
     fn a_malformed_option_is_rejected() {
         assert!(parse_storage_option("no-equals").is_err());
         assert!(parse_storage_option("=value").is_err());
+    }
+}
+
+#[cfg(test)]
+mod plugin_limit_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn install(flags: &[&str]) -> Result<uni_db::PluginLimits, clap::Error> {
+        let args = ["uni", "plugin", "install", "p.rhai"].iter().chain(flags);
+        match Cli::try_parse_from(args)?.command {
+            Commands::Plugin {
+                command: PluginCmd::Install { limits, .. },
+                ..
+            } => Ok(limits.into()),
+            _ => panic!("the arguments name `plugin install`"),
+        }
+    }
+
+    #[test]
+    fn every_limit_has_a_flag_and_none_is_set_by_default() {
+        assert_eq!(install(&[]).unwrap(), uni_db::PluginLimits::default());
+        let limits = install(&[
+            "--call-timeout-ms",
+            "1500",
+            "--fuel-per-call",
+            "50000000",
+            "--max-memory-bytes",
+            "1048576",
+            "--max-output-bytes",
+            "2048",
+            "--max-call-depth",
+            "32",
+            "--max-concurrent-calls",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(
+            limits,
+            uni_db::PluginLimits {
+                call_timeout: Some(std::time::Duration::from_millis(1500)),
+                fuel_per_call: Some(50_000_000),
+                max_memory_bytes: Some(1 << 20),
+                max_output_bytes: Some(2048),
+                max_call_depth: Some(32),
+                max_concurrent_calls: Some(3),
+            }
+        );
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_refused() {
+        for flag in ["--call-timeout-ms", "--fuel-per-call", "--max-call-depth"] {
+            assert!(install(&[flag, "0"]).is_err(), "{flag}");
+        }
     }
 }
 

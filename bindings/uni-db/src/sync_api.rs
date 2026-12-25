@@ -660,6 +660,7 @@ pub(crate) fn wasm_outcome_to_pydict(
     algorithms_registered: Vec<String>,
     effective_capabilities: Vec<String>,
     denied_capabilities: Vec<String>,
+    limits: &uni_common::PluginLimits,
 ) -> PyResult<Py<PyAny>> {
     let dict = pyo3::types::PyDict::new(py);
     dict.set_item("plugin_id", plugin_id)?;
@@ -670,6 +671,7 @@ pub(crate) fn wasm_outcome_to_pydict(
     dict.set_item("algorithms_registered", algorithms_registered)?;
     dict.set_item("effective_capabilities", effective_capabilities)?;
     dict.set_item("denied_capabilities", denied_capabilities)?;
+    dict.set_item("limits", crate::convert::plugin_limits_to_py(py, limits)?)?;
     Ok(dict.into())
 }
 
@@ -942,17 +944,32 @@ impl Database {
     /// permission to call out, and the host's runtime enforcement
     /// (e.g., glob validation) is unchanged.
     ///
+    /// `limits` is a dict of what each call of the plugin may use, with the
+    /// keys of the `plugin_limits` config: `call_timeout` (seconds or a
+    /// `timedelta`), `fuel_per_call` (script operations), `max_memory_bytes`,
+    /// `max_output_bytes`, `max_call_depth` and `max_concurrent_calls`. One
+    /// left out has the runtime's default; the script's manifest may ask for
+    /// less and is refused when it asks for more. A quota named in `grants`
+    /// (`"FuelPerCall"`) stands for that default.
+    ///
     /// Returns a dict with keys `plugin_id`, `version`,
     /// `scalars_registered`, `aggregates_registered`,
-    /// `procedures_registered`, `denied_capabilities`.
-    #[pyo3(signature = (script, grants=None))]
+    /// `procedures_registered`, `denied_capabilities` and `limits` (those in
+    /// force).
+    #[pyo3(signature = (script, grants=None, limits=None))]
     fn load_rhai_plugin(
         &self,
         py: Python<'_>,
         script: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Rhai,
+            grants,
+            limits.as_ref(),
+        )?;
 
         let mut loader = uni_plugin_rhai::RhaiLoader::new();
         uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader);
@@ -974,6 +991,8 @@ impl Database {
             .map(|c| format!("{c:?}"))
             .collect();
         dict.set_item("denied_capabilities", denied)?;
+        let limits = outcome.runtime.limits.in_force();
+        dict.set_item("limits", crate::convert::plugin_limits_to_py(py, &limits)?)?;
         Ok(dict.into())
     }
 
@@ -988,19 +1007,27 @@ impl Database {
     ///
     /// Returns a dict with `plugin_id`, `version`, `scalars_registered`,
     /// `aggregates_registered`, `procedures_registered`, `algorithms_registered`,
-    /// `effective_capabilities`, `denied_capabilities`.
+    /// `effective_capabilities`, `denied_capabilities`, `limits`. `limits` is
+    /// as in [`Self::load_rhai_plugin`], except that WebAssembly cannot be held
+    /// to `max_call_depth`.
     #[cfg(feature = "wasm-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_component(
         &self,
         py: Python<'_>,
         wasm_bytes: &[u8],
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         // `cap_set` is the rich capability set derived from `grants` (names →
         // attenuated `Capability`; None → default scalar/agg/proc). It drives
         // both the registration gate and the guest host-fn grant set.
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Wasm,
+            grants,
+            limits.as_ref(),
+        )?;
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
         // drive `host-graph` kernels can register; harmless for scalar-only
         // plugins (the registry is touched only when an algorithm is present).
@@ -1021,6 +1048,7 @@ impl Database {
             outcome.algorithms_registered,
             outcome.effective_capabilities,
             outcome.denied_capabilities,
+            &outcome.limits,
         )
     }
 
@@ -1032,14 +1060,20 @@ impl Database {
     /// implementations on the loader; this v1 wrapper covers surface-grant
     /// plugins (scalar / aggregate / procedure).
     #[cfg(feature = "extism-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_extism(
         &self,
         py: Python<'_>,
         wasm_bytes: &[u8],
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Extism,
+            grants,
+            limits.as_ref(),
+        )?;
         let mut loader = uni_plugin_extism::ExtismLoader::new();
         uni_plugin_extism::register_default_host_svc(&mut loader);
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
@@ -1061,6 +1095,7 @@ impl Database {
             outcome.algorithms_registered,
             outcome.effective_capabilities,
             outcome.denied_capabilities,
+            &outcome.limits,
         )
     }
 
@@ -1379,15 +1414,21 @@ impl Database {
     }
 
     /// Register a Python source plugin for all sessions of this database.
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin(
         &self,
         py: Python<'_>,
         module_src: &str,
         module_name: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = crate::builders::build_capability_set(grants)?;
+        let caps = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner

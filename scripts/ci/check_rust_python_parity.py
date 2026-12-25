@@ -265,6 +265,7 @@ NESTED_CONFIG = {
     "FileSandboxConfig": "FILE_SANDBOX_CONFIG_KEYS",
     "ObjectStoreConfig": "OBJECT_STORE_CONFIG_KEYS",
     "IndexRebuildConfig": "INDEX_REBUILD_CONFIG_KEYS",
+    "PluginLimits": "PLUGIN_LIMITS_CONFIG_KEYS",
 }
 
 

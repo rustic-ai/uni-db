@@ -1807,6 +1807,7 @@ pub const UNI_CONFIG_KEYS: &[&str] = &[
     "ec_flush_interval",
     "ec_flush_threshold",
     "crdt_decode_mode",
+    "plugin_limits",
 ];
 
 pub const COMPACTION_CONFIG_KEYS: &[&str] = &[
@@ -1835,6 +1836,16 @@ pub const OBJECT_STORE_CONFIG_KEYS: &[&str] = &[
 
 pub const WRITER_LEASE_CONFIG_KEYS: &[&str] =
     &["ttl", "renew_interval", "acquire_grace", "clock_skew"];
+
+/// The keys of the `plugin_limits` config and of a plugin load's `limits`.
+pub const PLUGIN_LIMITS_CONFIG_KEYS: &[&str] = &[
+    "call_timeout",
+    "fuel_per_call",
+    "max_memory_bytes",
+    "max_output_bytes",
+    "max_call_depth",
+    "max_concurrent_calls",
+];
 
 pub const INDEX_REBUILD_CONFIG_KEYS: &[&str] = &[
     "max_retries",
@@ -1900,6 +1911,89 @@ fn nested_config<'py>(
         )));
     }
     Ok(map)
+}
+
+/// A limit counted in whole units, or `None` for the default.
+///
+/// A `bool` is an `int` to Python, and `True` would limit a plugin to 1.
+fn py_optional_count(key: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    if v.is_none() {
+        return Ok(None);
+    }
+    if v.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{key} takes an int or None, got a bool"
+        )));
+    }
+    v.extract::<u64>().map(Some)
+}
+
+/// [`py_optional_count`] for a limit held in 32 bits.
+fn py_optional_small_count(key: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
+    let count = py_optional_count(key, v)?;
+    count
+        .map(|n| {
+            u32::try_from(n).map_err(|_| {
+                pyo3::exceptions::PyOverflowError::new_err(format!(
+                    "{key} is at most {}, got {n}",
+                    u32::MAX
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Sets the limits that the dict `value`, given as `name`, holds.
+///
+/// Zero is left to the check every limit goes through, Rust callers' included.
+///
+/// # Errors
+///
+/// `ValueError` for an unknown key or a duration that is not one, `TypeError`
+/// for a value of another type and `OverflowError` for one out of range.
+pub(crate) fn apply_plugin_limits(
+    py: Python<'_>,
+    name: &str,
+    value: &Py<PyAny>,
+    limits: &mut uni_common::PluginLimits,
+) -> PyResult<()> {
+    for (key, v) in nested_config(py, name, value, PLUGIN_LIMITS_CONFIG_KEYS)? {
+        match key.as_str() {
+            "call_timeout" => limits.call_timeout = py_optional_duration(&v)?,
+            "fuel_per_call" => limits.fuel_per_call = py_optional_count(&key, &v)?,
+            "max_memory_bytes" => limits.max_memory_bytes = py_optional_count(&key, &v)?,
+            "max_output_bytes" => limits.max_output_bytes = py_optional_count(&key, &v)?,
+            "max_call_depth" => limits.max_call_depth = py_optional_small_count(&key, &v)?,
+            "max_concurrent_calls" => {
+                limits.max_concurrent_calls = py_optional_small_count(&key, &v)?
+            }
+            _ => unreachable!("nested_config admits only PLUGIN_LIMITS_CONFIG_KEYS"),
+        }
+    }
+    Ok(())
+}
+
+/// The dict form of `limits`, as [`apply_plugin_limits`] reads it.
+pub(crate) fn plugin_limits_to_py<'py>(
+    py: Python<'py>,
+    limits: &uni_common::PluginLimits,
+) -> PyResult<Bound<'py, PyDict>> {
+    let uni_common::PluginLimits {
+        call_timeout,
+        fuel_per_call,
+        max_memory_bytes,
+        max_output_bytes,
+        max_call_depth,
+        max_concurrent_calls,
+    } = limits;
+    let dict = PyDict::new(py);
+    dict.set_item("call_timeout", call_timeout.map(|d| d.as_secs_f64()))?;
+    dict.set_item("fuel_per_call", *fuel_per_call)?;
+    dict.set_item("max_memory_bytes", *max_memory_bytes)?;
+    dict.set_item("max_output_bytes", *max_output_bytes)?;
+    dict.set_item("max_call_depth", *max_call_depth)?;
+    dict.set_item("max_concurrent_calls", *max_concurrent_calls)?;
+    Ok(dict)
 }
 
 /// Build a fresh [`uni_common::UniConfig`] from a Python dict.
@@ -2081,6 +2175,9 @@ pub fn apply_uni_config(
                 _ => unreachable!("nested_config admits only WRITER_LEASE_CONFIG_KEYS"),
             }
         }
+    }
+    if let Some(v) = config.get("plugin_limits") {
+        apply_plugin_limits(py, "plugin_limits", v, &mut uni_config.plugin_limits)?;
     }
     if let Some(v) = config.get("index_rebuild") {
         for (key, v) in nested_config(py, "index_rebuild", v, INDEX_REBUILD_CONFIG_KEYS)? {
@@ -2582,6 +2679,10 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
             uni_common::CrdtDecodeMode::Strict => "strict",
             uni_common::CrdtDecodeMode::Lenient => "lenient",
         },
+    )?;
+    dict.set_item(
+        "plugin_limits",
+        plugin_limits_to_py(py, &config.plugin_limits)?,
     )?;
     Ok(dict.into())
 }

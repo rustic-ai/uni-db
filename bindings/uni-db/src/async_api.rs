@@ -217,21 +217,27 @@ impl AsyncDatabase {
     // Plugin Loading (async, instance-scoped — mirrors sync `Uni`)
     // ========================================================================
 
-    /// Async `await db.load_wasm_component(wasm_bytes, grants=None)`.
+    /// Async `await db.load_wasm_component(wasm_bytes, grants=None, limits=None)`.
     ///
     /// Same contract as the sync [`Uni.load_wasm_component`]; returned as a
     /// Python awaitable so an asyncio app never blocks the event loop on
     /// wasmtime instantiation.
     #[cfg(feature = "wasm-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_component<'py>(
         &self,
         py: Python<'py>,
         wasm_bytes: Vec<u8>,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Wasm,
+            grants,
+            limits.as_ref(),
+        )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             // Wire a fresh GraphCompute registry so guest `algorithm` entries can
             // register; harmless for scalar-only plugins.
@@ -252,25 +258,32 @@ impl AsyncDatabase {
                     outcome.algorithms_registered,
                     outcome.effective_capabilities,
                     outcome.denied_capabilities,
+                    &outcome.limits,
                 )
             })
         })
     }
 
-    /// Async `await db.load_wasm_extism(wasm_bytes, grants=None)`.
+    /// Async `await db.load_wasm_extism(wasm_bytes, grants=None, limits=None)`.
     ///
     /// Async counterpart of the sync [`Uni.load_wasm_extism`]; see
     /// [`Self::load_wasm_component`] for the contract.
     #[cfg(feature = "extism-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_extism<'py>(
         &self,
         py: Python<'py>,
         wasm_bytes: Vec<u8>,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Extism,
+            grants,
+            limits.as_ref(),
+        )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut loader = uni_plugin_extism::ExtismLoader::new();
             uni_plugin_extism::register_default_host_svc(&mut loader);
@@ -293,12 +306,13 @@ impl AsyncDatabase {
                     outcome.algorithms_registered,
                     outcome.effective_capabilities,
                     outcome.denied_capabilities,
+                    &outcome.limits,
                 )
             })
         })
     }
 
-    /// Async `await db.load_rhai_plugin(script, grants=None)`.
+    /// Async `await db.load_rhai_plugin(script, grants=None, limits=None)`.
     ///
     /// Async counterpart of the sync [`Uni.load_rhai_plugin`]. Loads a Rhai
     /// script plugin and registers its scalar / aggregate / procedure surfaces
@@ -307,16 +321,22 @@ impl AsyncDatabase {
     /// resolved future is a dict with `plugin_id`, `version`,
     /// `scalars_registered`, `aggregates_registered`, `procedures_registered`,
     /// and `denied_capabilities`.
-    #[pyo3(signature = (script, grants=None))]
+    #[pyo3(signature = (script, grants=None, limits=None))]
     fn load_rhai_plugin<'py>(
         &self,
         py: Python<'py>,
         script: String,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Validate grants up front so an unknown grant raises immediately,
         // matching the sync `Uni.load_rhai_plugin`.
-        let cap_set = crate::builders::build_capability_set(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Rhai,
+            grants,
+            limits.as_ref(),
+        )?;
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut loader = uni_plugin_rhai::RhaiLoader::new();
@@ -340,6 +360,8 @@ impl AsyncDatabase {
                     .map(|c| format!("{c:?}"))
                     .collect();
                 dict.set_item("denied_capabilities", denied)?;
+                let limits = outcome.runtime.limits.in_force();
+                dict.set_item("limits", crate::convert::plugin_limits_to_py(py, &limits)?)?;
                 Ok(dict.into_any().unbind())
             })
         })
@@ -902,16 +924,22 @@ impl AsyncDatabase {
         self.inner.background_task_count()
     }
 
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin<'py>(
         &self,
         py: Python<'py>,
         module_src: String,
         module_name: String,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let caps = crate::builders::build_capability_set(grants)?;
+        let caps = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             Python::attach(|py| {
                 let loader =
@@ -2688,22 +2716,28 @@ impl AsyncSession {
         self.pending_plugin_builder.set_version(version);
     }
 
-    /// `await session.finalize_plugin(plugin_id, version=None, grants=None)`
+    /// `await session.finalize_plugin(plugin_id, version=None, grants=None, limits=None)`
     /// — drain accumulated decorator entries and register them into
     /// this session's local plugin registry. Returns a metadata dict
     /// (`plugin_id`, `version`, `scalars_registered`, etc.) — identical
     /// shape to the sync `Session.finalize_plugin` return value.
-    #[pyo3(signature = (plugin_id, version=None, grants=None))]
+    #[pyo3(signature = (plugin_id, version=None, grants=None, limits=None))]
     fn finalize_plugin<'py>(
         &self,
         py: Python<'py>,
         plugin_id: String,
         version: Option<String>,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let builder = Arc::clone(&self.pending_plugin_builder);
-        let caps = crate::builders::build_capability_set(grants)?;
+        let caps = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             if builder.entry_count() == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2724,20 +2758,26 @@ impl AsyncSession {
         })
     }
 
-    /// `await session.load_python_plugin(module_src, module_name, grants=None)`
+    /// `await session.load_python_plugin(module_src, module_name, grants=None, limits=None)`
     /// — load a Python plugin from a source string. The module body
     /// uses `@db.scalar_fn(...)` etc. on the host-injected `db`
     /// global. Registers session-scoped per proposal §5.4.2.
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin<'py>(
         &self,
         py: Python<'py>,
         module_src: String,
         module_name: String,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        let caps = crate::builders::build_capability_set(grants)?;
+        let caps = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&module_name);
             let session = inner.lock().await;

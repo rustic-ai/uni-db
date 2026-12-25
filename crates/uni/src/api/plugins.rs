@@ -80,6 +80,7 @@ pub(crate) fn py_plugin_err_to_uni(
             arg: arg.to_owned(),
             message: format!("python plugin arrow conversion: {m}"),
         },
+        uni_plugin_pyo3::PyPluginError::Limits(e) => e,
         other => UniError::Internal(anyhow::anyhow!(other.to_string())),
     }
 }
@@ -1111,6 +1112,23 @@ impl Uni {
         Ok(())
     }
 
+    /// What a guest load may do: `host_grants` with the quotas of
+    /// `registrar_caps` and the limits of the database.
+    ///
+    /// Quotas bind the plugin from either set, the lower of two of a kind, so
+    /// that none is accepted and then not enforced.
+    fn guest_grants(
+        &self,
+        host_grants: &uni_plugin::CapabilitySet,
+        registrar_caps: &uni_plugin::CapabilitySet,
+    ) -> Result<uni_plugin::CapabilitySet> {
+        let mut grants = host_grants.clone();
+        for quota in registrar_caps.iter().filter(|c| c.is_quota()) {
+            grants.insert(quota.clone());
+        }
+        uni_plugin::limits::within_policy(&grants, &self.inner.config.plugin_limits)
+    }
+
     /// Run a guest loader and track what it loaded like an installed plugin.
     ///
     /// The load is refused before anything is committed when its id is
@@ -1185,8 +1203,11 @@ impl Uni {
     /// not grant, a taken qname), and [`UniError::Internal`] for host-side
     /// faults.
     ///
-    /// Returns [`UniError::PluginRefused`] (`AlreadyInstalled`) when a
-    /// plugin with the loaded id is already installed.
+    /// Returns [`UniError::PluginRefused`] when a plugin with the loaded id is
+    /// already installed (`AlreadyInstalled`), or the plugin asks for more than
+    /// its limits (`LimitAboveHost`), and [`UniError::InvalidArgument`] for a
+    /// limit above [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits)
+    /// or one the runtime cannot enforce.
     ///
     /// # Feature
     ///
@@ -1206,6 +1227,8 @@ impl Uni {
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
 
+        let host_grants = self.guest_grants(host_grants, registrar_caps)?;
+
         // The placeholder plugin id is rewritten by the loader with the
         // real id from the manifest into the returned LoadOutcome. We
         // need a non-empty placeholder because QName::namespace()
@@ -1217,7 +1240,7 @@ impl Uni {
             "extism.loading",
             registrar_caps,
             |r| {
-                loader.load(bytes, host_grants, r).map_err(|e| match e {
+                loader.load(bytes, &host_grants, r).map_err(|e| match e {
                     uni_plugin_extism::ExtismError::Instantiate(m)
                     | uni_plugin_extism::ExtismError::InvalidPlugin(m)
                     | uni_plugin_extism::ExtismError::ManifestInvalid(m)
@@ -1230,6 +1253,7 @@ impl Uni {
                     // The registrar's own refusal (a surface the grants do not
                     // cover, a taken qname): reported as every loader does.
                     uni_plugin_extism::ExtismError::Registration(e) => plugin_err_to_uni(e),
+                    uni_plugin_extism::ExtismError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
@@ -1261,8 +1285,11 @@ impl Uni {
     /// not grant, a taken qname), and [`UniError::Internal`] for host-side
     /// faults.
     ///
-    /// Returns [`UniError::PluginRefused`] (`AlreadyInstalled`) when a
-    /// plugin with the loaded id is already installed.
+    /// Returns [`UniError::PluginRefused`] when a plugin with the loaded id is
+    /// already installed (`AlreadyInstalled`), or the plugin asks for more than
+    /// its limits (`LimitAboveHost`), and [`UniError::InvalidArgument`] for a
+    /// limit above [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits)
+    /// or one the runtime cannot enforce.
     ///
     /// # Feature
     ///
@@ -1281,11 +1308,12 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
+        let host_grants = self.guest_grants(host_grants, registrar_caps)?;
         self.load_guest(
             "wasm.loading",
             registrar_caps,
             |r| {
-                loader.load(bytes, host_grants, r).map_err(|e| match e {
+                loader.load(bytes, &host_grants, r).map_err(|e| match e {
                     uni_plugin_wasm::WasmError::Instantiate(m)
                     | uni_plugin_wasm::WasmError::Invoke(m)
                     | uni_plugin_wasm::WasmError::InvalidWasm(m)
@@ -1303,6 +1331,7 @@ impl Uni {
                     // The registrar's own refusal (a surface the grants do not
                     // cover, a taken qname): reported as every loader does.
                     uni_plugin_wasm::WasmError::Registration(e) => plugin_err_to_uni(e),
+                    uni_plugin_wasm::WasmError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
@@ -1336,8 +1365,11 @@ impl Uni {
     /// Wraps [`uni_plugin_rhai::RhaiError`] in
     /// [`UniError::InvalidArgument`] for plugin-side faults and
     /// [`UniError::Internal`] for host-side faults, and
-    /// [`UniError::PluginRefused`] (`AlreadyInstalled`) when a plugin with
-    /// the loaded id is already installed.
+    /// [`UniError::PluginRefused`] when a plugin with the loaded id is already
+    /// installed (`AlreadyInstalled`) or the script asks for more than its
+    /// limits (`LimitAboveHost`). A limit above
+    /// [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits) is
+    /// [`UniError::InvalidArgument`].
     ///
     /// # Feature
     ///
@@ -1355,11 +1387,12 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(script.as_bytes())
             .map_err(plugin_err_to_uni)?;
+        let grants = self.guest_grants(registrar_caps, registrar_caps)?;
         self.load_guest(
             "rhai.loading",
-            registrar_caps,
+            &grants,
             |r| {
-                loader.load(script, r, registrar_caps).map_err(|e| match e {
+                loader.load(script, r, &grants).map_err(|e| match e {
                     uni_plugin_rhai::RhaiError::ParseFailed(m) => UniError::InvalidArgument {
                         arg: "script".to_owned(),
                         message: format!("rhai parse: {m}"),
@@ -1371,6 +1404,7 @@ impl Uni {
                         arg: "script".to_owned(),
                         message: format!("rhai plugin: {m}"),
                     },
+                    uni_plugin_rhai::RhaiError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
@@ -1401,7 +1435,11 @@ impl Uni {
     /// # Errors
     ///
     /// - [`UniError::InvalidArgument`] for plugin-side faults (parse,
-    ///   manifest, unknown type name).
+    ///   manifest, unknown type name), and for a limit above
+    ///   [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits) or
+    ///   one Python cannot be held to (fuel, memory, call depth).
+    /// - [`UniError::PluginLimitExceeded`] when the module body itself runs
+    ///   over a limit.
     /// - [`UniError::Internal`] for host-side faults.
     /// - [`UniError::PluginRefused`] (`AlreadyInstalled`) when a plugin with
     ///   the loaded id is already installed.
@@ -1424,12 +1462,13 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(module_src.as_bytes())
             .map_err(plugin_err_to_uni)?;
+        let grants = self.guest_grants(registrar_caps, registrar_caps)?;
         self.load_guest(
             "pyo3.loading",
-            registrar_caps,
+            &grants,
             |r| {
                 loader
-                    .load(py, module_src, module_name, r, registrar_caps)
+                    .load(py, module_src, module_name, r, &grants)
                     .map_err(|e| py_plugin_err_to_uni("module_src", e))
             },
             |outcome| outcome.version.clone(),

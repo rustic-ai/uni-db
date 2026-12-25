@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**222 classes, 6 module functions.**
+**223 classes, 6 module functions.**
 
 ---
 
@@ -340,8 +340,8 @@ An async query session with scoped variables.
 | `async metrics() -> SessionMetrics` | — |
 | `set_plugin_id(plugin_id: str) -> None` | — |
 | `set_plugin_version(version: str) -> None` | — |
-| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
 | `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
 | `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
@@ -572,9 +572,9 @@ The main asynchronous Uni database interface.
 | `builder() -> AsyncUniBuilder` *(static)* | — |
 | `session() -> AsyncSession` | — |
 | `session_template() -> AsyncSessionTemplateBuilder` | — |
-| `async load_rhai_plugin(script: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `async plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
 | `async remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 | `schema() -> AsyncSchemaBuilder` | — |
@@ -614,7 +614,7 @@ The main asynchronous Uni database interface.
 | `async shutdown() -> None` | — |
 | `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
-| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 
 ---
 
@@ -2090,8 +2090,8 @@ A query session with scoped variables.
 | `metrics() -> SessionMetrics` | — |
 | `set_plugin_id(plugin_id: str) -> None` | — |
 | `set_plugin_version(version: str) -> None` | — |
-| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
 | `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
 | `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
@@ -2464,14 +2464,14 @@ The main synchronous Uni database interface.
 | `config() -> dict[str, Any]` | — |
 | `write_lease() -> WriteLease | None` | — |
 | `shutdown() -> None` | — |
-| `load_rhai_plugin(script: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `__enter__() -> Uni` | — |
 | `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
-| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
 | `remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 
@@ -3026,6 +3026,19 @@ Another installed plugin depends on this one; remove the dependents first.
 ## `UniPluginInitError` — extends `UniPluginError`
 
 A plugin's ``init()`` failed; nothing of it was installed.
+
+---
+
+## `UniPluginLimitError` — extends `UniError`
+
+A call into a guest plugin went over a limit and was stopped.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `plugin` | `str` |
+| `limit` | `str` |
 
 ---
 

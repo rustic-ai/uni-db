@@ -2206,13 +2206,18 @@ class Session:
     def set_plugin_id(self, plugin_id: str) -> None: ...
     def set_plugin_version(self, version: str) -> None: ...
     def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def finalize_plugin(
         self,
         plugin_id: str,
         version: str | None = None,
         grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def scalar_fn(
         self,
@@ -2693,13 +2698,22 @@ class Uni:
 
     # Plugins
     def load_rhai_plugin(
-        self, script: str, grants: list[str] | None = None
+        self,
+        script: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def load_wasm_component(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def load_wasm_extism(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
     # Context Manager
@@ -2727,7 +2741,11 @@ class Uni:
         ...
     def background_task_count(self) -> int: ...
     def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def plugins(self) -> list[tuple[str, int, str]]:
         """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
@@ -2814,13 +2832,22 @@ class AsyncUni:
 
     # Plugins
     async def load_rhai_plugin(
-        self, script: str, grants: list[str] | None = None
+        self,
+        script: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def load_wasm_component(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def load_wasm_extism(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def plugins(self) -> list[tuple[str, int, str]]:
         """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
@@ -2912,7 +2939,11 @@ class AsyncUni:
         ...
     def background_task_count(self) -> int: ...
     async def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
 class AsyncSession:
@@ -2996,13 +3027,18 @@ class AsyncSession:
     def set_plugin_id(self, plugin_id: str) -> None: ...
     def set_plugin_version(self, version: str) -> None: ...
     async def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def finalize_plugin(
         self,
         plugin_id: str,
         version: str | None = None,
         grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def scalar_fn(
         self,
@@ -3945,7 +3981,7 @@ class UniPluginError(UniError):
     ``reason`` is one of ``already_installed``, ``not_installed``,
     ``abi_unsupported``, ``scope_unsupported``, ``dependency_missing``,
     ``in_use``, ``init_failed``, ``surface_unsupported``, ``manifest_mismatch``,
-    ``guest_reload``, ``trigger_predicate``.
+    ``guest_reload``, ``trigger_predicate``, ``limit_above_host``.
     """
 
     plugin: str
@@ -3962,3 +3998,15 @@ class UniPluginDependencyError(UniPluginError):
 
 class UniPluginAbiError(UniPluginError):
     """The manifest's ``abi`` range matches no ABI the host supports."""
+
+class UniPluginLimitError(UniError):
+    """A call into a guest plugin went over a limit and was stopped.
+
+    ``limit`` is the ``plugin_limits`` key that sets it: ``call_timeout``,
+    ``fuel_per_call``, ``max_memory_bytes``, ``max_output_bytes``,
+    ``max_call_depth`` or ``max_concurrent_calls`` (``max_result_rows`` for a
+    ``MaxResultRows`` grant).
+    """
+
+    plugin: str
+    limit: str

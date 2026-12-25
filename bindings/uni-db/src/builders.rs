@@ -24,11 +24,19 @@ use uni_common::core::schema::{DataType, IndexDefinition};
 ///
 /// # Errors
 /// Returns a `ValueError` naming the grant when `grants` contains a name that
-/// is unknown, a resource quota (needs a value in the manifest), or an internal
-/// / first-party capability. Such a name used to be dropped on every path but
-/// Rhai, which loaded the plugin without the capability the caller asked for.
+/// is unknown, a quota the runtime has no default for (its value goes into
+/// `limits`), or an internal / first-party capability. Such a name used to be
+/// dropped on every path but Rhai, which loaded the plugin without the
+/// capability the caller asked for.
+///
+/// `limits` are what the host allows each call of the plugin, a dict of the
+/// `plugin_limits` keys. A quota named in `grants` stands for the default of
+/// `runtime`, which holds without it as well.
 pub(crate) fn build_capability_set(
+    py: Python<'_>,
+    runtime: uni_plugin::limits::GuestRuntime,
     grants: Option<Vec<String>>,
+    limits: Option<&Py<PyAny>>,
 ) -> PyResult<uni_plugin::CapabilitySet> {
     use uni_plugin::Capability;
     let mut cap_set = uni_plugin::CapabilitySet::new();
@@ -40,10 +48,22 @@ pub(crate) fn build_capability_set(
         ]
     });
     for g in &grants {
-        let cap = Capability::parse_grant(g).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("plugin grant '{g}': {e}"))
-        })?;
-        cap_set.insert(cap);
+        match Capability::parse_grant(g) {
+            Ok(cap) => {
+                cap_set.insert(cap);
+            }
+            Err(_) if runtime.has_default_quota(g) => {}
+            Err(e) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "plugin grant '{g}': {e}"
+                )));
+            }
+        }
+    }
+    if let Some(value) = limits {
+        let mut asked = uni_common::PluginLimits::default();
+        crate::convert::apply_plugin_limits(py, "limits", value, &mut asked)?;
+        uni_plugin::limits::grant_limits(&mut cap_set, &asked);
     }
     Ok(cap_set)
 }
@@ -77,6 +97,10 @@ pub(crate) fn load_outcome_to_pydict(
         .map(|c| format!("{c:?}"))
         .collect();
     dict.set_item("denied_capabilities", denied)?;
+    dict.set_item(
+        "limits",
+        crate::convert::plugin_limits_to_py(py, &outcome.runtime.limits.in_force())?,
+    )?;
     Ok(dict.into())
 }
 
@@ -1306,18 +1330,19 @@ impl Session {
         self.pending_plugin_builder.set_version(version);
     }
 
-    /// `session.finalize_plugin(plugin_id, version=None, grants=None)`
+    /// `session.finalize_plugin(plugin_id, version=None, grants=None, limits=None)`
     /// — drain accumulated decorator entries and register them into
     /// this session's local plugin registry. Returns a metadata dict
     /// (`plugin_id`, `version`, `scalars_registered`, etc.) mirroring
     /// the shape of `load_rhai_plugin`'s return value.
-    #[pyo3(signature = (plugin_id, version=None, grants=None))]
+    #[pyo3(signature = (plugin_id, version=None, grants=None, limits=None))]
     fn finalize_plugin(
         &self,
         py: Python<'_>,
         plugin_id: &str,
         version: Option<&str>,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if self.pending_plugin_builder.entry_count() == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1329,7 +1354,12 @@ impl Session {
         if let Some(v) = version {
             self.pending_plugin_builder.set_version(v);
         }
-        let caps = build_capability_set(grants)?;
+        let caps = build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(plugin_id);
         let outcome = self
             .inner
@@ -1338,20 +1368,26 @@ impl Session {
         load_outcome_to_pydict(py, &outcome)
     }
 
-    /// `session.load_python_plugin(module_src, module_name, grants=None)`
+    /// `session.load_python_plugin(module_src, module_name, grants=None, limits=None)`
     /// — load a Python plugin from a source string. The module body
     /// uses `@db.scalar_fn(...)` etc. on the host-injected `db`
     /// global, identical to the source-load form used by
     /// `Uni::load_python_plugin`. Registers session-scoped.
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin(
         &self,
         py: Python<'_>,
         module_src: &str,
         module_name: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = build_capability_set(grants)?;
+        let caps = build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner

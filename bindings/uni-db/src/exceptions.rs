@@ -498,7 +498,7 @@ create_exception!(
     "A plugin install, reload or removal was refused. Carries `plugin: str` and `reason: str` \
      (`already_installed`, `not_installed`, `abi_unsupported`, `scope_unsupported`, \
      `dependency_missing`, `in_use`, `init_failed`, `surface_unsupported`, \
-     `manifest_mismatch`, `guest_reload`)."
+     `manifest_mismatch`, `guest_reload`, `trigger_predicate`, `limit_above_host`)."
 );
 create_exception!(
     _uni_db,
@@ -525,6 +525,14 @@ create_exception!(
     UniPluginError,
     "The plugin manifest's `abi` range matches no ABI the host supports (reason \
      `abi_unsupported`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginLimitError,
+    UniError,
+    "A call into a guest plugin went over a limit and was stopped. Carries `plugin: str` and \
+     `limit: str`, the `plugin_limits` key that sets it (`call_timeout`, `fuel_per_call`, \
+     `max_memory_bytes`, `max_output_bytes`, `max_call_depth`, `max_concurrent_calls`)."
 );
 
 // ============================================================================
@@ -878,7 +886,8 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 | R::SurfaceUnsupported
                 | R::ManifestMismatch
                 | R::GuestReload
-                | R::TriggerPredicate => UniPluginError::new_err(msg),
+                | R::TriggerPredicate
+                | R::LimitAboveHost => UniPluginError::new_err(msg),
                 // `PluginRefusal` is `#[non_exhaustive]`: the arm is required,
                 // and the deny above fails clippy while a refusal is unnamed.
                 _ => UniPluginError::new_err(msg),
@@ -886,6 +895,13 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
             fork_err_with(err, |_py, val| {
                 val.setattr("plugin", plugin)?;
                 val.setattr("reason", reason.as_str())?;
+                Ok(())
+            })
+        }
+        PluginLimitExceeded { plugin, limit, .. } => {
+            fork_err_with(UniPluginLimitError::new_err(msg), |_py, val| {
+                val.setattr("plugin", plugin)?;
+                val.setattr("limit", limit.as_str())?;
                 Ok(())
             })
         }
@@ -1052,6 +1068,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniPluginInUseError,
         UniPluginDependencyError,
         UniPluginAbiError,
+        UniPluginLimitError,
     );
 
     Ok(())
