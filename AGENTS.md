@@ -185,7 +185,7 @@
   and Arrow cells"); never `decode(..).unwrap_or(Bytes / Null)`.
 - **Equal values have one key, not one encoding.** Never group, deduplicate, join
   or look up by a `LargeBinary` value's bytes: use `_cypher_value_key` /
-  `canonical_cypher_value_key`, or decode. A handle differs from the equal inline
+  `canonical_cypher_value_key`, or decode and use `semantics::equivalence_key`. A handle differs from the equal inline
   value and from the handle of an equal list, and `1` encodes unlike `1.0`.
 
 ## Values and Arrow cells — invariants

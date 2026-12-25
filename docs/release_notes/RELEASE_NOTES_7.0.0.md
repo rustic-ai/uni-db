@@ -116,6 +116,17 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Large `range()` results need the budget for them.** An element counts as 32 bytes against `max_query_memory`, so `range(1, 40000000)` needs more than the default of 1 GiB. Raise the limit, or `UNWIND` the range, which builds no list.
 - **An expression index is refused when its expression cannot be stored exactly**, for example one that holds a subquery. Its text used to be stored changed, and later writes failed or indexed another value.
 
+- **Equal values are equal everywhere**, as openCypher defines it, whether they are stored, computed, flushed or in a statement that writes. What answers differently:
+  - A `datetime` or `time` with an offset is equal to the same instant with another, also inside a list or a map. `DISTINCT`, grouping, `UNION`, `PARTITION BY` and `count(DISTINCT x)` return one row for the two, with the first one seen, where they returned one for each.
+  - `null` in a list or a map makes `=` null instead of true or false: `[null] = [null]`. `[null, 1] < [null, 2]` is null.
+  - A `CASE x WHEN y` and `IN` compare lists and maps by their values: `CASE [1, 2] WHEN [1.0, 2]` matches.
+  - Maps compare with `<`, and two equal durations satisfy `<=` and `>=`. Both gave null.
+  - A date is not equal to its text, and does not compare with it. Some plans read the text as a date. Write `date('2020-01-01')`.
+  - An undeclared property that is no number is not equal to one: false, where it was null.
+- **`min`, `max` and the `ORDER BY` of a window order all values as `ORDER BY` does**, in statements that write or call a procedure too: maps, lists, text, booleans, dates, numbers. A window took the encoded bytes of an undeclared property, so negative numbers came after positive ones.
+- **A condition that is no boolean is an error in statements that write or call a procedure too.** `WHERE n.name` dropped the row there. Write the comparison you mean.
+- **`n IN ['7']` no longer matches the node with the id 7** in statements that write. `n IN [7]` does, on every route.
+
 ### Search and vector indexes
 
 - **`uni.search` options are strict.** Refused: an unknown `method` (it fell back to RRF), a key the chosen method does not read (`weights` under `'rrf'`, `rrf_k` outside it), `alpha` with `weights`, `weights` of the wrong length or type, `over_fetch` below 1, and an options argument that is not a map.
@@ -314,6 +325,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`TriggerBodySynthesizer` requires `check`**, and `TriggerRouter::from_registry_with_queue` takes the custom-function registry.
 - **Plugin aggregates are resolved per statement.** `uni_cypher`'s `plugin_aggregates` module is gone, `Expr::is_aggregate` takes a closure, and `compile_with_oracles_and_config` takes an aggregate oracle.
 - **`AbduceQuery` and `ExplainRule` have no `return_clause`.**
+- **Value comparison is `uni_common::semantics`.** `expr_eval::cypher_eq`, `df_udfs::canonical_cypher_value` and `df_udfs::canonical_float` are removed: use `equals` and `equivalence_key`.
 - **`ProcedureSignature` requires `reads` and `NamedArgType` requires `names`**: what stored data the procedure reads, and which arguments name a label, an edge type, an index or a projection. Use `GraphReads::Nothing` and `ArgNames::Nothing` for a procedure that reads no graph data, and `GraphReads::Unlisted` for one that runs Cypher or reads data its signature does not list.
 - **`ProcedureBodySynthesizer` and `TriggerBodySynthesizer` require `admit`**, which judges a declaration for the declaring principal, and `uni_bulk::BulkBackend` gains `authorize` (an `AuthorizeLoad`).
 - **Bulk and algorithm config types changed.** `BulkConfig::defer_*_indexes` are `Option<bool>`, `IndexRebuildTask` gains `kinds`, `LabelPropagationConfig` loses its write and seed-property fields, and `ProjectionInput`'s `include_reverse` is `Option<bool>`.
@@ -527,6 +539,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - A plugin that takes any value receives a large collected list itself, not a reference to it.
 - A list of small integers is read as the list. `[2, 5]` came back as `5` and `[0, 1]` as `null` from the end node of a variable-length or untyped relationship, from a pattern comprehension, and from an undeclared property of a declared label at the end of a relationship. The stored value was right.
 - `MERGE` on a date, time, duration, byte or vector value taken from a variable or a parameter finds the node that holds it. It compared with `null`, so each run created another node.
+- **`MERGE` on a point finds the node that holds it.** It never did, so every run created another node. `MERGE` on a `datetime` finds the same instant in another offset. Nodes made twice stay; `MATCH (n:Place) WITH n.at AS at, count(*) AS c WHERE c > 1 RETURN at, c` lists the points that have several.
 - `MERGE` on a property declared as any value works once the label has been flushed; it failed with "could not convert to literal".
 - `NaN` and the infinities survive a list comprehension; they became `null`.
 - A `datetime` with an offset within a day of either end of the range (1677-09-21, 2262-04-11) shows the right local time; it wrapped around to the other end.

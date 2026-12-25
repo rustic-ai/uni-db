@@ -341,6 +341,20 @@ under `DISTINCT` and `UNION`, one group, and one element of
 `1.0`, and `collect(DISTINCT x)` is `[1.0]`. `UNION` of an integer column with
 a float column keeps each row's own type.
 
+The same rules hold inside lists and maps, on stored and computed values alike:
+
+- Two `datetime` or `time` values with an offset are equal when they are the same
+  instant. `DISTINCT`, grouping, `UNION`, joins and `MERGE` treat them as one
+  value and show the first one seen, with its offset.
+- `null` inside a list or a map makes `=` unknown: `[1, null] = [1, 2]` and
+  `[null] = [null]` are null, `[1, null] = [2, null]` is false. `DISTINCT` and
+  grouping do treat `[null]` and `[null]` as one value.
+- Values of different types are not equal, and `<` between them is null. A date
+  is not equal to its text: write `n.day = date('2024-01-15')`.
+- Two durations are equal when their months, days and seconds are. Only equal
+  ones compare: `duration('P1M') < duration('P31D')` is null.
+- A condition is a boolean or null. `WHERE n.name` on a text is an error.
+
 ### Boolean Logic
 
 ```cypher
@@ -510,6 +524,10 @@ MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 // Not in list
 MATCH (p:Paper) WHERE NOT p.venue IN ['Workshop', 'Demo'] RETURN p
 ```
+
+A node or relationship is also found in a list of integer ids: `n IN [7]` is
+`id(n) IN [7]`. This is an extension; `n = 7` is not true, and a text such as
+`'7'` is no id.
 
 ### Property Existence
 
