@@ -5,14 +5,17 @@
 //! `Arc::clone()` of the old entry continue against the old version until
 //! their reference is dropped.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
+use uni_common::core::name_claims::NameClaims;
+use uni_common::core::names::NameKind;
+use uni_common::core::schema::SchemaManager;
 
 use crate::capability::CapabilitySet;
 use crate::errors::PluginError;
@@ -21,7 +24,9 @@ use crate::qname::QName;
 use crate::traits::aggregate::{AggSignature, AggregatePluginFn};
 use crate::traits::algorithm::AlgorithmProvider;
 use crate::traits::background::BackgroundJobProvider;
-use crate::traits::catalog::{CatalogProvider, ReplacementScanProvider};
+use crate::traits::catalog::{
+    CatalogProvider, Replacement, ReplacementRequest, ReplacementScanProvider,
+};
 use crate::traits::cdc::CdcOutputProvider;
 use crate::traits::collation::CollationProvider;
 use crate::traits::connector::{AuthProvider, AuthzPolicy};
@@ -560,6 +565,10 @@ pub struct PluginRegistry {
     /// VIRTUAL_EDGE_TYPE_ID_SENTINEL`. Same first-observation semantics.
     virtual_edge_types: Mutex<VirtualIdSpace<u32>>,
     per_plugin: RwLock<dashmap::DashMap<PluginId, PluginRecord>>,
+    /// The graph's own names, which no catalog may serve; see
+    /// [`Self::watch_schema`]. Weak: a schema manager outlives neither its
+    /// database nor its fork because of a plugin.
+    schemas: Mutex<Vec<Weak<SchemaManager>>>,
     /// Identifies what is registered; see [`Self::revision`].
     revision: AtomicU64,
 }
@@ -576,6 +585,34 @@ impl std::fmt::Debug for PluginRegistry {
             .field("hooks", &self.hooks.load().len())
             .field("plugins", &self.per_plugin.read().len())
             .finish()
+    }
+}
+
+impl NameClaims for PluginRegistry {
+    /// Asks every catalog, then for a label the replacement scans.
+    ///
+    /// The scans are asked whatever a session has set
+    /// `Session::set_replacement_scans` to. The setting decides what that
+    /// session's reads find; a row stored under a scan's label is one that
+    /// other sessions cannot read.
+    fn claims(&self, kind: NameKind, name: &str) -> bool {
+        match kind {
+            NameKind::Label => {
+                self.catalogs()
+                    .iter()
+                    .any(|catalog| catalog.resolve_label(name).is_some())
+                    || self
+                        .replacement_scans()
+                        .iter()
+                        .find_map(|scan| scan.replace(&ReplacementRequest::Label(name)))
+                        .is_some_and(|found| matches!(found, Replacement::CatalogTable(_)))
+            }
+            // A replacement scan is never asked for an edge type.
+            NameKind::EdgeType => self
+                .catalogs()
+                .iter()
+                .any(|catalog| catalog.resolve_edge_type(name).is_some()),
+        }
     }
 }
 
@@ -670,6 +707,58 @@ impl PluginRegistry {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let next = LAST.fetch_add(1, Ordering::Relaxed) + 1;
         self.revision.store(next, Ordering::Release);
+    }
+
+    /// Keeps catalogs from claiming a name `schema` declares.
+    ///
+    /// The database's schema and that of every open fork: what the graph
+    /// declares is read from the graph, so a catalog's table of that name
+    /// would never be read. A catalog registered from here on is refused if it
+    /// resolves one.
+    pub fn watch_schema(&self, schema: &Arc<SchemaManager>) {
+        let mut schemas = self.schemas.lock();
+        schemas.retain(|held| held.strong_count() > 0);
+        schemas.push(Arc::downgrade(schema));
+    }
+
+    /// Refuses `catalog` if it resolves a name a watched schema declares.
+    ///
+    /// Asks it once per name, however many schemas declare it.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::NameDeclared`] for the first such name.
+    pub(crate) fn refuse_declared_names(
+        &self,
+        catalog: &dyn CatalogProvider,
+    ) -> Result<(), PluginError> {
+        let schemas: Vec<_> = self
+            .schemas
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let schemas: Vec<_> = schemas.iter().map(|manager| manager.schema()).collect();
+        let labels: BTreeSet<&String> = schemas.iter().flat_map(|s| s.labels.keys()).collect();
+        let types: BTreeSet<&String> = schemas.iter().flat_map(|s| s.edge_types.keys()).collect();
+        let label = labels
+            .into_iter()
+            .find(|name| catalog.resolve_label(name).is_some())
+            .map(|name| (NameKind::Label, name));
+        let taken = label.or_else(|| {
+            types
+                .into_iter()
+                .find(|name| catalog.resolve_edge_type(name).is_some())
+                .map(|name| (NameKind::EdgeType, name))
+        });
+        match taken {
+            None => Ok(()),
+            Some((kind, name)) => Err(PluginError::NameDeclared {
+                catalog: catalog.name().to_owned(),
+                kind,
+                name: name.clone(),
+            }),
+        }
     }
 
     /// Look up a registered aggregate by qname.
@@ -976,7 +1065,8 @@ impl PluginRegistry {
     ///
     /// Returns the first preflight failure (e.g.
     /// [`PluginError::DuplicateRegistration`] or
-    /// [`PluginError::StorageSchemeConflict`]); nothing in the batch is
+    /// [`PluginError::StorageSchemeConflict`], or [`PluginError::NameDeclared`]
+    /// for a catalog of a name the graph declares); nothing in the batch is
     /// applied in that case.
     pub(crate) fn apply_pending(
         &self,
@@ -1213,7 +1303,6 @@ impl PluginRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn registry_default_is_empty() {

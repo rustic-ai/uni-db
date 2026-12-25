@@ -683,6 +683,10 @@ impl<'a> PluginRegistrar<'a> {
 
     /// Register a catalog provider.
     ///
+    /// Its labels and edge types must not be ones the graph declares, which
+    /// [`Self::commit_to_registry`] checks. From then on no write and no
+    /// declaration may use them.
+    ///
     /// # Errors
     ///
     /// Returns [`PluginError::CapabilityRequired`] if [`Capability::Catalog`] is absent.
@@ -771,7 +775,8 @@ impl<'a> PluginRegistrar<'a> {
     /// # Errors
     ///
     /// Returns [`PluginError::DuplicateRegistration`] if any pending qname
-    /// is already taken in the registry.
+    /// is already taken in the registry, and [`PluginError::NameDeclared`] if a
+    /// pending catalog resolves a label or edge type the graph declares.
     pub fn commit_to_registry(self) -> Result<(), PluginError> {
         self.registry.apply_pending(&self.plugin_id, self.pending)
     }

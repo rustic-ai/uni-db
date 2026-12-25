@@ -31,6 +31,9 @@ pub trait CatalogProvider: Send + Sync {
     fn list_edge_types(&self) -> Result<Vec<CatalogEdgeType>, FnError>;
 
     /// Resolve a label name to a queryable table reference.
+    ///
+    /// Also asked when a statement writes the label, which is refused if this
+    /// answers `Some`: once per label and statement, not once per row.
     fn resolve_label(&self, label: &str) -> Option<Arc<dyn CatalogTable>>;
 
     /// Resolve an edge type name.

@@ -1830,7 +1830,7 @@ impl Uni {
                 },
             )
             .await
-            .map_err(UniError::Internal)?;
+            .map_err(crate::api::storage_error)?;
         // Commits from here re-validate against the loaded schema.
         drop(declaration_lock);
 

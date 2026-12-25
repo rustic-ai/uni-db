@@ -479,6 +479,7 @@ impl Executor {
             replacement_scans: false,
             fork_indexes: Some(Arc::clone(&storage)
                 as Arc<dyn crate::query::planner::ForkIndexLookup + Send + Sync>),
+            free_names: Default::default(),
         });
         Self {
             planner_env,

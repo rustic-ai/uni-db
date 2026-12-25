@@ -30,6 +30,7 @@ pub mod core {
     pub mod edge_type;
     pub mod fork;
     pub mod id;
+    pub mod name_claims;
     pub mod names;
     pub mod schema;
     pub mod snapshot;

@@ -754,6 +754,10 @@ impl Session {
     /// Enable or disable `ReplacementScanProvider` dispatch for this
     /// session. The flag is shared across session clones (Arc-backed).
     ///
+    /// It decides what this session's reads find. A label a provider serves is
+    /// refused in every write, whatever the setting: a node stored under it
+    /// would be hidden from the sessions that read the provider's table.
+    ///
     /// Changing the setting drops this session's cached plans: they were
     /// planned under the other setting, which decides how an unknown label,
     /// function or procedure resolves.

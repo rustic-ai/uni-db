@@ -18,7 +18,8 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use uni_common::Value;
-use uni_common::core::names::{as_written, plan_as_written};
+use uni_common::core::name_claims::{FreeNames, refuse_claimed};
+use uni_common::core::names::{NameKind, as_written, plan_as_written};
 use uni_common::core::schema::{
     AnalyzerConfig, BaseTokenizer, EdgeTypeMeta, EmbeddingConfig, FtsLanguage, FullTextIndexConfig,
     IndexDefinition, IndexStatus, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig,
@@ -3104,6 +3105,10 @@ pub struct PlannerEnv {
     /// (`uni.vector.query`, `uni.search`, …) for EXPLAIN. `None` skips the
     /// rewrite, for a detached environment with no storage.
     pub fork_indexes: Option<Arc<dyn ForkIndexLookup + Send + Sync>>,
+    /// The names this statement's writes were found free to use. Shared by
+    /// every environment made from this one, so that a plugin is asked about a
+    /// name once per statement; a new statement starts with none.
+    pub free_names: FreeNames,
 }
 
 impl std::fmt::Debug for PlannerEnv {
@@ -3136,6 +3141,7 @@ impl PlannerEnv {
             index_keys_vouched: true,
             replacement_scans: false,
             fork_indexes: None,
+            free_names: FreeNames::default(),
         }
     }
 
@@ -3468,38 +3474,59 @@ impl QueryPlanner {
     /// Refuses a `CREATE` or `MERGE` pattern that names a catalog table.
     ///
     /// A catalog is read-only: reads of its label or edge type go to its
-    /// table, so what the clause stored would never be read. A provider's name
-    /// is refused before any read has claimed it, too; one the schema declares
-    /// is the graph's own.
+    /// table, so what the clause stored would never be read.
     ///
     /// # Errors
     ///
-    /// Names the label or edge type, or fails when no id is left for it.
+    /// Those of [`Self::refuse_claimed`].
     fn reject_catalog_pattern(&self, pattern: &Pattern, op: &str) -> Result<()> {
-        let registry = &self.env.plugin_registry;
-        for label in &collect_pattern_labels(pattern) {
-            if registry.virtual_label_by_name(label).is_some()
-                || (self.env.schema.resolve_label(label).is_none()
-                    && self.allocate_virtual_label(label)?.is_some())
-            {
-                return Err(anyhow!(
-                    "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
-                     labels are read-only; write back via the originating catalog \
-                     instead"
-                ));
-            }
-        }
-        for edge_type in collect_pattern_types(pattern) {
-            if self.env.schema.resolve_edge_type(edge_type).is_none()
-                && self.allocate_virtual_edge_type(edge_type)?.is_some()
-            {
-                return Err(anyhow!(
-                    "Cannot {op} on virtual (catalog-resolved) edge type `{edge_type}` — \
-                     virtual edge types are read-only; write back via the originating \
-                     catalog instead"
-                ));
-            }
-        }
+        let labels = collect_pattern_labels(pattern);
+        let labels = labels.iter().map(|l| (NameKind::Label, l.as_str()));
+        let types = collect_pattern_types(pattern).map(|t| (NameKind::EdgeType, t.as_str()));
+        self.refuse_claimed(labels.chain(types), op)
+    }
+
+    /// Refuses a `SET` that gives a node a label of a catalog table.
+    ///
+    /// Reads of the label go to that table, so the node would not be among
+    /// them. Refused here, not when a row is written: the names are fixed, and
+    /// a provider is asked once, not once per row.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refuse_claimed`].
+    fn reject_catalog_set(&self, items: &[SetItem]) -> Result<()> {
+        let labels = items
+            .iter()
+            .filter_map(|item| match item {
+                SetItem::Labels { labels, .. } => Some(labels),
+                SetItem::Property { .. }
+                | SetItem::Variable { .. }
+                | SetItem::VariablePlus { .. } => None,
+            })
+            .flatten()
+            .map(|label| (NameKind::Label, label.as_str()));
+        self.refuse_claimed(labels, "SET on")
+    }
+
+    /// Refuses `names` that a plugin serves, asking once per statement.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`uni_common::core::name_claims::refuse_claimed`].
+    fn refuse_claimed<'n>(
+        &self,
+        names: impl IntoIterator<Item = (NameKind, &'n str)>,
+        op: &str,
+    ) -> Result<()> {
+        let env = &self.env;
+        refuse_claimed(
+            &env.schema,
+            &*env.plugin_registry,
+            names,
+            op,
+            &env.free_names,
+        )?;
         Ok(())
     }
 
@@ -4840,7 +4867,9 @@ impl QueryPlanner {
                     validate_merge_clause(&merge_clause, &vars_in_scope)?;
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject MERGE that names one.
-                    self.reject_catalog_pattern(&merge_clause.pattern, "MERGE")?;
+                    self.reject_catalog_pattern(&merge_clause.pattern, "MERGE on")?;
+                    self.reject_catalog_set(&merge_clause.on_match)?;
+                    self.reject_catalog_set(&merge_clause.on_create)?;
 
                     plan = LogicalPlan::Merge {
                         input: Box::new(plan),
@@ -4875,7 +4904,7 @@ impl QueryPlanner {
                 Clause::Create(create_clause) => {
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject CREATE that names one.
-                    self.reject_catalog_pattern(&create_clause.pattern, "CREATE")?;
+                    self.reject_catalog_pattern(&create_clause.pattern, "CREATE on")?;
                     // Validate CREATE patterns:
                     // - Nodes with labels/properties are "creations" - can't rebind existing variables
                     // - Bare nodes (v) are "references" if bound, "creations" if not
@@ -5056,6 +5085,7 @@ impl QueryPlanner {
                             SetItem::Labels { .. } => {}
                         }
                     }
+                    self.reject_catalog_set(&set_clause.items)?;
                     plan = LogicalPlan::Set {
                         input: Box::new(plan),
                         items: set_clause.items.clone(),
@@ -5647,6 +5677,7 @@ impl QueryPlanner {
                         SetItem::Labels { .. } => {}
                     }
                 }
+                self.reject_catalog_set(&c.items)?;
                 LogicalPlan::Set {
                     input: Box::new(LogicalPlan::Empty),
                     items: c.items.clone(),
@@ -5662,14 +5693,16 @@ impl QueryPlanner {
                 detach: c.detach,
             },
             Clause::Create(c) => {
-                self.reject_catalog_pattern(&c.pattern, "CREATE")?;
+                self.reject_catalog_pattern(&c.pattern, "CREATE on")?;
                 LogicalPlan::Create {
                     input: Box::new(LogicalPlan::Empty),
                     pattern: c.pattern.clone(),
                 }
             }
             Clause::Merge(c) => {
-                self.reject_catalog_pattern(&c.pattern, "MERGE")?;
+                self.reject_catalog_pattern(&c.pattern, "MERGE on")?;
+                self.reject_catalog_set(&c.on_match)?;
+                self.reject_catalog_set(&c.on_create)?;
                 reject_reserved_merge_keys(&c.pattern)?;
                 LogicalPlan::Merge {
                     input: Box::new(LogicalPlan::Empty),

@@ -748,6 +748,7 @@ impl crate::api::UniInner {
             fork_indexes: Some(
                 Arc::clone(&self.storage) as Arc<dyn uni_query::ForkIndexLookup + Send + Sync>
             ),
+            free_names: Default::default(),
         }
     }
 

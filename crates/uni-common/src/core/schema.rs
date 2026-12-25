@@ -5,6 +5,7 @@ use crate::core::edge_type::{
     MAX_SCHEMA_TYPE_ID, VIRTUAL_EDGE_TYPE_ID_SENTINEL, VIRTUAL_EDGE_TYPE_ID_START,
     is_schemaless_edge_type, make_schemaless_id,
 };
+use crate::core::name_claims::{FreeNames, NameClaims, refuse_claimed};
 use crate::core::names::{self, NameKind};
 use crate::sync::{acquire_read, acquire_write};
 use anyhow::{Result, anyhow};
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 mod index_types;
 pub use index_types::*;
@@ -2318,6 +2319,9 @@ pub struct SchemaManager {
     save_order: tokio::sync::Mutex<()>,
     /// Runs before every save; see [`crate::core::write_gate::CatalogPublisher`].
     publisher: std::sync::RwLock<Option<Arc<dyn crate::core::write_gate::CatalogPublisher>>>,
+    /// Knows the names plugins serve; see [`SchemaManager::refuse_claimed`].
+    /// Weak: the plugin registry behind it knows this manager, too.
+    claims: RwLock<Option<Weak<dyn NameClaims>>>,
     /// The bytes of the last save that failed without a verdict (a timeout,
     /// a transport error): it may have landed, and the next save that finds
     /// it stored swaps from it instead of taking it for another writer's.
@@ -2408,6 +2412,7 @@ impl SchemaManager {
                     gate: std::sync::RwLock::new(None),
                     save_order: tokio::sync::Mutex::new(()),
                     publisher: std::sync::RwLock::new(None),
+                    claims: RwLock::new(None),
                     unconfirmed: std::sync::Mutex::new(None),
                     ddl_order: tokio::sync::Mutex::new(()),
                     force_dirty: AtomicBool::new(false),
@@ -2427,6 +2432,7 @@ impl SchemaManager {
                 gate: std::sync::RwLock::new(None),
                 save_order: tokio::sync::Mutex::new(()),
                 publisher: std::sync::RwLock::new(None),
+                claims: RwLock::new(None),
                 unconfirmed: std::sync::Mutex::new(None),
                 ddl_order: tokio::sync::Mutex::new(()),
                 force_dirty: AtomicBool::new(false),
@@ -2466,6 +2472,40 @@ impl SchemaManager {
         if let Ok(mut held) = self.publisher.write() {
             *held = Some(publisher);
         }
+    }
+
+    /// Asks `claims` about every name a write or a declaration brings in.
+    ///
+    /// Without it, as in a store opened without a database around it, no
+    /// plugin serves anything. A fork's overlay asks what its parent asks.
+    pub fn set_name_claims(&self, claims: Weak<dyn NameClaims>) {
+        if let Ok(mut held) = self.claims.write() {
+            *held = Some(claims);
+        }
+    }
+
+    fn name_claims(&self) -> Option<Weak<dyn NameClaims>> {
+        self.claims.read().ok().and_then(|c| c.clone())
+    }
+
+    /// Refuses a write of labels or edge types a plugin serves.
+    ///
+    /// [`crate::core::name_claims::refuse_claimed`] for writes that are not
+    /// planned: a bulk load, an import, a declaration. Call it once for all
+    /// the names of one operation, not once per row.
+    ///
+    /// # Errors
+    ///
+    /// Names the first one that is claimed.
+    pub fn refuse_claimed<'n>(
+        &self,
+        names: impl IntoIterator<Item = (NameKind, &'n str)>,
+        op: &str,
+    ) -> crate::Result<()> {
+        let Some(claims) = self.name_claims().and_then(|claims| claims.upgrade()) else {
+            return Ok(());
+        };
+        refuse_claimed(&self.schema(), &*claims, names, op, &FreeNames::default())
     }
 
     fn write_gate(&self) -> Option<Arc<dyn crate::core::write_gate::WriteGate>> {
@@ -2592,7 +2632,9 @@ impl SchemaManager {
     ///
     /// # Errors
     ///
-    /// The first error of `build`, `widen` or the save. Refused for a fork's
+    /// The first error of `build`, `widen` or the save. Refused when the draft
+    /// declares a label or edge type a plugin serves
+    /// ([`Self::refuse_claimed`]), before `widen` runs, and for a fork's
     /// merged view, which shares primary's catalog path: fork schema changes
     /// go through `Session::fork_schema()`.
     pub async fn transact<R, B, W, Fut>(&self, mut build: B, widen: W) -> Result<R>
@@ -2610,7 +2652,9 @@ impl SchemaManager {
             self.save_if_dirty().await?;
             return Ok(result);
         }
-        widen(SchemaChangeSet::between(&base, &next)).await?;
+        let changes = SchemaChangeSet::between(&base, &next);
+        self.refuse_claimed(changes.new_names(&base, &next), "declare")?;
+        widen(changes).await?;
         self.before_save().await?;
         // Held through the publish: a plain `save` that ran between this put
         // and the swap would write the pre-DDL catalog over the draft and then
@@ -2956,6 +3000,8 @@ impl SchemaManager {
             gate: std::sync::RwLock::new(self.write_gate()),
             save_order: tokio::sync::Mutex::new(()),
             publisher: std::sync::RwLock::new(None),
+            // Whoever writes through the overlay is refused the same names.
+            claims: RwLock::new(self.name_claims()),
             unconfirmed: std::sync::Mutex::new(None),
             ddl_order: tokio::sync::Mutex::new(()),
             force_dirty: AtomicBool::new(false),
@@ -3638,6 +3684,39 @@ impl SchemaChangeSet {
             added_edge_types,
             added_properties,
         }
+    }
+
+    /// Every label and edge type `next` names and `base` did not.
+    ///
+    /// Those it declares, and undeclared ones it puts a constraint or an index
+    /// on. May repeat a name.
+    fn new_names<'s>(&'s self, base: &Schema, next: &'s Schema) -> Vec<(NameKind, &'s str)> {
+        let labels = self.added_labels.iter().map(|n| (NameKind::Label, n));
+        let types = self
+            .added_edge_types
+            .iter()
+            .map(|n| (NameKind::EdgeType, n));
+        let constrained = next
+            .constraints
+            .iter()
+            .filter(|c| !base.constraints.iter().any(|b| b.name == c.name))
+            .map(|c| match &c.target {
+                ConstraintTarget::Label(n) => (NameKind::Label, n),
+                ConstraintTarget::EdgeType(n) => (NameKind::EdgeType, n),
+            });
+        let indexed = next
+            .indexes
+            .iter()
+            .filter(|i| !base.indexes.iter().any(|b| b.name() == i.name()))
+            .map(IndexDefinition::label)
+            .filter(|n| next.resolve_edge_type(n).is_none())
+            .map(|n| (NameKind::Label, n));
+        labels
+            .chain(types)
+            .chain(constrained)
+            .map(|(kind, name)| (kind, name.as_str()))
+            .chain(indexed)
+            .collect()
     }
 
     /// Whether the draft adds nothing.
@@ -6115,6 +6194,84 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("forked session"), "{err}");
         assert!(!fork.schema().labels.contains_key("ForkOnly"));
+    }
+
+    /// Claims the label `Out` and the edge type `OUT`.
+    #[derive(Debug)]
+    struct Outside;
+
+    impl NameClaims for Outside {
+        fn claims(&self, kind: NameKind, name: &str) -> bool {
+            matches!(
+                (kind, name),
+                (NameKind::Label, "Out") | (NameKind::EdgeType, "OUT")
+            )
+        }
+    }
+
+    /// A draft that brings in a name a plugin serves is refused before its
+    /// storage is widened, however it names it.
+    #[tokio::test]
+    async fn transact_refuses_a_claimed_name() {
+        let (_store, _path, manager) = memory_manager().await;
+        let claims = Arc::new(Outside);
+        let weak = Arc::downgrade(&claims);
+        manager.set_name_claims(weak);
+        let unique = |target| Constraint {
+            name: "c".to_string(),
+            constraint_type: ConstraintType::Unique {
+                properties: vec!["p".to_string()],
+            },
+            target,
+            enabled: true,
+        };
+        type Build<'a> = Box<dyn FnMut(&mut SchemaDraft<'_>) -> Result<()> + 'a>;
+        let index = IndexDefinition::Scalar(ScalarIndexConfig {
+            name: "i".to_string(),
+            label: "Out".to_string(),
+            properties: vec!["p".to_string()],
+            index_type: ScalarIndexType::BTree,
+            where_clause: None,
+            metadata: IndexMetadata::default(),
+            key: None,
+        });
+        let builds: [(&str, Build<'_>); 4] = [
+            ("index", Box::new(|d| d.add_index(index.clone()))),
+            ("label", Box::new(|d| d.add_label("Out").map(drop))),
+            (
+                "edge type",
+                Box::new(|d| d.add_edge_type("OUT", vec![], vec![]).map(drop)),
+            ),
+            (
+                "constraint",
+                Box::new(|d| d.add_constraint(unique(ConstraintTarget::Label("Out".into())))),
+            ),
+        ];
+        for (what, mut build) in builds {
+            let mut widened = false;
+            let refused = manager
+                .transact(&mut build, |_| {
+                    widened = true;
+                    async { Ok(()) }
+                })
+                .await;
+            let Err(err) = refused else {
+                panic!("{what}: accepted");
+            };
+            assert!(err.downcast_ref::<crate::UniError>().is_some(), "{what}");
+            assert!(err.to_string().contains("read-only"), "{what}: {err}");
+            assert!(!widened, "{what}: storage was widened");
+        }
+        // A fork's view asks the same.
+        let fork = manager.with_overlay(&crate::core::fork::SchemaDelta::default());
+        assert!(
+            fork.refuse_claimed([(NameKind::Label, "Out")], "declare")
+                .is_err()
+        );
+        manager
+            .transact(|draft| draft.add_label("OUT"), no_widening)
+            .await
+            .expect("only an edge type OUT is claimed");
     }
 
     /// An unchanged draft is not saved again but still writes a dirty catalog.

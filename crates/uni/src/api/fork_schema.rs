@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use uni_common::core::names::NameKind;
 use uni_common::core::schema::{EdgeTypeMeta, LabelMeta};
 use uni_common::{Result, UniError};
 
@@ -96,6 +97,12 @@ impl<'a> ForkSchemaBuilder<'a> {
     /// so a mid-batch failure leaves the fork in a consistent state
     /// (the partial additions before the failure remain, both
     /// in-memory and on disk).
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] on a session that is not a fork's, and
+    /// for a label or edge type a catalog or replacement scan serves, before
+    /// any change is made. Otherwise the first change that fails.
     pub async fn apply(self) -> Result<()> {
         let scope = self
             .session
@@ -120,6 +127,11 @@ impl<'a> ForkSchemaBuilder<'a> {
             &fields,
         )?;
         let manager = self.session.db().schema.clone();
+        let names = self.pending.iter().map(|change| match change {
+            ForkSchemaChange::AddLabel { name, .. } => (NameKind::Label, name.as_str()),
+            ForkSchemaChange::AddEdgeType { name, .. } => (NameKind::EdgeType, name.as_str()),
+        });
+        manager.refuse_claimed(names, "declare")?;
         for change in self.pending {
             match change {
                 ForkSchemaChange::AddLabel { name, description } => {

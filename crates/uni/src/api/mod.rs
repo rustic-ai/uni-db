@@ -836,6 +836,7 @@ impl UniInner {
         // construction, which matches the spec's fork-point snapshot
         // isolation.
         let merged_schema = self.schema.with_overlay(&scope.overlay());
+        self.plugin_registry.watch_schema(&merged_schema);
         // A NOT NULL property declared after this fork was created may lack a
         // value on rows the fork already holds; the view records it nullable.
         relax_post_fork_not_null(&scope, &merged_schema);
@@ -2881,6 +2882,11 @@ impl UniBuilder {
         // provider set that governs `PropertyManager`. Behavior-preserving
         // when no `CrdtKindProvider` is registered (native `try_merge`).
         let plugin_registry = Arc::new(uni_plugin::PluginRegistry::new());
+        // A name is the graph's or a plugin's, never both: each asks the other
+        // before it takes one.
+        let claims = Arc::downgrade(&plugin_registry);
+        schema_manager.set_name_claims(claims);
+        plugin_registry.watch_schema(&schema_manager);
         // M11 A.2: pass the data directory so `SystemLabelPersistence`
         // can be wired as the meta-plugin persistence backend. Remote /
         // object-store URIs (those containing "://") have no local

@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::capability::Capability;
 use crate::qname::QName;
+use uni_common::core::names::NameKind;
 
 /// Errors surfaced by the plugin framework itself.
 ///
@@ -61,6 +62,23 @@ pub enum PluginError {
     /// Two registrations attempted to claim the same qualified name.
     #[error("duplicate registration for qualified name {0}")]
     DuplicateRegistration(QName),
+
+    /// A catalog resolves a label or edge type the graph itself declares.
+    ///
+    /// Reads of the name go to the graph, so the catalog's table would never
+    /// be read.
+    #[error(
+        "catalog {catalog} claims the {kind} `{name}`, which the graph declares; \
+         rename it in the catalog"
+    )]
+    NameDeclared {
+        /// Name of the refused catalog.
+        catalog: String,
+        /// What the name stands for.
+        kind: NameKind,
+        /// The declared label or edge type.
+        name: String,
+    },
 
     /// A `depends_on` entry referenced a missing or version-incompatible plugin.
     #[error("plugin {dependent} depends on {dep_id} (req {req}); not satisfied")]

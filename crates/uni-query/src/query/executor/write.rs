@@ -15,6 +15,7 @@ use std::sync::Arc;
 use uni_common::DataType;
 use uni_common::UniError;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::name_claims::read_only_name;
 use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{
     Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, SchemaDraft,
@@ -211,10 +212,9 @@ fn reject_if_ephemeral_eid(eid: Eid) -> Result<()> {
 /// no write-back path through `CatalogTable::scan` to the originating
 /// provider, so silently allowing SET/DELETE would leave ghosted state
 /// on the host side that diverges from the external catalog. The
-/// planner already rejects CREATE/MERGE on virtual labels via
-/// `QueryPlanner::reject_catalog_pattern`; this helper is the
-/// equivalent gate on the runtime write path for SET-label-add and
-/// DELETE.
+/// planner already refuses the names a statement writes
+/// (`QueryPlanner::refuse_claimed`); this helper is for the labels a
+/// matched node turns out to carry, which only a row tells.
 ///
 /// `op` names the offending operation for the error message (e.g.
 /// `"SET"`, `"DELETE"`).
@@ -234,18 +234,10 @@ fn reject_virtual_label_write(
     };
     for label in labels {
         if registry.virtual_label_by_name(label).is_some() {
-            return Err(read_only_label(label, op));
+            return Err(read_only_name(NameKind::Label, label, &format!("{op} on")).into());
         }
     }
     Ok(())
-}
-
-/// The error of a write that names a label of a catalog table.
-fn read_only_label(label: &str, op: &str) -> anyhow::Error {
-    anyhow!(
-        "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
-         labels are read-only; write back via the originating catalog instead"
-    )
 }
 
 /// Reject a write whose target edge-type ID is currently allocated as
@@ -266,11 +258,8 @@ fn reject_virtual_edge_type_write(
         return Ok(());
     };
     if let Some(entry) = registry.virtual_edge_type_by_id(edge_type_id) {
-        return Err(anyhow!(
-            "Cannot {op} on virtual (catalog-resolved) edge type `{}` — virtual edge \
-             types are read-only; write back via the originating catalog instead",
-            entry.name
-        ));
+        let op = format!("{op} on");
+        return Err(read_only_name(NameKind::EdgeType, &entry.name, &op).into());
     }
     Ok(())
 }
@@ -427,38 +416,6 @@ impl Executor {
                 && let Some(Value::Node(node)) = n.variable.as_ref().and_then(|v| row.get(v))
             {
                 self.reject_unstored_node(node.vid, &node.labels, "create a relationship")?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuses to give a node a label that a catalog table provides.
-    ///
-    /// Reads of the label go to that table, so the node would not be among
-    /// them. A provider's label is refused before any read has claimed it,
-    /// too; one the schema declares is the graph's own.
-    ///
-    /// # Errors
-    ///
-    /// Names the label.
-    fn reject_catalog_labels(&self, labels: &[String], op: &str) -> Result<()> {
-        let Some(registry) = self
-            .procedure_registry
-            .as_ref()
-            .and_then(|pr| pr.plugin_registry())
-        else {
-            return Ok(());
-        };
-        reject_virtual_label_write(Some(&registry), labels, op)?;
-        let schema = self.storage.schema_manager().schema();
-        for label in labels {
-            if schema.resolve_label(label).is_none()
-                && registry
-                    .catalogs()
-                    .iter()
-                    .any(|catalog| catalog.resolve_label(label).is_some())
-            {
-                return Err(read_only_label(label, op));
             }
         }
         Ok(())
@@ -1758,6 +1715,16 @@ impl Executor {
             return Ok(());
         }
         self.refuse_constraint_ddl_on_fork()?;
+        // Before the rows are read: a plugin's would be, not the graph's.
+        let targets = constraints.iter().filter_map(|c| match &c.target {
+            ConstraintTarget::Label(name) => Some((NameKind::Label, name.as_str())),
+            ConstraintTarget::EdgeType(name) => Some((NameKind::EdgeType, name.as_str())),
+            // Refused below as a kind this version cannot check.
+            _ => None,
+        });
+        self.storage
+            .schema_manager()
+            .refuse_claimed(targets, "declare")?;
         if let Some(writer) = self.writer.as_ref() {
             if held.is_none() {
                 *held = Some(writer.declaration_lock().await?);
@@ -4437,7 +4404,6 @@ impl Executor {
                     {
                         let carried = node_val.entity_labels().unwrap_or_default();
                         self.reject_unstored_node(vid, &carried, "SET")?;
-                        self.reject_catalog_labels(labels, "SET")?;
 
                         // The vertex's labels now, not the binding's: the
                         // write below replaces the whole set.
