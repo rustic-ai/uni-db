@@ -42,6 +42,31 @@ async fn every_write_to_an_ephemeral_entity_is_typed() -> Result<()> {
         (format!("{node} REMOVE node:Tmp"), "node"),
         (format!("{node} DELETE node"), "node"),
         (format!("{node} DETACH DELETE node"), "node"),
+        (format!("{node} CREATE (node)-[:R]->(:S)"), "node"),
+        (format!("{node} CREATE (node)<-[:R]-(:S)"), "node"),
+        (format!("{node} CREATE (node)-[:R]->(node)"), "node"),
+        (format!("{node} MERGE (node)-[:R]->(:S {{k: 1}})"), "node"),
+        (format!("{node} MERGE (:S {{k: 1}})-[:R]->(node)"), "node"),
+        (
+            format!("{node} MERGE (node)-[r:R]->(node) ON CREATE SET r.w = 1"),
+            "node",
+        ),
+        (
+            format!("{node} FOREACH (i IN [1] | CREATE (node)-[:R]->(:S))"),
+            "node",
+        ),
+        (
+            format!("{node} FOREACH (i IN [1] | MERGE (node)-[:R]->(:S {{k: 1}}))"),
+            "node",
+        ),
+        (
+            format!("{node} CALL {{ WITH node CREATE (node)-[:R]->(:S) }}"),
+            "node",
+        ),
+        (
+            format!("{node} CALL {{ WITH node MERGE (node)-[:R]->(:S {{k: 1}}) }}"),
+            "node",
+        ),
         (format!("{edge} SET edge.x = 1"), "edge"),
         (format!("{edge} SET edge = {{x: 1}}"), "edge"),
         (format!("{edge} SET edge += {{x: 1}}"), "edge"),

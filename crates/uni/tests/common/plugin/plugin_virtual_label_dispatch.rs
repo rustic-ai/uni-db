@@ -493,6 +493,82 @@ async fn every_write_to_a_virtual_vertex_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No clause creates a relationship to a catalog vertex, in either direction
+/// and wherever the clause is. Accepted, it is one no read finds.
+#[tokio::test]
+async fn every_relationship_to_a_virtual_vertex_errors() -> anyhow::Result<()> {
+    let (db, _catalog) = fresh_db_with_catalog().await;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Native {id: 1})-[:R]->(:Native {id: 2})")
+        .await?;
+    tx.commit().await?;
+    for write in [
+        "CREATE (a)-[:R]->(n)",
+        "CREATE (a)<-[:R]-(n)",
+        "CREATE (n)-[:R]->(n)",
+        "CREATE (n)-[:R]->(:Native {id: 3})",
+        "CREATE p = (:Native {id: 3})-[:R]->(n)",
+        "MERGE (a)-[:R]->(n)",
+        "MERGE (a)<-[:R]-(n)",
+        "MERGE (a)-[r:R]->(n) ON CREATE SET r.w = 1",
+        "MERGE (a)-[r:R]->(n) ON MATCH SET r.w = 1",
+        "MERGE (n)-[:R]->(:Native {id: 1})",
+        "MERGE (:Native {id: 1})-[:R]->(n)",
+        "MERGE (a)-[:Unseen]->(n)",
+        "FOREACH (i IN [1] | CREATE (a)-[:R]->(n))",
+        "FOREACH (i IN [1] | MERGE (a)-[:R]->(n))",
+        "FOREACH (i IN [1] | FOREACH (j IN [1] | CREATE (a)-[:R]->(n)))",
+        "CALL { WITH a, n CREATE (a)-[:R]->(n) }",
+        "CALL { WITH a, n MERGE (a)-[:R]->(n) }",
+    ] {
+        let tx = db.session().tx().await?;
+        let got = tx
+            .execute(&format!("MATCH (a:Native {{id: 1}}), (n:External) {write}"))
+            .await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
+    Ok(())
+}
+
+/// A catalog's label and edge type are refused before any read names them.
+#[tokio::test]
+async fn a_catalog_name_is_refused_before_it_is_read() -> anyhow::Result<()> {
+    for write in [
+        "CREATE (:External {foo: 'x'})",
+        "MERGE (:External {foo: 'x'})",
+        "MATCH (a:Native) SET a:External",
+        "MATCH (a:Native) CREATE (a)-[:VirtualRel]->(a)",
+        "MATCH (a:Native) MERGE (a)-[:VirtualRel]->(a)",
+        "FOREACH (i IN [1] | CREATE (:External {foo: 'x'}))",
+        "FOREACH (i IN [1] | MERGE (:External {foo: 'x'}))",
+        "MATCH (a:Native) FOREACH (i IN [1] | CREATE (a)-[:VirtualRel]->(a))",
+        "CALL { CREATE (:External {foo: 'x'}) }",
+    ] {
+        let (db, _catalog) = fresh_db_with_catalog().await;
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:Native {id: 1})").await?;
+        tx.commit().await?;
+        let tx = db.session().tx().await?;
+        let got = tx.execute(write).await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
+    Ok(())
+}
+
 /// REMOVE of a virtual label from a node must error. Symmetric with
 /// the SET label-add rejection.
 #[tokio::test]

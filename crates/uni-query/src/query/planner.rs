@@ -1424,6 +1424,19 @@ fn collect_pattern_labels(pattern: &uni_cypher::ast::Pattern) -> Vec<String> {
     out
 }
 
+/// Every relationship type `pattern` names.
+fn collect_pattern_types(pattern: &Pattern) -> impl Iterator<Item = &String> {
+    pattern
+        .paths
+        .iter()
+        .flat_map(|path| &path.elements)
+        .filter_map(|element| match element {
+            PatternElement::Relationship(r) => Some(&r.types),
+            PatternElement::Node(_) | PatternElement::Parenthesized { .. } => None,
+        })
+        .flatten()
+}
+
 /// Refuse a MERGE pattern whose literal property map uses a reserved name.
 ///
 /// The writer refuses such a property when MERGE creates, but MERGE first
@@ -3449,21 +3462,38 @@ impl QueryPlanner {
         Ok(Some((id, table)))
     }
 
-    /// Reject any write operation that names a label currently allocated
-    /// as a virtual (catalog-backed) label. Catalog tables are read-only
-    /// in this milestone — there is no write-back path through
-    /// `CatalogTable::scan` to the originating provider, so silently
-    /// allowing the write would produce ghosted state on the host side
-    /// without affecting the external catalog. Errors with a clear,
-    /// actionable message.
-    fn reject_virtual_label_writes(&self, labels: &[String], op: &str) -> Result<()> {
+    /// Refuses a `CREATE` or `MERGE` pattern that names a catalog table.
+    ///
+    /// A catalog is read-only: reads of its label or edge type go to its
+    /// table, so what the clause stored would never be read. A provider's name
+    /// is refused before any read has claimed it, too; one the schema declares
+    /// is the graph's own.
+    ///
+    /// # Errors
+    ///
+    /// Names the label or edge type, or fails when no id is left for it.
+    fn reject_catalog_pattern(&self, pattern: &Pattern, op: &str) -> Result<()> {
         let registry = &self.env.plugin_registry;
-        for label in labels {
-            if registry.virtual_label_by_name(label).is_some() {
+        for label in &collect_pattern_labels(pattern) {
+            if registry.virtual_label_by_name(label).is_some()
+                || (self.env.schema.resolve_label(label).is_none()
+                    && self.allocate_virtual_label(label)?.is_some())
+            {
                 return Err(anyhow!(
                     "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
                      labels are read-only; write back via the originating catalog \
                      instead"
+                ));
+            }
+        }
+        for edge_type in collect_pattern_types(pattern) {
+            if self.env.schema.resolve_edge_type(edge_type).is_none()
+                && self.allocate_virtual_edge_type(edge_type)?.is_some()
+            {
+                return Err(anyhow!(
+                    "Cannot {op} on virtual (catalog-resolved) edge type `{edge_type}` — \
+                     virtual edge types are read-only; write back via the originating \
+                     catalog instead"
                 ));
             }
         }
@@ -4537,7 +4567,7 @@ impl QueryPlanner {
                     let body = foreach
                         .body
                         .iter()
-                        .map(|c| Self::plan_foreach_body_clause(c, &body_scope))
+                        .map(|c| self.plan_foreach_body_clause(c, &body_scope))
                         .collect::<Result<Vec<_>>>()?;
                     plan = LogicalPlan::Foreach {
                         input: Box::new(plan),
@@ -4807,8 +4837,7 @@ impl QueryPlanner {
                     validate_merge_clause(&merge_clause, &vars_in_scope)?;
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject MERGE that names one.
-                    let merge_labels = collect_pattern_labels(&merge_clause.pattern);
-                    self.reject_virtual_label_writes(&merge_labels, "MERGE")?;
+                    self.reject_catalog_pattern(&merge_clause.pattern, "MERGE")?;
 
                     plan = LogicalPlan::Merge {
                         input: Box::new(plan),
@@ -4843,8 +4872,7 @@ impl QueryPlanner {
                 Clause::Create(create_clause) => {
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject CREATE that names one.
-                    let create_labels = collect_pattern_labels(&create_clause.pattern);
-                    self.reject_virtual_label_writes(&create_labels, "CREATE")?;
+                    self.reject_catalog_pattern(&create_clause.pattern, "CREATE")?;
                     // Validate CREATE patterns:
                     // - Nodes with labels/properties are "creations" - can't rebind existing variables
                     // - Bare nodes (v) are "references" if bound, "creations" if not
@@ -5599,6 +5627,7 @@ impl QueryPlanner {
     /// wider type than `foreach_body_clause`, and a clause added to the enum
     /// later should fail loudly here rather than be dropped from the body.
     fn plan_foreach_body_clause(
+        &self,
         clause: &Clause,
         vars_in_scope: &[VariableInfo],
     ) -> Result<LogicalPlan> {
@@ -5629,11 +5658,15 @@ impl QueryPlanner {
                 items: c.items.clone(),
                 detach: c.detach,
             },
-            Clause::Create(c) => LogicalPlan::Create {
-                input: Box::new(LogicalPlan::Empty),
-                pattern: c.pattern.clone(),
-            },
+            Clause::Create(c) => {
+                self.reject_catalog_pattern(&c.pattern, "CREATE")?;
+                LogicalPlan::Create {
+                    input: Box::new(LogicalPlan::Empty),
+                    pattern: c.pattern.clone(),
+                }
+            }
             Clause::Merge(c) => {
+                self.reject_catalog_pattern(&c.pattern, "MERGE")?;
                 reject_reserved_merge_keys(&c.pattern)?;
                 LogicalPlan::Merge {
                     input: Box::new(LogicalPlan::Empty),
@@ -5656,7 +5689,7 @@ impl QueryPlanner {
                     body: c
                         .body
                         .iter()
-                        .map(|inner| Self::plan_foreach_body_clause(inner, &inner_scope))
+                        .map(|inner| self.plan_foreach_body_clause(inner, &inner_scope))
                         .collect::<Result<Vec<_>>>()?,
                 }
             }

@@ -212,7 +212,7 @@ fn reject_if_ephemeral_eid(eid: Eid) -> Result<()> {
 /// provider, so silently allowing SET/DELETE would leave ghosted state
 /// on the host side that diverges from the external catalog. The
 /// planner already rejects CREATE/MERGE on virtual labels via
-/// `Planner::reject_virtual_label_writes`; this helper is the
+/// `QueryPlanner::reject_catalog_pattern`; this helper is the
 /// equivalent gate on the runtime write path for SET-label-add and
 /// DELETE.
 ///
@@ -234,13 +234,18 @@ fn reject_virtual_label_write(
     };
     for label in labels {
         if registry.virtual_label_by_name(label).is_some() {
-            return Err(anyhow!(
-                "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
-                 labels are read-only; write back via the originating catalog instead"
-            ));
+            return Err(read_only_label(label, op));
         }
     }
     Ok(())
+}
+
+/// The error of a write that names a label of a catalog table.
+fn read_only_label(label: &str, op: &str) -> anyhow::Error {
+    anyhow!(
+        "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
+         labels are read-only; write back via the originating catalog instead"
+    )
 }
 
 /// Reject a write whose target edge-type ID is currently allocated as
@@ -367,6 +372,62 @@ impl Executor {
             .and_then(|pr| pr.plugin_registry());
         reject_virtual_label_write(registry.as_ref(), labels, op)?;
         reject_if_ephemeral_vid(vid)
+    }
+
+    /// Refuses a `CREATE` or `MERGE` pattern bound to a node the graph does
+    /// not store.
+    ///
+    /// Such a node, a catalog's or one a procedure made up, can only be an
+    /// endpoint here. A relationship stored at its id is one no read finds.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::reject_unstored_node`].
+    fn reject_unstored_endpoints(
+        &self,
+        pattern: &Pattern,
+        row: &HashMap<String, Value>,
+    ) -> Result<()> {
+        for element in pattern.paths.iter().flat_map(|path| &path.elements) {
+            if let PatternElement::Node(n) = element
+                && let Some(Value::Node(node)) = n.variable.as_ref().and_then(|v| row.get(v))
+            {
+                self.reject_unstored_node(node.vid, &node.labels, "create a relationship")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses to give a node a label that a catalog table provides.
+    ///
+    /// Reads of the label go to that table, so the node would not be among
+    /// them. A provider's label is refused before any read has claimed it,
+    /// too; one the schema declares is the graph's own.
+    ///
+    /// # Errors
+    ///
+    /// Names the label.
+    fn reject_catalog_labels(&self, labels: &[String], op: &str) -> Result<()> {
+        let Some(registry) = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry())
+        else {
+            return Ok(());
+        };
+        reject_virtual_label_write(Some(&registry), labels, op)?;
+        let schema = self.storage.schema_manager().schema();
+        for label in labels {
+            if schema.resolve_label(label).is_none()
+                && registry
+                    .catalogs()
+                    .iter()
+                    .any(|catalog| catalog.resolve_label(label).is_some())
+            {
+                return Err(read_only_label(label, op));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a write to an edge of a type a catalog table provides.
@@ -3204,6 +3265,8 @@ impl Executor {
         let write_mark = WriteMark::take(writer_lock.as_ref(), tx_l0_override);
         let mut results = Vec::new();
         for (idx, mut row) in rows.into_iter().enumerate() {
+            // Before the match: no relationship can be found there either.
+            self.reject_unstored_endpoints(&path_pattern, &row)?;
             if idx > 0 {
                 write_mark
                     .refresh_rows(
@@ -3627,6 +3690,7 @@ impl Executor {
         // validation (RC4). `None` for plain CREATE.
         seed_props: Option<&HashMap<String, HashMap<String, Value>>>,
     ) -> Result<()> {
+        self.reject_unstored_endpoints(pattern, row)?;
         for path in &pattern.paths {
             let mut prev_vid: Option<Vid> = None;
             // (rel_var, type_id, type_name, props_expr, direction)
@@ -4371,11 +4435,7 @@ impl Executor {
                     {
                         let carried = node_val.entity_labels().unwrap_or_default();
                         self.reject_unstored_node(vid, &carried, "SET")?;
-                        let registry = self
-                            .procedure_registry
-                            .as_ref()
-                            .and_then(|pr| pr.plugin_registry());
-                        reject_virtual_label_write(registry.as_ref(), labels, "SET")?;
+                        self.reject_catalog_labels(labels, "SET")?;
 
                         // The vertex's labels now, not the binding's: the
                         // write below replaces the whole set.
