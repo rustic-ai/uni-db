@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use uni_db::{DataType, Uni, Value};
+use uni_db::{DataType, IndexType, ScalarType, Uni, Value};
 
 /// Text of every shape a temporal value has, in ascending order.
 const TEXT: &[&str] = &[
@@ -241,5 +241,218 @@ async fn a_datetime_out_of_range_moves_and_sorts_as_one() -> Result<()> {
             [text("3000-01-01T00:00Z")],
         ]
     );
+    Ok(())
+}
+
+/// Every operator takes a datetime out of range on either side, as a constant
+/// and as a column.
+#[tokio::test]
+async fn every_operator_takes_a_datetime_out_of_range() -> Result<()> {
+    const OLD: &str = "datetime('1600-01-01T00:00Z')";
+    // 05:00Z, so after `OLD`; its characters are before those of `OLD`.
+    const OLD_WEST: &str = "datetime('1600-01-01T00:00-05:00')";
+    const LAST: &str = "datetime('2262-01-01T00:00Z')";
+    const NEXT: &str = "datetime('2263-01-01T00:00Z')";
+    // Five digits, whose `+` is before any digit.
+    const FAR: &str = "datetime({year: 12000, month: 1, day: 1})";
+    const LOCAL: &str = "localdatetime('1600-01-01T00:00')";
+    const LOCAL_NOW: &str = "localdatetime('2020-01-01T00:00')";
+
+    let db = Uni::in_memory().build().await?;
+    let truth = |b| Value::Bool(b);
+    let mut cases: Vec<(String, Value)> = Vec::new();
+    for (less, greater) in [
+        (OLD, LAST),
+        (LAST, NEXT),
+        (OLD, NEXT),
+        (OLD, OLD_WEST),
+        (NEXT, FAR),
+        (LAST, FAR),
+        (LOCAL, LOCAL_NOW),
+    ] {
+        for (l, op, r, holds) in [
+            (less, "<", greater, true),
+            (less, "<=", greater, true),
+            (less, ">", greater, false),
+            (less, ">=", greater, false),
+            (less, "=", greater, false),
+            (less, "<>", greater, true),
+            (greater, "<", less, false),
+            (greater, ">=", less, true),
+        ] {
+            cases.push((format!("{l} {op} {r}"), truth(holds)));
+        }
+    }
+    cases.extend([
+        (format!("{OLD} = {OLD}"), truth(true)),
+        (format!("{OLD} <= {OLD}"), truth(true)),
+        (format!("{OLD} < {OLD}"), truth(false)),
+        // One with an offset and one without.
+        (format!("{OLD} < {LOCAL_NOW}"), Value::Null),
+        (format!("{LAST} > {LOCAL}"), Value::Null),
+        (format!("{OLD} < 1"), Value::Null),
+        (format!("toString({NEXT} - {LAST})"), text("PT8760H")),
+        (format!("toString({LAST} - {NEXT})"), text("PT-8760H")),
+        (format!("toString({OLD_WEST} - {OLD})"), text("PT5H")),
+        (
+            format!("toString({NEXT} + duration('P1D'))"),
+            text("2263-01-02T00:00Z"),
+        ),
+        (
+            format!("toString(duration('P1D') + {NEXT})"),
+            text("2263-01-02T00:00Z"),
+        ),
+        (
+            format!("toString({NEXT} - duration('P1D'))"),
+            text("2262-12-31T00:00Z"),
+        ),
+    ]);
+    for (expression, want) in &cases {
+        for q in in_every_place(expression) {
+            assert_eq!(&one(&db, &q).await?, want, "{q}");
+        }
+    }
+    for expression in [
+        format!("{NEXT} * 2"),
+        format!("2 * {NEXT}"),
+        format!("{NEXT} / 2"),
+        format!("{NEXT} % 2"),
+        format!("{NEXT} * {NEXT}"),
+        format!("{NEXT} - 1"),
+        format!("{NEXT} - '2020-01-01'"),
+    ] {
+        for q in in_every_place(&expression) {
+            let error = rows(&db, &q).await.expect_err(&q);
+            let said = format!("{error:#}").to_lowercase();
+            assert!(!said.contains("panic"), "{q}: {said}");
+        }
+    }
+    Ok(())
+}
+
+/// `expression` over constants, over columns, and over values whose type is
+/// known only when the statement runs.
+fn in_every_place(expression: &str) -> [String; 3] {
+    // Each constructor's text becomes a column of texts, which it then reads.
+    let mut body = String::new();
+    let mut texts = Vec::new();
+    for (i, part) in expression.split("datetime('").enumerate() {
+        if i == 0 {
+            body.push_str(part);
+            continue;
+        }
+        let (literal, rest) = part.split_once('\'').expect("a closing quote");
+        body.push_str(&format!("datetime(t[{}]", texts.len()));
+        body.push_str(rest);
+        texts.push(format!("'{literal}'"));
+    }
+    [
+        format!("RETURN {expression} AS v"),
+        format!("UNWIND [1] AS i WITH i, {expression} AS v RETURN v"),
+        format!("UNWIND [[{}]] AS t RETURN {body} AS v", texts.join(", ")),
+    ]
+}
+
+/// The two sides as columns of one row, typed when the statement is planned.
+#[tokio::test]
+async fn projected_datetimes_out_of_range_compare_and_subtract() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    for (l, r) in [
+        ("1600-01-01T00:00Z", "1600-01-01T00:00-05:00"),
+        ("1600-01-01T19:00Z", "1600-01-02T00:00Z"),
+        ("2262-01-01T00:00Z", "2262-01-01T05:00Z"),
+        ("2263-01-01T00:00Z", "2263-01-01T05:00Z"),
+        // One in range and one out of it.
+        ("1677-09-21T00:00Z", "1677-09-21T05:00Z"),
+        ("2262-04-11T23:00Z", "2262-04-12T04:00Z"),
+    ] {
+        let q = format!(
+            "UNWIND [1] AS i WITH i, datetime('{l}') AS l, datetime('{r}') AS r \
+             RETURN l < r, l > r, r >= l, l = r, toString(r - l), \
+                    l < datetime('{r}'), datetime('{l}') < r, toString(r - datetime('{l}'))"
+        );
+        let want = [
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            text("PT5H"),
+            Value::Bool(true),
+            Value::Bool(true),
+            text("PT5H"),
+        ];
+        assert_eq!(rows(&db, &q).await?, [want], "{q}");
+    }
+    Ok(())
+}
+
+/// A bound out of range on a property keeps every row it holds for, whether the
+/// row is in memory or in storage, with an index or without.
+#[tokio::test]
+async fn a_bound_out_of_range_keeps_every_row() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("E")
+        .property_nullable("at", DataType::DateTime)
+        .property_nullable("stamp", DataType::Timestamp)
+        .property_nullable("spelled", DataType::String)
+        .property_nullable("indexed", DataType::String)
+        .index("indexed", IndexType::Scalar(ScalarType::BTree))
+        .apply()
+        .await?;
+    let tx = db.session().tx().await?;
+    // 05:00Z: after midnight, though `-` is before `Z`.
+    tx.execute(
+        "CREATE (:E {at: datetime('2020-01-01T00:00Z'), stamp: datetime('2020-01-01T00:00Z'), \
+         spelled: '1600-01-01T00:00-05:00', indexed: '1600-01-01T00:00-05:00', \
+         loose: datetime('1600-01-01T00:00-05:00'), now: datetime('2020-01-01T00:00Z')})",
+    )
+    .await?;
+    tx.commit().await?;
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        for (filter, count) in [
+            ("e.at > datetime('1600-01-01T00:00Z')", 1),
+            ("e.at < datetime('1600-01-01T00:00Z')", 0),
+            ("datetime('3000-01-01T00:00Z') > e.at", 1),
+            ("e.at <> datetime('3000-01-01T00:00Z')", 1),
+            ("e.at = datetime('3000-01-01T00:00Z')", 0),
+            ("e.stamp > datetime('1600-01-01T00:00Z')", 1),
+            ("e.stamp < datetime('3000-01-01T00:00Z')", 1),
+            ("datetime('3000-01-01T00:00Z') < e.stamp", 0),
+            ("e.stamp <> datetime('3000-01-01T00:00Z')", 1),
+            ("e.stamp = datetime('3000-01-01T00:00Z')", 0),
+            ("e.now < datetime('3000-01-01T00:00Z')", 1),
+            ("e.loose < e.now", 1),
+            ("e.loose < e.at", 1),
+            ("e.loose > datetime('1600-01-01T00:00Z')", 1),
+            ("e.loose < datetime('1600-01-01T00:00Z')", 0),
+            ("e.spelled > datetime('1600-01-01T00:00Z')", 1),
+            ("datetime('1600-01-01T00:00Z') < e.spelled", 1),
+            ("e.spelled < '1600-01-01T00:00Z'", 0),
+            ("e.indexed > '1600-01-01T00:00Z'", 1),
+            ("e.indexed < '1600-01-01T00:00Z'", 0),
+            ("e.indexed >= e.spelled", 1),
+            // Other text compares by its characters.
+            ("e.indexed < '1600-01-01T00:00Zulu'", 1),
+        ] {
+            let q = format!("MATCH (e:E) WHERE {filter} RETURN count(e) AS c");
+            assert_eq!(
+                one(&db, &q).await?,
+                Value::Int(count),
+                "{q} flushed={flushed}"
+            );
+        }
+        let q = "MATCH (e:E) WHERE e.indexed > $bound RETURN count(e) AS c";
+        let result = db
+            .session()
+            .query_with(q)
+            .param("bound", "1600-01-01T00:00Z")
+            .fetch_all()
+            .await?;
+        assert_eq!(result.rows()[0].get::<i64>("c")?, 1, "flushed={flushed}");
+    }
     Ok(())
 }

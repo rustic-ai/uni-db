@@ -675,5 +675,21 @@ fn text_is_text_unless_it_carries_a_datetime() {
     for pair in rows.windows(2) {
         assert!(order_key(&pair[0]) < order_key(&pair[1]), "{pair:?}");
     }
-    assert_eq!(compare(&text("9999-01-01T00:00"), &local(0)), Unknown);
+
+    // `<` agrees with that order wherever it answers: on datetimes of one type.
+    for (a, b, want) in [
+        (text("9999-01-01T00:00"), local(i64::MAX), Greater),
+        (local(i64::MIN), text("1600-01-01T00:00"), Greater),
+        (text("1600-01-01T00:00Z"), datetime(0, 0, None), Less),
+        (datetime(0, 3600, None), text("9999-01-01T00:00Z"), Less),
+        // A local datetime and one with an offset.
+        (text("9999-01-01T00:00Z"), local(0), Unknown),
+        (datetime(0, 0, None), text("9999-01-01T00:00"), Unknown),
+        // Text of a datetime a value can hold, and of none.
+        (text("2020-01-01T00:00"), local(0), Unknown),
+        (text("paris"), local(0), Unknown),
+    ] {
+        assert_eq!(compare(&a, &b), want, "{a:?} {b:?}");
+        assert_eq!(equals(&a, &b), Some(false), "{a:?} {b:?}");
+    }
 }

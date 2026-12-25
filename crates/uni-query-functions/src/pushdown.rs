@@ -246,6 +246,10 @@ impl KeyedPredicate {
                 if *op == CmpOp::Eq {
                     return equal(&value);
                 }
+                // Compared by instant, where the key is ordered as text.
+                if matches!(&value, Value::String(s) if super::df_expr::is_carried_datetime(s)) {
+                    return None;
+                }
                 match (kind, constant_key(kind, &value)?.as_slice()) {
                     (KeyKind::DateTimeInstant, [k]) => Some(KeyBound::cmp(0, *op, k.clone())),
                     // A TIME orders by its UTC nanoseconds and a key path by
@@ -1476,6 +1480,10 @@ impl LanceFilterGenerator {
                         pattern: Self::get_string_value(right)?,
                     }),
                     None => {
+                        let ordering = !matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+                        if ordering && is_carried_literal(right) {
+                            return None;
+                        }
                         let temporal = Self::may_be_temporal(&column, schema_props);
                         Some(FilterExpr::compare(
                             column,
@@ -1572,6 +1580,8 @@ impl LanceFilterGenerator {
     /// normalization of a string literal.
     fn value_to_scalar(expr: &Expr, temporal: bool) -> Option<Scalar> {
         match expr {
+            // Storage would read it as a timestamp, which cannot hold it.
+            _ if temporal && is_carried_literal(expr) => None,
             Expr::Literal(CypherLiteral::String(s)) if temporal => {
                 // Normalize datetime strings to include seconds for Arrow timestamp parsing.
                 // Our Cypher datetime formatting omits `:00` seconds (e.g. `2021-06-01T00:00Z`)
@@ -1620,6 +1630,15 @@ impl LanceFilterGenerator {
             _ => None,
         }
     }
+}
+
+/// Whether `constant` is a datetime no value can hold, which is text.
+///
+/// `<` and `>` compare it by its instant, but storage orders text by its
+/// characters, so such a bound would drop rows.
+fn is_carried_literal(constant: &Expr) -> bool {
+    matches!(constant, Expr::Literal(CypherLiteral::String(s))
+        if super::df_expr::is_carried_datetime(s))
 }
 
 /// Rewrites `constant OP var.prop` comparisons to `var.prop OP' constant`.
@@ -1994,6 +2013,9 @@ pub fn indexed_range_filter(
             let Expr::Literal(lit) = right.as_ref() else {
                 return None;
             };
+            if is_carried_literal(right) {
+                return None;
+            }
             match (column_type?, lit) {
                 (T::Int64, CypherLiteral::Integer(i)) => {
                     Some(FilterExpr::compare(column, op, Scalar::Int(*i)))

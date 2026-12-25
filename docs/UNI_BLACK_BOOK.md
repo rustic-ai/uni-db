@@ -216,8 +216,10 @@ part the text leaves out; `parse_duration` reads a duration, in exact decimals.
 `add_days`, `add_months` and `nanos_from_civil` refuse a result out of range with
 a `TemporalRangeError` (`UniError::InvalidArgument`); nothing wraps, clamps or
 panics. A datetime outside the 64-bit range is carried through a statement as the
-text of it (`carried_instant` recognises it, and only it), is ordered and moved as
-the datetime it is, and is refused by a declared property. Any other text is text:
+text of it (`carried_instant` recognises it, and only it), is compared, ordered and
+moved as the datetime it is, and is refused by a declared property. The planner types
+it as `Utf8`, so `carried_datetime_operator` sends `-`, `<` and `>` over text that may
+be one to the Cypher functions, and no such bound is pushed to storage. Any other text is text:
 `'P1D' * 2` is an error and `'10' < '9'` is true. The source rule `temporal-arith`
 (`scripts/ci/check_source_patterns.py`) refuses a second parser or unchecked chrono
 arithmetic elsewhere; `uni-btic` reads interval literals of its own.

@@ -3543,6 +3543,70 @@ fn needs_cypher_temporal_arithmetic(
     is_temporal_type(left) || is_temporal_type(right)
 }
 
+/// The Cypher function for `left op right` if a text among the operands may be
+/// a datetime no value can hold.
+///
+/// Such a datetime is typed as the text that carries it
+/// ([`carried_instant`](uni_common::datetime::carried_instant)), so the types
+/// alone say that `datetime('3000-01-02T00:00Z') - datetime('3000-01-01T00:00Z')`
+/// subtracts two texts, and Arrow would order two of them by their characters.
+/// A literal that is no such text leaves the operator to Arrow.
+fn carried_datetime_operator(
+    left: (&DfExpr, &datafusion::arrow::datatypes::DataType),
+    right: (&DfExpr, &datafusion::arrow::datatypes::DataType),
+    op: datafusion::logical_expr::Operator,
+) -> Option<&'static str> {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::Operator;
+
+    let literal = |e: &DfExpr| match e {
+        DfExpr::Literal(ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s), _) => {
+            Some(s.as_deref().is_some_and(is_carried_datetime))
+        }
+        _ => None,
+    };
+    let may_carry = |(e, t): (&DfExpr, &DataType)| {
+        crate::cypher_type_coerce::is_string_type(t) && literal(e).unwrap_or(true)
+    };
+    // `text` against a datetime. A column of zoned timestamps reads other text
+    // as a timestamp, so there the text must be known.
+    let against_datetime = |text: (&DfExpr, &DataType), other: &DataType| {
+        may_carry(text)
+            && match other {
+                DataType::Timestamp(_, Some(_)) => literal(text.0) == Some(true),
+                DataType::Timestamp(_, None) => true,
+                other => uni_common::core::schema::is_datetime_struct(other),
+            }
+    };
+    match op {
+        Operator::Minus if may_carry(left) && may_carry(right) => arithmetic_udf_name(op),
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            if (may_carry(left) && may_carry(right))
+                || against_datetime(left, right.1)
+                || against_datetime(right, left.1) =>
+        {
+            comparison_udf_name(op)
+        }
+        // Read as a timestamp, as other text is, it would be out of range.
+        Operator::Eq | Operator::NotEq
+            if [(left, right.1), (right, left.1)]
+                .into_iter()
+                .any(|(text, other)| {
+                    matches!(other, DataType::Timestamp(_, Some(_)))
+                        && literal(text.0) == Some(true)
+                }) =>
+        {
+            comparison_udf_name(op)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` is a datetime no value can hold.
+pub(crate) fn is_carried_datetime(text: &str) -> bool {
+    uni_common::datetime::carried_instant(text).is_some()
+}
+
 /// Coerce a binary expression's operands for type compatibility.
 fn coerce_binary_expr(
     binary: &datafusion::logical_expr::expr::BinaryExpr,
@@ -3650,6 +3714,13 @@ fn coerce_binary_expr(
         if is_arithmetic && needs_cypher_temporal_arithmetic(&left_type, &right_type) {
             let name = arithmetic_udf_name(binary.op)
                 .expect("is_arithmetic guarantees a valid arithmetic operator");
+            return Ok(dummy_udf_expr(name, vec![left, right]));
+        }
+
+        // Text that may be a datetime out of range is neither Arrow's.
+        if let Some(name) =
+            carried_datetime_operator((&left, &left_type), (&right, &right_type), binary.op)
+        {
             return Ok(dummy_udf_expr(name, vec![left, right]));
         }
 

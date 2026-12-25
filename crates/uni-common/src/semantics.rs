@@ -71,11 +71,11 @@
 //!
 //! A [`TemporalValue`] counts nanoseconds in 64 bits, so a datetime outside
 //! 1677 to 2262 is carried as text (see [`carried_instant`]). [`order_key`]
-//! places such text among the datetimes, and [`compare`] compares two of them
-//! by their instants, so that `ORDER BY` a datetime works at any year. With
-//! any other text it compares as text, where the last law above does not hold;
-//! with a [`TemporalValue`] it does not compare. A text that only spells such
-//! a datetime cannot be told from one.
+//! places such text among the datetimes, and [`compare`] compares it by its
+//! instant with another and with a [`TemporalValue`] of its type, so that `<`
+//! and `ORDER BY` agree on datetimes of any year (TCK WithOrderBy1 \[45\]).
+//! With any other text it compares as text, where the last law above does not
+//! hold. A text that only spells such a datetime cannot be told from one.
 
 // Rust guideline compliant
 
@@ -84,7 +84,7 @@ use std::collections::HashMap;
 
 use arrow_schema::{DataType, TimeUnit};
 
-use crate::datetime::carried_instant;
+use crate::datetime::{CarriedInstant, carried_instant};
 
 use crate::value::EntityRef;
 use crate::{Path, TemporalValue, Value, cmp_i64_f64, f64_to_exact_i64};
@@ -573,7 +573,7 @@ pub fn compare(a: &Value, b: &Value) -> Comparison {
         (Value::Int(a), Value::Float(b)) => compare_mixed(*a, *b, false),
         (Value::Float(a), Value::Int(b)) => compare_mixed(*b, *a, true),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b).into(),
-        (Value::String(a), Value::String(b)) => compare_text(a, b),
+        (Value::String(a), Value::String(b)) => text_order(a, b).into(),
         (Value::List(a), Value::List(b)) => {
             first_difference(a.iter().zip(b).map(|(a, b)| compare(a, b)))
                 .unwrap_or_else(|| a.len().cmp(&b.len()).into())
@@ -607,26 +607,63 @@ pub fn compare(a: &Value, b: &Value) -> Comparison {
             }
         }
         (Value::Temporal(a), Value::Temporal(b)) => compare_temporal(a, b),
+        // One within the range of nanoseconds and one outside it, which are
+        // never the same instant.
+        (Value::Temporal(_), Value::String(_)) | (Value::String(_), Value::Temporal(_)) => {
+            match (instant(a), instant(b)) {
+                (Some(a), Some(b)) if a.zoned == b.zoned => a.nanos.cmp(&b.nanos).into(),
+                _ => Comparison::Unknown,
+            }
+        }
         // No order is defined, but `a = b` means `a <= b AND a >= b`.
         _ if equals(a, b) == Some(true) => Comparison::Equal,
         _ => Comparison::Unknown,
     }
 }
 
-/// Compares text by its characters: UTF-8 keeps the order of code points.
+/// The order in which `<` and `>` see two texts: that of their characters.
 ///
 /// Text that looks like a date is text (OC9 p. 28). Only two datetimes no value
 /// can hold, which exist as text alone, compare by their instants.
-fn compare_text(a: &str, b: &str) -> Comparison {
+///
+/// # Examples
+/// ```
+/// use std::cmp::Ordering;
+/// use uni_common::semantics::text_order;
+///
+/// assert_eq!(text_order("10", "9"), Ordering::Less);
+/// // 19:00Z on the day before.
+/// assert_eq!(text_order("1600-01-01T00:00Z", "1600-01-01T00:00+05:00"), Ordering::Greater);
+/// ```
+#[must_use]
+pub fn text_order(a: &str, b: &str) -> Ordering {
     if a != b
         && let (Some(x), Some(y)) = (carried_instant(a), carried_instant(b))
         && x.zoned == y.zoned
     {
         // As equality is of the text, two spellings of one instant differ, in
         // the order `ORDER BY` gives them.
-        return x.nanos.cmp(&y.nanos).then_with(|| a.cmp(b)).into();
+        return x.nanos.cmp(&y.nanos).then_with(|| a.cmp(b));
     }
-    a.cmp(b).into()
+    a.cmp(b)
+}
+
+/// The instant of a datetime, held by a value or carried as text.
+fn instant(value: &Value) -> Option<CarriedInstant> {
+    let (zoned, nanos) = match value {
+        Value::String(text) => return carried_instant(text),
+        Value::Temporal(TemporalValue::DateTime {
+            nanos_since_epoch, ..
+        }) => (true, *nanos_since_epoch),
+        Value::Temporal(TemporalValue::LocalDateTime { nanos_since_epoch }) => {
+            (false, *nanos_since_epoch)
+        }
+        _ => return None,
+    };
+    Some(CarriedInstant {
+        zoned,
+        nanos: nanos.into(),
+    })
 }
 
 /// The first comparison that is not [`Comparison::Equal`].

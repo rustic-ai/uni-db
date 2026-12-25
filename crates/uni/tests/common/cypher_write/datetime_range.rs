@@ -577,9 +577,9 @@ async fn an_interval_stores_years_no_datetime_can() -> Result<()> {
     Ok(())
 }
 
-/// An instant out of range compares as no instant: NULL, in either order.
+/// An instant out of range compares as the instant it is, on either side.
 #[tokio::test]
-async fn comparing_a_datetime_out_of_range_gives_null() -> Result<()> {
+async fn a_datetime_out_of_range_compares_as_its_instant() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     for (left, right) in [
         (
@@ -591,14 +591,14 @@ async fn comparing_a_datetime_out_of_range_gives_null() -> Result<()> {
             "datetime('2300-01-01T00:00:00Z')",
         ),
     ] {
-        for op in ["<", ">"] {
+        for (op, holds) in [("<", true), (">", false)] {
             let r = db
                 .session()
                 .query(&format!("RETURN {left} {op} {right} AS v"))
                 .await?;
             assert_eq!(
                 r.rows()[0].value("v"),
-                Some(&Value::Null),
+                Some(&Value::Bool(holds)),
                 "{left} {op} {right}"
             );
         }

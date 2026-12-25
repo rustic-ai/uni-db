@@ -3318,6 +3318,51 @@ fn compare_non_number(bytes: &[u8], op: &BinaryOp) -> Option<Option<bool>> {
     compare_other_kind(bytes, op)
 }
 
+/// `lhs op rhs` over two strings, each a column or one value for all rows.
+///
+/// `None` if either is of another type. Neither side is copied.
+fn try_compare_text(
+    lhs: &ColumnarValue,
+    rhs: &ColumnarValue,
+    op: &BinaryOp,
+) -> Option<ColumnarValue> {
+    /// The string in `row`: the outer `None` is another type, the inner NULL.
+    fn text(side: &ColumnarValue, row: usize) -> Option<Option<&str>> {
+        match side {
+            ColumnarValue::Scalar(ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s)) => {
+                Some(s.as_deref())
+            }
+            ColumnarValue::Scalar(_) => None,
+            ColumnarValue::Array(a) => {
+                if let Some(a) = a.as_any().downcast_ref::<StringArray>() {
+                    Some(a.is_valid(row).then(|| a.value(row)))
+                } else {
+                    let a = a.as_any().downcast_ref::<LargeStringArray>()?;
+                    Some(a.is_valid(row).then(|| a.value(row)))
+                }
+            }
+        }
+    }
+    let rows = [lhs, rhs].into_iter().find_map(|side| match side {
+        ColumnarValue::Array(a) => Some(a.len()),
+        ColumnarValue::Scalar(_) => None,
+    });
+    let compare = |row: usize| -> Option<Option<bool>> {
+        let (l, r) = (text(lhs, row)?, text(rhs, row)?);
+        Some(
+            l.zip(r)
+                .map(|(l, r)| apply_comparison_op(uni_common::semantics::text_order(l, r), op)),
+        )
+    };
+    match rows {
+        None => compare(0).map(|answer| ColumnarValue::Scalar(ScalarValue::Boolean(answer))),
+        Some(rows) => {
+            let answers: Option<BooleanArray> = (0..rows).map(compare).collect();
+            answers.map(|answers| ColumnarValue::Array(Arc::new(answers)))
+        }
+    }
+}
+
 /// Fast-path comparison for LargeBinary (CypherValue) vs native Arrow types.
 ///
 /// Returns `Some(ColumnarValue)` if fast path succeeded, `None` to fallback to slow path.
@@ -3400,7 +3445,7 @@ fn try_fast_compare(
                     match peek_tag(bytes) {
                         Some(TAG_STRING) => match decode_string(bytes) {
                             Ok(Some(lhs_str)) => builder.append_value(apply_comparison_op(
-                                lhs_str.as_str().cmp(rhs_str),
+                                uni_common::semantics::text_order(&lhs_str, rhs_str),
                                 op,
                             )),
                             Ok(None) => builder.append_null(),
@@ -3459,7 +3504,8 @@ fn try_fast_compare(
                     if lhs_tag == Some(TAG_STRING) && rhs_tag == Some(TAG_STRING) {
                         match (decode_string(lhs_bytes), decode_string(rhs_bytes)) {
                             (Ok(Some(l)), Ok(Some(r))) => {
-                                builder.append_value(apply_comparison_op(l.cmp(&r), op));
+                                let order = uni_common::semantics::text_order(&l, &r);
+                                builder.append_value(apply_comparison_op(order, op));
                             }
                             (Err(_), _) | (_, Err(_)) => return None,
                             _ => builder.append_null(),
@@ -3538,6 +3584,10 @@ impl ScalarUDFImpl for CypherCompareUdf {
                 "{}(): requires 2 arguments",
                 self.name
             )));
+        }
+
+        if let Some(result) = try_compare_text(&args.args[0], &args.args[1], &self.op) {
+            return Ok(result);
         }
 
         // The fast path reads every binary value as an encoded one: two raw

@@ -660,8 +660,9 @@ constructors accept an instant outside that range but return it as text:
   error that names the property, the value and the range.
 - **Written to an undeclared property**, it is stored as that text. Declaring
   the property as `DATETIME` later is refused while such a value is there.
-- **Compared with a datetime**, it gives `NULL`, as text compared with any other
-  type does, so `WHERE` drops the row.
+- **Compared with a datetime of its type**, it is the instant it spells:
+  `datetime('1600-01-01T00:00Z') < datetime('2000-01-01T00:00Z')` is true. A
+  `datetime` and a `localdatetime` still compare to `NULL`.
 
 It can still be moved by a duration, subtracted and sorted among the datetimes,
 since the text stands for one. That holds for any text that spells a date *and* a
