@@ -746,13 +746,25 @@ enum NonAggregateRef {
     },
 }
 
-fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
+/// Collects the variables and properties `expr` reads outside its aggregates.
+///
+/// `keys` holds the column names of the grouping keys. A property of a computed
+/// value, `reduce(..).g`, is a reference only when it is a key: otherwise what
+/// the value itself reads counts.
+fn collect_non_aggregate_refs(expr: &Expr, keys: &HashSet<String>, out: &mut Vec<NonAggregateRef>) {
+    fn is_of_variable(expr: &Expr) -> bool {
+        match expr {
+            Expr::Variable(_) => true,
+            Expr::Property(base, _) => is_of_variable(base),
+            _ => false,
+        }
+    }
     match expr {
         // An aggregate's arguments are grouped over — they are not group keys.
         Expr::FunctionCall { name, .. } if is_aggregate_function_name(name) => {}
         Expr::Variable(v) => out.push(NonAggregateRef::Var(v.clone())),
         // A property reference is itself a key; do not descend into its base.
-        Expr::Property(base, _) => {
+        Expr::Property(base, _) if is_of_variable(base) || keys.contains(&expr.column_name()) => {
             let base_var = match base.as_ref() {
                 Expr::Variable(v) => Some(v.clone()),
                 _ => None,
@@ -768,7 +780,7 @@ fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
         // yielded group keys — which is why `RETURN n{.name, c: count(*)}`
         // planned without `n.name` in the grouping and failed on its schema.
         other => other.for_each_child_in_scope(&mut |child| {
-            collect_non_aggregate_refs(child, out);
+            collect_non_aggregate_refs(child, keys, out);
         }),
     }
 }
@@ -787,7 +799,7 @@ fn validate_compound_aggregates(
     let group_by_reprs: HashSet<String> = group_by.iter().map(Expr::column_name).collect();
     for expr in compound_agg_exprs {
         let mut refs = Vec::new();
-        collect_non_aggregate_refs(expr, &mut refs);
+        collect_non_aggregate_refs(expr, &group_by_reprs, &mut refs);
         for r in &refs {
             let is_covered = match r {
                 NonAggregateRef::Var(v) => group_by_reprs.contains(v),
@@ -892,7 +904,7 @@ fn validate_with_order_by_aggregate_item(
     }
 
     let mut refs = Vec::new();
-    collect_non_aggregate_refs(expr, &mut refs);
+    collect_non_aggregate_refs(expr, projected_simple_reprs, &mut refs);
     refs.retain(|r| match r {
         NonAggregateRef::Var(v) => !projected_aliases.contains(v),
         NonAggregateRef::Property { repr, .. } => !projected_simple_reprs.contains(repr),

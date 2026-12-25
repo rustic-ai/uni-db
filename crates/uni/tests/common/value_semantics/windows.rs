@@ -299,6 +299,12 @@ async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()>
             [1, 0],
         ),
         ("size([n IN [{g: n.g}] WHERE n.g = 1]) + count(*)", [1, 3]),
+        // A property of a computed value.
+        (
+            "[n IN collect({g: n.i}) WHERE n.g > 1 | {g: n.g * 2}][0].g",
+            [4, 6],
+        ),
+        ("head(collect({g: 7})).g + n.g", [7, 8]),
     ] {
         for rows in ["MATCH (n:W)", maps, &row_plan] {
             for clause in [
@@ -316,6 +322,13 @@ async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()>
             }
         }
     }
+    // What the value reads must still be a key.
+    let query = "MATCH (n:W) RETURN head([{g: n.i}]).g + count(*) AS v, n.g AS g";
+    let got = column(&session, query, &Params::new()).await;
+    assert!(
+        matches!(&got, Err(e) if e.contains("AmbiguousAggregationExpression")),
+        "{query}: {got:?}"
+    );
     Ok(())
 }
 
