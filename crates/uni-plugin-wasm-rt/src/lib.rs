@@ -15,7 +15,7 @@
 //!   enforces a concurrency cap.
 //!
 //! Neither piece depends on extism or wasmtime; both depend only on
-//! `arrow-ipc` and `parking_lot`. That keeps the
+//! `arrow-ipc`. That keeps the
 //! crate small and lets it stay below `uni-plugin` in the workspace
 //! dep graph, so the trait-only embedder pays nothing for plumbing
 //! they never invoke.

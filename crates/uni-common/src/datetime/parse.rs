@@ -13,8 +13,8 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc, Weekday};
 
 use super::arith::{
-    CypherDuration, DurationParts, DurationUnit, NANOS_PER_DAY, NANOS_PER_SECOND,
-    date_of_epoch_days, time_of_day, wide_nanos,
+    CypherDuration, DurationParts, DurationUnit, NANOS_PER_SECOND, date_of_epoch_days, time_of_day,
+    wide_nanos,
 };
 use super::decimal::Decimal;
 use super::wide::WideDateTime;
@@ -775,6 +775,7 @@ fn try_parse_compact_time(s: &str) -> Option<NaiveTime> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::arith::NANOS_PER_DAY;
     use super::super::{MAX_DATETIME, MIN_DATETIME};
     use super::*;
 

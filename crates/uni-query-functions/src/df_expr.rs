@@ -4008,8 +4008,6 @@ fn coerce_case_expr(
     case: &datafusion::logical_expr::expr::Case,
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
-    use datafusion::arrow::datatypes::DataType;
-
     let coerced_operand = case
         .expr
         .as_ref()

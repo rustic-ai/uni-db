@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use arrow_array::RecordBatch;
 use uni_common::Value;
 use uni_common::semantics::{self, Comparison};
-use uni_cypher::ast::{CypherLiteral, Expr, UnaryOp};
+use uni_cypher::ast::{Expr, UnaryOp};
 use uni_cypher::locy_ast::{LocyBinaryOp, LocyExpr};
 use uni_locy::{FactRow, LocyError};
 use uni_query_functions::row_eval::{self, RowEnv};
@@ -175,10 +175,6 @@ impl RowEnv for Bindings<'_> {
         crate::query::df_udfs_plugin::find_plugin_scalar(None, name)
             .map(|entry| crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, name, args))
     }
-}
-
-pub(crate) fn literal_to_value(lit: &CypherLiteral) -> Value {
-    lit.to_value()
 }
 
 /// Evaluates `NOT` or unary `-` with Cypher's NULL and overflow rules.
@@ -662,6 +658,8 @@ mod predicate_dispatch_tests {
 /// end against Cypher.
 #[cfg(test)]
 mod operator_tests {
+    use uni_cypher::ast::CypherLiteral;
+
     use super::*;
 
     fn lit(v: CypherLiteral) -> Box<LocyExpr> {

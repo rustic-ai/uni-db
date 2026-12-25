@@ -222,9 +222,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let slow_tx = tx.clone();
         let _slow = DOG
-            .arm(check(600_000), move || drop(slow_tx.send("slow")))
+            .arm(check(600_000), move || {
+                let _ = slow_tx.send("slow");
+            })
             .unwrap();
-        let quick = DOG.arm(check(1), move || drop(tx.send("quick"))).unwrap();
+        let quick = DOG
+            .arm(check(1), move || {
+                let _ = tx.send("quick");
+            })
+            .unwrap();
         assert_eq!(rx.recv_timeout(SOON), Ok("quick"));
         assert_eq!(rx.recv_timeout(SOON), Ok("quick"));
         drop(quick);
@@ -234,7 +240,11 @@ mod tests {
     fn a_panicking_stop_does_not_end_the_watch() {
         let _bad = DOG.arm(check(1), || panic!("cannot stop")).unwrap();
         let (tx, rx) = mpsc::channel();
-        let _good = DOG.arm(check(50), move || drop(tx.send(()))).unwrap();
+        let _good = DOG
+            .arm(check(50), move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
         assert_eq!(rx.recv_timeout(SOON), Ok(()));
     }
 }
