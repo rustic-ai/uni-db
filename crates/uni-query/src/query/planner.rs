@@ -3,6 +3,7 @@
 
 use crate::query::df_expr::{VariableKind, split_column};
 use crate::query::df_graph::common::is_simple_evaluable;
+use crate::query::df_graph::expr_compiler::PatternReads;
 use crate::query::pushdown::{
     PredicateAnalyzer, orient_property_comparisons, try_label_or_to_union, try_type_or_to_union,
 };
@@ -29,11 +30,12 @@ use uni_cypher::ast::{
     AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
     CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CreateScalarIndex,
     CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
-    MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement, Query,
-    RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem,
-    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WithClause,
+    MapProjectionItem, MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement,
+    Query, RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause,
+    SetItem, ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WithClause,
     WithRecursiveClause,
 };
+use uni_cypher::visit::{Mentions, may_read};
 use uni_query_functions::row_eval::node;
 
 #[doc(inline)]
@@ -251,83 +253,27 @@ fn collect_expr_parameters(expr: &Expr, names: &mut Vec<String>) {
 /// before the final RETURN projection without losing alias semantics.
 ///
 /// `aliases` is keyed by [`Expr::column_name`], which for an alias is the alias.
+///
+/// A loop body is entered too. Where a loop variable takes over a name that the
+/// alias or its source reads, the part is left as written.
 fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Expr>) -> Expr {
-    if let Some(rewritten) = aliases.get(&expr.column_name()) {
-        return rewritten.clone();
-    }
-
-    match expr {
-        Expr::Variable(name) => aliases.get(name).cloned().unwrap_or_else(|| expr.clone()),
-        Expr::Property(base, prop) => Expr::Property(
-            Box::new(rewrite_order_by_expr_with_aliases(base, aliases)),
-            prop.clone(),
-        ),
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(rewrite_order_by_expr_with_aliases(left, aliases)),
-            op: *op,
-            right: Box::new(rewrite_order_by_expr_with_aliases(right, aliases)),
-        },
-        Expr::UnaryOp { op, expr: inner } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(rewrite_order_by_expr_with_aliases(inner, aliases)),
-        },
+    windows::rewrite_with_bound(expr.clone(), &[], &|part, bound| {
         // A window is computed below the projection, so its aliases are
         // resolved where it is planned (`ClauseWindows`).
-        Expr::FunctionCall {
-            window_spec: Some(_),
-            ..
-        } => expr.clone(),
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct,
-            window_spec: None,
-        } => Expr::FunctionCall {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| rewrite_order_by_expr_with_aliases(a, aliases))
-                .collect(),
-            distinct: *distinct,
-            window_spec: None,
-        },
-        Expr::List(items) => Expr::List(
-            items
-                .iter()
-                .map(|item| rewrite_order_by_expr_with_aliases(item, aliases))
-                .collect(),
-        ),
-        Expr::Map(entries) => Expr::Map(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), rewrite_order_by_expr_with_aliases(v, aliases)))
-                .collect(),
-        ),
-        Expr::Case {
-            expr: case_expr,
-            when_then,
-            else_expr,
-        } => Expr::Case {
-            expr: case_expr
-                .as_ref()
-                .map(|e| Box::new(rewrite_order_by_expr_with_aliases(e, aliases))),
-            when_then: when_then
-                .iter()
-                .map(|(w, t)| {
-                    (
-                        rewrite_order_by_expr_with_aliases(w, aliases),
-                        rewrite_order_by_expr_with_aliases(t, aliases),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|e| Box::new(rewrite_order_by_expr_with_aliases(e, aliases))),
-        },
-        // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-        // they introduce local variable bindings that could shadow aliases.
-        _ => expr.clone(),
-    }
+        if matches!(
+            part,
+            Expr::FunctionCall {
+                window_spec: Some(_),
+                ..
+            }
+        ) {
+            return Some(part.clone());
+        }
+        aliases
+            .get(&part.column_name())
+            .filter(|source| !may_read(part, bound) && !may_read(source, bound))
+            .cloned()
+    })
 }
 
 /// What an `ORDER BY` after a projection may call each output column: its alias,
@@ -648,8 +594,7 @@ fn over_groups(expr: &Expr, keys: &[Expr]) -> Expr {
             return Some(part.clone());
         }
         let is_key = keys.iter().any(|key| key.is_same(part));
-        (is_key && !uni_cypher::visit::may_read(part, bound))
-            .then(|| Expr::Variable(part.column_name()))
+        (is_key && !may_read(part, bound)).then(|| Expr::Variable(part.column_name()))
     });
     replace_aggregates_with_columns(&over_keys)
 }
@@ -663,7 +608,7 @@ fn property_keys_as_columns(expr: Expr, keys: &[Expr]) -> Expr {
         (matches!(part, Expr::Property(..))
             && part.is_named_column()
             && keys.iter().any(|key| key.is_same(part))
-            && !uni_cypher::visit::may_read(part, bound))
+            && !may_read(part, bound))
         .then(|| Expr::Variable(part.column_name()))
     })
 }
@@ -788,9 +733,7 @@ fn collect_non_aggregate_refs(expr: &Expr, keys: &HashSet<String>, out: &mut Vec
 /// Validate compound aggregate expressions: non-aggregate refs must be
 /// individually present in the group_by as simple variables or properties.
 ///
-/// A subquery beside an aggregate runs for a group, so a variable of `scope`
-/// that it mentions must be a grouping key itself: the column of `n.g` does not
-/// tell the subquery which `n` it is about.
+/// `scope` holds the variables bound before the clause.
 fn validate_compound_aggregates(
     compound_agg_exprs: &[Expr],
     group_by: &[Expr],
@@ -811,78 +754,147 @@ fn validate_compound_aggregates(
                 ));
             }
         }
-        let mut mentioned = HashSet::new();
-        mentioned_by_subqueries(expr, &[], &mut mentioned);
-        if let Some(variable) = scope.iter().find(|variable| {
-            mentioned.contains(&variable.name) && !group_by_reprs.contains(&variable.name)
-        }) {
-            return Err(anyhow!(
-                "SyntaxError: AmbiguousAggregationExpression - a subquery beside an aggregate \
-                 reads `{}`, which is not a grouping key; compute it in a WITH before",
-                variable.name
-            ));
-        }
+        refuse_ungrouped_reads(expr, &group_by_reprs, scope)?;
     }
     Ok(())
 }
 
-/// Adds the names that the subqueries of `expr` mention to `names`.
+/// Refuses an expression that aggregates when a part of it that has names of its
+/// own reads a name from outside which a group has no single value of.
 ///
-/// The arguments of an aggregate are left out, as they are read below the
-/// grouping, and so are the loop variables around a subquery, which `bound`
-/// holds: they have nothing to do with a variable outside of the same name.
-fn mentioned_by_subqueries(expr: &Expr, bound: &[&str], names: &mut HashSet<String>) {
+/// # Errors
+///
+/// A `SyntaxError: AmbiguousAggregationExpression`; see [`ungrouped_read`].
+fn refuse_ungrouped_reads(
+    expr: &Expr,
+    readable: &HashSet<String>,
+    scope: &[VariableInfo],
+) -> Result<()> {
+    match ungrouped_read(expr, &[], false, readable, scope) {
+        None => Ok(()),
+        Some(name) => Err(anyhow!(
+            "SyntaxError: AmbiguousAggregationExpression - an expression with an aggregate reads \
+             `{name}` in a loop body, subquery or pattern comprehension, but it is not a grouping \
+             key; compute what depends on it in a WITH before"
+        )),
+    }
+}
+
+/// The first name that a loop body, a subquery or a pattern comprehension of
+/// `expr` reads and that is neither in `readable` nor bound around it.
+///
+/// `readable` holds the column names of the grouping keys and, in an `ORDER BY`,
+/// the aliases; `bound` the loop and pattern variables around `expr`, and
+/// `in_body` tells whether there are any. What `expr` reads outside of those
+/// parts is for [`collect_non_aggregate_refs`]. The arguments of an aggregate
+/// are read below the grouping.
+///
+/// A subquery must have the variable itself: the column of `n.g` does not tell
+/// it which `n` it is about.
+fn ungrouped_read(
+    expr: &Expr,
+    bound: &[&str],
+    in_body: bool,
+    readable: &HashSet<String>,
+    scope: &[VariableInfo],
+) -> Option<String> {
+    let is_known = |name: &str| bound.contains(&name) || readable.contains(name);
+    let here = |part: &Expr| ungrouped_read(part, bound, in_body, readable, scope);
+    let within = |names: &[&str], parts: &[&Expr]| {
+        let bound = [bound, names].concat();
+        parts
+            .iter()
+            .find_map(|part| ungrouped_read(part, &bound, true, readable, scope))
+    };
+    // A pattern binds a name that is not in scope.
+    let first_unknown = |names: &HashSet<String>| {
+        names
+            .iter()
+            .filter(|name| is_var_in_scope(scope, name) && !is_known(name))
+            .min()
+            .cloned()
+    };
     match expr {
+        Expr::Variable(name) => return (in_body && !is_known(name)).then(|| name.clone()),
         Expr::FunctionCall {
             name,
             window_spec: None,
             ..
-        } if is_aggregate_function_name(name) => {}
-        Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
-            let mentions = uni_cypher::visit::Mentions::of_query(query);
-            names.extend(
-                mentions
-                    .names()
-                    .iter()
-                    .filter(|name| !bound.contains(&name.as_str()))
-                    .cloned(),
-            );
-        }
+        } if is_aggregate_function_name(name) => return None,
+        // A grouping key is read from its column.
+        _ if readable.contains(&expr.column_name()) && !may_read(expr, bound) => return None,
+        _ => {}
+    }
+    match expr {
         Expr::ListComprehension {
             variable,
             list,
             where_clause,
             map_expr,
-        } => {
-            mentioned_by_subqueries(list, bound, names);
-            let bound = [bound, &[variable.as_str()]].concat();
-            for part in where_clause.iter().chain([map_expr]) {
-                mentioned_by_subqueries(part, &bound, names);
-            }
-        }
+        } => here(list).or_else(|| {
+            let parts: Vec<&Expr> = where_clause
+                .iter()
+                .chain([map_expr])
+                .map(|part| &**part)
+                .collect();
+            within(&[variable], &parts)
+        }),
         Expr::Quantifier {
             variable,
             list,
             predicate,
             ..
-        } => {
-            mentioned_by_subqueries(list, bound, names);
-            let bound = [bound, &[variable.as_str()]].concat();
-            mentioned_by_subqueries(predicate, &bound, names);
-        }
+        } => here(list).or_else(|| within(&[variable], &[predicate])),
         Expr::Reduce {
             accumulator,
             init,
             variable,
             list,
             expr,
-        } => {
-            mentioned_by_subqueries(init, bound, names);
-            mentioned_by_subqueries(list, bound, names);
-            let bound = [bound, &[accumulator.as_str(), variable.as_str()]].concat();
-            mentioned_by_subqueries(expr, &bound, names);
+        } => here(init)
+            .or_else(|| here(list))
+            .or_else(|| within(&[accumulator, variable], &[expr])),
+        Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
+            first_unknown(Mentions::of_query(query).names())
         }
-        other => other.for_each_child(&mut |child| mentioned_by_subqueries(child, bound, names)),
+        Expr::PatternComprehension {
+            path_variable,
+            pattern,
+            where_clause,
+            map_expr,
+        } => {
+            let reads = PatternReads::of(pattern);
+            first_unknown(&reads.variables).or_else(|| {
+                let names: Vec<&str> = reads
+                    .variables
+                    .iter()
+                    .chain(path_variable)
+                    .map(String::as_str)
+                    .collect();
+                let parts: Vec<&Expr> = reads
+                    .expressions
+                    .iter()
+                    .chain(where_clause.as_deref())
+                    .chain([&**map_expr])
+                    .collect();
+                within(&names, &parts)
+            })
+        }
+        other => {
+            let mut found = None;
+            if let Expr::MapProjection { items, .. } = other {
+                found = items.iter().find_map(|item| match item {
+                    MapProjectionItem::Variable(name) if !is_known(name) => Some(name.clone()),
+                    _ => None,
+                });
+            }
+            other.for_each_child(&mut |child| {
+                if found.is_none() {
+                    found = here(child);
+                }
+            });
+            found
+        }
     }
 }
 
@@ -891,6 +903,8 @@ fn validate_with_order_by_aggregate_item(
     projected_aggregate_reprs: &HashSet<String>,
     projected_simple_reprs: &HashSet<String>,
     projected_aliases: &HashSet<String>,
+    keys: &[Expr],
+    scope: &[VariableInfo],
 ) -> Result<()> {
     let mut aggregate_reprs = HashSet::new();
     collect_aggregate_reprs(expr, &mut aggregate_reprs);
@@ -940,7 +954,9 @@ fn validate_with_order_by_aggregate_item(
         };
     }
 
-    Ok(())
+    let mut readable = projected_aliases.clone();
+    readable.extend(keys.iter().map(Expr::column_name));
+    refuse_ungrouped_reads(expr, &readable, scope)
 }
 
 /// Validate that no aggregation functions appear in WHERE clause.
@@ -4213,7 +4229,7 @@ impl QueryPlanner {
                         // In aggregate contexts, aliases must resolve to the
                         // post-aggregate output columns, not raw aggregate calls.
                         let rewritten = if has_agg && !reads_window {
-                            over_groups(expr, &keys)
+                            property_keys_as_columns(over_groups(expr, &keys), &keys)
                         } else {
                             expr.clone()
                         };
@@ -4279,6 +4295,8 @@ impl QueryPlanner {
                         &projected_aggregate_reprs,
                         &projected_simple_reprs,
                         &projected_aliases,
+                        &keys,
+                        &order_by_scope,
                     )?;
                 }
             }
@@ -9560,8 +9578,8 @@ impl QueryPlanner {
             validate_compound_aggregates(&compound_agg_exprs, &group_by, vars_in_scope)?;
         }
 
+        let keys = group_by.clone();
         if has_agg {
-            let keys = group_by.clone();
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
                 group_by,
@@ -9682,6 +9700,8 @@ impl QueryPlanner {
                         &projected_aggregate_reprs,
                         &projected_simple_reprs,
                         &projected_aliases,
+                        &keys,
+                        &order_by_scope,
                     )?;
                 }
             }

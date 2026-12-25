@@ -21,9 +21,7 @@
 // Rust guideline compliant
 
 use uni_cypher::ast::WindowSpec;
-use uni_cypher::visit::{
-    Visitor, may_read, walk_clause, walk_expr, walk_return_items, walk_sort_items,
-};
+use uni_cypher::visit::{Visitor, walk_clause, walk_expr, walk_return_items, walk_sort_items};
 
 use super::required::Reads;
 use super::*;

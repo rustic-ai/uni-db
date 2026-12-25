@@ -332,6 +332,128 @@ async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()>
     Ok(())
 }
 
+/// An expression with an aggregate reads, in the bodies it holds too, only
+/// grouping keys and the names bound inside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_beside_an_aggregate_reads_only_keys() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let nodes = "MATCH (n:W)";
+    let maps = "UNWIND [{i: 1, g: 1}, {i: 2, g: 0}, {i: 3, g: 1}] AS n";
+    let admin = "CALL uni.admin.compactionStatus() YIELD l1_runs";
+    let (admin_nodes, admin_maps) = (format!("{admin} {nodes}"), format!("{admin} {maps}"));
+    let sources = [nodes, maps, &admin_nodes, &admin_maps];
+    let mut wrong = Vec::new();
+    for expr in [
+        "size([x IN collect(n.i) WHERE x > n.i])",
+        "[x IN collect(n.i) | x + n.i]",
+        "any(x IN collect(n.i) WHERE x = n.i)",
+        "reduce(t = 0, x IN collect(n.i) | t + x + n.i)",
+        "[x IN collect(n.i) | [y IN [x] | y + n.i]]",
+        "size(collect(n.i)) + size([x IN [1, 2] WHERE x > n.i])",
+        "[x IN collect(n.i) | n{.i}]",
+        "[x IN collect(n.i) WHERE COUNT { MATCH (m:W) WHERE m.i = n.i } > 0]",
+        "count(*) + size([(a:W)-->(b:W) WHERE a.i = n.i | b.i])",
+        "count(*) + size([(a:W {i: n.i})-->(b:W) | b.i])",
+        // The outer `n` in the list, the loop's own in the body.
+        "[n IN collect({g: n.i}) | [x IN [n.g] | x + l1]]",
+    ] {
+        for clause in [
+            format!("WITH n, n.i AS l1 RETURN {expr} AS v, n.g AS g"),
+            format!("WITH n, n.i AS l1 WITH {expr} AS v, n.g AS g RETURN v"),
+            format!(
+                "WITH n, n.i AS l1 \
+                 RETURN n.g AS g, collect(n.i) AS l, collect({{g: n.i}}) AS m, count(*) AS c \
+                 ORDER BY {expr}"
+            ),
+            format!(
+                "WITH n, n.i AS l1 \
+                 WITH n.g AS g, collect(n.i) AS l, collect({{g: n.i}}) AS m, count(*) AS c \
+                 ORDER BY {expr} RETURN g"
+            ),
+            format!("WITH n, n.i AS l1 RETURN count({expr}) OVER () AS v, n.g AS g"),
+            format!(
+                "WITH n, n.i AS l1 \
+                 RETURN n.g AS g, count(*) AS c ORDER BY rank() OVER (ORDER BY {expr})"
+            ),
+        ] {
+            for rows in sources {
+                let query = format!("{rows} {clause}");
+                let got = column(&session, &query, &Params::new()).await;
+                if !matches!(&got, Err(e) if e.contains("AmbiguousAggregationExpression")) {
+                    wrong.push(format!("{query}: {got:?}, want a refusal"));
+                }
+            }
+        }
+    }
+    // Which node a pattern starts from is no more known than its property.
+    let query = "MATCH (n:W) RETURN count(*) + size([(n)-->(b) | b.i]) AS v, n.g AS g";
+    let got = column(&session, query, &Params::new()).await;
+    if !matches!(&got, Err(e) if e.contains("AmbiguousAggregationExpression")) {
+        wrong.push(format!("{query}: {got:?}, want a refusal"));
+    }
+
+    let mut check = async |query: String, want: &[i64]| {
+        let want: Vec<Value> = want.iter().copied().map(Value::Int).collect();
+        match values(&session, &query).await {
+            Ok(got) if got == want => {}
+            got => wrong.push(format!("{query}: {got:?}, want {want:?}")),
+        }
+    };
+    let legal: [(&str, &[i64]); 7] = [
+        // Without an aggregate the expression is a grouping key itself.
+        (
+            "RETURN size([x IN [1, 2] WHERE x > n.i]) AS v, count(*) AS c ORDER BY v",
+            &[0, 1],
+        ),
+        // And its column can be read beside one.
+        (
+            "RETURN size([x IN [1, 2] WHERE x > n.i]) * 10 + count(*) AS c, \
+             size([x IN [1, 2] WHERE x > n.i]) AS v ORDER BY v",
+            &[2, 11],
+        ),
+        // The variable is a key, so its properties are known.
+        (
+            "RETURN size([x IN collect(n.i) WHERE x = n.i]) AS v, n",
+            &[1, 1, 1],
+        ),
+        // An alias, and the key it names, in a body of `ORDER BY`.
+        (
+            "RETURN n.g AS g, collect(n.i) AS l \
+             ORDER BY size([x IN collect(n.i) WHERE x > g - 1]) DESC, g",
+            &[1, 0],
+        ),
+        (
+            "RETURN n.g AS g, collect(n.i) AS l \
+             ORDER BY size([x IN collect(n.i) WHERE x > n.g - 1]) DESC, g",
+            &[1, 0],
+        ),
+        (
+            "WITH n.g AS g, collect(n.i) AS l \
+             ORDER BY size([x IN collect(n.i) WHERE x > g - 1]) DESC, g RETURN g",
+            &[1, 0],
+        ),
+        (
+            "WITH n.g AS g, collect(n.i) AS l, count(*) AS c \
+             ORDER BY size([x IN l WHERE x > n.g - 1]) + count(*) * 0 DESC, g RETURN g",
+            &[1, 0],
+        ),
+    ];
+    for (clause, want) in legal {
+        for rows in sources {
+            check(format!("{rows} {clause}"), want).await;
+        }
+    }
+    check(
+        "MATCH (n:W) RETURN count(*) + size([(a:W)-->(b:W) | b.i]) AS v, n.g AS g ORDER BY g"
+            .to_owned(),
+        &[4, 5],
+    )
+    .await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A computed key has a column too, which a body that rebinds a name in it must
 /// not read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

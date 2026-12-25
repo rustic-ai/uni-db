@@ -3775,13 +3775,14 @@ impl Hash for PatternComprehensionSubqueryExpr {
 
 /// The variables a pattern names and the expressions its elements hold.
 #[derive(Debug, Default)]
-struct PatternReads {
-    variables: HashSet<String>,
-    expressions: Vec<Expr>,
+pub(crate) struct PatternReads {
+    pub(crate) variables: HashSet<String>,
+    pub(crate) expressions: Vec<Expr>,
 }
 
 impl PatternReads {
-    fn of(pattern: &uni_cypher::ast::Pattern) -> Self {
+    /// What `pattern` names and holds, in its quantified groups too.
+    pub(crate) fn of(pattern: &uni_cypher::ast::Pattern) -> Self {
         let mut reads = Self::default();
         for path in &pattern.paths {
             reads.add_path(path);
