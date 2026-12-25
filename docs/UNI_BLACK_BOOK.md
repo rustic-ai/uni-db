@@ -719,7 +719,7 @@ synthesizes (`_label`, `_score`, `_fwd`), Lance's row columns (`_rowid`,
 `_rowaddr`, `_rowoffset`, `_row_created_at_version`,
 `_row_last_updated_at_version`) and the planner's property-set markers
 (`__set_struct__`, `__with_passthrough__`) — and for the
-`RESERVED_PROPERTY_PREFIXES` families `_gen_`, `__fde_` and `__alias_of__`.
+`RESERVED_PROPERTY_PREFIXES` families `_gen_`, `__fde_`, `__jfts_`, `__key_` and `__alias_of__`.
 
 **A generated column is found by its expression, not by its name.** `PropertyMeta::
 generation_expression` records what a `_gen_*` column holds, and writes, forks and read-only handles
@@ -728,10 +728,21 @@ name, for an expression that no column of the label holds (`Expr::is_same`); a n
 gets a number. 6.x made names from a lossy text, so its names differ from today's and two
 expressions could share one column. That column holds the first expression, and the catalog has no
 record of the second.
-Writes (`check_written_property_names`, which takes the schema: a prefixed
-name the schema declares is the engine's own generated or FDE column and is
-allowed, since the engine writes it and a SET stages it back): checked on
-every vertex and edge insert path in `Writer`, in
+
+**The engine alone fills its columns.** `Writer` checks the caller's names first (`write_vertex_row`,
+`insert_vertices_batch`, `write_edge_row`), then adds what it derives: embeddings, then the
+generated columns (`Writer::fill_generated_columns`, also called by the bulk writer), and at flush
+the MUVERA encodings (`materialize_fde_columns`). So every route fills them, and none accepts one. A
+path that reads a row to write it again drops them from what it read (`drop_engine_columns`: SET,
+REMOVE, MERGE, `replace_vertex_row`, `insert_vertex_partial`). A vertex that gains a label with such
+columns is written again whole (`hold_to_labels`). The expression language is above the store, so the
+database installs an evaluator (`GeneratedColumnEvaluator`, `Writer::set_generated_columns`) at open
+and for each fork, before the log is replayed; without one a write to such a label fails. WAL replay
+and compaction carry the stored values. A content UID covers neither these columns nor a null
+(`compute_vertex_uid`), since a query result, from which promote recomputes it, shows neither.
+
+Writes (`check_written_property_names`, which refuses every reserved name, declared or not): checked
+on every vertex and edge insert path in `Writer`, in
 `BulkWriter::insert_vertices`/`insert_edges` (whatever `validate_constraints`
 says), and at plan time for a literal `SET x.k = …` target. The error is
 `UniError::InvalidIdentifier` (reason tagged `RESERVED_PROPERTY_TAG`); it

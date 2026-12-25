@@ -404,6 +404,12 @@
   a fork's branch is widened with `AllNulls`. Never rewrite a table to fill
   them inside a flush or on a fork: upgrades run at writable primary open
   (`upgrade_keyed_indexes`).
+- **The engine alone fills `_gen_*` and `__fde_*`.** The writer checks the
+  caller's names first and derives these columns afterwards, on every route
+  (`Writer::fill_generated_columns`, `materialize_fde_columns`). A path that
+  reads a row to write it again calls `drop_engine_columns` on it; never
+  exempt a declared name from `check_written_property_names`. They are not
+  hashed into the content UID.
 - **A key bound is a superset and goes to the Lance SQL only.** Every bound
   admits NULL keys (`(bound) OR col IS NULL`), since unflushed or
   undeterminable rows have none; the original predicate stays as the scan's

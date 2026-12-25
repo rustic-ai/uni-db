@@ -218,8 +218,8 @@ property named `overflow_json`, `_vid`, `_uid`, `_eid`, `_labels`,
 `_all_props`, `_score`, `_fwd`, `_deleted`, `_version`, `_created_at`,
 `_updated_at`, Lance's row columns (`_rowid`, `_rowaddr`, `_rowoffset`,
 `_row_created_at_version`, `_row_last_updated_at_version`), `__set_struct__`
-or `__with_passthrough__`, or one starting with `_gen_`, `__fde_` or
-`__alias_of__` — through `CREATE`, `SET`, `MERGE`, bulk insert, the bulk
+or `__with_passthrough__`, or one starting with `_gen_`, `__fde_`, `__jfts_`,
+`__key_` or `__alias_of__` — through `CREATE`, `SET`, `MERGE`, bulk insert, the bulk
 writer or the Python API — fails with
 `UniError::InvalidIdentifier` (Python: `UniInvalidIdentifierError`), declared
 label or not. Any other name is yours, including one that starts with `_`: an
