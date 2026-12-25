@@ -508,7 +508,9 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
             .done();
         // The others are written undeclared.
         if i % 2 == 0 {
-            schema = schema.edge_type(name, &[name.as_str()], &[name.as_str()]).done();
+            schema = schema
+                .edge_type(name, &[name.as_str()], &[name.as_str()])
+                .done();
         }
     }
     schema.apply().await?;
