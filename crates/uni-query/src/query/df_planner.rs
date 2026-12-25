@@ -64,7 +64,7 @@ use anyhow::{Result, anyhow};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::JoinType;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr as DfExpr, ExprSchemable, SortExpr as DfSortExpr};
+use datafusion::logical_expr::{Expr as DfExpr, SortExpr as DfSortExpr};
 use datafusion::physical_expr::{create_physical_expr, create_physical_sort_exprs};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};

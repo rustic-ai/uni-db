@@ -79,7 +79,12 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Text functions take text.** `trim(5)`, `toUpper(n.year)` or `replace(1, '1', '2')` is an error; some plans turned the number into text first. Write `toUpper(toString(n.year))`.
 - **`left()`, `right()` and `substring()` refuse a negative or null count, length or start**, unless the text is null, which gives null. `left('abc', -1)` gave `'ab'`.
 - **Integer overflow is an error in `abs(x)`, `-x` and `x / -1` too**, for the smallest integer; it wrapped around or panicked.
-- **`length()` of a map is an error**; it counted the keys. Use `size(keys(m))`.
+- **`length()` and `size()` of a map are errors**; they counted the keys. Use `size(keys(m))`. `nodes()`, `relationships()` and `length()` take a path only, and no longer a map that has the keys of one.
+- **`count()` needs an argument.** Write `count(*)`.
+- **Functions that openCypher and the documentation do not have are unknown.** `md5()`, `repeat()`, `concat()`, `date_trunc()`, `array_append()` and other functions of the query library worked in a `RETURN` or a `WHERE`, and nowhere else. Register a function of your own, or declare one with `uni.plugin.declareFunction`.
+- **A condition has to be a boolean or null.** `'true' AND x`, `NOT 1`, `CASE WHEN 'yes' THEN ..` and `[x IN xs WHERE x.name]` are type errors; the texts `'true'` and `'false'` counted as booleans, and other values as false or null. Write the comparison you mean, or `toBoolean(x)`. The error is raised for a row that has such a value.
+- **A null list on the right of `IN` gives null** on every route, and `lpad()` and `rpad()` refuse a negative length and one that is no integer.
+- **The arguments of a window function are checked like all others.** `sum(n.i + 1) OVER ()` past the largest integer is an error, where it wrapped around. The offset of `lag()` and `lead()` must be a non-negative integer.
 - **`SKIP` and `LIMIT` compute as every other expression does**: `LIMIT 7 / 2` is 3, and `LIMIT 1 % 0` an error.
 - **`EXPLAIN` refuses what running refuses at planning**, such as an unknown function or an argument type a plugin never accepts. It now builds the physical plan, though the printed plan is still the logical one.
 - **Temporal constructor maps refuse keys they do not read, wrong types and incomplete combinations**: `date({year: 2020, mnth: 3})`, `date({year: 2020, day: 5})`, `time({hour: 1, second: 5})`, or two date forms in one map. The error is `InvalidArgument`. Supply the larger components and one date form.
@@ -279,6 +284,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 ### Plugins
 
+- **The body of a declared function or aggregate is checked when it is declared.** A function that is not built in, or a wrong number of arguments, is refused then (code 0xB06). A body declared by an earlier release still loads, and fails when it is called. Bodies have all built-in functions and expressions that need nothing but the arguments, and a null, a text or a number is treated in them as in a query. Negating the smallest integer is an error; it panicked.
 - **Native installs are checked.** `Uni::add_plugin` refuses a duplicate id, an unsupported `abi`, `scope = session`, a missing `depends_on` entry and a failing `init`, with `UniError::PluginRefused` (`UniPluginError`) and a `reason`. Use `Uni::reload` to replace a plugin.
 - **`init` and `shutdown` are called.** `shutdown` runs once per successful `init`: on removal, on reload and at database teardown. `remove_plugin` is refused while another plugin depends on the plugin.
 - **A manifest must match what is registered** (`side_effects`, `determinism`, `provides`). Correct the manifest, or leave `provides` empty.
@@ -571,6 +577,9 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 #### Values and types
 
+- **A built-in function or an expression means the same wherever it stands**: in `RETURN`, `CREATE`, `SET`, `FOREACH`, `CALL` arguments, `UNWIND`, a window, a Locy rule or `QUERY`, and the body of a declared function. Each had functions, null rules and conversions of its own; `toInteger([1])`, for example, was an error in one and null in the next.
+- A simple `CASE` in a write clause compares with `=`: `CASE 1 WHEN 1.0` matches, and `CASE null WHEN null` does not.
+- `WHERE null` keeps no row; it failed to plan.
 - `left()`, `right()` and `trim()` answer text that compares. `WHERE left(n.s, 2) = 'ab'` was false for equal text and dropped every row, `<` gave null, and `IN` and `+` failed.
 - A function gives one answer whatever its argument is: a constant, a declared or an undeclared property, or an expression such as `head([x IN xs | x])`. With the last, `trim`, `left`, `abs` and others failed to plan, and `log()` was the logarithm to base 10.
 - `sqrt`, `log`, `log10`, `asin` and `acos` give null outside their domain, as openCypher says; they gave `NaN` or an infinity. `ln()` works everywhere.
@@ -597,7 +606,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - `NaN` and the infinities survive a list comprehension; they became `null`.
 - A `datetime` with an offset within a day of either end of the range (1677-09-21, 2262-04-11) shows the right local time; it wrapped around to the other end.
 - A `time` or `datetime` with a zone that crosses `CALL { }` or `COLLECT { }` stays one; it became a map.
-- `datetime()`, `date()` and the other constructors without an argument give one instant for the whole statement, inside `EXISTS`, `COUNT`, `COLLECT` and `CALL { }` too; a subquery read a later clock.
+- `datetime()`, `date()` and the other constructors without an argument give one instant for the whole statement, in `CREATE` and `SET` values, subqueries, Locy rules, trigger predicates and declared functions too; each read a later clock. Only the `realtime` functions, such as `datetime.realtime()`, read the clock at each call.
 - `crdt_decode_mode: Lenient` holds inside `EXISTS`, `COUNT`, `COLLECT`, pattern comprehensions and `UNION`; a stored CRDT that does not validate was refused there.
 - `Bytes` values keep their bytes as parameters, in `properties(n)`, through `WITH`, `CALL { }` and statements that write. Short values that happened to spell another value were read as it: `RETURN $b` with the bytes `02 05` returned `5`. Two stored `Bytes` that open like the same encoded value no longer compare as equal.
 - A binary vector passed as a parameter stays one; it became a list.

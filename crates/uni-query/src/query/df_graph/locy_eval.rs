@@ -720,8 +720,8 @@ mod operator_tests {
 mod numeric_tests {
     use super::*;
     use crate::query::expr_eval::eval_binary_op;
-    use uni_cypher::ast::BinaryOp;
     use std::cmp::Ordering;
+    use uni_cypher::ast::BinaryOp;
 
     const TWO_53: i64 = 1 << 53;
     const TWO_63: f64 = 9_223_372_036_854_775_808.0;

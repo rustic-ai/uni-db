@@ -815,7 +815,7 @@ ORDER BY venue_rank
 
 ## Scalar Functions
 
-Uni provides a comprehensive set of scalar functions for data transformation. A call with too few or too many arguments is a syntax error.
+Uni provides a comprehensive set of scalar functions for data transformation. A call with too few or too many arguments is a syntax error, and so is a call of a function that does not exist. A function gives the same answer in every clause, in Locy and in a declared function.
 
 ### String Functions
 
@@ -862,7 +862,7 @@ Math functions take numbers: `NULL` gives `NULL`, and any other value (a string,
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `size(list)` | Length of list/string/map | `RETURN size([1,2,3])` → `3` |
+| `size(list)` | Length of a list or a string; an error for a map, where `size(keys(map))` counts the keys | `RETURN size([1,2,3])` → `3` |
 | `head(list)` | First element | `RETURN head([1,2,3])` → `1` |
 | `tail(list)` | All but first element | `RETURN tail([1,2,3])` → `[2,3]` |
 | `last(list)` | Last element | `RETURN last([1,2,3])` → `3` |

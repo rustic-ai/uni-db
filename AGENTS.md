@@ -270,6 +270,17 @@
   `known_failures.txt` lists the cells that are wrong today; a fix removes its
   lines, and a new line needs a reason in review.
 
+## Functions and row expressions — invariants
+- **A built-in function is one entry of `uni_query_functions::functions`.** Ask the
+  table (`find`, `is_function`, `is_aggregate`, `result_type`, `check_arity`); never
+  list names elsewhere (rule `function-dispatch`). `uni_plugin::call` words the
+  refusal of a wrong number of arguments for built-ins and plugins alike.
+- **Evaluate an expression for a row with `row_eval::eval` over a `RowEnv`.** Only
+  the executor walks by itself, and answers each node with `row_eval::node`.
+- **A condition is `true`, `false`, null or a type error** (`semantics::truth`,
+  `as_condition`); never `as_bool().unwrap_or(false)` (rule `silent-truth`).
+- **Read the time with `statement_limits::statement_time`**, not `Utc::now()`.
+
 ## Required columns and per-row values — invariants
 - **A column nothing reads is dropped where rows are multiplied**
   (`planner/required.rs`, `LogicalPlan::DropColumns`). A new `LogicalPlan` variant

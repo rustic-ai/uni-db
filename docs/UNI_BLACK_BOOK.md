@@ -4304,7 +4304,7 @@ through the projection as a passthrough column. Pinned by
 
 ## Built-in Functions Reference
 
-**Unknown functions are refused at planning.** The DataFusion translator (`cypher_expr_to_df`) implements built-ins inline and turns any other name into a placeholder UDF (`DummyUdf`) that `resolve_udfs` replaces with the UDF registered under it (plugin scalars of the session and instance registries, custom functions, the Cypher UDFs). A placeholder no registered UDF claims is refused there as `SyntaxError: UnknownFunction - Unknown function '<name as written>'` (`df_expr::unknown_function_error`). The placeholder accepts zero arguments: with `VariadicAny` alone a zero-argument call to an unknown name failed type coercion first, as "does not support zero arguments", and a call with arguments failed only when a row reached it (never, on an empty input). The codebase has no name-suggestion helper, so the error suggests nothing. Expressions evaluated a row at a time are not compiled through `resolve_udfs`: the property values of `CREATE` / `MERGE` patterns, `SET` values (with `MERGE`'s `ON CREATE` / `ON MATCH`), `FOREACH` lists and standalone `CALL` arguments. `Executor::check_row_evaluated_functions` (`executor/function_names.rs`), called by `Executor::execute` and on the first poll of `execute_stream`, collects every call in those positions of the logical plan and resolves it the same way before the statement runs: the translator's built-ins, then the Cypher UDFs of the shared template, plugin scalars in scope and `db.functions()` custom functions, and, for a name none of those claims, the full registry a statement session holds (`Executor::register_statement_functions`, shared with `create_datafusion_planner`). Before it, such a name was looked up only when a row reached the call, so over no rows or in a `CASE` branch no row took the statement succeeded (`accepted_inputs::row_evaluated_function_names`). EXPLAIN (the `EXPLAIN` keyword, through `execute_subplan`, and the builders' `explain()`, through `explain_ast_internal`) runs the same two checks without running the statement: `Executor::check_plan` calls `check_row_evaluated_functions` and, for a plan that is not DDL or admin, `plan_physical_only`, which builds the physical plan (with the mutation context when the plan writes and a writer is attached) and drops it. EXPLAIN used to build only the logical plan, so it explained a statement running refused (`accepted_inputs::explain_function_names`). A standalone `CALL` argument the constant evaluator (`evaluate_simple_expr`) does not cover (`CASE`, a list comprehension, `reduce`, `IN`, a predicate) is compiled by `plan_procedure_call` as a `RETURN` expression is and evaluated over one empty row (`GraphProcedureCallExec::with_compiled_arguments`); in-query arguments that read the row were already hoisted into a projection. Before it, `CALL p(CASE … END) YIELD …` failed with "Unsupported expression type for procedure argument" while the row engine and `RETURN` answered (`accepted_inputs::call_argument_functions`).
+**Unknown functions are refused at planning.** The DataFusion translator (`cypher_expr_to_df`) compiles a built-in as the function table says (`functions::compile`) and turns any other name into a placeholder UDF (`DummyUdf`) that `resolve_udfs` replaces with the UDF registered under it (plugin scalars of the session and instance registries, custom functions, the Cypher UDFs). A placeholder no registered UDF claims is refused there as `SyntaxError: UnknownFunction - Unknown function '<name as written>'` (`df_expr::unknown_function_error`). The placeholder accepts zero arguments: with `VariadicAny` alone a zero-argument call to an unknown name failed type coercion first, as "does not support zero arguments", and a call with arguments failed only when a row reached it (never, on an empty input). The codebase has no name-suggestion helper, so the error suggests nothing. Expressions evaluated a row at a time are not compiled through `resolve_udfs`: the property values of `CREATE` / `MERGE` patterns, `SET` values (with `MERGE`'s `ON CREATE` / `ON MATCH`), `FOREACH` lists and standalone `CALL` arguments. `Executor::check_row_evaluated_functions` (`executor/function_names.rs`), called by `Executor::execute` and on the first poll of `execute_stream`, collects every call in those positions of the logical plan and resolves it the same way before the statement runs: the built-ins of the table, whose number of arguments is checked too, then the Cypher UDFs of the shared template, plugin scalars in scope and `db.functions()` custom functions, and, for a name none of those claims, the full registry a statement session holds (`Executor::register_statement_functions`, shared with `create_datafusion_planner`). Before it, such a name was looked up only when a row reached the call, so over no rows or in a `CASE` branch no row took the statement succeeded (`accepted_inputs::row_evaluated_function_names`). EXPLAIN (the `EXPLAIN` keyword, through `execute_subplan`, and the builders' `explain()`, through `explain_ast_internal`) runs the same two checks without running the statement: `Executor::check_plan` calls `check_row_evaluated_functions` and, for a plan that is not DDL or admin, `plan_physical_only`, which builds the physical plan (with the mutation context when the plan writes and a writer is attached) and drops it. EXPLAIN used to build only the logical plan, so it explained a statement running refused (`accepted_inputs::explain_function_names`). A standalone `CALL` argument the constant evaluator (`evaluate_simple_expr`) does not cover (`CASE`, a list comprehension, `reduce`, `IN`, a predicate) is compiled by `plan_procedure_call` as a `RETURN` expression is and evaluated over one empty row (`GraphProcedureCallExec::with_compiled_arguments`); in-query arguments that read the row were already hoisted into a projection. Before it, `CALL p(CASE … END) YIELD …` failed with "Unsupported expression type for procedure argument" while the row engine and `RETURN` answered (`accepted_inputs::call_argument_functions`).
 
 ### Graph Introspection
 
@@ -12142,16 +12142,21 @@ Locy-side rule left is the compile-time one Cypher's planner applies
 (`planner::is_non_boolean_literal`): a number, string, list or map literal
 under `AND`/`OR`/`XOR`/`NOT` is a type error.
 
-**One kernel per function.** `uni_query_functions::functions` is a table of the
-built-in functions over one number or one text (`sqrt`, `log`, `trim`, `left`,
-`replace`, `abs`, `length`, ..): the names, and one kernel each. The row
-evaluators call `Function::eval`, and the columnar plans a UDF made from the
-same entry, whose batch loop runs the same kernel over native text and number
-columns and hands anything else row by row to `Function::eval`. The UDFs are
-registered over DataFusion's functions of the same names, which differ: `trim`
-removes only spaces, `log` is base 10, `left` takes a negative count, and
-several answer `Utf8View`. A new function of this kind is one line in the
-table. `functions::check_arity` holds the number of arguments of every
+**One table of functions.** `uni_query_functions::functions` has one entry for
+each built-in function: its names, number of arguments, kernel, batch form,
+result type and clock. Everything that asks about a function reads it: the
+translator (`compile`), the row walk (`Function::eval`), the constant folder of
+`pushdown.rs`, the types of rule and subquery columns (`result_type`), the check
+of row-evaluated calls and of declared bodies. A new function is one entry; the
+source rule `function-dispatch` refuses a second match over their names. A
+function of one number or one text runs one kernel in both forms: the row walk
+calls `Function::eval`, and the columnar plans a UDF made from the same entry,
+whose batch loop runs the kernel over native text and number columns and hands
+anything else row by row to `Function::eval`. The functions of DataFusion are
+taken out of the statement's session, so that a name nobody defined is unknown
+in every clause (`df_udfs::remove_library_functions`), and one of the same name
+is never meant: DataFusion's `trim` removes only spaces, its `log` is base 10,
+its `left` takes a negative count, and several answer `Utf8View`. `functions::check_arity` holds the number of arguments of every
 built-in, and all three dispatchers call it.
 
 *One translation of a call.* An argument DataFusion cannot plan (a
@@ -12814,6 +12819,33 @@ only its own count / sum / avg / min / max honour it, so every other aggregate
 (`_cypher_sum` over a dynamically typed column, percentiles, `stdev`, plugin
 aggregates) is wrapped in `distinct_udaf`, which folds the distinct argument
 tuples. `sum(DISTINCT e.w)` over a schemaless property used to sum every row.
+
+**One walk over an expression, and environments for the names in it.**
+`uni_query_functions::row_eval::eval` gives the value of an expression for one
+row. What a variable, a parameter or a column is, its `RowEnv` says: a fact of a
+rule (`locy_eval`), the outer values of a procedure's arguments
+(`df_graph::common`), a row of `UNWIND`, a row of a window, the arguments of a
+declared function (`uni-plugin-custom`). Five evaluators, each with functions and
+null rules of its own, were replaced by it. An expression that needs storage or a
+subquery is `Unsupported` there. `Executor::evaluate_expr` stays an asynchronous
+walk, because it waits for both, and answers each node with the functions of
+`row_eval::node`, as `eval` does. Its match is exhaustive
+(`scripts/ci/exhaustive_fns.txt`).
+
+**A condition is true, false, null or an error.** `AND`, `OR`, `XOR`, `NOT`, the
+branches of `CASE`, the `WHERE` of a comprehension and the predicate of a
+quantifier read a value through `uni_common::semantics::truth`: in a compiled
+expression a Boolean column is used as it is, and any other type goes through
+`_cv_to_bool` (`df_expr::as_condition`, `expr_compiler::as_condition`), which
+fails for the row that holds something else. The type is not judged when the
+statement is planned, so a row that never reaches the condition does not fail
+(`value_semantics::truth`, `value_semantics::one_evaluator`).
+
+**A statement has one clock.** `StatementLimits` carries the time it started,
+and `statement_limits::statement_time` reads it where no context is in reach. A
+nested plan has its parent's (`GraphExecutionContext::nested`), and a trigger
+that a statement fires the time of the event. Only the `realtime` functions call
+`Utc::now`.
 
 **Entity functions have one definition.** `id`, `elementId`, `type`, `labels`
 and `properties` live in `eval_scalar_function` (`eval_entity_function`),
