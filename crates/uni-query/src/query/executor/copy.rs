@@ -17,7 +17,9 @@
 //! entity without one of them has an empty cell (CSV) or a null (Parquet).
 //! Internal storage columns (`_uid`, `_version`, `overflow_json`, ...) never
 //! appear. The identity columns use reserved names, so they cannot collide
-//! with a property; on import they address endpoints and are not stored.
+//! with a property; on import they address endpoints and are not stored. A
+//! file with a column of any other reserved name is refused: skipped, the
+//! column of someone else's file would be lost without a word.
 //!
 //! The rows are read through the query engine — `MATCH (n:L) RETURN id(n),
 //! properties(n)` — so an export cannot disagree with what a query sees.
@@ -58,6 +60,10 @@ const EID_COLUMN: &str = "_eid";
 const SRC_COLUMN: &str = "_src";
 /// Column holding an edge's destination vertex id in a COPY file.
 const DST_COLUMN: &str = "_dst";
+/// The identity columns of a vertex file.
+const VERTEX_ID_COLUMNS: &[&str] = &[VID_COLUMN];
+/// The identity columns of an edge file.
+const EDGE_ID_COLUMNS: &[&str] = &[EID_COLUMN, SRC_COLUMN, DST_COLUMN];
 
 /// IDs allocated per allocator round-trip during import.
 const IMPORT_ID_CHUNK: usize = 256;
@@ -77,8 +83,8 @@ impl CopyTarget {
 
     fn id_columns(&self) -> &'static [&'static str] {
         match self {
-            Self::Label(_) => &[VID_COLUMN],
-            Self::EdgeType(_) => &[EID_COLUMN, SRC_COLUMN, DST_COLUMN],
+            Self::Label(_) => VERTEX_ID_COLUMNS,
+            Self::EdgeType(_) => EDGE_ID_COLUMNS,
         }
     }
 }
@@ -730,6 +736,35 @@ impl Executor {
         Ok(())
     }
 
+    /// Refuses a file whose `columns` hold a reserved name that is not one of
+    /// the file's own identity columns or of its `endpoints`.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::InvalidIdentifier`] naming the column.
+    fn check_file_columns(
+        columns: &[String],
+        is_edge: bool,
+        endpoints: &(String, String),
+    ) -> Result<()> {
+        let identity: &[&str] = if is_edge {
+            EDGE_ID_COLUMNS
+        } else {
+            VERTEX_ID_COLUMNS
+        };
+        let addresses = |name: &String| {
+            identity.contains(&name.as_str())
+                || (is_edge && (*name == endpoints.0 || *name == endpoints.1))
+        };
+        match columns
+            .iter()
+            .find(|name| is_reserved_property_name(name) && !addresses(name))
+        {
+            Some(name) => Err(uni_common::UniError::reserved_property_name(name).into()),
+            None => Ok(()),
+        }
+    }
+
     /// Decode a CSV file into import rows.
     fn read_csv_rows(
         bytes: &[u8],
@@ -748,6 +783,7 @@ impl Executor {
         } else {
             Vec::new()
         };
+        Self::check_file_columns(&headers, is_edge, &endpoint_cols(&headers))?;
         let mut out = Vec::new();
         for record in rdr.records() {
             let record = record?;
@@ -803,6 +839,7 @@ impl Executor {
             let schema = batch.schema();
             let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
             let (src_col, dst_col) = endpoint_cols(&names);
+            Self::check_file_columns(&names, is_edge, &(src_col.clone(), dst_col.clone()))?;
             for row in 0..batch.num_rows() {
                 let mut props = HashMap::new();
                 let (mut src, mut dst) = (None, None);

@@ -4670,7 +4670,11 @@ pub fn is_reserved_property_name(name: &str) -> bool {
 /// own column (a generated property's `_gen_*`, a MUVERA index's `__fde_*`)
 /// and is allowed: the engine writes it, and a write that stages an entity's
 /// current properties back carries it. An undeclared name of those families,
-/// and every [`RESERVED_PROPERTY_NAMES`] entry, is refused.
+/// a derived one ([`is_derived_property_name`]), which no row carries, and
+/// every [`RESERVED_PROPERTY_NAMES`] entry are refused.
+///
+/// A name that only ends like an engine's column is none: `` `a._vid` `` is a
+/// property like any other, and undeclared, since a declared name has no dot.
 ///
 /// # Errors
 ///
@@ -4681,6 +4685,7 @@ pub fn check_written_property_names<'a>(
 ) -> std::result::Result<(), crate::UniError> {
     let refused = |k: &str| {
         RESERVED_PROPERTY_NAMES.contains(&k)
+            || is_derived_property_name(k)
             || (is_reserved_property_name(k)
                 && !schema
                     .properties
