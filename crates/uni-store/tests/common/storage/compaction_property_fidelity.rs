@@ -568,9 +568,7 @@ async fn a_tie_of_versions_is_decided_by_the_rows() -> Result<()> {
             Compactor::new(fx.storage.clone())
                 .compact_vertices(LABEL)
                 .await?;
-            let stored = backend
-                .scan(ScanRequest::all(dataset.table_name()))
-                .await?;
+            let stored = backend.scan(ScanRequest::all(dataset.table_name())).await?;
             let mut held = Vec::new();
             for batch in &stored {
                 for row in 0..batch.num_rows() {
