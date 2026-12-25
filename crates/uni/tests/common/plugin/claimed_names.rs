@@ -465,6 +465,7 @@ async fn declarations_refuse_a_claimed_name() -> Result<()> {
         }
         let constraint = format!("CREATE CONSTRAINT c ON (n:{label}) ASSERT n.t IS UNIQUE");
         refused(&constraint, db.session().run(&constraint).await)?;
+        asked_once(&constraint, label);
         assert!(!db.label_exists(label).await?, "{label} was declared");
     }
 
@@ -476,6 +477,7 @@ async fn declarations_refuse_a_claimed_name() -> Result<()> {
     for ddl in [
         "CREATE EDGE TYPE OUTSIDE FROM Native TO Native",
         "CALL uni.schema.createEdgeType('OUTSIDE', ['Native'], ['Native'], {})",
+        "CREATE CONSTRAINT c ON ()-[r:OUTSIDE]-() ASSERT r.t IS UNIQUE",
     ] {
         refused(ddl, db.session().run(ddl).await)?;
         asked_once(ddl, EDGE_TYPE);

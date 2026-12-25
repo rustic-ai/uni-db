@@ -1637,6 +1637,9 @@ impl Executor {
             }
         };
         self.refuse_constraint_ddl_on_fork()?;
+        // First: a plugin's label is not declared either, and the advice to
+        // declare it would be refused when followed.
+        self.refuse_claimed_target([&target])?;
         let decision =
             sm.schema()
                 .name_new_constraint(name.as_deref(), target, c_type, if_not_exists)?;
@@ -1716,15 +1719,7 @@ impl Executor {
         }
         self.refuse_constraint_ddl_on_fork()?;
         // Before the rows are read: a plugin's would be, not the graph's.
-        let targets = constraints.iter().filter_map(|c| match &c.target {
-            ConstraintTarget::Label(name) => Some((NameKind::Label, name.as_str())),
-            ConstraintTarget::EdgeType(name) => Some((NameKind::EdgeType, name.as_str())),
-            // Refused below as a kind this version cannot check.
-            _ => None,
-        });
-        self.storage
-            .schema_manager()
-            .refuse_claimed(targets, "declare")?;
+        self.refuse_claimed_target(constraints.iter().map(|c| &c.target))?;
         if let Some(writer) = self.writer.as_ref() {
             if held.is_none() {
                 *held = Some(writer.declaration_lock().await?);
@@ -1737,6 +1732,27 @@ impl Executor {
         for constraint in constraints {
             self.check_constraint_holds(constraint).await?;
         }
+        Ok(())
+    }
+
+    /// Refuses a constraint on a label or an edge type that a plugin serves.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`uni_common::core::name_claims::refuse_claimed`].
+    fn refuse_claimed_target<'t>(
+        &self,
+        targets: impl IntoIterator<Item = &'t ConstraintTarget>,
+    ) -> Result<()> {
+        let names = targets.into_iter().filter_map(|target| match target {
+            ConstraintTarget::Label(name) => Some((NameKind::Label, name.as_str())),
+            ConstraintTarget::EdgeType(name) => Some((NameKind::EdgeType, name.as_str())),
+            // Refused later as a kind this version cannot check.
+            _ => None,
+        });
+        self.storage
+            .schema_manager()
+            .refuse_claimed(names, "declare")?;
         Ok(())
     }
 
