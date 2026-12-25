@@ -23,6 +23,7 @@ pub mod key_bounds;
 pub mod percentile;
 pub mod pushdown;
 pub mod rewrite;
+pub mod row_eval;
 pub mod similar_to;
 pub mod sized;
 pub mod spatial;

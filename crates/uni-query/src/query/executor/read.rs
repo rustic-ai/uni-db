@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use metrics;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +20,7 @@ use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
 use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
+use uni_query_functions::row_eval::{self, RowEnv};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -26,7 +28,7 @@ use uni_store::storage::arrow_convert;
 
 // DataFusion engine imports
 use crate::query::df_graph::L0Context;
-use crate::query::df_graph::mutation_common::is_binding;
+use crate::query::df_graph::mutation_common::{flattened_value, is_binding};
 use crate::query::df_planner::HybridPhysicalPlanner;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::prelude::SessionContext;
@@ -36,6 +38,48 @@ use arrow_array::RecordBatch;
 
 use super::core::*;
 use super::evaluate::Scope;
+
+/// The row a window function's operands are evaluated for.
+struct WindowRow<'a> {
+    executor: &'a Executor,
+    row: &'a HashMap<String, Value>,
+    params: &'a uni_common::Params,
+}
+
+impl RowEnv for WindowRow<'_> {
+    fn variable(&self, name: &str) -> Result<Cow<'_, Value>> {
+        if let Some(value) = self.row.get(name) {
+            return Ok(Cow::Borrowed(value));
+        }
+        match self.row.get(&format!("{name}._vid")) {
+            Some(Value::Null) => Ok(Cow::Owned(Value::Null)),
+            Some(_) => Ok(Cow::Owned(flattened_value(self.row, name))),
+            None => Err(anyhow!("Variable not found: {name}")),
+        }
+    }
+
+    fn parameter(&self, name: &str) -> Result<Cow<'_, Value>> {
+        self.params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
+    }
+
+    fn column(&self, variable: &str, property: &str) -> Result<Option<Cow<'_, Value>>> {
+        Ok(self
+            .row
+            .get(&format!("{variable}.{property}"))
+            .map(Cow::Borrowed))
+    }
+
+    fn edge_type_name(&self, id: u32) -> Option<String> {
+        self.executor.edge_type_name(id)
+    }
+
+    fn other_function(&self, name: &str, args: &[&Value]) -> Option<Result<Value>> {
+        self.executor.other_function(name, args)
+    }
+}
 
 /// Promote a VID-string placeholder variable to a `Map`, draining its
 /// dotted system/property columns (`var.<prop>`) into the new map.
@@ -2242,7 +2286,7 @@ impl Executor {
         mut rows: Vec<HashMap<String, Value>>,
         window_exprs: &[Expr],
         _prop_manager: &PropertyManager,
-        _params: &uni_common::Params,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before window computation
@@ -2294,7 +2338,7 @@ impl Executor {
                     window_spec
                         .partition_by
                         .iter()
-                        .map(|expr| self.evaluate_simple_expr(expr, row))
+                        .map(|expr| self.window_operand(expr, row, params))
                         .collect::<Result<Vec<_>>>()?
                 };
 
@@ -2311,7 +2355,7 @@ impl Executor {
                     window_spec
                         .order_by
                         .iter()
-                        .map(|item| Ok(order_key(&self.evaluate_simple_expr(&item.expr, row)?)))
+                        .map(|item| Ok(order_key(&self.window_operand(&item.expr, row, params)?)))
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2372,22 +2416,24 @@ impl Executor {
                         }
                         "LAG" => {
                             let (value_expr, offset, default_value) =
-                                self.extract_lag_lead_params("LAG", args, &rows[row_idx])?;
+                                self.extract_lag_lead_params("LAG", args, &rows[row_idx], params)?;
 
                             if position >= offset {
                                 let target_idx = row_indices[position - offset];
-                                self.evaluate_simple_expr(value_expr, &rows[target_idx])?
+                                self.window_operand(value_expr, &rows[target_idx], params)?
                             } else {
                                 default_value
                             }
                         }
                         "LEAD" => {
                             let (value_expr, offset, default_value) =
-                                self.extract_lag_lead_params("LEAD", args, &rows[row_idx])?;
+                                self.extract_lag_lead_params("LEAD", args, &rows[row_idx], params)?;
 
-                            if position + offset < row_indices.len() {
-                                let target_idx = row_indices[position + offset];
-                                self.evaluate_simple_expr(value_expr, &rows[target_idx])?
+                            if let Some(&target_idx) = position
+                                .checked_add(offset)
+                                .and_then(|at| row_indices.get(at))
+                            {
+                                self.window_operand(value_expr, &rows[target_idx], params)?
                             } else {
                                 default_value
                             }
@@ -2398,7 +2444,7 @@ impl Executor {
                                 anyhow!("NTILE requires 1 argument: NTILE(num_buckets)")
                             })?;
                             let num_buckets_val =
-                                self.evaluate_simple_expr(num_buckets_expr, &rows[row_idx])?;
+                                self.window_operand(num_buckets_expr, &rows[row_idx], params)?;
                             let num_buckets = num_buckets_val.as_i64().ok_or_else(|| {
                                 anyhow!(
                                     "NTILE argument must be an integer, got: {:?}",
@@ -2446,7 +2492,7 @@ impl Executor {
                                 Value::Null
                             } else {
                                 let first_idx = row_indices[0];
-                                self.evaluate_simple_expr(value_expr, &rows[first_idx])?
+                                self.window_operand(value_expr, &rows[first_idx], params)?
                             }
                         }
                         "LAST_VALUE" => {
@@ -2460,7 +2506,7 @@ impl Executor {
                                 Value::Null
                             } else {
                                 let last_idx = row_indices[row_indices.len() - 1];
-                                self.evaluate_simple_expr(value_expr, &rows[last_idx])?
+                                self.window_operand(value_expr, &rows[last_idx], params)?
                             }
                         }
                         "NTH_VALUE" => {
@@ -2474,7 +2520,7 @@ impl Executor {
                             let value_expr = &args[0];
                             let n_expr = &args[1];
 
-                            let n_val = self.evaluate_simple_expr(n_expr, &rows[row_idx])?;
+                            let n_val = self.window_operand(n_expr, &rows[row_idx], params)?;
                             let n = n_val.as_i64().ok_or_else(|| {
                                 anyhow!(
                                     "NTH_VALUE second argument must be an integer, got: {:?}",
@@ -2492,7 +2538,7 @@ impl Executor {
                             let nth_index = (n - 1) as usize; // Convert 1-based to 0-based
                             if nth_index < row_indices.len() {
                                 let nth_idx = row_indices[nth_index];
-                                self.evaluate_simple_expr(value_expr, &rows[nth_idx])?
+                                self.window_operand(value_expr, &rows[nth_idx], params)?
                             } else {
                                 Value::Null
                             }
@@ -2511,32 +2557,19 @@ impl Executor {
         Ok(rows)
     }
 
-    /// Helper to evaluate simple expressions for window function sorting/partitioning.
-    ///
-    /// Uses `&self` for consistency with other evaluation methods, though it only
-    /// recurses for property access.
-    fn evaluate_simple_expr(&self, expr: &Expr, row: &HashMap<String, Value>) -> Result<Value> {
-        match expr {
-            Expr::Variable(name) => row
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow!("Variable not found: {}", name)),
-            Expr::Property(base, prop) => {
-                let base_val = self.evaluate_simple_expr(base, row)?;
-                if let Value::Map(map) = base_val {
-                    map.get(prop)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("Property not found: {}", prop))
-                } else {
-                    Err(anyhow!("Cannot access property on non-object"))
-                }
-            }
-            Expr::Literal(lit) => Ok(lit.to_value()),
-            _ => Err(anyhow!(
-                "Unsupported expression in window function: {:?}",
-                expr
-            )),
-        }
+    /// The value of an operand of a window function for `row`.
+    fn window_operand(
+        &self,
+        expr: &Expr,
+        row: &HashMap<String, Value>,
+        params: &uni_common::Params,
+    ) -> Result<Value> {
+        let row = WindowRow {
+            executor: self,
+            row,
+            params,
+        };
+        row_eval::eval(expr, &row).map(Cow::into_owned)
     }
 
     /// Extract offset and default value for LAG/LEAD window functions.
@@ -2545,6 +2578,7 @@ impl Executor {
         func_name: &str,
         args: &'a [Expr],
         row: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(&'a Expr, usize, Value)> {
         let value_expr = args.first().ok_or_else(|| {
             anyhow!(
@@ -2555,20 +2589,21 @@ impl Executor {
         })?;
 
         let offset = if let Some(offset_expr) = args.get(1) {
-            let offset_val = self.evaluate_simple_expr(offset_expr, row)?;
-            offset_val.as_i64().ok_or_else(|| {
-                anyhow!(
-                    "{} offset must be an integer, got: {:?}",
-                    func_name,
-                    offset_val
-                )
-            })? as usize
+            let offset_val = self.window_operand(offset_expr, row, params)?;
+            offset_val
+                .as_i64()
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{func_name} offset must be a non-negative integer, got: {offset_val:?}"
+                    )
+                })?
         } else {
             1
         };
 
         let default_value = if let Some(default_expr) = args.get(2) {
-            self.evaluate_simple_expr(default_expr, row)?
+            self.window_operand(default_expr, row, params)?
         } else {
             Value::Null
         };

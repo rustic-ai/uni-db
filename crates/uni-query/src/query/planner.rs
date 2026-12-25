@@ -33,6 +33,7 @@ use uni_cypher::ast::{
     ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
     WithRecursiveClause,
 };
+use uni_query_functions::row_eval::node;
 
 #[doc(inline)]
 pub use crate::query::scope::{VariableInfo, VariableType};
@@ -480,20 +481,6 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
     Ok(())
 }
 
-/// Whether `expr` is a number, string, list or map literal, which openCypher
-/// rejects at compile time as an operand of `AND`/`OR`/`XOR`/`NOT` (TCK
-/// Boolean1-4).
-pub(crate) fn is_non_boolean_literal(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal(CypherLiteral::Integer(_))
-            | Expr::Literal(CypherLiteral::Float(_))
-            | Expr::Literal(CypherLiteral::String(_))
-            | Expr::List(_)
-            | Expr::Map(_)
-    )
-}
-
 /// Validate boolean expressions (AND/OR/NOT require boolean arguments).
 fn validate_boolean_expression(expr: &Expr) -> Result<()> {
     // Check AND/OR/XOR operands and NOT operand for non-boolean literals
@@ -502,7 +489,7 @@ fn validate_boolean_expression(expr: &Expr) -> Result<()> {
     {
         let op_name = format!("{op:?}").to_uppercase();
         for operand in [left.as_ref(), right.as_ref()] {
-            if is_non_boolean_literal(operand) {
+            if node::is_non_boolean_literal(operand) {
                 return Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - {} requires boolean arguments",
                     op_name
@@ -514,7 +501,7 @@ fn validate_boolean_expression(expr: &Expr) -> Result<()> {
         op: uni_cypher::ast::UnaryOp::Not,
         expr: inner,
     } = expr
-        && is_non_boolean_literal(inner)
+        && node::is_non_boolean_literal(inner)
     {
         return Err(anyhow!(
             "SyntaxError: InvalidArgumentType - NOT requires a boolean argument"

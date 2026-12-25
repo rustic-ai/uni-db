@@ -5,8 +5,8 @@
 //! `uni.plugin.declareFunction` ([`crate::scalar`]),
 //! `declareAggregate` ([`crate::aggregate`]), the registry-installation
 //! paths in [`crate::lib`], and the expression interpreter
-//! ([`crate::eval`]) all share the same Arrow-row decoder, value
-//! stringifier, type-name parser, qname splitters, and error mappers.
+//! ([`crate::eval`]) all share the same Arrow-row decoder,
+//! type-name parser, qname splitters, and error mappers.
 //! They live here so there is a single source of truth.
 
 use arrow_array::ArrayRef;
@@ -68,28 +68,11 @@ pub(crate) fn map_plugin_error(e: PluginError, qname: &str) -> CustomError {
 /// [`FnError`] with a stable code.
 #[must_use]
 pub(crate) fn eval_err_to_fn(e: EvalError) -> FnError {
-    let code = match &e {
-        EvalError::UnboundParameter(_) => 0xB10,
-        EvalError::Unsupported(_) => 0xB11,
-        EvalError::TypeMismatch { .. } => FnError::CODE_TYPE_COERCION,
-        EvalError::Arithmetic(_) => 0xB12,
-    };
-    FnError::new(code, e.to_string())
-}
-
-/// Render a [`uni_common::Value`] as a display string.
-///
-/// Scalars use their natural textual form; richer variants fall back to
-/// their `Debug` representation.
-#[must_use]
-pub(crate) fn stringify(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::String(s) => s.clone(),
-        other => format!("{other:?}"),
+    let message = e.to_string();
+    match e {
+        EvalError::UnboundParameter(_) => FnError::new(0xB10, message),
+        EvalError::Unsupported(_) => FnError::new(0xB11, message),
+        EvalError::Evaluation(cause) => FnError::new(0xB12, message).with_cause(cause),
     }
 }
 

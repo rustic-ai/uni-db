@@ -294,13 +294,13 @@ jobs:
           sleep 30
           publish_crate uni-sidecar
           sleep 30
+          publish_crate uni-query-functions
+          sleep 30
           publish_crate uni-plugin-custom
           sleep 30
           publish_crate uni-plugin-extism
           sleep 30
           publish_crate uni-plugin-wasm
-          sleep 30
-          publish_crate uni-query-functions
           sleep 30
           publish_crate uni-query
           sleep 30

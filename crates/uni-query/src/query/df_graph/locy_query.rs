@@ -170,7 +170,7 @@ fn apply_return_clause(
                         break;
                     }
                     ReturnItem::Expr { expr, alias, .. } => {
-                        let value = eval_bound(expr, bindings)?.into_owned();
+                        let value = eval_bound(expr, &bindings)?.into_owned();
                         let name = alias.clone().unwrap_or_else(|| return_item_name(expr));
                         new_row.insert(name, value);
                     }
@@ -184,7 +184,7 @@ fn apply_return_clause(
                     };
                     sort_items
                         .iter()
-                        .map(|item| eval_bound(&item.expr, scope).map(Cow::into_owned))
+                        .map(|item| eval_bound(&item.expr, &scope).map(Cow::into_owned))
                         .collect::<Result<Vec<_>, LocyError>>()?
                 }
                 None => Vec::new(),
@@ -255,7 +255,7 @@ fn row_count_bound(
         return Ok(None);
     };
     let no_row = FactRow::new();
-    match &*eval_bound(expr, Bindings::with_params(&no_row, params))? {
+    match &*eval_bound(expr, &Bindings::with_params(&no_row, params))? {
         Value::Int(n) if *n >= 0 => Ok(Some(*n as usize)),
         other => Err(LocyError::TypeError {
             message: format!("{clause} must be a non-negative integer, got {other:?}"),
@@ -340,7 +340,7 @@ fn aggregate_return(
         let bindings = Bindings::with_params(&row, params);
         let mut key = Vec::new();
         for k in &keys {
-            push_key(&*eval_bound(k, bindings)?, &mut key);
+            push_key(&*eval_bound(k, &bindings)?, &mut key);
         }
         let slot = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -429,7 +429,7 @@ fn aggregate(
     let mut values = Vec::with_capacity(group.len());
     let mut seen = std::collections::HashSet::new();
     for row in group {
-        let v = eval_bound(arg, Bindings::with_params(row, params))?.into_owned();
+        let v = eval_bound(arg, &Bindings::with_params(row, params))?.into_owned();
         if !v.is_null() && (!*distinct || seen.insert(equivalence_key(&v))) {
             values.push(v);
         }
@@ -504,7 +504,7 @@ fn filter_where(
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         check.row()?;
-        if eval_bound_condition(expr, Bindings::with_params(&row, params), "QUERY WHERE")? {
+        if eval_bound_condition(expr, &Bindings::with_params(&row, params), "QUERY WHERE")? {
             kept.push(row);
         }
     }

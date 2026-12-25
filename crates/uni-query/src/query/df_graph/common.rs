@@ -14,6 +14,7 @@ use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::prelude::SessionContext;
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
@@ -21,6 +22,7 @@ use uni_common::arrow_value::encode_column;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr};
+use uni_query_functions::row_eval::{self, RowEnv};
 use uni_store::storage::arrow_convert::CRDT;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
@@ -2395,107 +2397,70 @@ pub(crate) fn is_simple_evaluable(expr: &Expr) -> bool {
     }
 }
 
-/// Evaluate a simple expression to get a `uni_common::Value`.
+/// The names in an operator's argument: the statement's parameters, and the
+/// outer row's values.
+struct OuterValues<'a> {
+    params: &'a uni_common::Params,
+    values: &'a HashMap<String, Value>,
+    functions: &'a uni_query_functions::expr_eval::ScalarFallback<'a>,
+}
+
+impl RowEnv for OuterValues<'_> {
+    /// A node is held as its id, under `{name}._vid`.
+    fn variable(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        let vid_key = format!("{name}._vid");
+        self.values
+            .get(&vid_key)
+            .or_else(|| self.values.get(name))
+            .map(Cow::Borrowed)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Variable '{name}' not found in scope (looked for '{vid_key}' and '{name}')"
+                )
+            })
+    }
+
+    fn parameter(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        self.params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
+    }
+
+    fn column(&self, variable: &str, property: &str) -> anyhow::Result<Option<Cow<'_, Value>>> {
+        Ok(self
+            .values
+            .get(&format!("{variable}.{property}"))
+            .map(Cow::Borrowed))
+    }
+
+    fn other_function(&self, name: &str, args: &[&Value]) -> Option<anyhow::Result<Value>> {
+        (self.functions)(name, args)
+    }
+}
+
+/// Evaluates an operator's argument, such as one of a procedure's.
 ///
-/// Supports:
-/// - Literal values
-/// - Parameter references ($param)
-/// - Variable references (node/edge variables from MATCH)
-/// - Literal lists
-/// - Literal maps ({key: value, ...})
-/// - Unary (`-x`, `NOT x`) and binary operators over any of these
-/// - Built-in scalar functions of any of these, and the functions `functions`
-///   resolves (the statement's plugin scalars and custom functions, as the
-///   row evaluator resolves them); any other function is refused as unknown
-///
+/// `functions` resolves the statement's plugin scalars and custom functions.
 /// [`is_simple_evaluable`] says which expressions need no `outer_values`.
+///
+/// # Errors
+///
+/// Those of [`row_eval::eval`], and for a variable the outer row lacks.
 pub(crate) fn evaluate_simple_expr(
     expr: &Expr,
     params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     functions: &uni_query_functions::expr_eval::ScalarFallback<'_>,
 ) -> DFResult<Value> {
-    match expr {
-        Expr::Literal(lit) => Ok(lit.to_value()),
-
-        Expr::Parameter(name) => params.get(name).cloned().ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!("Parameter '{}' not found", name))
-        }),
-
-        Expr::Variable(name) => {
-            // Node variables are stored as "{name}._vid" in outer_values
-            let vid_key = format!("{}._vid", name);
-            if let Some(val) = outer_values.get(&vid_key) {
-                return Ok(val.clone());
-            }
-            // Fall back to plain name (edge variables, scalar columns)
-            outer_values.get(name).cloned().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Variable '{}' not found in scope (looked for '{}' and '{}')",
-                    name, vid_key, name
-                ))
-            })
-        }
-
-        Expr::List(items) => {
-            let values: Vec<Value> = items
-                .iter()
-                .map(|item| evaluate_simple_expr(item, params, outer_values, functions))
-                .collect::<DFResult<_>>()?;
-            Ok(Value::List(values))
-        }
-
-        Expr::Map(entries) => {
-            let map: HashMap<String, Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    evaluate_simple_expr(v, params, outer_values, functions)
-                        .map(|val| (k.clone(), val))
-                })
-                .collect::<DFResult<_>>()?;
-            Ok(Value::Map(map))
-        }
-
-        Expr::UnaryOp { op, expr: inner } => {
-            let value = evaluate_simple_expr(inner, params, outer_values, functions)?;
-            uni_query_functions::expr_eval::eval_unary_op(op, &value)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-        }
-
-        Expr::BinaryOp { left, op, right } => {
-            let l = evaluate_simple_expr(left, params, outer_values, functions)?;
-            let r = evaluate_simple_expr(right, params, outer_values, functions)?;
-            uni_query_functions::expr_eval::eval_binary_op(&l, op, &r)
-                .map_err(crate::typed_error::df_error)
-        }
-
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct: false,
-            window_spec: None,
-        } => {
-            let values = args
-                .iter()
-                .map(|arg| evaluate_simple_expr(arg, params, outer_values, functions))
-                .collect::<DFResult<Vec<_>>>()?;
-            let result = if uni_query_functions::expr_eval::is_scalar_function(name) {
-                uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
-            } else {
-                functions(name, &values.iter().collect::<Vec<_>>()).unwrap_or_else(|| {
-                    Err(anyhow::Error::new(crate::query::df_expr::unknown_function(
-                        name,
-                    )))
-                })
-            };
-            result.map_err(crate::typed_error::df_error)
-        }
-
-        _ => Err(datafusion::error::DataFusionError::Execution(format!(
-            "Unsupported expression type for procedure argument: {:?}",
-            expr
-        ))),
-    }
+    let env = OuterValues {
+        params,
+        values: outer_values,
+        functions,
+    };
+    row_eval::eval(expr, &env)
+        .map(Cow::into_owned)
+        .map_err(crate::typed_error::df_error)
 }
 
 /// Merge edge property metadata across multiple edge types.

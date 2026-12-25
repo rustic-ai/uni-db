@@ -8,8 +8,8 @@
 //!
 //! # Supported Expressions
 //!
-//! The operator evaluates columns, parameters and constant literals itself.
-//! The planner (`plan_unwind`) computes every other expression — a function
+//! The operator evaluates columns, parameters and constant literals itself,
+//! through [`uni_query_functions::row_eval`]. The planner (`plan_unwind`) computes every other expression — a function
 //! call, a property access, a CASE, a comprehension — into a hidden column
 //! with the expression compiler first, so UNWIND agrees with `WITH` and
 //! `RETURN` on what an expression means. An expression reaching the
@@ -33,11 +33,13 @@ use arrow::compute::take;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
@@ -47,6 +49,8 @@ use uni_common::Value;
 use uni_common::arrow_value::encode_column;
 use uni_cypher::ast::{CypherLiteral, Expr};
 use uni_plugin::metered::OperatorMeter;
+use uni_query_functions::expr_eval::range_span;
+use uni_query_functions::row_eval::{self, RowEnv};
 use uni_store::storage::arrow_convert::{CRDT, column_value};
 
 use crate::query::planner::UnreadColumns;
@@ -507,6 +511,73 @@ impl ListRest {
     }
 }
 
+/// The row a list is evaluated for.
+struct UnwindRow<'a> {
+    stream: &'a GraphUnwindStream,
+    batch: &'a RecordBatch,
+    row_idx: usize,
+}
+
+impl UnwindRow<'_> {
+    fn cell(&self, column: usize) -> anyhow::Result<Cow<'_, Value>> {
+        batch_cell_value(self.batch, column, self.row_idx)
+            .map(Cow::Owned)
+            .map_err(anyhow::Error::new)
+    }
+
+    /// `range()` as a list, asked of this operator's own account before it
+    /// exists. The first chunk leaves with this poll, so it is the rest that
+    /// `charge` will hold.
+    fn range(&self, args: &[&Value]) -> anyhow::Result<Value> {
+        let Some(span) = range_span(args)? else {
+            return Ok(Value::Null);
+        };
+        let rest = span
+            .len()
+            .saturating_sub(self.stream.chunk_size)
+            .saturating_mul(std::mem::size_of::<Value>());
+        if rest > isize::MAX as usize {
+            // Refused with no limit set too, and too big for a pool to add up.
+            uni_common::statement_limits::reserve(rest)?;
+        }
+        self.stream.reservation.try_grow(rest)?;
+        self.stream.reservation.shrink(rest);
+        Ok(span.to_value())
+    }
+}
+
+impl RowEnv for UnwindRow<'_> {
+    fn variable(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        let column = self
+            .batch
+            .schema_ref()
+            .index_of(name)
+            .map_err(|_| anyhow::anyhow!("Column '{name}' not found for UNWIND"))?;
+        self.cell(column)
+    }
+
+    fn parameter(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        self.stream
+            .params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
+    }
+
+    fn column(&self, variable: &str, property: &str) -> anyhow::Result<Option<Cow<'_, Value>>> {
+        self.batch
+            .schema_ref()
+            .index_of(&format!("{variable}.{property}"))
+            .ok()
+            .map(|column| self.cell(column))
+            .transpose()
+    }
+
+    fn own_function(&self, name: &str, args: &[&Value]) -> Option<anyhow::Result<Value>> {
+        name.eq_ignore_ascii_case("range").then(|| self.range(args))
+    }
+}
+
 impl GraphUnwindStream {
     /// Take up to `chunk_size` expansions from `pending`, in input order.
     ///
@@ -602,225 +673,18 @@ impl GraphUnwindStream {
 
     /// Evaluate the expression for a specific row.
     fn evaluate_expr_for_row(&self, batch: &RecordBatch, row_idx: usize) -> DFResult<Value> {
-        self.evaluate_expr_impl(&self.expr, batch, row_idx)
-    }
-
-    /// Evaluate an expression recursively.
-    fn evaluate_expr_impl(
-        &self,
-        expr: &Expr,
-        batch: &RecordBatch,
-        row_idx: usize,
-    ) -> DFResult<Value> {
-        match expr {
-            // Literal list: [1, 2, 3]
-            Expr::List(items) => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    values.push(self.evaluate_expr_impl(item, batch, row_idx)?);
-                }
-                Ok(Value::List(values))
-            }
-
-            // Literal value
-            Expr::Literal(lit) => Ok(lit.to_value()),
-
-            // Parameter reference: $param
-            Expr::Parameter(name) => self.params.get(name).cloned().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Parameter '{}' not found",
-                    name
-                ))
-            }),
-
-            // Variable reference: look up column
-            Expr::Variable(var_name) => self.get_column_value(batch, var_name, row_idx),
-
-            // Property access: n.prop
-            Expr::Property(base_expr, prop_name) => {
-                // Try looking up as column name first: var.prop
-                if let Expr::Variable(var_name) = base_expr.as_ref() {
-                    let col_name = format!("{}.{}", var_name, prop_name);
-                    if batch.schema().column_with_name(&col_name).is_some() {
-                        return self.get_column_value(batch, &col_name, row_idx);
-                    }
-                }
-
-                // Fall back to evaluating base as a map
-                let base_value = self.evaluate_expr_impl(base_expr, batch, row_idx)?;
-                if let Value::Map(map) = base_value {
-                    Ok(map.get(prop_name).cloned().unwrap_or(Value::Null))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-
-            // Function call: range(1, 10)
-            Expr::FunctionCall { name, args, .. } => {
-                let name_lower = name.to_lowercase();
-                match name_lower.as_str() {
-                    "range" => {
-                        if args.len() >= 2 {
-                            let start = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            let end = self.evaluate_expr_impl(&args[1], batch, row_idx)?;
-                            let step = if args.len() >= 3 {
-                                self.evaluate_expr_impl(&args[2], batch, row_idx)?
-                            } else {
-                                Value::Int(1)
-                            };
-
-                            // Cypher null-propagation: any null bound yields null.
-                            if start.is_null() || end.is_null() || step.is_null() {
-                                return Ok(Value::Null);
-                            }
-
-                            // range() requires integer arguments. `as_i64` returns
-                            // None for floats, so a non-integer numeric (or any
-                            // non-numeric) is a type error — NOT a silent empty list
-                            // (openCypher requires an error). (review H5)
-                            let (s, e, st) = match (start.as_i64(), end.as_i64(), step.as_i64()) {
-                                (Some(s), Some(e), Some(st)) => (s, e, st),
-                                _ => {
-                                    return Err(datafusion::error::DataFusionError::Execution(
-                                        format!(
-                                            "ArgumentError: InvalidArgumentType - range() requires integer arguments, got start={start:?}, end={end:?}, step={step:?}"
-                                        ),
-                                    ));
-                                }
-                            };
-                            if st == 0 {
-                                return Err(datafusion::error::DataFusionError::Execution(
-                                    "ArgumentError: NumberOutOfRange - range() step cannot be zero"
-                                        .to_string(),
-                                ));
-                            }
-                            let span = uni_query_functions::sized::RangeSpan::counted(s, e, st)
-                                .map_err(crate::typed_error::df_error)?;
-                            // Asked of this operator's own account before the
-                            // list exists. The first chunk leaves with this
-                            // poll, so it is the rest that `charge` will hold.
-                            let rest = span
-                                .len()
-                                .saturating_sub(self.chunk_size)
-                                .saturating_mul(std::mem::size_of::<Value>());
-                            if rest > isize::MAX as usize {
-                                // Refused with no limit set too, and too big
-                                // for a pool to add up.
-                                uni_common::statement_limits::reserve(rest)
-                                    .map_err(crate::typed_error::df_error)?;
-                            }
-                            self.reservation.try_grow(rest)?;
-                            self.reservation.shrink(rest);
-                            return Ok(span.to_value());
-                        }
-                        Ok(Value::List(vec![]))
-                    }
-                    "keys" => {
-                        if args.len() == 1 {
-                            let val = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            // This is the second `keys()` implementation — the
-                            // UDF is the other — and it knew only the map
-                            // encoding, so `UNWIND keys(n)` over a natively
-                            // encoded entity produced no rows at all. Both now
-                            // ask `Value::property_names` (#234).
-                            if let Some(names) = val.property_names() {
-                                let keys: Vec<Value> =
-                                    names.into_iter().map(Value::String).collect();
-                                return Ok(Value::List(keys));
-                            }
-                            if val.is_null() {
-                                return Ok(Value::Null);
-                            }
-                        }
-                        Ok(Value::List(vec![]))
-                    }
-                    "size" | "length" => {
-                        if args.len() == 1 {
-                            let val = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            let sz = match &val {
-                                Value::List(arr) => arr.len() as i64,
-                                // Unicode character count, not byte length:
-                                // openCypher size('héllo') == 5, not 6. (review H6)
-                                Value::String(s) => s.chars().count() as i64,
-                                Value::Map(m) => m.len() as i64,
-                                _ => 0,
-                            };
-                            return Ok(Value::Int(sz));
-                        }
-                        Ok(Value::Null)
-                    }
-                    // Temporal constructors: date(), time(), localtime(), datetime(), localdatetime(), duration()
-                    "date" | "time" | "localtime" | "datetime" | "localdatetime" | "duration" => {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for arg in args {
-                            eval_args.push(self.evaluate_expr_impl(arg, batch, row_idx)?);
-                        }
-                        crate::query::datetime::eval_datetime_function(
-                            &name.to_uppercase(),
-                            &eval_args,
-                        )
-                        .map_err(exec_err)
-                    }
-                    "split" => {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for arg in args {
-                            eval_args.push(self.evaluate_expr_impl(arg, batch, row_idx)?);
-                        }
-                        crate::query::expr_eval::eval_split(&eval_args).map_err(exec_err)
-                    }
-                    // Answering `[]` here made `UNWIND labels(n)` produce no
-                    // rows. The planner computes every such expression with
-                    // the expression compiler before this operator sees it;
-                    // reaching this arm is a planner bug, so say so.
-                    _ => Err(exec_err(format!(
-                        "UNWIND cannot evaluate function '{name}' itself; it must be pre-computed"
-                    ))),
-                }
-            }
-
-            // Binary operations: e.g. size(types) - 1
-            Expr::BinaryOp { left, op, right } => {
-                let l = self.evaluate_expr_impl(left, batch, row_idx)?;
-                let r = self.evaluate_expr_impl(right, batch, row_idx)?;
-                crate::query::expr_eval::eval_binary_op(&l, op, &r).map_err(exec_err)
-            }
-
-            // Map literal: {a: 1, b: 'x'}
-            Expr::Map(entries) => {
-                let mut map = HashMap::new();
-                for (key, val_expr) in entries {
-                    let val = self.evaluate_expr_impl(val_expr, batch, row_idx)?;
-                    map.insert(key.clone(), val);
-                }
-                Ok(Value::Map(map))
-            }
-
-            // Array index: qrows[p]
-            Expr::ArrayIndex { array, index } => {
-                let arr_val = self.evaluate_expr_impl(array, batch, row_idx)?;
-                let idx_val = self.evaluate_expr_impl(index, batch, row_idx)?;
-                match (&arr_val, idx_val.as_i64()) {
-                    (Value::List(list), Some(i)) => {
-                        // Cypher uses 0-based indexing; negative indices count from end
-                        let len = list.len() as i64;
-                        let resolved = if i < 0 { len + i } else { i };
-                        if resolved >= 0 && (resolved as usize) < list.len() {
-                            Ok(list[resolved as usize].clone())
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-
-            // Was `NULL`, i.e. zero rows, for a CASE, a list comprehension, a
-            // slice, ... — see the function arm above.
-            other => Err(exec_err(format!(
-                "UNWIND cannot evaluate '{}' itself; it must be pre-computed",
-                other.to_string_repr()
-            ))),
-        }
+        let row = UnwindRow {
+            stream: self,
+            batch,
+            row_idx,
+        };
+        row_eval::eval(&self.expr, &row)
+            .map(Cow::into_owned)
+            .map_err(|e| {
+                // The pool's own refusal, or a cell that does not decode.
+                e.downcast::<DataFusionError>()
+                    .unwrap_or_else(crate::typed_error::df_error)
+            })
     }
 
     /// Bytes of the columns one output row copies from input row `row`.
@@ -829,23 +693,6 @@ impl GraphUnwindStream {
             .iter()
             .map(|&column| slice_bytes(&batch.column(column).slice(row, 1)))
             .sum()
-    }
-
-    /// Get a column value as JSON for a specific row.
-    fn get_column_value(
-        &self,
-        batch: &RecordBatch,
-        col_name: &str,
-        row_idx: usize,
-    ) -> DFResult<Value> {
-        let col_idx = batch.schema().index_of(col_name).map_err(|_| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Column '{}' not found for UNWIND",
-                col_name
-            ))
-        })?;
-
-        batch_cell_value(batch, col_idx, row_idx)
     }
 
     /// Build output batch from expansions.
@@ -1362,7 +1209,7 @@ mod tests {
             held: 0,
         };
 
-        let result = stream.evaluate_expr_impl(&prop_expr, &batch, 0).unwrap();
+        let result = stream.evaluate_expr_for_row(&batch, 0).unwrap();
         assert_eq!(result, Value::Int(1));
     }
 
@@ -1433,7 +1280,7 @@ mod tests {
         };
         let stream = GraphUnwindStream {
             input: Box::pin(empty_stream),
-            expr: expr.clone(),
+            expr,
             params: uni_common::Params::new(),
             // This harness only evaluates an expression; no column is dropped.
             kept: (0..schema.fields().len()).collect(),
@@ -1449,7 +1296,7 @@ mod tests {
             ),
             held: 0,
         };
-        stream.evaluate_expr_impl(&expr, &batch, 0)
+        stream.evaluate_expr_for_row(&batch, 0)
     }
 
     fn int_lit(v: i64) -> Expr {

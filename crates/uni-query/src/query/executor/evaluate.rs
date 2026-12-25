@@ -9,6 +9,10 @@
 //! variable, or a part of one of them), and the caller copies only what it
 //! keeps. `$rows[i]` used to copy all of `$rows` for every row to read one
 //! element, so a bulk `CREATE` was quadratic (#370).
+//!
+//! The walk is its own, as it waits for storage and runs subqueries. What a
+//! node of an expression is worth, given its children, is for
+//! [`uni_query_functions::row_eval::node`] to say, as in every other walk.
 
 // Rust guideline compliant
 
@@ -20,13 +24,15 @@ use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
 use uni_common::datetime::instant_of;
 use uni_common::{Edge, Node, Params, Value};
-use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query};
+use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Query};
 use uni_cypher::visit::Mentions;
+use uni_query_functions::functions;
+use uni_query_functions::row_eval::node;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
 use super::core::Executor;
-use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_unary_op, eval_vector_similarity};
+use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_unary_op};
 
 /// Loads the properties of a node or relationship that carries none.
 ///
@@ -190,51 +196,52 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// The part of `whole` that `pick` selects, borrowed if `whole` is.
-fn part<'a>(
-    whole: &Cow<'a, Value>,
-    pick: impl for<'v> FnOnce(&'v Value) -> Option<&'v Value>,
-) -> Option<Cow<'a, Value>> {
-    match whole {
-        Cow::Borrowed(value) => pick(value).map(Cow::Borrowed),
-        Cow::Owned(value) => pick(value).cloned().map(Cow::Owned),
-    }
-}
-
-/// The property `name` as `entity` carries it, without asking storage.
-fn property_of<'v>(entity: &'v Value, name: &str) -> Option<&'v Value> {
-    match entity {
-        Value::Node(node) => node.properties.get(name),
-        Value::Edge(edge) => edge.properties.get(name),
-        Value::Map(map) => map.get(name),
-        _ => None,
-    }
-}
-
-/// The field `name` that `entity` has as a node or a relationship, under the
-/// names a read answers to.
-fn system_field(entity: &Value, name: &str) -> Option<Value> {
-    let id = |id: u64| Value::Int(id as i64);
-    match entity {
-        Value::Node(node) => match name {
-            "_vid" | "_id" => Some(id(node.vid.as_u64())),
-            "_labels" => Some(Value::List(
-                node.labels.iter().cloned().map(Value::String).collect(),
-            )),
-            _ => None,
-        },
-        Value::Edge(edge) => match name {
-            "_eid" | "_id" => Some(id(edge.eid.as_u64())),
-            "_type" | "_type_name" => Some(Value::String(edge.edge_type.clone())),
-            "_src" | "_src_vid" => Some(id(edge.src.as_u64())),
-            "_dst" | "_dst_vid" => Some(id(edge.dst.as_u64())),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 impl Executor {
+    /// The name of the relationship type `id`.
+    pub(super) fn edge_type_name(&self, id: u32) -> Option<String> {
+        self.storage
+            .schema_manager()
+            .edge_type_name_by_id_unified(id)
+    }
+
+    /// The function `name` where it is not built in: a plugin scalar, of the
+    /// session's registry before the instance's, or a custom function.
+    pub(super) fn other_function(&self, name: &str, args: &[&Value]) -> Option<Result<Value>> {
+        let instance = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry());
+        if let Some(entry) =
+            crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), name)
+        {
+            return Some(crate::query::df_udfs_plugin::invoke_plugin_scalar_row(
+                &entry, name, args,
+            ));
+        }
+        let custom = self.custom_function_registry.as_deref()?.get(name)?;
+        let args: Vec<Value> = args.iter().map(|&arg| arg.clone()).collect();
+        Some(custom(&args).map_err(|e| anyhow!("{e}")))
+    }
+
+    /// The property `name` of `entity`, a node or a relationship that does not
+    /// carry it, from storage. Null for any other value.
+    async fn stored_property(
+        entity: &Value,
+        name: &str,
+        prop_manager: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> Result<Value> {
+        match entity {
+            Value::Node(node) => {
+                prop_manager
+                    .get_vertex_prop_with_ctx(node.vid, name, ctx)
+                    .await
+            }
+            Value::Edge(edge) => prop_manager.get_edge_prop(edge.eid, name, ctx).await,
+            _ => Ok(Value::Null),
+        }
+    }
+
     /// The value of `expr` for `row`, for a caller that keeps it.
     pub(crate) async fn evaluate_expr(
         &self,
@@ -326,86 +333,12 @@ impl Executor {
                         .eval(var_expr, scope, prop_manager, params, ctx)
                         .await?;
 
-                    // Handle Value::Node - access properties directly or via prop manager
-                    if let Value::Node(node) = &*base_val {
-                        if let Some(field) = system_field(&base_val, prop_name) {
-                            return Ok(Cow::Owned(field));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = part(&base_val, |v| property_of(v, prop_name)) {
-                            return Ok(val);
-                        }
-                        // Fallback to storage lookup
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(node.vid, prop_name, ctx)
+                    match node::property(&base_val, prop_name)? {
+                        Some(value) => Ok(value),
+                        None => Self::stored_property(&base_val, prop_name, prop_manager, ctx)
                             .await
-                            .map(Cow::Owned);
+                            .map(Cow::Owned),
                     }
-
-                    // Handle Value::Edge - access properties directly or via prop manager
-                    if let Value::Edge(edge) = &*base_val {
-                        if let Some(field) = system_field(&base_val, prop_name) {
-                            return Ok(Cow::Owned(field));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = part(&base_val, |v| property_of(v, prop_name)) {
-                            return Ok(val);
-                        }
-                        // Fallback to storage lookup
-                        return prop_manager
-                            .get_edge_prop(edge.eid, prop_name, ctx)
-                            .await
-                            .map(Cow::Owned);
-                    }
-
-                    // A map is the value its writer gave it: a key it lacks is
-                    // null, whatever its other keys spell.
-                    if matches!(&*base_val, Value::Map(_)) {
-                        return Ok(part(&base_val, |v| property_of(v, prop_name))
-                            .unwrap_or(Cow::Owned(Value::Null)));
-                    }
-
-                    if base_val.is_null() {
-                        return Ok(Cow::Owned(Value::Null));
-                    }
-
-                    // Check if base_val is a temporal value and prop_name is a temporal accessor
-                    {
-                        use crate::query::datetime::{
-                            eval_duration_accessor, eval_temporal_accessor,
-                            eval_temporal_accessor_value, is_duration_accessor, is_duration_string,
-                            is_temporal_accessor, is_temporal_string,
-                        };
-
-                        if let Value::Temporal(temporal) = &*base_val {
-                            let is_duration =
-                                matches!(temporal, uni_common::TemporalValue::Duration { .. });
-                            if is_duration && is_duration_accessor(prop_name) {
-                                return eval_duration_accessor(&base_val.to_string(), prop_name)
-                                    .map(Cow::Owned);
-                            }
-                            if !is_duration && is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor_value(&base_val, prop_name)
-                                    .map(Cow::Owned);
-                            }
-                        }
-
-                        // Handle Value::String temporal (backward compat)
-                        if let Value::String(s) = &*base_val {
-                            if is_temporal_string(s) && is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(s, prop_name).map(Cow::Owned);
-                            }
-                            if is_duration_string(s) && is_duration_accessor(prop_name) {
-                                return eval_duration_accessor(s, prop_name).map(Cow::Owned);
-                            }
-                        }
-                    }
-
-                    Err(anyhow!(
-                        "Cannot access property '{}' on {:?}",
-                        prop_name,
-                        base_val
-                    ))
                 }
                 Expr::ArrayIndex {
                     array: arr_expr,
@@ -418,142 +351,28 @@ impl Executor {
                         .eval(idx_expr, scope, prop_manager, params, ctx)
                         .await?;
 
-                    if let Value::List(arr) = &*arr_val {
-                        // Handle signed indices (allow negative)
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 {
-                                // Negative index: -1 = last element, -2 = second to last, etc.
-                                let positive_idx = arr.len() as i64 + i;
-                                if positive_idx < 0 {
-                                    return Ok(Cow::Owned(Value::Null)); // Out of bounds
-                                }
-                                positive_idx as usize
-                            } else {
-                                i as usize
-                            };
-                            return Ok(part(&arr_val, |v| v.as_array()?.get(idx))
-                                .unwrap_or(Cow::Owned(Value::Null)));
-                        } else if idx_val.is_null() {
-                            return Ok(Cow::Owned(Value::Null));
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                                idx_val
-                            ));
-                        }
+                    if let Some(value) = node::index(&arr_val, &idx_val)? {
+                        return Ok(value);
                     }
-                    // A declared `VECTOR` reads back as `Value::Vector`; it
-                    // indexes like the list of floats it was written as.
-                    if let Value::Vector(vec) = &*arr_val {
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 { vec.len() as i64 + i } else { i };
-                            return Ok(Cow::Owned(
-                                usize::try_from(idx)
-                                    .ok()
-                                    .and_then(|i| vec.get(i))
-                                    .map_or(Value::Null, |f| Value::Float(f64::from(*f))),
-                            ));
-                        } else if idx_val.is_null() {
-                            return Ok(Cow::Owned(Value::Null));
-                        }
-                        return Err(anyhow::anyhow!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            idx_val
-                        ));
-                    }
-                    // A null key selects nothing from a map or an entity.
-                    if idx_val.is_null()
-                        && matches!(&*arr_val, Value::Map(_) | Value::Node(_) | Value::Edge(_))
-                    {
-                        return Ok(Cow::Owned(Value::Null));
-                    }
-                    if let Value::Map(_) = &*arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            return Ok(part(&arr_val, |v| match v {
-                                Value::Map(map) => map.get(key),
-                                _ => None,
-                            })
-                            .unwrap_or(Cow::Owned(Value::Null)));
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentValue - Map index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Node: n['name'] returns property
-                    if let Value::Node(node) = &*arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            if let Some(field) = system_field(&arr_val, key) {
-                                return Ok(Cow::Owned(field));
-                            }
-                            // Check in-memory properties first
-                            if let Some(val) = part(&arr_val, |v| property_of(v, key)) {
-                                return Ok(val);
-                            }
-                            // Fallback to property manager
-                            return prop_manager
-                                .get_vertex_prop_with_ctx(node.vid, key, ctx)
-                                .await
-                                .map(Cow::Owned);
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Node index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Edge: e['property'] returns property
-                    if let Value::Edge(edge) = &*arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            if let Some(field) = system_field(&arr_val, key) {
-                                return Ok(Cow::Owned(field));
-                            }
-                            // Check in-memory properties first
-                            if let Some(val) = part(&arr_val, |v| property_of(v, key)) {
-                                return Ok(val);
-                            }
-                            // Fallback to property manager
-                            return prop_manager
-                                .get_edge_prop(edge.eid, key, ctx)
-                                .await
-                                .map(Cow::Owned);
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Edge index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    if arr_val.is_null() {
-                        return Ok(Cow::Owned(Value::Null));
-                    }
-                    Err(anyhow!(
-                        "TypeError: InvalidArgumentType - cannot index into {:?}",
-                        arr_val
-                    ))
+                    // Only a name finds something a value may not carry.
+                    let name = idx_val.as_str().unwrap_or_default();
+                    Self::stored_property(&arr_val, name, prop_manager, ctx)
+                        .await
+                        .map(Cow::Owned)
                 }
                 Expr::Case {
                     expr,
                     when_then,
                     else_expr,
                 } => {
-                    if let Some(base_expr) = expr {
-                        let base_val = this
-                            .eval(base_expr, scope, prop_manager, params, ctx)
-                            .await?;
-                        for (w, t) in when_then {
-                            let w_val = this.eval(w, scope, prop_manager, params, ctx).await?;
-                            if base_val == w_val {
-                                return this.eval(t, scope, prop_manager, params, ctx).await;
-                            }
-                        }
-                    } else {
-                        for (w, t) in when_then {
-                            let w_val = this.eval(w, scope, prop_manager, params, ctx).await?;
-                            if w_val.as_bool() == Some(true) {
-                                return this.eval(t, scope, prop_manager, params, ctx).await;
-                            }
+                    let operand = match expr {
+                        Some(e) => Some(this.eval(e, scope, prop_manager, params, ctx).await?),
+                        None => None,
+                    };
+                    for (w, t) in when_then {
+                        let when = this.eval(w, scope, prop_manager, params, ctx).await?;
+                        if node::is_chosen(operand.as_deref(), &when)? {
+                            return this.eval(t, scope, prop_manager, params, ctx).await;
                         }
                     }
                     if let Some(e) = else_expr {
@@ -645,67 +464,16 @@ impl Executor {
                     Ok(Value::List(collected))
                 }
                 Expr::ArraySlice { array, start, end } => {
-                    let arr_val = this.eval(array, scope, prop_manager, params, ctx).await?;
-                    let len = match &*arr_val {
-                        Value::List(arr) => Some(arr.len()),
-                        Value::Vector(vec) => Some(vec.len()),
-                        _ => None,
+                    let container = this.eval(array, scope, prop_manager, params, ctx).await?;
+                    let start = match start {
+                        Some(e) => Some(this.eval(e, scope, prop_manager, params, ctx).await?),
+                        None => None,
                     };
-
-                    if let Some(len) = len {
-                        // Evaluate start index (default to 0), null → null result
-                        let start_idx = if let Some(s) = start {
-                            let v = this.eval(s, scope, prop_manager, params, ctx).await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(0);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            0
-                        };
-
-                        // Evaluate end index (default to length), null → null result
-                        let end_idx = if let Some(e) = end {
-                            let v = this.eval(e, scope, prop_manager, params, ctx).await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(len as i64);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            len
-                        };
-
-                        // Return sliced array
-                        if start_idx >= end_idx {
-                            return Ok(Value::List(vec![]));
-                        }
-                        let end_idx = end_idx.min(len);
-                        let slice = start_idx..end_idx;
-                        return Ok(Value::List(match &*arr_val {
-                            // A `VECTOR` slices like its list of floats, into a list.
-                            Value::Vector(vec) => vec[slice]
-                                .iter()
-                                .map(|f| Value::Float(f64::from(*f)))
-                                .collect(),
-                            Value::List(arr) => arr[slice].to_vec(),
-                            _ => unreachable!("only a list or a vector has a length"),
-                        }));
-                    }
-
-                    if arr_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    Err(anyhow!("Cannot slice {:?}", arr_val))
+                    let end = match end {
+                        Some(e) => Some(this.eval(e, scope, prop_manager, params, ctx).await?),
+                        None => None,
+                    };
+                    node::slice(&container, start.as_deref(), end.as_deref())
                 }
                 Expr::Literal(lit) => Ok(lit.to_value()),
                 Expr::List(items) => {
@@ -779,58 +547,23 @@ impl Executor {
                     list,
                     predicate,
                 } => {
-                    // Quantifier expression evaluation (ALL/ANY/SINGLE/NONE)
-                    //
-                    // This is the primary execution path for quantifiers because DataFusion
-                    // does not support lambda functions yet. Queries with quantifiers attempt
-                    // DataFusion translation first, fail (see df_expr.rs:289), then fall back
-                    // to this fallback executor path.
-                    //
-                    // This is intentional design - we get correct semantics with row-by-row
-                    // evaluation until DataFusion adds lambda support.
-                    //
-                    // See: https://github.com/apache/datafusion/issues/14205
-
-                    // Evaluate the list expression
                     let list_val = this.eval(list, scope, prop_manager, params, ctx).await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
+                    let Some(items) = node::elements(&list_val, "a quantifier")? else {
                         return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match &*list_val {
-                        Value::List(arr) => arr,
-                        _ => return Err(anyhow!("Quantifier expects a list, got: {:?}", list_val)),
                     };
-
-                    // Evaluate predicate for each item
-                    let mut satisfied_count = 0;
-                    for item in items {
+                    let mut tally = node::Tally::default();
+                    for item in items.iter() {
                         let local = scope.bind(variable, item);
                         let inner = scope.with(&local);
-
-                        // Evaluate predicate with bound variable
-                        let pred_result = this
+                        let verdict = this
                             .eval(predicate, inner, prop_manager, params, ctx)
                             .await?;
-
-                        // Check if predicate is satisfied
-                        if let Value::Bool(true) = &*pred_result {
-                            satisfied_count += 1;
+                        tally.add(&verdict)?;
+                        if let Some(decided) = tally.decided(*quantifier) {
+                            return Ok(Value::Bool(decided));
                         }
                     }
-
-                    // Return based on quantifier type
-                    let result = match quantifier {
-                        Quantifier::All => satisfied_count == items.len(),
-                        Quantifier::Any => satisfied_count > 0,
-                        Quantifier::Single => satisfied_count == 1,
-                        Quantifier::None => satisfied_count == 0,
-                    };
-
-                    Ok(Value::Bool(result))
+                    Ok(tally.answer(*quantifier))
                 }
                 Expr::ListComprehension {
                     variable,
@@ -838,33 +571,14 @@ impl Executor {
                     where_clause,
                     map_expr,
                 } => {
-                    // List comprehension evaluation: [x IN list WHERE pred | expr]
-                    //
-                    // Similar to quantifiers, this requires lambda-like evaluation
-                    // which DataFusion doesn't support yet. This is the primary execution path.
-
-                    // Evaluate the list expression
                     let list_val = this.eval(list, scope, prop_manager, params, ctx).await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
+                    let Some(items) = node::elements(&list_val, "a list comprehension")? else {
                         return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match &*list_val {
-                        Value::List(arr) => arr,
-                        _ => {
-                            return Err(anyhow!(
-                                "List comprehension expects a list, got: {:?}",
-                                list_val
-                            ));
-                        }
                     };
 
                     // Collect mapped values
                     let mut results = Vec::new();
-                    for item in items {
+                    for item in items.iter() {
                         let local = scope.bind(variable, item);
                         let inner = scope.with(&local);
 
@@ -875,7 +589,7 @@ impl Executor {
                                 .await?;
 
                             // Skip items that don't match the filter
-                            if !matches!(&*pred_result, Value::Bool(true)) {
+                            if !node::holds(&pred_result)? {
                                 continue;
                             }
                         }
@@ -890,22 +604,11 @@ impl Executor {
                     Ok(Value::List(results))
                 }
                 Expr::BinaryOp { left, op, right } => {
-                    // Short-circuit evaluation for AND/OR
                     match op {
-                        BinaryOp::And => {
+                        BinaryOp::And | BinaryOp::Or => {
                             let l_val = this.eval(left, scope, prop_manager, params, ctx).await?;
-                            // Short-circuit: if left is false, don't evaluate right
-                            if let Some(false) = l_val.as_bool() {
-                                return Ok(Value::Bool(false));
-                            }
-                            let r_val = this.eval(right, scope, prop_manager, params, ctx).await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                        BinaryOp::Or => {
-                            let l_val = this.eval(left, scope, prop_manager, params, ctx).await?;
-                            // Short-circuit: if left is true, don't evaluate right
-                            if let Some(true) = l_val.as_bool() {
-                                return Ok(Value::Bool(true));
+                            if let Some(decided) = node::decided(*op, &l_val) {
+                                return Ok(decided);
                             }
                             let r_val = this.eval(right, scope, prop_manager, params, ctx).await?;
                             eval_binary_op(&l_val, op, &r_val)
@@ -965,48 +668,11 @@ impl Executor {
                         "IS UNIQUE can only be used in constraint definitions"
                     ))
                 }
-                Expr::Wildcard => Ok(Value::Null),
+                Expr::Wildcard => Err(anyhow!("`*` is not a value")),
                 Expr::FunctionCall { name, args, .. } => {
-                    // `id`, `elementId`, `labels` and `properties` are
-                    // `eval_scalar_function`'s, through the generic path below,
-                    // so every row evaluator answers them alike. `type()`
-                    // stays here: an edge carried by its type id is named
-                    // through the schema.
-                    // Special case: type() returns the relationship type name
-                    if name.eq_ignore_ascii_case("TYPE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("type() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .eval(&args[0], scope, prop_manager, params, ctx)
-                            .await?;
-                        // Through the accessor. Reading `_type` out of a map
-                        // by hand meant a native `Value::Edge` — every edge the
-                        // write path now binds — fell straight through to
-                        // `Null`, silently.
-                        match val.edge_type_ref() {
-                            Some(uni_common::value::EdgeTypeRef::Name(name)) => {
-                                return Ok(Value::String(name));
-                            }
-                            Some(uni_common::value::EdgeTypeRef::Id(type_id)) => {
-                                if let Some(name) = this
-                                    .storage
-                                    .schema_manager()
-                                    .edge_type_name_by_id_unified(type_id)
-                                {
-                                    return Ok(Value::String(name));
-                                }
-                            }
-                            None => {}
-                        }
-                        return Ok(Value::Null);
-                    }
-
+                    functions::check_arity(name, args.len())?;
                     // Special case: startNode() returns the start node of a relationship
                     if name.eq_ignore_ascii_case("STARTNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("startNode() requires exactly 1 argument"));
-                        }
                         let val = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
@@ -1018,9 +684,6 @@ impl Executor {
 
                     // Special case: endNode() returns the end node of a relationship
                     if name.eq_ignore_ascii_case("ENDNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("endNode() requires exactly 1 argument"));
-                        }
                         let val = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
@@ -1028,34 +691,6 @@ impl Executor {
                             return Ok(Self::find_node_by_vid(scope, edge.dst));
                         }
                         return Ok(Value::Null);
-                    }
-
-                    // Special case: hasLabel() checks if a node has a specific label
-                    // Used for WHERE n:Label predicates
-                    if name.eq_ignore_ascii_case("HASLABEL") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("hasLabel() requires exactly 2 arguments"));
-                        }
-                        let node_val = this
-                            .eval(&args[0], scope, prop_manager, params, ctx)
-                            .await?;
-                        let label_val = this
-                            .eval(&args[1], scope, prop_manager, params, ctx)
-                            .await?;
-
-                        let label_to_check = label_val.as_str().ok_or_else(|| {
-                            anyhow!("Second argument to hasLabel must be a string")
-                        })?;
-
-                        // Both arms this replaced matched `Value::Map` and read
-                        // `_labels` by hand — the first even claimed to "handle
-                        // proper Value::Node", which it did not: a natively
-                        // encoded node fell to the catch-all and answered
-                        // `false`.
-                        let has_label = node_val
-                            .entity_labels()
-                            .is_some_and(|labels| labels.iter().any(|l| l == label_to_check));
-                        return Ok(Value::Bool(has_label));
                     }
 
                     // Quantifier functions (ANY/ALL/NONE/SINGLE) as function calls are not supported.
@@ -1070,28 +705,11 @@ impl Executor {
                         ));
                     }
 
-                    // Special case: vector_similarity has dedicated implementation
-                    if name.eq_ignore_ascii_case("vector_similarity") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("vector_similarity takes 2 arguments"));
-                        }
-                        let v1 = this
-                            .eval(&args[0], scope, prop_manager, params, ctx)
-                            .await?;
-                        let v2 = this
-                            .eval(&args[1], scope, prop_manager, params, ctx)
-                            .await?;
-                        return eval_vector_similarity(&v1, &v2);
-                    }
-
                     // Special case: uni.validAt handles node fetching
                     if name.eq_ignore_ascii_case("uni.temporal.validAt")
                         || name.eq_ignore_ascii_case("uni.validAt")
                         || name.eq_ignore_ascii_case("validAt")
                     {
-                        if args.len() != 4 {
-                            return Err(anyhow!("validAt requires 4 arguments"));
-                        }
                         let node_val = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
@@ -1194,26 +812,16 @@ impl Executor {
                     }
                     let evaluated_args: Vec<&Value> =
                         evaluated_args.iter().map(|arg| &**arg).collect();
-                    // A plugin scalar resolves here as it does on the
-                    // DataFusion path: the session registry in scope, then
-                    // the instance registry.
-                    let instance = this
-                        .procedure_registry
-                        .as_ref()
-                        .and_then(|pr| pr.plugin_registry());
-                    let plugin_fallback = |fname: &str, fargs: &[&Value]| {
-                        crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), fname)
-                            .map(|entry| {
-                                crate::query::df_udfs_plugin::invoke_plugin_scalar_row(
-                                    &entry, fname, fargs,
-                                )
-                            })
-                    };
+                    if let Some(type_name) =
+                        node::type_by_id(name, &evaluated_args, |id| this.edge_type_name(id))
+                    {
+                        return Ok(type_name);
+                    }
                     uni_query_functions::expr_eval::eval_scalar_function_with(
                         name,
                         &evaluated_args,
-                        this.custom_function_registry.as_deref(),
-                        &plugin_fallback,
+                        None,
+                        &|name: &str, args: &[&Value]| this.other_function(name, args),
                     )
                 }
                 Expr::Reduce {
@@ -1229,16 +837,11 @@ impl Executor {
                         .into_owned();
                     let list_val = this.eval(list, scope, prop_manager, params, ctx).await?;
 
-                    let Value::List(items) = &*list_val else {
-                        return Err(anyhow!("REDUCE list argument must evaluate to a list"));
+                    let Some(items) = node::elements(&list_val, "reduce()")? else {
+                        return Ok(Value::Null);
                     };
                     for (step, item) in items.iter().enumerate() {
-                        uni_common::statement_limits::check()?;
-                        // Each step may nest the accumulator deeper. The check
-                        // walks all of it, so not at every step.
-                        if step % 64 == 63 {
-                            acc.check_depth()?;
-                        }
+                        node::check_step(step, &acc)?;
                         let next = {
                             let total = scope.bind(accumulator, &acc);
                             let with_total = scope.with(&total);
@@ -1260,79 +863,38 @@ impl Executor {
 
                 Expr::LabelCheck { expr, labels } => {
                     let val = this.eval(expr, scope, prop_manager, params, ctx).await?;
-                    // Both encodings, through the accessors. This matched on
-                    // `Value::Map` alone, so `WHERE n:Person` against a natively
-                    // encoded node fell to the catch-all and answered `false` —
-                    // a predicate that silently excludes every row.
-                    if matches!(&*val, Value::Null) {
-                        return Ok(Value::Null);
-                    }
-                    if let Some(node_labels) = val.entity_labels() {
-                        let has_all = labels
-                            .iter()
-                            .all(|want| node_labels.iter().any(|have| have == want));
-                        return Ok(Value::Bool(has_all));
-                    }
-                    if let Some(edge_type) = val.edge_type_ref() {
-                        // An edge has exactly one type, so more than one label
-                        // can never all match.
-                        if labels.len() != 1 {
-                            return Ok(Value::Bool(false));
-                        }
-                        let name = match edge_type {
-                            uni_common::value::EdgeTypeRef::Name(n) => Some(n),
-                            uni_common::value::EdgeTypeRef::Id(id) => this
-                                .storage
-                                .schema_manager()
-                                .edge_type_name_by_id_unified(id),
-                        };
-                        return Ok(Value::Bool(name.as_deref() == Some(labels[0].as_str())));
-                    }
-                    Ok(Value::Bool(false))
+                    Ok(node::has_labels(&val, labels, |id| this.edge_type_name(id)))
                 }
 
                 Expr::MapProjection { base, items } => {
-                    let base_value = this.eval(base, scope, prop_manager, params, ctx).await?;
-
-                    // Extract properties from the base object
-                    let properties = match &*base_value {
-                        Value::Map(map) => map,
-                        _ => {
-                            return Err(anyhow!(
-                                "Map projection requires object, got {:?}",
-                                base_value
-                            ));
-                        }
-                    };
-
+                    let mut base = this.eval(base, scope, prop_manager, params, ctx).await?;
+                    if items.contains(&MapProjectionItem::AllProperties) {
+                        hydrate_entity_if_needed(&mut base, prop_manager, ctx).await?;
+                    }
                     let mut result_map = HashMap::new();
-
                     for item in items {
                         match item {
                             MapProjectionItem::Property(prop) => {
-                                if let Some(value) = properties.get(prop.as_str()) {
-                                    result_map.insert(prop.clone(), value.clone());
-                                }
+                                let value = match node::property(&base, prop)? {
+                                    Some(value) => value.into_owned(),
+                                    None => {
+                                        Self::stored_property(&base, prop, prop_manager, ctx)
+                                            .await?
+                                    }
+                                };
+                                result_map.insert(prop.clone(), value);
                             }
                             MapProjectionItem::AllProperties => {
-                                // Include all properties except the engine's reserved fields
-                                for (key, value) in properties.iter() {
-                                    if !uni_common::core::schema::is_reserved_property_name(key) {
-                                        result_map.insert(key.clone(), value.clone());
-                                    }
-                                }
+                                result_map.extend(node::properties(&base)?);
                             }
                             MapProjectionItem::LiteralEntry(key, expr) => {
                                 let value =
                                     this.eval(expr, scope, prop_manager, params, ctx).await?;
                                 result_map.insert(key.clone(), value.into_owned());
                             }
-                            MapProjectionItem::Variable(var_name) => {
-                                // Variable selector: include the value of the variable in the result
-                                // e.g., person{.name, friend} includes the value of 'friend' variable
-                                if let Some(value) = scope.get(var_name) {
-                                    result_map.insert(var_name.clone(), value.clone());
-                                }
+                            MapProjectionItem::Variable(name) => {
+                                let value = scope.get(name).cloned().unwrap_or(Value::Null);
+                                result_map.insert(name.clone(), value);
                             }
                         }
                     }

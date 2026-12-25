@@ -10851,6 +10851,7 @@ dependencies = [
 name = "uni-plugin-custom"
 version = "6.0.0"
 dependencies = [
+ "anyhow",
  "arrow",
  "arrow-array",
  "arrow-schema",
@@ -10867,6 +10868,7 @@ dependencies = [
  "uni-common",
  "uni-cypher",
  "uni-plugin",
+ "uni-query-functions",
  "uni-sidecar",
 ]
 

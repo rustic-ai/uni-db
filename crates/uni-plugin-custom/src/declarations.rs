@@ -24,6 +24,7 @@ use uni_plugin::host::{SystemRecord, TransactionEffect, TransactionEffects, curr
 use uni_plugin::traits::procedure::ProcedureContext;
 use uni_plugin::{FnError, PluginRegistry, QName};
 
+use crate::eval::check_calls;
 use crate::procedures::{
     HomeRegistry, custom_to_fn_err, install_function_into_registry, install_synthesized_procedure,
     install_synthesized_trigger, principal_id, unregister_declared,
@@ -90,6 +91,7 @@ impl Declarations {
                 format!("declared trigger `{}` refused: {reason}", record.qname),
             ));
         }
+        check_bodies(&record)?;
         let change = self.begin(&record.qname, &record.dependencies)?;
         // Judged once the name is claimed: nobody declares or drops it now
         // before this change is settled.
@@ -310,6 +312,33 @@ impl Declarations {
             prepared: AtomicBool::new(false),
         })
     }
+}
+
+/// Refuses a call in the expressions of `record` that no call could answer.
+///
+/// Only a new declaration is held to it: one an earlier release recorded still
+/// loads and fails where it is called. A body that does not parse is for the
+/// installation to refuse.
+fn check_bodies(record: &DeclaredPlugin) -> Result<(), FnError> {
+    let signature;
+    let bodies = match record.kind.as_str() {
+        "function" => vec![record.body.as_str()],
+        "aggregate" => {
+            signature = serde_json::from_str::<serde_json::Value>(&record.signature_json)
+                .unwrap_or_default();
+            ["init", "update", "finalize"]
+                .iter()
+                .filter_map(|part| signature.get(part)?.as_str())
+                .collect()
+        }
+        _ => return Ok(()),
+    };
+    for body in bodies {
+        if let Ok(body) = uni_cypher::parse_expression(body) {
+            check_calls(&body).map_err(|e| FnError::new(0xB06, e.to_string()).with_cause(e))?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `qname` is in the namespace of the engine's own procedures.
