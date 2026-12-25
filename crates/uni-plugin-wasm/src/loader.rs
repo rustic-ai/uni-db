@@ -27,18 +27,21 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use uni_common::{PluginLimit, PluginLimits, UniError};
+use uni_plugin::limits::{GuestCall, GuestLimits, GuestRuntime};
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
 
 use crate::adapter::ComponentScalarFn;
 use crate::adapter_aggregate::ComponentAggregateFn;
+use crate::adapter_common::limit_reached;
 use crate::adapter_procedure::ComponentProcedure;
 use crate::bindings::aggregate::{AggregatePlugin, AggregatePluginPre};
 use crate::bindings::algorithm::{AlgorithmPlugin as AlgorithmPluginBindings, AlgorithmPluginPre};
 use crate::bindings::procedure::{ProcedurePlugin as ProcedurePluginBindings, ProcedurePluginPre};
 use crate::bindings::scalar::{ScalarPlugin, ScalarPluginPre};
 use crate::error::WasmError;
-use crate::host_state::HostState;
+use crate::host_state::{HostState, MemoryMeter};
 use crate::pool::WasmInstancePool;
 
 /// CM plugin manifest in canonical JSON form (the plugin's
@@ -82,7 +85,20 @@ impl ComponentManifest {
     pub fn declared_capability_set(&self) -> uni_plugin::CapabilitySet {
         uni_plugin::CapabilitySet::from_manifest(self.capabilities.iter().cloned())
     }
+
+    /// The limits the manifest asks for in its own fields.
+    fn declared_limits(&self) -> PluginLimits {
+        PluginLimits {
+            call_timeout: self.timeout_ms.map(std::time::Duration::from_millis),
+            fuel_per_call: self.fuel_per_call,
+            max_memory_bytes: self.memory_max_pages.map(|n| u64::from(n) * PAGE_BYTES),
+            ..PluginLimits::default()
+        }
+    }
 }
+
+/// Size of a linear-memory page, the unit of `memory_max_pages`.
+const PAGE_BYTES: u64 = 65_536;
 
 /// Wire-level scalar signature shipped by a plugin's `register` export.
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +202,8 @@ pub struct PreparedComponent {
     pub effective: uni_plugin::CapabilitySet,
     /// Declared-but-not-granted capability variants — used for diagnostics.
     pub denied_capabilities: Vec<String>,
+    /// What each call may use: the host's limits, lowered by the manifest's.
+    pub limits: Arc<GuestLimits>,
     /// HTTP egress backing `host-net`, carried so pool factories (and the
     /// `ComponentPlugin` re-register path) can install it on each `HostState`.
     pub http: Option<Arc<dyn uni_plugin::HttpEgress>>,
@@ -200,6 +218,7 @@ impl std::fmt::Debug for PreparedComponent {
             .field("manifest", &self.manifest)
             .field("effective", &self.effective)
             .field("denied_capabilities", &self.denied_capabilities)
+            .field("limits", &self.limits)
             .field("http", &self.http.is_some())
             .finish()
     }
@@ -217,11 +236,6 @@ impl std::fmt::Debug for PreparedComponent {
 pub struct ScalarPluginInstance {
     store: Store<HostState>,
     bindings: ScalarPlugin,
-    #[expect(
-        dead_code,
-        reason = "carried for parity with the other surfaces; the fresh store is armed at build time"
-    )]
-    limits: EffectiveLimits,
 }
 
 impl std::fmt::Debug for ScalarPluginInstance {
@@ -230,6 +244,29 @@ impl std::fmt::Debug for ScalarPluginInstance {
             .finish_non_exhaustive()
     }
 }
+
+/// An instance a call is made on.
+pub(crate) trait GuestInstance: Send + 'static {
+    /// The store the instance lives in.
+    fn store_mut(&mut self) -> &mut Store<HostState>;
+}
+
+macro_rules! guest_instance {
+    ($($instance:ty),+ $(,)?) => {$(
+        impl GuestInstance for $instance {
+            fn store_mut(&mut self) -> &mut Store<HostState> {
+                &mut self.store
+            }
+        }
+    )+};
+}
+
+guest_instance!(
+    ScalarPluginInstance,
+    AggregatePluginInstance,
+    ProcedurePluginInstance,
+    AlgorithmPluginInstance,
+);
 
 /// A plugin-returned `fn-error` record. Each `wit-bindgen` world emits its own
 /// structurally-identical type; this trait lets [`map_call`] format any of them
@@ -320,6 +357,22 @@ impl ScalarPluginInstance {
     }
 }
 
+/// The error of a limit check, as a failure of the load.
+fn limit_to_wasm_err(e: uni_plugin::FnError) -> WasmError {
+    match UniError::recover(&e) {
+        Some(typed) => WasmError::Limits(typed),
+        None => WasmError::ResourceLimit(e.to_string()),
+    }
+}
+
+/// The limit that made guest code in `store` fail with `e`, or `e`.
+fn or_limit(guest: &GuestCall, store: &Store<HostState>, e: WasmError) -> WasmError {
+    match limit_reached(guest, &e, store.data().memory.refused()) {
+        Some(limit) => limit_to_wasm_err(limit),
+        None => e,
+    }
+}
+
 /// A single-use instance read only for the `manifest` and `register`
 /// exports every world shares.
 ///
@@ -330,6 +383,7 @@ impl ScalarPluginInstance {
 struct ControlInstance {
     store: Store<HostState>,
     instance: wasmtime::component::Instance,
+    guest: GuestCall,
 }
 
 impl ControlInstance {
@@ -344,9 +398,17 @@ impl ControlInstance {
                      uni:plugin world requires: {e}"
                 ))
             })?;
-        let (out,) = func
-            .call(&mut self.store, ())
-            .map_err(|e| WasmError::Instantiate(format!("call {export}: {e}")))?;
+        let (out,) = func.call(&mut self.store, ()).map_err(|e| {
+            let failed = match classify_trap(export, &e) {
+                limit @ WasmError::ResourceLimit(_) => limit,
+                _ => WasmError::Instantiate(format!("call {export}: {e}")),
+            };
+            or_limit(&self.guest, &self.store, failed)
+        })?;
+        self.guest
+            .check()
+            .and_then(|()| self.guest.add_output(out.len()))
+            .map_err(limit_to_wasm_err)?;
         Ok(out)
     }
 
@@ -375,11 +437,6 @@ impl ControlInstance {
 pub struct AggregatePluginInstance {
     store: Store<HostState>,
     bindings: AggregatePlugin,
-    #[expect(
-        dead_code,
-        reason = "carried for parity with the other surfaces; the fresh store is armed at build time"
-    )]
-    limits: EffectiveLimits,
 }
 
 impl std::fmt::Debug for AggregatePluginInstance {
@@ -443,11 +500,6 @@ impl AggregatePluginInstance {
 pub struct ProcedurePluginInstance {
     store: Store<HostState>,
     bindings: ProcedurePluginBindings,
-    #[expect(
-        dead_code,
-        reason = "carried for parity with the other surfaces; the fresh store is armed at build time"
-    )]
-    limits: EffectiveLimits,
 }
 
 impl std::fmt::Debug for ProcedurePluginInstance {
@@ -472,11 +524,6 @@ impl ProcedurePluginInstance {
 pub struct AlgorithmPluginInstance {
     store: Store<HostState>,
     bindings: AlgorithmPluginBindings,
-    #[expect(
-        dead_code,
-        reason = "carried for parity with the other surfaces; store armed at build time"
-    )]
-    limits: EffectiveLimits,
 }
 
 impl std::fmt::Debug for AlgorithmPluginInstance {
@@ -549,8 +596,19 @@ impl WasmLoader {
     /// is built from the host's offer instead (see
     /// [`Self::instantiate_control`]), so that a plugin importing a
     /// capability-gated interface can be instantiated at all.
-    fn bootstrap_prepared(&self, host_grants: &uni_plugin::CapabilitySet) -> PreparedComponent {
-        PreparedComponent {
+    fn bootstrap_prepared(
+        &self,
+        host_grants: &uni_plugin::CapabilitySet,
+    ) -> Result<PreparedComponent, WasmError> {
+        let nothing = uni_plugin::CapabilitySet::new();
+        Ok(PreparedComponent {
+            limits: GuestLimits::resolve(
+                GuestRuntime::Wasm,
+                "wasm.loading",
+                host_grants,
+                &PluginLimits::default(),
+                &nothing,
+            )?,
             manifest: ComponentManifest {
                 id: String::new(),
                 version: String::new(),
@@ -562,11 +620,11 @@ impl WasmLoader {
                 memory_max_pages: None,
                 timeout_ms: None,
             },
-            effective: uni_plugin::CapabilitySet::new().intersect(host_grants),
+            effective: nothing.intersect(host_grants),
             denied_capabilities: Vec::new(),
             http: self.http.clone(),
             graph: self.graph.clone(),
-        }
+        })
     }
 
     /// Parse a CM-plugin manifest and intersect declared/granted
@@ -575,6 +633,8 @@ impl WasmLoader {
     /// # Errors
     ///
     /// - [`WasmError::InvalidWasm`] if the JSON doesn't parse.
+    /// - [`WasmError::Limits`] if a limit is refused, see
+    ///   [`Self::prepare_parsed`].
     pub fn prepare(
         &self,
         manifest_json: &[u8],
@@ -582,7 +642,7 @@ impl WasmLoader {
     ) -> Result<PreparedComponent, WasmError> {
         let manifest: ComponentManifest = serde_json::from_slice(manifest_json)
             .map_err(|e| WasmError::InvalidWasm(format!("manifest json parse: {e}")))?;
-        Ok(self.prepare_parsed(manifest, grants))
+        self.prepare_parsed(manifest, grants)
     }
 
     /// Intersect declared/granted capabilities for an already-parsed
@@ -595,12 +655,25 @@ impl WasmLoader {
     /// straight back — a wasteful round-trip whose only purpose was
     /// reusing the cap-intersection loop. This entry point preserves the
     /// loop and skips the (de)serialization.
+    ///
+    /// # Errors
+    ///
+    /// [`WasmError::Limits`] if the manifest asks for more than `grants` or the
+    /// host's defaults allow, or either side sets a limit that cannot be
+    /// enforced; see [`GuestLimits::resolve`].
     pub fn prepare_parsed(
         &self,
         manifest: ComponentManifest,
         grants: &uni_plugin::CapabilitySet,
-    ) -> PreparedComponent {
+    ) -> Result<PreparedComponent, WasmError> {
         let declared = manifest.declared_capability_set();
+        let limits = GuestLimits::resolve(
+            GuestRuntime::Wasm,
+            manifest.id.clone(),
+            grants,
+            &manifest.declared_limits(),
+            &declared,
+        )?;
         // Effective = declared ∩ granted (retains per-variant attenuation).
         let effective = declared.intersect(grants);
         // Declared variants the host did not grant — diagnostics only. Shared
@@ -610,13 +683,14 @@ impl WasmLoader {
             .iter()
             .map(|c| format!("{c:?}"))
             .collect();
-        PreparedComponent {
+        Ok(PreparedComponent {
             manifest,
             effective,
             denied_capabilities: denied,
+            limits,
             http: self.http.clone(),
             graph: self.graph.clone(),
-        }
+        })
     }
 
     /// Instantiate a CM plugin into a fresh `ScalarPluginInstance`.
@@ -633,25 +707,16 @@ impl WasmLoader {
         bytes: &[u8],
         prepared: &PreparedComponent,
     ) -> Result<ScalarPluginInstance, WasmError> {
-        let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
-        let engine = build_engine(&limits)?;
+        let limits = &prepared.limits;
+        let engine = build_engine(limits)?;
         let component = Component::from_binary(&engine, bytes)
             .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
         let linker: Linker<HostState> =
             select_linker_for_manifest(&engine, &prepared.manifest, &prepared.effective)?;
-        let mut store = Store::new(
-            &engine,
-            HostState::new(prepared.effective.clone(), prepared.http.clone())
-                .with_graph(prepared.graph.clone()),
-        );
-        apply_resource_limits(&mut store, &limits);
+        let mut store = fresh_store(&engine, prepared, limits);
         let bindings = ScalarPlugin::instantiate(&mut store, &component, &linker)
-            .map_err(|e| WasmError::Instantiate(format!("scalar-plugin instantiate: {e}")))?;
-        Ok(ScalarPluginInstance {
-            store,
-            bindings,
-            limits,
-        })
+            .map_err(|e| instantiate_err("scalar-plugin", limits, &store, &e))?;
+        Ok(ScalarPluginInstance { store, bindings })
     }
 
     /// Instantiate `bytes` far enough to call its `manifest` and `register`
@@ -666,17 +731,25 @@ impl WasmLoader {
         prepared: &PreparedComponent,
         linked: &uni_plugin::CapabilitySet,
     ) -> Result<ControlInstance, WasmError> {
-        let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
-        let engine = build_engine(&limits)?;
+        let limits = &prepared.limits;
+        let engine = build_engine(limits)?;
         let component = Component::from_binary(&engine, bytes)
             .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
         let linker: Linker<HostState> =
             select_linker_for_manifest(&engine, &prepared.manifest, linked)?;
-        let mut store = fresh_store(&engine, prepared, &limits);
-        let instance = linker
-            .instantiate(&mut store, &component)
-            .map_err(|e| WasmError::Instantiate(format!("component instantiate: {e}")))?;
-        Ok(ControlInstance { store, instance })
+        // Begun after the compilation: only guest code is timed.
+        let guest = limits.begin().map_err(limit_to_wasm_err)?;
+        let mut store = fresh_store(&engine, prepared, limits);
+        let instance = linker.instantiate(&mut store, &component).map_err(|e| {
+            let failed = instantiate_err("component", limits, &store, &e);
+            or_limit(&guest, &store, failed)
+        })?;
+        arm_call(&mut store, &guest);
+        Ok(ControlInstance {
+            store,
+            instance,
+            guest,
+        })
     }
 
     /// End-to-end load: read manifest, intersect with host grants,
@@ -698,7 +771,7 @@ impl WasmLoader {
     ) -> Result<LoadOutcome, WasmError> {
         // Pass 1 — minimal prepared state (no grants, empty manifest),
         // instantiate to read manifest.
-        let bootstrap = self.bootstrap_prepared(host_grants);
+        let bootstrap = self.bootstrap_prepared(host_grants)?;
         let parsed_manifest = self
             .instantiate_control(bytes, &bootstrap, host_grants)?
             .read_manifest()?;
@@ -712,7 +785,7 @@ impl WasmLoader {
         // already have the parsed manifest from pass 1; route through
         // `prepare_parsed` to avoid a JSON re-serialize / re-parse
         // round-trip.
-        let prepared = self.prepare_parsed(parsed_manifest, host_grants);
+        let prepared = self.prepare_parsed(parsed_manifest, host_grants)?;
         let registration = self
             .instantiate_control(bytes, &prepared, &prepared.effective)?
             .read_register()?;
@@ -724,6 +797,7 @@ impl WasmLoader {
             version: prepared.manifest.version.clone(),
             effective_capabilities: capability_names(&prepared.effective),
             denied_capabilities: prepared.denied_capabilities,
+            limits: prepared.limits.in_force(),
             scalars_registered: names.scalars,
             aggregates_registered: names.aggregates,
             procedures_registered: names.procedures,
@@ -758,13 +832,13 @@ impl WasmLoader {
         host_grants: &uni_plugin::CapabilitySet,
     ) -> Result<Box<dyn uni_plugin::Plugin + Send + Sync>, WasmError> {
         // Pass 1 — instantiate without grants to read the manifest export.
-        let bootstrap = self.bootstrap_prepared(host_grants);
+        let bootstrap = self.bootstrap_prepared(host_grants)?;
         let parsed_manifest = self
             .instantiate_control(bytes, &bootstrap, host_grants)?
             .read_manifest()?;
 
         // Pass 2 — intersect caps, read register.
-        let prepared = self.prepare_parsed(parsed_manifest, host_grants);
+        let prepared = self.prepare_parsed(parsed_manifest, host_grants)?;
         let registration = self
             .instantiate_control(bytes, &prepared, &prepared.effective)?
             .read_register()?;
@@ -788,6 +862,8 @@ pub struct LoadOutcome {
     pub effective_capabilities: Vec<String>,
     /// Capabilities denied (declared but not granted).
     pub denied_capabilities: Vec<String>,
+    /// The limits each call runs under.
+    pub limits: PluginLimits,
     /// Qnames registered as scalar fns.
     pub scalars_registered: Vec<String>,
     /// Qnames registered as aggregate fns.
@@ -808,6 +884,7 @@ impl std::fmt::Debug for LoadOutcome {
             .field("version", &self.version)
             .field("effective_capabilities", &self.effective_capabilities)
             .field("denied_capabilities", &self.denied_capabilities)
+            .field("limits", &self.limits)
             .field("scalars_registered", &self.scalars_registered)
             .field("aggregates_registered", &self.aggregates_registered)
             .field("procedures_registered", &self.procedures_registered)
@@ -851,85 +928,14 @@ fn select_linker_for_manifest(
     }
 }
 
-/// Host-imposed default wall-clock budget per export call when the plugin
-/// manifest does not declare `timeout_ms`. A plugin needing longer calls
-/// must declare its own (larger) value.
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-
-/// Host-imposed default linear-memory cap (in 64 KiB wasm pages, = 1 GiB)
-/// when the plugin manifest does not declare `memory_max_pages`.
-pub const DEFAULT_MEMORY_MAX_PAGES: u32 = 16_384;
-
-/// Granularity of the per-engine epoch ticker. Wall-clock timeouts are
-/// enforced to within roughly one tick.
+/// Granularity of the per-engine epoch ticker. A call is interrupted within
+/// roughly one tick of its deadline, or of its statement's.
 const EPOCH_TICK_MS: u64 = 50;
 
-/// Resource limits actually enforced on a plugin instance: the manifest's
-/// declared values with host floors applied.
-///
-/// `timeout_ms` and `memory_max_pages` always resolve (host defaults when
-/// undeclared) so a plugin that declares nothing can neither hang the
-/// executor nor grow memory without bound. `fuel_per_call` stays
-/// declaration-only — fuel costs are opaque to plugin authors, so a host
-/// default would mis-budget legitimate plugins; the wall-clock timeout is
-/// the universal guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EffectiveLimits {
-    /// Wall-clock budget per export call, in milliseconds.
-    pub timeout_ms: u64,
-    /// Linear-memory cap, in 64 KiB wasm pages.
-    pub memory_max_pages: u32,
-    /// Fuel budget per export call; `None` disables fuel metering.
-    pub fuel_per_call: Option<u64>,
-}
-
-impl EffectiveLimits {
-    /// Resolve a manifest's declared limits against the host floors.
-    #[must_use]
-    pub fn resolve(manifest: &ComponentManifest) -> Self {
-        Self {
-            timeout_ms: manifest.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
-            memory_max_pages: manifest
-                .memory_max_pages
-                .unwrap_or(DEFAULT_MEMORY_MAX_PAGES),
-            fuel_per_call: manifest.fuel_per_call,
-        }
-    }
-
-    /// These limits, lowered to the quotas the host granted.
-    ///
-    /// A quota is a ceiling over what the plugin asked for and over the
-    /// defaults; it never raises either.
-    #[must_use]
-    pub fn within(mut self, effective: &uni_plugin::CapabilitySet) -> Self {
-        for capability in effective.iter() {
-            match capability {
-                uni_plugin::Capability::WallClockMillisPerCall(ms) => {
-                    self.timeout_ms = self.timeout_ms.min(*ms);
-                }
-                uni_plugin::Capability::MemoryBytes(bytes) => {
-                    let pages = u32::try_from(bytes / 65_536).unwrap_or(u32::MAX);
-                    self.memory_max_pages = self.memory_max_pages.min(pages);
-                }
-                uni_plugin::Capability::FuelPerCall(fuel) => {
-                    self.fuel_per_call = Some(self.fuel_per_call.map_or(*fuel, |f| f.min(*fuel)));
-                }
-                _ => {}
-            }
-        }
-        self
-    }
-
-    /// Epoch ticks corresponding to `timeout_ms` at the ticker granularity.
-    fn deadline_ticks(&self) -> u64 {
-        self.timeout_ms.div_ceil(EPOCH_TICK_MS).max(1)
-    }
-}
-
-fn build_engine(limits: &EffectiveLimits) -> Result<Engine, WasmError> {
+fn build_engine(limits: &GuestLimits) -> Result<Engine, WasmError> {
     let mut cfg = Config::new();
     cfg.wasm_component_model(true);
-    if limits.fuel_per_call.is_some() {
+    if limits.fuel_per_call().is_some() {
         cfg.consume_fuel(true);
     }
     // Wall-clock timeout is always enforced (host default when undeclared).
@@ -938,8 +944,9 @@ fn build_engine(limits: &EffectiveLimits) -> Result<Engine, WasmError> {
         Engine::new(&cfg).map_err(|e| WasmError::Instantiate(format!("engine config: {e}")))?;
 
     // Per-engine epoch ticker (the canonical wasmtime pattern): a thread
-    // holding only a weak engine handle bumps the epoch every tick; a call
-    // whose store deadline elapses traps with `Trap::Interrupt`. The thread
+    // holding only a weak engine handle bumps the epoch every tick, and at each
+    // one a running guest asks its `StopCheck` whether to go on; if not, it
+    // traps with `Trap::Interrupt`. The thread
     // exits on its own once the engine is dropped (upgrade fails), so short-
     // lived bootstrap engines don't leak threads.
     let weak = engine.weak();
@@ -962,36 +969,60 @@ fn build_engine(limits: &EffectiveLimits) -> Result<Engine, WasmError> {
     Ok(engine)
 }
 
-fn apply_resource_limits(store: &mut Store<HostState>, limits: &EffectiveLimits) {
-    // Linear-memory cap: enforced by wasmtime's store limiter. The
-    // `StoreLimits` value must live in the store data so the limiter
-    // closure can borrow it.
-    store.data_mut().limits = wasmtime::StoreLimitsBuilder::new()
-        .memory_size(limits.memory_max_pages as usize * 65_536)
-        .build();
-    store.limiter(|state| &mut state.limits);
+fn apply_resource_limits(store: &mut Store<HostState>, limits: &GuestLimits) {
+    // The meter must live in the store data so the limiter closure can borrow
+    // it.
+    let bytes = u64::from(limits.memory_pages()) * PAGE_BYTES;
+    store.data_mut().memory = MemoryMeter::new(usize::try_from(bytes).unwrap_or(usize::MAX));
+    store.limiter(|state| &mut state.memory);
+    store.epoch_deadline_callback(|state| {
+        let stop = state.data().stop.as_ref();
+        Ok(if stop.is_some_and(|s| s.must_stop()) {
+            UpdateDeadline::Interrupt
+        } else {
+            UpdateDeadline::Continue(1)
+        })
+    });
     reset_call_limits(store, limits);
 }
 
-/// Re-arm the per-call budgets before every export call.
-///
-/// The epoch deadline counts down with each ticker increment and fuel is
-/// consumed cumulatively, so both must be reset per call — otherwise long-
-/// lived pooled instances would spend one call's budget across many calls.
-fn reset_call_limits(store: &mut Store<HostState>, limits: &EffectiveLimits) {
-    store.set_epoch_deadline(limits.deadline_ticks());
-    if let Some(fuel) = limits.fuel_per_call {
-        // Unreachable as the code stands: `build_engine(&limits)` enables
-        // `consume_fuel` iff `limits.fuel_per_call.is_some()`, and every store
-        // is built from the same `limits`, so this arm only runs on a
+/// Re-arm the per-call budgets: the clock starts now, with full fuel.
+fn reset_call_limits(store: &mut Store<HostState>, limits: &GuestLimits) {
+    store.data_mut().stop = Some(limits.start_clock());
+    store.set_epoch_deadline(1);
+    if let Some(fuel) = limits.fuel_per_call() {
+        // Unreachable as the code stands: `build_engine` enables
+        // `consume_fuel` iff the limits meter fuel, and every store
+        // is built from the same limits, so this arm only runs on a
         // fuel-enabled engine. It is `expect` rather than `let _` because it
         // is one refactor away from silently dropping the cap — a plugin would
-        // then run unmetered instead of trapping as `ResourceLimit`, with
-        // nothing to see. Plugins over budget trap out of fuel; the host
-        // surfaces that as `WasmError::ResourceLimit`.
+        // then run unmetered instead of trapping, with nothing to see.
         store
             .set_fuel(fuel)
             .expect("engine was built with consume_fuel enabled for this limits set");
+    }
+}
+
+/// Holds what runs in `store` from now on to `guest`'s clock, with full fuel.
+pub(crate) fn arm_call(store: &mut Store<HostState>, guest: &GuestCall) {
+    reset_call_limits(store, guest.limits());
+    store.data_mut().stop = Some(guest.stop_check());
+}
+
+/// The error of an instance that could not be built, a limit among them.
+///
+/// Instantiating runs the start functions of the component's modules and
+/// allocates their first memory, both under the limits of a call.
+fn instantiate_err(
+    world: &str,
+    limits: &GuestLimits,
+    store: &Store<HostState>,
+    e: &wasmtime::Error,
+) -> WasmError {
+    match classify_trap(world, e) {
+        limit @ WasmError::ResourceLimit(_) => limit,
+        _ if store.data().memory.refused() => WasmError::Limits(limits.error(PluginLimit::Memory)),
+        _ => WasmError::Instantiate(format!("{world} instantiate: {e}")),
     }
 }
 
@@ -1006,7 +1037,7 @@ fn reset_call_limits(store: &mut Store<HostState>, limits: &EffectiveLimits) {
 fn fresh_store(
     engine: &Engine,
     prepared: &PreparedComponent,
-    limits: &EffectiveLimits,
+    limits: &GuestLimits,
 ) -> Store<HostState> {
     let mut store = Store::new(
         engine,
@@ -1015,6 +1046,16 @@ fn fresh_store(
     );
     apply_resource_limits(&mut store, limits);
     store
+}
+
+/// A pool as large as the plugin's concurrent calls, which are counted before
+/// an instance is asked for: the pool itself never refuses one.
+fn pool_config(limits: &GuestLimits) -> crate::pool::PoolConfig {
+    let calls = limits.in_force().max_concurrent_calls;
+    crate::pool::PoolConfig {
+        max_instances: calls.map_or(usize::MAX, |n| n as usize),
+        ..crate::pool::PoolConfig::default()
+    }
 }
 
 /// Generic CM-plugin instance-cache factory.
@@ -1045,11 +1086,12 @@ where
     I: Send + 'static,
     P: Clone + Send + Sync + 'static,
     BP: FnOnce(&Component, &Linker<HostState>) -> Result<P, WasmError>,
-    MK: Fn(&P, Store<HostState>, EffectiveLimits) -> Result<I, WasmError> + Send + Sync + 'static,
+    MK: Fn(&P, Store<HostState>, &GuestLimits) -> Result<I, WasmError> + Send + Sync + 'static,
 {
     // Compile + link once; cache the artifact for cheap per-invoke
     // instantiation.
-    let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
+    let limits = Arc::clone(&prepared.limits);
+    let pool_config = pool_config(&limits);
     let engine = build_engine(&limits)?;
     let component = Component::from_binary(&engine, bytes)
         .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
@@ -1067,11 +1109,11 @@ where
         let instantiate = Arc::clone(&instantiate);
         move || -> Result<I, WasmError> {
             let store = fresh_store(&engine, &prepared, &limits);
-            instantiate(&pre, store, limits)
+            instantiate(&pre, store, &limits)
         }
     };
 
-    let pool = WasmInstancePool::new(crate::pool::PoolConfig::default(), factory)?;
+    let pool = WasmInstancePool::new(pool_config, factory)?;
     Ok(Arc::new(pool))
 }
 
@@ -1134,6 +1176,7 @@ fn apply_registration(
                 };
                 let adapter = Arc::new(ComponentScalarFn::new(
                     pool_ref,
+                    Arc::clone(&prepared.limits),
                     parsed_qname.clone(),
                     sig.clone(),
                 ));
@@ -1160,6 +1203,7 @@ fn apply_registration(
                 };
                 let adapter = Arc::new(ComponentAggregateFn::new(
                     pool_ref,
+                    Arc::clone(&prepared.limits),
                     parsed_qname.clone(),
                     sig.clone(),
                 ));
@@ -1188,6 +1232,7 @@ fn apply_registration(
                 };
                 let adapter = Arc::new(ComponentProcedure::new(
                     pool_ref,
+                    Arc::clone(&prepared.limits),
                     parsed_qname.clone(),
                     sig.clone(),
                 ));
@@ -1220,6 +1265,7 @@ fn apply_registration(
                 };
                 let adapter = Arc::new(crate::adapter_algorithm::ComponentAlgorithm::new(
                     pool_ref,
+                    Arc::clone(&prepared.limits),
                     registry,
                     parsed_qname.clone(),
                     sig,
@@ -1435,12 +1481,8 @@ fn build_scalar_pool(
         |pre, mut store, limits| {
             let bindings = pre
                 .instantiate(&mut store)
-                .map_err(|e| WasmError::Instantiate(format!("scalar-plugin instantiate: {e}")))?;
-            Ok(ScalarPluginInstance {
-                store,
-                bindings,
-                limits,
-            })
+                .map_err(|e| instantiate_err("scalar-plugin", limits, &store, &e))?;
+            Ok(ScalarPluginInstance { store, bindings })
         },
     )
 }
@@ -1466,14 +1508,10 @@ fn build_aggregate_pool(
                 .map_err(|e| WasmError::Instantiate(format!("aggregate-plugin pre-new: {e}")))
         },
         |pre, mut store, limits| {
-            let bindings = pre.instantiate(&mut store).map_err(|e| {
-                WasmError::Instantiate(format!("aggregate-plugin instantiate: {e}"))
-            })?;
-            Ok(AggregatePluginInstance {
-                store,
-                bindings,
-                limits,
-            })
+            let bindings = pre
+                .instantiate(&mut store)
+                .map_err(|e| instantiate_err("aggregate-plugin", limits, &store, &e))?;
+            Ok(AggregatePluginInstance { store, bindings })
         },
     )
 }
@@ -1499,14 +1537,10 @@ fn build_procedure_pool(
                 .map_err(|e| WasmError::Instantiate(format!("procedure-plugin pre-new: {e}")))
         },
         |pre, mut store, limits| {
-            let bindings = pre.instantiate(&mut store).map_err(|e| {
-                WasmError::Instantiate(format!("procedure-plugin instantiate: {e}"))
-            })?;
-            Ok(ProcedurePluginInstance {
-                store,
-                bindings,
-                limits,
-            })
+            let bindings = pre
+                .instantiate(&mut store)
+                .map_err(|e| instantiate_err("procedure-plugin", limits, &store, &e))?;
+            Ok(ProcedurePluginInstance { store, bindings })
         },
     )
 }
@@ -1520,7 +1554,8 @@ fn build_algorithm_pool(
     bytes: &[u8],
     prepared: &PreparedComponent,
 ) -> Result<Arc<WasmInstancePool<AlgorithmPluginInstance>>, WasmError> {
-    let limits = EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
+    let limits = Arc::clone(&prepared.limits);
+    let pool_config = pool_config(&limits);
     let engine = build_engine(&limits)?;
     let component = Component::from_binary(&engine, bytes)
         .map_err(|e| WasmError::InvalidWasm(format!("component compile: {e}")))?;
@@ -1544,14 +1579,10 @@ fn build_algorithm_pool(
         let mut store = fresh_store(&engine_owned, &prepared_owned, &limits);
         let bindings = pre
             .instantiate(&mut store)
-            .map_err(|e| WasmError::Instantiate(format!("algorithm-plugin instantiate: {e}")))?;
-        Ok(AlgorithmPluginInstance {
-            store,
-            bindings,
-            limits,
-        })
+            .map_err(|e| instantiate_err("algorithm-plugin", &limits, &store, &e))?;
+        Ok(AlgorithmPluginInstance { store, bindings })
     };
-    let pool = WasmInstancePool::new(crate::pool::PoolConfig::default(), factory)?;
+    let pool = WasmInstancePool::new(pool_config, factory)?;
     Ok(Arc::new(pool))
 }
 
@@ -1888,6 +1919,7 @@ mod tests {
     /// cargo-component; the enforcement mechanisms are identical).
     mod resource_limits {
         use super::*;
+        use std::time::Duration;
 
         fn empty_manifest() -> ComponentManifest {
             serde_json::from_str(r#"{"id":"a.b","version":"0.0.0"}"#).unwrap()
@@ -1901,57 +1933,119 @@ mod tests {
             Store::new(engine, HostState::new(CapabilitySet::new(), None))
         }
 
+        fn limits_of(manifest: ComponentManifest) -> Arc<GuestLimits> {
+            WasmLoader::new()
+                .prepare_parsed(manifest, &CapabilitySet::new())
+                .unwrap()
+                .limits
+        }
+
+        fn quotas(ms: u64, pages: u64, fuel: u64) -> CapabilitySet {
+            use uni_plugin::Capability;
+            CapabilitySet::from_iter_of([
+                Capability::WallClockMillisPerCall(ms),
+                Capability::MemoryBytes(pages * PAGE_BYTES),
+                Capability::FuelPerCall(fuel),
+            ])
+        }
+
+        const GREEDY: &str = r#"{"id":"a.b","version":"0.0.0",
+            "timeout_ms":120000,"memory_max_pages":64,"fuel_per_call":5000}"#;
+
+        /// The host's quotas hold for a plugin that asks for nothing; one that
+        /// asks for less gets less, and one that asks for more does not load.
         #[test]
         fn host_quotas_lower_the_limits() {
-            use uni_plugin::Capability;
-            let quotas = CapabilitySet::from_iter_of([
-                Capability::WallClockMillisPerCall(100),
-                Capability::MemoryBytes(3 * 65_536),
-                Capability::FuelPerCall(7),
-            ]);
-            let ceiling = EffectiveLimits {
-                timeout_ms: 100,
-                memory_max_pages: 3,
-                fuel_per_call: Some(7),
-            };
-            let greedy = manifest_with(
-                r#"{"id":"a.b","version":"0.0.0",
-                    "timeout_ms":120000,"memory_max_pages":64,"fuel_per_call":5000}"#,
-            );
             let loader = WasmLoader::new();
-            for manifest in [empty_manifest(), greedy] {
-                let prepared = loader.prepare_parsed(manifest, &quotas);
-                let limits =
-                    EffectiveLimits::resolve(&prepared.manifest).within(&prepared.effective);
-                assert_eq!(limits, ceiling);
-            }
-            let modest = manifest_with(r#"{"id":"a.b","version":"0.0.0","timeout_ms":50}"#);
-            let prepared = loader.prepare_parsed(modest, &quotas);
-            assert_eq!(
-                EffectiveLimits::resolve(&prepared.manifest)
-                    .within(&prepared.effective)
-                    .timeout_ms,
-                50,
-                "a quota does not raise what the plugin asked for"
-            );
+            let of = |json: &str| {
+                loader
+                    .prepare_parsed(manifest_with(json), &quotas(100, 3, 7))
+                    .map(|p| p.limits.in_force())
+            };
+            let host = of(r#"{"id":"a.b","version":"0.0.0"}"#).unwrap();
+            assert_eq!(host.call_timeout, Some(Duration::from_millis(100)));
+            assert_eq!(host.max_memory_bytes, Some(3 * PAGE_BYTES));
+            assert_eq!(host.fuel_per_call, Some(7));
+
+            let modest = of(r#"{"id":"a.b","version":"0.0.0","timeout_ms":50}"#).unwrap();
+            assert_eq!(modest.call_timeout, Some(Duration::from_millis(50)));
+            assert_eq!(modest.fuel_per_call, Some(7));
+
+            assert!(matches!(
+                of(GREEDY),
+                Err(WasmError::Limits(UniError::PluginRefused {
+                    reason: uni_common::PluginRefusal::LimitAboveHost,
+                    ..
+                }))
+            ));
         }
 
         #[test]
         fn effective_limits_defaults_and_overrides() {
-            // Undeclaring plugins get the host floors.
-            let defaults = EffectiveLimits::resolve(&empty_manifest());
-            assert_eq!(defaults.timeout_ms, DEFAULT_TIMEOUT_MS);
-            assert_eq!(defaults.memory_max_pages, DEFAULT_MEMORY_MAX_PAGES);
-            assert_eq!(defaults.fuel_per_call, None);
+            let defaults = limits_of(empty_manifest()).in_force();
+            assert_eq!(defaults, GuestRuntime::Wasm.defaults());
 
-            // Declared values win over the floors.
-            let declared = EffectiveLimits::resolve(&manifest_with(
-                r#"{"id":"a.b","version":"0.0.0",
-                    "timeout_ms":120000,"memory_max_pages":64,"fuel_per_call":5000}"#,
-            ));
-            assert_eq!(declared.timeout_ms, 120_000);
-            assert_eq!(declared.memory_max_pages, 64);
+            // Above the default time only when the host grants it.
+            let refused = WasmLoader::new()
+                .prepare_parsed(manifest_with(GREEDY), &CapabilitySet::new())
+                .map(|p| p.limits.in_force());
+            assert!(matches!(refused, Err(WasmError::Limits(_))), "{refused:?}");
+            let declared = WasmLoader::new()
+                .prepare_parsed(manifest_with(GREEDY), &quotas(120_000, 64, 5_000))
+                .unwrap()
+                .limits
+                .in_force();
+            assert_eq!(declared.call_timeout, Some(Duration::from_secs(120)));
+            assert_eq!(declared.max_memory_bytes, Some(64 * PAGE_BYTES));
             assert_eq!(declared.fuel_per_call, Some(5_000));
+        }
+
+        /// A statement that is cancelled stops the guest, whose own time is
+        /// far from over.
+        #[test]
+        fn a_cancelled_statement_interrupts_a_loop() {
+            use uni_common::statement_limits::{Interrupt, StatementLimits};
+            let limits = limits_of(empty_manifest());
+            let engine = build_engine(&limits).unwrap();
+            let module = wasmtime::Module::new(
+                &engine,
+                wat::parse_str(r#"(module (func (export "spin") (loop (br 0))))"#).unwrap(),
+            )
+            .unwrap();
+            let mut store = test_store(&engine);
+            apply_resource_limits(&mut store, &limits);
+            let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+            let spin = instance
+                .get_typed_func::<(), ()>(&mut store, "spin")
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            let statement = Arc::new(
+                StatementLimits::new(0, Duration::from_secs(60)).with_interrupt(move || {
+                    (started.elapsed() > Duration::from_millis(200)).then_some(Interrupt::Cancelled)
+                }),
+            );
+            let guest = statement.enter(|| limits.begin().unwrap());
+            arm_call(&mut store, &guest);
+            let err = classify_trap("spin", &spin.call(&mut store, ()).unwrap_err());
+            assert!(started.elapsed() < Duration::from_secs(20));
+            let limit = limit_reached(&guest, &err, false).expect("stopped by the statement");
+            assert!(matches!(
+                UniError::recover(&limit),
+                Some(UniError::Cancelled)
+            ));
+        }
+
+        /// Two memories count together, and a refusal is remembered.
+        #[test]
+        fn the_memory_limit_covers_all_memories_of_an_instance() {
+            use wasmtime::ResourceLimiter;
+            let mut meter = MemoryMeter::new(4 * 65_536);
+            assert!(meter.memory_growing(0, 3 * 65_536, None).unwrap());
+            assert!(!meter.memory_growing(0, 2 * 65_536, None).unwrap());
+            assert!(meter.refused());
+            assert!(meter.memory_growing(0, 65_536, None).unwrap());
+            assert!(!meter.table_growing(0, 1, None).unwrap());
         }
 
         /// THE timeout repro: an infinite pure-compute loop must trap with
@@ -1960,7 +2054,7 @@ mod tests {
         /// forever despite `timeout_ms` being configured.
         #[test]
         fn infinite_loop_traps_within_timeout() {
-            let limits = EffectiveLimits::resolve(&manifest_with(
+            let limits = limits_of(manifest_with(
                 r#"{"id":"a.b","version":"0.0.0","timeout_ms":200}"#,
             ));
             let engine = build_engine(&limits).unwrap();
@@ -2000,7 +2094,7 @@ mod tests {
         /// `memory.grow` past the cap fails (returns -1) instead of growing.
         #[test]
         fn memory_grow_beyond_cap_fails() {
-            let limits = EffectiveLimits::resolve(&manifest_with(
+            let limits = limits_of(manifest_with(
                 r#"{"id":"a.b","version":"0.0.0","memory_max_pages":4}"#,
             ));
             let engine = build_engine(&limits).unwrap();
@@ -2037,7 +2131,7 @@ mod tests {
         /// instances get the full `fuel_per_call` on every call.
         #[test]
         fn fuel_exhausts_and_resets_per_call() {
-            let limits = EffectiveLimits::resolve(&manifest_with(
+            let limits = limits_of(manifest_with(
                 r#"{"id":"a.b","version":"0.0.0","fuel_per_call":10000,"timeout_ms":30000}"#,
             ));
             let engine = build_engine(&limits).unwrap();

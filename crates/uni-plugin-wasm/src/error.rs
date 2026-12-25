@@ -43,6 +43,11 @@ pub enum WasmError {
     #[error("wasm plugin exceeded resource limit: {0}")]
     ResourceLimit(String),
 
+    /// A limit of the load is refused, or the guest went over one; the API
+    /// reports the wrapped error itself.
+    #[error(transparent)]
+    Limits(#[from] uni_common::UniError),
+
     /// The host registrar refused one of the plugin's registrations: a
     /// surface the registrar grants do not cover
     /// (`PluginError::CapabilityRequired`), or a qname already taken.

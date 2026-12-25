@@ -15,10 +15,11 @@ use datafusion::logical_expr::ColumnarValue;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::GuestLimits;
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 use uni_plugin_wasm_rt::ipc::{decode_batch, encode_batch};
 
-use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
+use crate::adapter_common::{call_guest, ipc_to_fn_err};
 use crate::loader::ScalarPluginInstance;
 use crate::pool::WasmInstancePool;
 
@@ -27,6 +28,7 @@ use crate::pool::WasmInstancePool;
 /// concurrent Cypher calls each acquire their own warm instance.
 pub struct ComponentScalarFn {
     pool: Arc<WasmInstancePool<ScalarPluginInstance>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     sig: FnSignature,
 }
@@ -45,10 +47,16 @@ impl ComponentScalarFn {
     #[must_use]
     pub fn new(
         pool: Arc<WasmInstancePool<ScalarPluginInstance>>,
+        limits: Arc<GuestLimits>,
         qname: QName,
         sig: FnSignature,
     ) -> Self {
-        Self { pool, qname, sig }
+        Self {
+            pool,
+            limits,
+            qname,
+            sig,
+        }
     }
 
     fn args_to_batch(&self, args: &[ColumnarValue], rows: usize) -> Result<RecordBatch, FnError> {
@@ -88,13 +96,13 @@ impl ScalarPluginFn for ComponentScalarFn {
         let batch = self.args_to_batch(args, rows)?;
         let bytes = encode_batch(&batch).map_err(ipc_to_fn_err)?;
 
-        let mut leased = acquire(&self.pool, "plugin")?;
         let qname_str = self.qname.to_string();
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .invoke_scalar(&qname_str, &bytes)
-            .map_err(|e| guest_call_to_fn_err(&format!("invoke_scalar `{qname_str}`"), e))?;
-        drop(leased);
+        let out_bytes = call_guest(
+            &self.pool,
+            &self.limits,
+            &format!("invoke_scalar `{qname_str}`"),
+            |instance| instance.invoke_scalar(&qname_str, &bytes),
+        )?;
 
         let out_batch = decode_batch(&out_bytes)
             .map_err(ipc_to_fn_err)?

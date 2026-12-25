@@ -17,16 +17,18 @@ use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
 use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::GuestLimits;
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 use uni_plugin_wasm_rt::ipc::{decode_batches, encode_batch};
 
-use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
+use crate::adapter_common::{ipc_to_fn_err, run_guest};
 use crate::loader::ProcedurePluginInstance;
 use crate::pool::WasmInstancePool;
 
 /// `ProcedurePlugin` adapter wrapping a CM procedure-plugin pool.
 pub struct ComponentProcedure {
     pool: Arc<WasmInstancePool<ProcedurePluginInstance>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     sig: ProcedureSignature,
     args_schema: SchemaRef,
@@ -47,6 +49,7 @@ impl ComponentProcedure {
     #[must_use]
     pub fn new(
         pool: Arc<WasmInstancePool<ProcedurePluginInstance>>,
+        limits: Arc<GuestLimits>,
         qname: QName,
         sig: ProcedureSignature,
     ) -> Self {
@@ -54,6 +57,7 @@ impl ComponentProcedure {
         let yields_schema = Arc::new(Schema::new(sig.yields.clone()));
         Self {
             pool,
+            limits,
             qname,
             sig,
             args_schema,
@@ -105,14 +109,16 @@ impl ProcedurePlugin for ComponentProcedure {
         let ipc = encode_batch(&batch).map_err(ipc_to_fn_err)?;
 
         let qname_str = self.qname.to_string();
-        let mut leased = acquire(&self.pool, "procedure")?;
-        let out_bytes = leased
-            .get_mut()
-            .invoke_procedure(&qname_str, &ipc)
-            .map_err(|e| guest_call_to_fn_err(&format!("invoke_procedure `{qname_str}`"), e))?;
-        drop(leased);
+        let guest = self.limits.begin()?;
+        let out_bytes = run_guest(
+            &self.pool,
+            &guest,
+            &format!("invoke_procedure `{qname_str}`"),
+            |instance| instance.invoke_procedure(&qname_str, &ipc),
+        )?;
 
         let batches = decode_batches(&out_bytes).map_err(ipc_to_fn_err)?;
+        guest.check_rows(batches.iter().map(|b| b.num_rows()).sum())?;
         for (i, b) in batches.iter().enumerate() {
             if b.schema().fields() != self.yields_schema.fields() {
                 return Err(FnError::new(

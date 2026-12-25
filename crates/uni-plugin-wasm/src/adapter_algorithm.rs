@@ -21,6 +21,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use uni_plugin::QName;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::GuestLimits;
 use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, AlgorithmSignature};
 use uni_plugin_builtin::algorithms::bridge::{
     AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
@@ -31,13 +32,14 @@ use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, SharedRegistry, WorkBudget, next_session_epoch,
 };
 
-use crate::adapter_common::{acquire, guest_call_to_fn_err};
+use crate::adapter_common::run_guest;
 use crate::loader::AlgorithmPluginInstance;
 use crate::pool::WasmInstancePool;
 
 /// `AlgorithmProvider` adapter wrapping a Component Model pool + session registry.
 pub struct ComponentAlgorithm {
     pool: Arc<WasmInstancePool<AlgorithmPluginInstance>>,
+    limits: Arc<GuestLimits>,
     registry: SharedRegistry,
     qname: QName,
     signature: AlgorithmSignature,
@@ -56,12 +58,14 @@ impl ComponentAlgorithm {
     #[must_use]
     pub fn new(
         pool: Arc<WasmInstancePool<AlgorithmPluginInstance>>,
+        limits: Arc<GuestLimits>,
         registry: SharedRegistry,
         qname: QName,
         signature: AlgorithmSignature,
     ) -> Self {
         Self {
             pool,
+            limits,
             registry,
             qname,
             signature,
@@ -106,6 +110,7 @@ impl AlgorithmProvider for ComponentAlgorithm {
         let output_fields = self.signature.output_fields.clone();
         let registry = Arc::clone(&self.registry);
         let pool = Arc::clone(&self.pool);
+        let limits = Arc::clone(&self.limits);
         let qname_str = self.qname.to_string();
 
         let stream = futures::stream::once(async move {
@@ -113,6 +118,8 @@ impl AlgorithmProvider for ComponentAlgorithm {
                 .await
                 .map_err(|e| projection_error("wasm algorithm", e))?;
             let graph = Arc::clone(&bound.primary);
+            // Begun after the projection: only the guest is timed.
+            let guest = limits.begin().map_err(external)?;
 
             // An explicit grant is authoritative and may raise the ceiling;
             // otherwise the size-derived default (proposal §9), sized across
@@ -125,6 +132,7 @@ impl AlgorithmProvider for ComponentAlgorithm {
                 budget,
                 Arena::new(arena_bytes, DEFAULT_ARENA_MAX_HANDLES),
             )
+            .with_deadline(guest.deadline())
             .with_declared_output(&output_fields);
             // The primary binds FIRST: `bind_graph` treats the first bind as the
             // primary projection, which `emit` keys its `nodeId` column to.
@@ -151,30 +159,29 @@ impl AlgorithmProvider for ComponentAlgorithm {
                     "session": sid, "graph": g, "args": json_args, "graphs": graphs,
                 }))
                 .map_err(|e| DataFusionError::Execution(format!("wasm algorithm input: {e}")))?;
-                let mut leased = acquire(&pool, "algorithm")
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 // The guest's failure as the scalar / procedure adapters
                 // report it (plugin code kept, reserved code or trap
-                // `CODE_GUEST_FAILED`, fuel or time `CODE_RESOURCE_LIMIT`),
+                // `CODE_GUEST_FAILED`, a limit `CODE_RESOURCE_LIMIT`),
                 // carried as the `FnError` itself.
-                leased
-                    .get_mut()
-                    .invoke_algorithm(&qname_str, &input)
-                    .map_err(|e| {
-                        DataFusionError::External(Box::new(guest_call_to_fn_err(
-                            &format!("invoke_algorithm `{qname_str}`"),
-                            e,
-                        )))
-                    })
+                run_guest(
+                    &pool,
+                    &guest,
+                    &format!("invoke_algorithm `{qname_str}`"),
+                    |instance| instance.invoke_algorithm(&qname_str, &input),
+                )
+                .map_err(external)
             })();
 
             let closed = registry.close(sid);
             let returned = match call_result {
                 Ok(returned) => returned,
                 Err(orig) => {
-                    // Classify from the closed session: a drained budget is a typed
-                    // Exhausted outcome (§5.2). This adapter sets no host wall-clock
-                    // deadline, so a Timeout is never inferred. Other faults verbatim.
+                    // Before anything the guest says: it was told to stop because
+                    // the statement was.
+                    guest.check_statement().map_err(external)?;
+                    // Classify from the closed session: an elapsed deadline is a
+                    // typed Timeout outcome and a drained budget a typed Exhausted
+                    // one (§5.2). Other faults verbatim.
                     let (spent, budget, crumbs) = closed.as_ref().map_or_else(
                         || (0, 0, Vec::new()),
                         |s| {
@@ -188,7 +195,7 @@ impl AlgorithmProvider for ComponentAlgorithm {
                     return Err(
                     uni_plugin_builtin::algorithms::graph_compute::error::incomplete_tag_after_guest(
                         &qname_str,
-                        false,
+                        guest.timed_out(),
                         spent,
                         budget,
                         started.elapsed().as_millis() as u64,
@@ -200,19 +207,31 @@ impl AlgorithmProvider for ComponentAlgorithm {
             };
             let mut closed =
                 closed.ok_or_else(|| DataFusionError::Execution("session vanished".into()))?;
-            output::finish(&mut closed, &schema_for_batch, &graph, || {
+            let batch = output::finish(&mut closed, &schema_for_batch, &graph, || {
                 Returned::from_json(&returned)
             })
-            .map_err(output_error)
+            .map_err(output_error)?;
+            // What the guest returned is counted with the call.
+            guest
+                .add_output(output::emitted_bytes(&batch))
+                .map_err(external)?;
+            Ok(batch)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
 }
 
+/// `e` with its cause, as an error of the stream.
+fn external(e: FnError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
 /// A failure to publish what the guest output, as its own [`FnError`].
-fn output_error(e: FnError) -> DataFusionError {
-    let mut err = FnError::new(e.code, format!("wasm algorithm emit: {}", e.message));
-    err.retryable = e.retryable;
-    DataFusionError::External(Box::new(err))
+///
+/// Its code, retry hint and cause stay: a limit of the session is still that
+/// limit.
+fn output_error(mut e: FnError) -> DataFusionError {
+    e.message = format!("wasm algorithm emit: {}", e.message);
+    external(e)
 }

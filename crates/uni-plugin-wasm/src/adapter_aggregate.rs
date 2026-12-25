@@ -18,16 +18,18 @@ use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
 use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::GuestLimits;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin_wasm_rt::ipc::{decode_batch, encode_batch};
 
-use crate::adapter_common::{acquire, guest_call_to_fn_err, ipc_to_fn_err};
+use crate::adapter_common::{call_guest, ipc_to_fn_err};
 use crate::loader::AggregatePluginInstance;
 use crate::pool::WasmInstancePool;
 
 /// `AggregatePluginFn` adapter wrapping a CM aggregate-plugin pool.
 pub struct ComponentAggregateFn {
     pool: Arc<WasmInstancePool<AggregatePluginInstance>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     sig: AggSignature,
 }
@@ -46,21 +48,26 @@ impl ComponentAggregateFn {
     #[must_use]
     pub fn new(
         pool: Arc<WasmInstancePool<AggregatePluginInstance>>,
+        limits: Arc<GuestLimits>,
         qname: QName,
         sig: AggSignature,
     ) -> Self {
-        Self { pool, qname, sig }
+        Self {
+            pool,
+            limits,
+            qname,
+            sig,
+        }
     }
 
     fn call_new(&self) -> Result<Vec<u8>, FnError> {
-        let mut leased = acquire(&self.pool, "aggregate")?;
         let qname_str = self.qname.to_string();
-        let state = leased
-            .get_mut()
-            .agg_new(&qname_str)
-            .map_err(|e| guest_call_to_fn_err(&format!("agg_new `{qname_str}`"), e))?;
-        drop(leased);
-        Ok(state)
+        call_guest(
+            &self.pool,
+            &self.limits,
+            &format!("agg_new `{qname_str}`"),
+            |instance| instance.agg_new(&qname_str),
+        )
     }
 }
 
@@ -78,6 +85,7 @@ impl AggregatePluginFn for ComponentAggregateFn {
             state,
             init_err,
             pool: Arc::clone(&self.pool),
+            limits: Arc::clone(&self.limits),
             qname: self.qname.to_string(),
             args_schema: build_args_schema(&self.sig),
             returns_field: build_returns_field(&self.sig),
@@ -89,6 +97,7 @@ struct ComponentAggregateAccumulator {
     state: Vec<u8>,
     init_err: Option<FnError>,
     pool: Arc<WasmInstancePool<AggregatePluginInstance>>,
+    limits: Arc<GuestLimits>,
     qname: String,
     args_schema: SchemaRef,
     returns_field: Field,
@@ -97,10 +106,10 @@ struct ComponentAggregateAccumulator {
 impl ComponentAggregateAccumulator {
     fn surface_init_err(&self) -> Result<(), FnError> {
         if let Some(e) = &self.init_err {
-            return Err(FnError::new(
-                e.code,
-                format!("aggregate init failed: {}", e.message),
-            ));
+            // Cloned, so that the error it reports stays its cause.
+            let mut err = e.clone();
+            err.message = format!("aggregate init failed: {}", e.message);
+            return Err(err);
         }
         Ok(())
     }
@@ -124,12 +133,12 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
                 )
             })?;
         let ipc = encode_batch(&batch).map_err(ipc_to_fn_err)?;
-        let mut leased = acquire(&self.pool, "aggregate")?;
-        let new_state = leased
-            .get_mut()
-            .agg_update(&self.qname, &self.state, &ipc)
-            .map_err(|e| guest_call_to_fn_err(&format!("agg_update `{}`", self.qname), e))?;
-        drop(leased);
+        let new_state = call_guest(
+            &self.pool,
+            &self.limits,
+            &format!("agg_update `{}`", self.qname),
+            |instance| instance.agg_update(&self.qname, &self.state, &ipc),
+        )?;
         self.state = new_state;
         Ok(())
     }
@@ -157,12 +166,12 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
             )
         })?;
         let ipc = encode_batch(&batch).map_err(ipc_to_fn_err)?;
-        let mut leased = acquire(&self.pool, "aggregate")?;
-        let new_state = leased
-            .get_mut()
-            .agg_merge(&self.qname, &self.state, &ipc)
-            .map_err(|e| guest_call_to_fn_err(&format!("agg_merge `{}`", self.qname), e))?;
-        drop(leased);
+        let new_state = call_guest(
+            &self.pool,
+            &self.limits,
+            &format!("agg_merge `{}`", self.qname),
+            |instance| instance.agg_merge(&self.qname, &self.state, &ipc),
+        )?;
         self.state = new_state;
         Ok(())
     }
@@ -174,12 +183,12 @@ impl PluginAccumulator for ComponentAggregateAccumulator {
 
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         self.surface_init_err()?;
-        let mut leased = acquire(&self.pool, "aggregate")?;
-        let out_bytes = leased
-            .get_mut()
-            .agg_evaluate(&self.qname, &self.state)
-            .map_err(|e| guest_call_to_fn_err(&format!("agg_evaluate `{}`", self.qname), e))?;
-        drop(leased);
+        let out_bytes = call_guest(
+            &self.pool,
+            &self.limits,
+            &format!("agg_evaluate `{}`", self.qname),
+            |instance| instance.agg_evaluate(&self.qname, &self.state),
+        )?;
         let batch = decode_batch(&out_bytes)
             .map_err(ipc_to_fn_err)?
             .ok_or_else(|| {
