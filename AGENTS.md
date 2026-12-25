@@ -117,6 +117,18 @@
   `dead` with the issue that removes or wires it. Register a new option
   parser or single-consumer site there when you add one.
 
+## Names — invariants
+- **Look a label or relationship type up by its exact name only**:
+  `Schema::resolve_label`, `resolve_edge_type`, `label_id_by_name`,
+  `edge_type_id_by_name`. Case matters; another case is a hint, never a match.
+- **A name that leaves the engine goes through `names::as_written`** (columns,
+  errors, EXPLAIN, policies). Inside a plan a variable has no `.`; the parser
+  encodes it with `names::in_plan`.
+- **Make the path of a table or index only with `table_names::StoredNames`**
+  (through `LanceDirectory` or `ReadCut::stored_names`), and read it back with
+  `table_of_file` / `label_of_index_dir`. A path built from a name puts `Paper`
+  and `paper` in one directory where the file system ignores case.
+
 ## Failed lookups — invariant
 - **A failed lookup is an error, never absence.** Propagate it with its type; only
   a not-found error (`store_utils::is_not_found`, `is_dataset_not_found`) means
