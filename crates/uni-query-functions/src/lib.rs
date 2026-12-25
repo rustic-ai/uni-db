@@ -11,6 +11,7 @@
 pub mod custom_functions;
 pub use uni_common::cypher_sum;
 pub mod cypher_type_coerce;
+mod dated_text;
 pub mod datetime;
 pub mod df_expr;
 pub mod df_udfs;

@@ -9,7 +9,8 @@
 use anyhow::{Result, anyhow};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use uni_common::{TemporalValue, UniError, Value, statement_limits};
+use uni_common::value::EntityRef;
+use uni_common::{TemporalValue, UniError, Value, semantics, statement_limits};
 
 use crate::datetime::{
     CypherDuration, TemporalType, add_cypher_duration_to_date, add_cypher_duration_to_datetime,
@@ -50,8 +51,10 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
     }
 
     match op {
-        BinaryOp::Eq => Ok(cypher_eq(left, right).map_or(Value::Null, Value::Bool)),
-        BinaryOp::NotEq => Ok(cypher_eq(left, right).map_or(Value::Null, |b| Value::Bool(!b))),
+        BinaryOp::Eq => Ok(semantics::equals(left, right).map_or(Value::Null, Value::Bool)),
+        BinaryOp::NotEq => {
+            Ok(semantics::equals(left, right).map_or(Value::Null, |b| Value::Bool(!b)))
+        }
         BinaryOp::And => eval_logical(left, right, "AND", false),
         BinaryOp::Or => eval_logical(left, right, "OR", true),
         BinaryOp::Xor => {
@@ -64,10 +67,10 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
                 _ => Value::Null,
             })
         }
-        BinaryOp::Gt => eval_comparison(left, right, |ordering| ordering.is_gt()),
-        BinaryOp::Lt => eval_comparison(left, right, |ordering| ordering.is_lt()),
-        BinaryOp::GtEq => eval_comparison(left, right, |ordering| ordering.is_ge()),
-        BinaryOp::LtEq => eval_comparison(left, right, |ordering| ordering.is_le()),
+        BinaryOp::Gt => Ok(eval_comparison(left, right, Ordering::is_gt)),
+        BinaryOp::Lt => Ok(eval_comparison(left, right, Ordering::is_lt)),
+        BinaryOp::GtEq => Ok(eval_comparison(left, right, Ordering::is_ge)),
+        BinaryOp::LtEq => Ok(eval_comparison(left, right, Ordering::is_le)),
         BinaryOp::Contains => Ok(eval_string_predicate(left, right, |l, r| l.contains(r))),
         BinaryOp::StartsWith => Ok(eval_string_predicate(left, right, |l, r| l.starts_with(r))),
         BinaryOp::EndsWith => Ok(eval_string_predicate(left, right, |l, r| l.ends_with(r))),
@@ -115,13 +118,12 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
 /// A logical operand as a Kleene truth value: `Some(bool)` or `None` for
 /// NULL; any other value is a type error.
 fn logical_operand(value: &Value, op_name: &str) -> Result<Option<bool>> {
-    match value {
-        Value::Bool(b) => Ok(Some(*b)),
-        Value::Null => Ok(None),
-        other => Err(anyhow!(
-            "InvalidArgumentType: {op_name} requires boolean arguments, got {other:?}"
-        )),
-    }
+    semantics::truth(value).map_err(|e| {
+        anyhow!(
+            "InvalidArgumentType: {op_name} requires boolean arguments, got {}",
+            e.found()
+        )
+    })
 }
 
 /// `AND` (`dominant` false) or `OR` (`dominant` true) under Kleene logic.
@@ -314,142 +316,58 @@ pub fn cypher_numeric_cmp(left: &Value, right: &Value) -> Option<Option<Ordering
     })
 }
 
-/// Deep equality comparison with Cypher-compliant numeric coercion and 3-valued logic.
-/// Returns Some(bool) for True/False, and None for Null/Unknown.
-pub fn cypher_eq(left: &Value, right: &Value) -> Option<bool> {
-    if left.is_null() || right.is_null() {
-        return None;
+/// Whether `item`, an item of a list, is `element` for `element IN list`.
+///
+/// [`semantics::equals`], and also true of a node or a relationship and the
+/// integer that is its id, on either side. That is an extension: a list of ids,
+/// from a parameter or a recursive working set, selects the entities, and the
+/// planner puts an entity's id in its place on the left of `IN`. An id written
+/// as text is only text.
+#[must_use]
+pub fn is_list_item(element: &Value, item: &Value) -> Option<bool> {
+    let is_id = |entity: EntityRef, id: i64| {
+        let own = match entity {
+            EntityRef::Vertex(vid) => vid.as_u64(),
+            EntityRef::Edge(eid) => eid.as_u64(),
+        };
+        // A negative integer is no id.
+        u64::try_from(id) == Ok(own)
+    };
+    match (element, item) {
+        (Value::Int(id), other) | (other, Value::Int(id)) => match other.entity_ref() {
+            Some(entity) => Some(is_id(entity, *id)),
+            None => semantics::equals(element, item),
+        },
+        _ => semantics::equals(element, item),
     }
-
-    // Numbers compare by exact value: `1 = 1.0`, `2^53 + 1 <> 2^53`.
-    if let Some(ord) = cypher_numeric_cmp(left, right) {
-        return Some(ord == Some(Ordering::Equal));
-    }
-
-    // Graph entities compare by identity, never structurally.
-    //
-    // Two nodes are the same node iff they have the same id — properties and
-    // labels are attributes of that one entity, not part of what distinguishes
-    // it. Without this arm the derived `PartialEq` on `Node` compared the vid,
-    // the labels *and* the whole property map, so the same node hydrated with
-    // different property sets on either side of the comparison comes back
-    // unequal. That is a well-formed wrong answer with no error: `n IN [n]`
-    // returned false.
-    //
-    // The `Value::Map` arm below already does exactly this for the legacy
-    // `_vid` / `_eid` map encoding of an entity; the typed `Node` / `Edge`
-    // variants were simply never given the same treatment. `=` did not expose
-    // it because the planner lowers node equality to a VID comparison — only
-    // the paths routed through `cypher_eq` (`IN`, list membership) inherited
-    // the structural comparison.
-    // Asked once, through `entity_ref`, so the four encoding pairings cannot
-    // disagree. The previous arms matched `Node`/`Node` and `Edge`/`Edge` and
-    // left the *mixed* pairings to fall through to structural comparison, so
-    // one vertex compared to itself was `false` whenever the two sides came
-    // from different producers — a pattern comprehension emits a native
-    // `Value::Node`, a scan projection emits the `_vid` map, and nothing makes
-    // a path produce one rather than the other.
-    //
-    // `EntityRef` carries the vertex/edge distinction, so a node and an edge
-    // sharing a number remain unequal without a separate arm for it.
-    match (left.entity_ref(), right.entity_ref()) {
-        (Some(l), Some(r)) => return Some(l == r),
-        // An entity is not equal to a non-entity. Numbers were settled above,
-        // so the other side here is a list, a plain map or a scalar.
-        (Some(_), None) | (None, Some(_)) => return Some(false),
-        (None, None) => {}
-    }
-
-    // Structural equality for Lists
-    if let (Value::List(l), Value::List(r)) = (left, right) {
-        if l.len() != r.len() {
-            return Some(false);
-        }
-        let mut has_null = false;
-        for (lv, rv) in l.iter().zip(r.iter()) {
-            match cypher_eq(lv, rv) {
-                Some(false) => return Some(false),
-                None => has_null = true,
-                Some(true) => {}
-            }
-        }
-        return if has_null { None } else { Some(true) };
-    }
-
-    // Structural equality for Maps
-    if let (Value::Map(l), Value::Map(r)) = (left, right) {
-        // Entity maps never reach here — `entity_ref` above answered for them.
-        // The arms that used to live at this point compared the raw `_vid`
-        // *values* with derived equality, so `Int(7)` and `String("7")` for one
-        // vertex disagreed; `entity_ref` normalises both.
-
-        if l.len() != r.len() {
-            return Some(false);
-        }
-
-        let mut has_null = false;
-        for (k, lv) in l {
-            if let Some(rv) = r.get(k) {
-                match cypher_eq(lv, rv) {
-                    Some(false) => return Some(false),
-                    None => has_null = true,
-                    Some(true) => {}
-                }
-            } else {
-                return Some(false);
-            }
-        }
-        return if has_null { None } else { Some(true) };
-    }
-
-    // Fallback to standard equality for other types (String, Bool)
-    Some(left == right)
 }
 
-/// Evaluate IN operator.
+/// Evaluate `left IN right`.
+///
+/// True when an item is `left` ([`is_list_item`]); otherwise NULL when that is
+/// unknown of an item, and false when it is not. NULL is in no list, and
+/// unknown in any but the empty one.
+///
+/// # Errors
+///
+/// When `right` is not a list.
 pub fn eval_in_op(left: &Value, right: &Value) -> Result<Value> {
-    if let Value::List(arr) = right {
-        let mut has_null = false;
-        // Check exact match using cypher_eq (handles numeric coercion and node identity)
-        for item in arr {
-            match cypher_eq(left, item) {
-                Some(true) => return Ok(Value::Bool(true)),
-                None => has_null = true,
-                _ => {}
-            }
+    let Value::List(items) = right else {
+        return Err(anyhow!("Right side of IN must be a list"));
+    };
+    let mut unknown = false;
+    for item in items {
+        match is_list_item(left, item) {
+            Some(true) => return Ok(Value::Bool(true)),
+            None => unknown = true,
+            Some(false) => {}
         }
-
-        // Fallback: an entity tested against a list of *raw ids* rather than of
-        // entities — a `$vids` parameter, a single-column working set. This
-        // tested `Value::Map` carrying `_vid`, so the same vertex arriving as a
-        // native `Value::Node` was simply not in the list, and an edge had no
-        // arm at all. Asking `entity_ref` covers both encodings and both kinds.
-        if let Some(entity) = left.entity_ref() {
-            let (id_u64, id_str) = match entity {
-                uni_common::value::EntityRef::Vertex(vid) => (vid.as_u64(), vid.to_string()),
-                uni_common::value::EntityRef::Edge(eid) => (eid.as_u64(), eid.to_string()),
-            };
-            for item in arr {
-                match item {
-                    Value::String(s) if s == &id_str => return Ok(Value::Bool(true)),
-                    // A negative integer is not an id; casting it would wrap to
-                    // a huge u64 rather than simply failing to match.
-                    Value::Int(n) if *n >= 0 && *n as u64 == id_u64 => {
-                        return Ok(Value::Bool(true));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if has_null {
-            Ok(Value::Null)
-        } else {
-            Ok(Value::Bool(false))
-        }
-    } else {
-        Err(anyhow!("Right side of IN must be a list"))
     }
+    Ok(if unknown {
+        Value::Null
+    } else {
+        Value::Bool(false)
+    })
 }
 
 fn eval_string_predicate(left: &Value, right: &Value, check: fn(&str, &str) -> bool) -> Value {
@@ -958,192 +876,14 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
     eval_numeric_op(left, right, |a, b| a / b)
 }
 
-/// Helper for comparisons between two values with temporal awareness and structural support.
+/// Evaluates `<`, `<=`, `>` or `>=`, the operator that `holds` for some orders.
 ///
-/// Per Cypher semantics:
-/// - NULL compared with anything returns NULL
-/// - Incompatible types (e.g., string vs int) return NULL, not an error
-fn eval_comparison<F>(left: &Value, right: &Value, check: F) -> Result<Value>
-where
-    F: Fn(Ordering) -> bool,
-{
-    // Handle NULL inputs - any comparison with NULL returns NULL
-    if left.is_null() || right.is_null() {
-        return Ok(Value::Null);
-    }
-
-    // Handle NaN - NaN vs number returns false, NaN vs non-number returns null (cross-type)
-    let left_nan = left.as_f64().is_some_and(|f| f.is_nan());
-    let right_nan = right.as_f64().is_some_and(|f| f.is_nan());
-    if left_nan || right_nan {
-        if left_nan && right_nan {
-            return Ok(Value::Bool(false));
-        }
-        let other = if left_nan { right } else { left };
-        if other.as_f64().is_some() {
-            return Ok(Value::Bool(false)); // NaN vs number
-        }
-        return Ok(Value::Null); // NaN vs non-number (cross-type)
-    }
-
-    let ord = cypher_partial_cmp(left, right);
-    match ord {
-        Some(o) => Ok(Value::Bool(check(o))),
-        None => Ok(Value::Null),
-    }
-}
-
-/// Deep partial comparison with Cypher-compliant numeric coercion and structural support.
-fn cypher_partial_cmp(left: &Value, right: &Value) -> Option<Ordering> {
-    if left.is_null() || right.is_null() {
-        return None;
-    }
-
-    let left_temporal = temporal_from_value(left);
-    let right_temporal = temporal_from_value(right);
-    if let (Some(l), Some(r)) = (&left_temporal, &right_temporal) {
-        return temporal_partial_cmp(l, r);
-    }
-    if let (Some(_), Value::String(rs)) = (&left_temporal, right) {
-        let ls = left.to_string();
-        if let (Some(lt), Some(rt)) = (classify_temporal(&ls), classify_temporal(rs))
-            && lt == rt
-        {
-            return temporal_string_cmp(&ls, rs, lt);
-        }
-        return None;
-    }
-    if let (Value::String(ls), Some(_)) = (left, &right_temporal) {
-        let rs = right.to_string();
-        if let (Some(lt), Some(rt)) = (classify_temporal(ls), classify_temporal(&rs))
-            && lt == rt
-        {
-            return temporal_string_cmp(ls, &rs, lt);
-        }
-        return None;
-    }
-
-    // Number vs Number, by exact value.
-    if let Some(ord) = cypher_numeric_cmp(left, right) {
-        return ord;
-    }
-
-    // String vs String (includes temporal string comparison for ISO-format strings)
-    if let (Some(l), Some(r)) = (left.as_str(), right.as_str()) {
-        // Temporal-aware comparison
-        if let (Some(lt), Some(rt)) = (classify_temporal(l), classify_temporal(r))
-            && lt == rt
-        {
-            let res = temporal_string_cmp(l, r, lt);
-            if res.is_some() {
-                return res;
-            }
-        }
-        return l.partial_cmp(r);
-    }
-
-    // Boolean vs Boolean
-    if let (Some(l), Some(r)) = (left.as_bool(), right.as_bool()) {
-        return l.partial_cmp(&r);
-    }
-
-    // Array vs Array (Lexicographic)
-    if let (Value::List(l), Value::List(r)) = (left, right) {
-        for (lv, rv) in l.iter().zip(r.iter()) {
-            match cypher_partial_cmp(lv, rv) {
-                Some(Ordering::Equal) => continue,
-                other => return other,
-            }
-        }
-        return l.len().partial_cmp(&r.len());
-    }
-
-    // Maps are not orderable in Cypher, only comparable for equality
-    None
-}
-
-/// Compare two TemporalValues directly using numeric representation.
-pub(crate) fn temporal_partial_cmp(
-    left: &TemporalValue,
-    right: &TemporalValue,
-) -> Option<Ordering> {
-    match (left, right) {
-        (
-            TemporalValue::Date {
-                days_since_epoch: l,
-            },
-            TemporalValue::Date {
-                days_since_epoch: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::LocalTime {
-                nanos_since_midnight: l,
-            },
-            TemporalValue::LocalTime {
-                nanos_since_midnight: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::Time {
-                nanos_since_midnight: lm,
-                offset_seconds: lo,
-            },
-            TemporalValue::Time {
-                nanos_since_midnight: rm,
-                offset_seconds: ro,
-            },
-        ) => {
-            // Compare in UTC: local_nanos - offset
-            let l_utc = *lm as i128 - (*lo as i128) * 1_000_000_000;
-            let r_utc = *rm as i128 - (*ro as i128) * 1_000_000_000;
-            Some(l_utc.cmp(&r_utc))
-        }
-        (
-            TemporalValue::LocalDateTime {
-                nanos_since_epoch: l,
-            },
-            TemporalValue::LocalDateTime {
-                nanos_since_epoch: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::DateTime {
-                nanos_since_epoch: l,
-                ..
-            },
-            TemporalValue::DateTime {
-                nanos_since_epoch: r,
-                ..
-            },
-        ) => {
-            // Both are in UTC, so direct comparison
-            Some(l.cmp(r))
-        }
-        // BTIC intervals: use canonical (lo, hi, meta) total order from Btic::Ord
-        (
-            TemporalValue::Btic {
-                lo: l_lo,
-                hi: l_hi,
-                meta: l_meta,
-            },
-            TemporalValue::Btic {
-                lo: r_lo,
-                hi: r_hi,
-                meta: r_meta,
-            },
-        ) => match (
-            uni_btic::Btic::new(*l_lo, *l_hi, *l_meta),
-            uni_btic::Btic::new(*r_lo, *r_hi, *r_meta),
-        ) {
-            (Ok(l), Ok(r)) => Some(l.cmp(&r)),
-            _ => None,
-        },
-        // Durations are not orderable
-        (TemporalValue::Duration { .. }, TemporalValue::Duration { .. }) => None,
-        // Different temporal types are not comparable
-        _ => None,
-    }
+/// The answer is NULL when the values do not compare
+/// ([`uni_common::semantics::compare`]).
+fn eval_comparison(left: &Value, right: &Value, holds: fn(Ordering) -> bool) -> Value {
+    crate::dated_text::compare(left, right)
+        .test(holds)
+        .map_or(Value::Null, Value::Bool)
 }
 
 /// Extract a `TemporalValue` from any `Value` variant that can represent one.
@@ -1243,79 +983,6 @@ pub fn temporal_from_map_wrapper(
         });
     }
     None
-}
-
-/// Compare two temporal strings of the same type.
-fn temporal_string_cmp(l: &str, r: &str, ttype: TemporalType) -> Option<Ordering> {
-    match ttype {
-        TemporalType::Date => {
-            let ld = chrono::NaiveDate::parse_from_str(l, "%Y-%m-%d").ok();
-            let rd = chrono::NaiveDate::parse_from_str(r, "%Y-%m-%d").ok();
-            ld.and_then(|l| rd.map(|r| l.cmp(&r)))
-        }
-        TemporalType::LocalTime => {
-            let lt = parse_time_for_cmp(l).ok();
-            let rt = parse_time_for_cmp(r).ok();
-            lt.and_then(|l| rt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::Time => {
-            let ln = time_with_tz_to_utc_nanos(l).ok();
-            let rn = time_with_tz_to_utc_nanos(r).ok();
-            ln.and_then(|l| rn.map(|r| l.cmp(&r)))
-        }
-        TemporalType::LocalDateTime => {
-            let ldt = parse_local_datetime_for_cmp(l).ok();
-            let rdt = parse_local_datetime_for_cmp(r).ok();
-            ldt.and_then(|l| rdt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::DateTime => {
-            let ldt = parse_datetime_utc(l).ok();
-            let rdt = parse_datetime_utc(r).ok();
-            ldt.and_then(|l| rdt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::Duration => None, // Durations are not orderable
-        TemporalType::Btic => None,     // BTIC comparison uses packed byte ordering
-    }
-}
-
-/// Parse a time string for comparison.
-fn parse_time_for_cmp(s: &str) -> Result<chrono::NaiveTime> {
-    chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M:%S"))
-        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M"))
-        .map_err(|_| anyhow!("Cannot parse time: {}", s))
-}
-
-/// Parse a local datetime string for comparison.
-fn parse_local_datetime_for_cmp(s: &str) -> Result<chrono::NaiveDateTime> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
-        .map_err(|_| anyhow!("Cannot parse localdatetime: {}", s))
-}
-
-const NANOS_PER_SECOND_CMP: i64 = 1_000_000_000;
-
-/// Normalize a time-with-timezone string to UTC nanoseconds for comparison.
-fn time_with_tz_to_utc_nanos(s: &str) -> Result<i64> {
-    use chrono::Timelike;
-    let (_, time, tz_info) = crate::datetime::parse_datetime_with_tz(s)?;
-    let local_nanos = time.hour() as i64 * 3_600 * NANOS_PER_SECOND_CMP
-        + time.minute() as i64 * 60 * NANOS_PER_SECOND_CMP
-        + time.second() as i64 * NANOS_PER_SECOND_CMP
-        + time.nanosecond() as i64;
-
-    // Subtract timezone offset to get UTC
-    let offset_secs: i64 = match tz_info {
-        Some(ref tz) => {
-            let today = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
-            let ndt = chrono::NaiveDateTime::new(today, time);
-            tz.offset_for_local(&ndt)?.local_minus_utc() as i64
-        }
-        None => 0,
-    };
-
-    Ok(local_nanos - offset_secs * NANOS_PER_SECOND_CMP)
 }
 
 // ============================================================================
@@ -2829,9 +2496,9 @@ fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
 mod tests {
 
     mod mixed_entity_encodings {
-        use super::super::cypher_eq;
         use std::collections::HashMap;
         use uni_common::core::id::Eid;
+        use uni_common::semantics::equals as cypher_eq;
         use uni_common::value::{Edge, Node};
         use uni_common::{Value, Vid};
 
@@ -3598,7 +3265,7 @@ mod tests {
             Value::Bool(true)
         );
 
-        // NaN = 'a' → false (structural mismatch at cypher_eq fallback)
+        // NaN = 'a' → false (different kinds)
         assert_eq!(
             eval_binary_op(&nan, &BinaryOp::Eq, &s("a")).unwrap(),
             Value::Bool(false)

@@ -11,7 +11,7 @@ thread_local! {
     /// Element-against-item equality checks made by this module on this thread.
     ///
     /// A deterministic stand-in for wall time: the cost of `IN` is the number
-    /// of `entity_aware_eq` calls, and a test can read that exactly.
+    /// of `is_list_item` calls, and a test can read that exactly.
     static COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -21,11 +21,11 @@ pub(super) fn take_comparisons() -> u64 {
     COMPARISONS.with(|c| c.replace(0))
 }
 
-/// One element-against-item equality check, counted under test.
-fn item_eq(element: &Value, item: &Value) -> Option<bool> {
+/// [`is_list_item`], counted under test.
+fn check_item(element: &Value, item: &Value) -> Option<bool> {
     #[cfg(test)]
     COMPARISONS.with(|c| c.set(c.get() + 1));
-    entity_aware_eq(element, item)
+    is_list_item(element, item)
 }
 
 /// Cypher `element IN items` by a linear scan of `items`.
@@ -44,7 +44,7 @@ pub(super) fn scan_membership(element: &Value, items: &[Value]) -> Value {
     }
     let mut has_null = false;
     for item in items {
-        match item_eq(element, item) {
+        match check_item(element, item) {
             Some(true) => return Value::Bool(true),
             None => has_null = true,
             Some(false) => {}
@@ -59,7 +59,7 @@ pub(super) fn scan_membership(element: &Value, items: &[Value]) -> Value {
 
 /// Whether `value` is compared by a key the index can bucket.
 ///
-/// These are the kinds for which `entity_aware_eq` never returns `None` against
+/// These are the kinds for which `is_list_item` never returns `None` against
 /// another such kind, and returns `Some(true)` only for an equal
 /// `encode_cypher_join_key` — or, for an entity against a bare `Int` id, for
 /// the same id, which [`InListIndex`] looks up separately. Lists, maps, vectors,
@@ -78,7 +78,7 @@ fn is_bucketable(value: &Value) -> bool {
         )
 }
 
-/// The id `entity_aware_eq` compares an entity by when the other side is a
+/// The id `is_list_item` compares an entity by when the other side is a
 /// bare integer.
 fn entity_id(value: &Value) -> Option<i64> {
     value.entity_ref().map(|e| match e {
@@ -97,10 +97,10 @@ fn entity_id(value: &Value) -> Option<i64> {
 /// Answers are exactly the scan's ([`scan_membership`]):
 ///
 /// - A bucketable element (see [`is_bucketable`]) is compared, through the same
-///   `entity_aware_eq`, against the items sharing its join key, the entities
-///   or bare ids that `entity_aware_eq` equates with it across that key, and
+///   `is_list_item`, against the items sharing its join key, the entities
+///   or bare ids that `is_list_item` equates with it across that key, and
 ///   every non-bucketable item. Any other item is a bucketable kind with a
-///   different key, which `entity_aware_eq` answers `Some(false)` for, so
+///   different key, which `is_list_item` answers `Some(false)` for, so
 ///   skipping it changes neither the match nor the `null` outcome.
 /// - The key is only a necessary condition for equality (integers above 2^53
 ///   can share one), so a key hit is re-checked, never trusted.
@@ -166,7 +166,7 @@ impl<'a> InListIndex<'a> {
             .chain(entity_items)
             .chain(&self.residual)
         {
-            match item_eq(element, &self.items[pos]) {
+            match check_item(element, &self.items[pos]) {
                 Some(true) => return Value::Bool(true),
                 None => has_null = true,
                 Some(false) => {}

@@ -137,7 +137,8 @@ pub mod handle {
     //! Two equal values interned apart have different handles, and an interned
     //! value and an equal inline one always differ. So nothing may group,
     //! deduplicate, join or look up by the bytes of a `LargeBinary` value: key
-    //! it by `uni_query_functions`' `canonical_cypher_value_key` (what
+    //! it by [`crate::semantics::equivalence_key`], or a column of values by
+    //! `uni_query_functions`' `canonical_cypher_value_key` (what
     //! `DISTINCT`, grouping, `UNION` and `PARTITION BY` do) or decode it. Bytes
     //! are no key without handles either: `1` and `1.0` are equal and encode
     //! apart. The canonical key of a long value is a digest, computed once per

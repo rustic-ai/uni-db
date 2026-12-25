@@ -418,7 +418,7 @@ use chrono::Timelike as _;
 /// equals `NaN` (so `Eq`'s reflexivity holds). `Hash` is consistent with this:
 /// all zeros hash alike and all NaNs hash alike. All other floats compare and
 /// hash by their (canonical) bit representation. This affects only internal
-/// bucketing — Cypher `=`/`IN`/`DISTINCT` route through `cypher_eq`, not here.
+/// bucketing — Cypher `=`/`IN`/`DISTINCT` follow [`crate::semantics`], not this.
 /// The identity of a graph entity, independent of how a [`Value`] encodes it.
 ///
 /// Produced by [`Value::entity_ref`]. `Copy`, `Eq`, `Hash` and `Ord` so that
@@ -1733,11 +1733,7 @@ impl PartialEq for Value {
         // sets on either side came back unequal, and the two encodings of one
         // vertex were never equal at all.
         //
-        // The comment this impl used to carry — that it affects only internal
-        // bucketing because Cypher routes through `cypher_eq` — was not true.
-        // `HashSet<Value>` backs `count(DISTINCT …)` and the recursive-CTE
-        // cycle-detection set, and Locy's `values_equal` falls through to here,
-        // so this equality reaches results.
+        // This is not Cypher's equality, which is [`crate::semantics::equals`].
         match (self.entity_ref(), other.entity_ref()) {
             (Some(a), Some(b)) => return a == b,
             // An entity is never equal to a non-entity.
@@ -3495,9 +3491,8 @@ mod tests {
         /// `Value`'s own `==` compares entities by identity, so a site that
         /// never heard of `entity_ref` still gets the right answer.
         ///
-        /// This is the boundary fix: `HashSet<Value>` backs `count(DISTINCT …)`
-        /// and the recursive-CTE cycle-detection set, and Locy's `values_equal`
-        /// falls through to here, so this operator reaches user-visible results.
+        /// Cypher's own equality is `semantics::equals`; this is what a map or a
+        /// set of `Value`s and a Rust caller compare with.
         #[test]
         fn value_equality_compares_entities_by_identity() {
             let mut props = HashMap::new();

@@ -236,10 +236,8 @@ fn invoke_list_compare(left: &Value, right: &Value, op: &str) -> Option<bool> {
     }
 }
 
-/// `cypher_value_cmp` (df_udfs.rs) had no `Value::Temporal` arm, so temporals fell
-/// through to `_ => None` and every list-of-temporals comparison returned NULL —
-/// while the interpreter path (`expr_eval::cypher_partial_cmp`) compared them
-/// correctly. This pins the two paths together.
+/// Lists of temporals compare by their values. The list comparison once knew no
+/// temporal and answered NULL, while the interpreter compared them correctly.
 #[test]
 fn repro_cypher_value_cmp_missing_temporal_arm() {
     let date = |days: i32| {

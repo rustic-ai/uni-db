@@ -22,13 +22,13 @@
 //! Cypher equivalence.
 //!
 //! An integer compared with a float is compared exactly, by value, as
-//! `cypher_eq` and `cypher_partial_cmp` do; it is never widened to `f64`,
+//! `uni_common::semantics` does; it is never widened to `f64`,
 //! which rounds above 2^53.
 
 use super::*;
 use arrow::compute::kernels::cast::cast;
 use uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
-use uni_common::cypher_value_codec::{TAG_FLOAT, is_handle};
+use uni_common::cypher_value_codec::is_handle;
 
 /// One of the six comparison operators, applied to two floats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -395,29 +395,31 @@ impl ScalarUDFImpl for CypherFloatKeyUdf {
     }
 }
 
-/// Canonical encoding of a CypherValue for grouping, or `None` when `bytes`
-/// is already canonical.
+/// The first byte of a grouping key that is not a value's own encoding.
 ///
-/// A `CypherValue` column groups by its encoded bytes, so `-0.0` and `0.0`
-/// (and NaNs of either sign) were different groups there too, directly or
-/// nested in a list or map, as were `1` and `1.0`. Every float inside is
-/// replaced by its integer when it is integral and fits `i64`, and by
-/// [`canonical_float`] otherwise, and the value re-encoded. Nested values are tagged
-/// blobs, so a value with no `TAG_FLOAT` byte anywhere holds no float and is
-/// skipped without decoding; other kinds (entities, vectors) are left alone, as
-/// is anything that fails to decode.
+/// No codec tag has either value, so such a key equals no encoding.
+const BUILT_KEY: u8 = 0xFE;
+const DIGEST_KEY: u8 = 0xFF;
+
+/// The grouping key of an encoded value, or `None` when `bytes` is its own.
 ///
-/// A canonical encoding of [`INTERN_MIN_BYTES`] or more is replaced by its
-/// digest, whether the value came inline or as a handle. A `collect()` that
-/// long travels as a handle, whose own bytes differ between two equal lists,
-/// so `DISTINCT` kept both. A handle's digest is computed once and kept beside
-/// the value, so grouping on a carried list reads it once, not once per row.
+/// Two values have one key exactly when they are equivalent
+/// ([`uni_common::semantics::equivalence_key`]). Text, booleans, bytes,
+/// integers and temporal values without a zone have one encoding each, so
+/// theirs is the key and nothing is decoded; a float an integer equals is keyed as the integer. Any other value
+/// is keyed by the semantics module, and so is a long text. Bytes that do not
+/// decode are their own key.
+///
+/// A key of [`INTERN_MIN_BYTES`] or more is replaced by its digest, whether the
+/// value came inline or as a handle. The key of a handle is computed once and
+/// kept beside the value, so grouping on a carried list reads it once, not once
+/// per row.
 ///
 /// # Errors
 ///
 /// For a handle that does not resolve.
 pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Vec<u8>>> {
-    use uni_common::cypher_value_codec::{TAG_LIST, TAG_MAP, decode, encode, resolve_handle};
+    use uni_common::cypher_value_codec::{decode, resolve_handle};
 
     let external =
         |e: uni_common::UniError| datafusion::error::DataFusionError::External(Box::new(e));
@@ -427,106 +429,74 @@ pub fn canonical_cypher_value_key(bytes: &[u8]) -> DFResult<Option<Vec<u8>>> {
         && let Some(entry) = resolve_handle(bytes).map_err(external)?
     {
         let key = entry
-            .group_key(|value| {
-                let canonical = encode(&canonical_value(value, &mut false));
-                long_key(&canonical).unwrap_or(canonical)
-            })
+            .group_key(|value| built_key(&value))
             .map_err(external)?;
         return Ok(Some(key.to_vec()));
     }
-    let holds_float = matches!(bytes.first(), Some(&(TAG_FLOAT | TAG_LIST | TAG_MAP)))
-        && bytes.contains(&TAG_FLOAT);
-    let canonical = holds_float
-        .then(|| decode(bytes).ok())
-        .flatten()
-        .and_then(|value| {
-            let mut changed = false;
-            let canonical = canonical_value(value, &mut changed);
-            changed.then(|| encode(&canonical))
-        });
-    Ok(long_key(canonical.as_deref().unwrap_or(bytes)).or(canonical))
+    if !may_need_key(bytes) {
+        return Ok(None);
+    }
+    Ok(decode(bytes).ok().map(|value| built_key(&value)))
 }
 
-/// The digest that stands for a canonical encoding too long to group on.
-///
-/// Its first byte is no codec tag, so it equals no encoding.
-fn long_key(canonical: &[u8]) -> Option<Vec<u8>> {
-    const DIGEST_KEY: u8 = 0xFF;
+/// The grouping key of `value`, the same however the value was carried.
+fn built_key(value: &Value) -> Vec<u8> {
+    use uni_common::TemporalValue as T;
+    use uni_common::cypher_value_codec::encode;
 
-    (canonical.len() >= INTERN_MIN_BYTES).then(|| {
-        let mut key = Vec::with_capacity(1 + blake3::OUT_LEN);
-        key.push(DIGEST_KEY);
-        key.extend_from_slice(blake3::hash(canonical).as_bytes());
-        key
-    })
+    let integer = match value {
+        Value::Float(f) => uni_common::f64_to_exact_i64(*f),
+        _ => None,
+    };
+    let own = match value {
+        // These kinds are the ones `may_need_key` answers `false` for.
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::String(_)
+        | Value::Bytes(_)
+        | Value::Temporal(
+            T::Date { .. } | T::LocalTime { .. } | T::LocalDateTime { .. } | T::Duration { .. },
+        ) => encode(value),
+        _ => match integer {
+            Some(i) => encode(&Value::Int(i)),
+            None => {
+                let mut key = vec![BUILT_KEY];
+                uni_common::semantics::push_key(value, &mut key);
+                key
+            }
+        },
+    };
+    if own.len() < INTERN_MIN_BYTES {
+        return own;
+    }
+    let mut key = Vec::with_capacity(1 + blake3::OUT_LEN);
+    key.push(DIGEST_KEY);
+    key.extend_from_slice(blake3::hash(&own).as_bytes());
+    key
 }
 
 /// Whether [`canonical_cypher_value_key`] may differ from `bytes` themselves.
 fn may_need_key(bytes: &[u8]) -> bool {
-    bytes.len() >= INTERN_MIN_BYTES || bytes.contains(&TAG_FLOAT) || is_handle(bytes)
-}
-
-/// The one representative of `f`'s equivalence class among all numbers.
-///
-/// An integral float that an `i64` holds exactly is that integer (`1.0` is
-/// `1`, `-0.0` is `0`); any other float is [`canonical_float`]. Two numbers
-/// are equivalent exactly when their representatives are identical.
-pub(crate) fn canonical_number(f: f64) -> Value {
-    uni_common::f64_to_exact_i64(f).map_or_else(|| Value::Float(canonical_float(f)), Value::Int)
-}
-
-/// The one representative of `value`'s Cypher equivalence class.
-///
-/// Every float, at any depth of lists and maps, becomes its integer when it
-/// is integral and an `i64` holds it exactly, and its [`canonical_float`]
-/// otherwise. Two values are equivalent (`1` and `1.0`, `[1]` and `[1.0]`,
-/// `0.0` and `-0.0`, any two NaNs) exactly when their representatives are
-/// equal. Use it as a key only: the value a DISTINCT keeps is the first one
-/// seen, not the representative.
-///
-/// # Examples
-/// ```
-/// use uni_common::Value;
-/// use uni_query_functions::df_udfs::canonical_cypher_value;
-///
-/// assert_eq!(canonical_cypher_value(Value::Float(1.0)), Value::Int(1));
-/// assert_eq!(
-///     canonical_cypher_value(Value::Float(9_223_372_036_854_775_808.0)),
-///     Value::Float(9_223_372_036_854_775_808.0)
-/// );
-/// ```
-#[must_use]
-pub fn canonical_cypher_value(value: Value) -> Value {
-    canonical_value(value, &mut false)
-}
-
-/// `value` with every float, at any depth of lists and maps, canonicalized.
-///
-/// An integral float that an `i64` holds exactly becomes that integer, so
-/// `1` and `1.0` (and `0`, `0.0`, `-0.0`) share one key: they are equal
-/// numbers, and openCypher equivalence follows equality.
-fn canonical_value(value: Value, changed: &mut bool) -> Value {
-    match value {
-        Value::Float(f) => {
-            let c = canonical_number(f);
-            if !matches!(c, Value::Float(c) if c.to_bits() == f.to_bits()) {
-                *changed = true;
-            }
-            c
-        }
-        Value::List(items) => Value::List(
-            items
-                .into_iter()
-                .map(|v| canonical_value(v, changed))
-                .collect(),
-        ),
-        Value::Map(map) => Value::Map(
-            map.into_iter()
-                .map(|(k, v)| (k, canonical_value(v, changed)))
-                .collect(),
-        ),
-        other => other,
-    }
+    use uni_common::cypher_value_codec::{
+        TAG_BOOL, TAG_BYTES, TAG_DATE, TAG_DURATION, TAG_INT, TAG_LOCALDATETIME, TAG_LOCALTIME,
+        TAG_NULL, TAG_STRING,
+    };
+    bytes.len() >= INTERN_MIN_BYTES
+        || !matches!(
+            bytes.first(),
+            None | Some(
+                &(TAG_NULL
+                    | TAG_BOOL
+                    | TAG_INT
+                    | TAG_STRING
+                    | TAG_BYTES
+                    | TAG_DATE
+                    | TAG_LOCALTIME
+                    | TAG_LOCALDATETIME
+                    | TAG_DURATION)
+            )
+        )
 }
 
 /// Name of the UDF [`create_cypher_value_key_udf`] builds.
@@ -536,20 +506,24 @@ pub const CYPHER_VALUE_KEY_UDF: &str = "_cypher_value_key";
 /// `LargeBinary`, the counterpart of `_cypher_float_key` for values without a
 /// type-preserving key.
 ///
-/// A CypherValue goes through [`canonical_cypher_value_key`]. A native list or
-/// map (`[xs, 1]`, `{l: xs}`) is keyed as the value it holds: its own bytes hold
-/// the encodings of its elements, which differ between equal values.
+/// An encoded value goes through [`canonical_cypher_value_key`]. A native list,
+/// vector, map or zoned datetime ([`nested_value_needs_key`]) is keyed as the
+/// value it holds, whose native form differs between equivalent values.
 pub fn create_cypher_value_key_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherValueKeyUdf {
         signature: Signature::any(1, Volatility::Immutable),
     })
 }
 
-/// Whether a column of type `t` is grouped on by `_cypher_value_key`.
+/// Whether a typed column other than an encoded one is grouped on by
+/// `_cypher_value_key`.
 ///
-/// Of the types other than CypherValue itself, those are lists and maps with a
-/// float or a CypherValue somewhere inside. An entity groups on its identity
-/// and a temporal struct on its instant, so neither is one.
+/// It is when two different cells may hold equivalent values: a datetime or a
+/// time with an offset, and a list, vector or map with a float, an encoded value
+/// or one of those inside. The cells of one column that hold one entity are the
+/// same, so an entity and a path are grouped on as they are, and so is any type
+/// that [`uni_common::semantics::key_domain`] names. A float itself has
+/// `_cypher_float_key`.
 #[must_use]
 pub fn nested_value_needs_key(t: &DataType) -> bool {
     use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
@@ -560,26 +534,29 @@ pub fn nested_value_needs_key(t: &DataType) -> bool {
         ) || nested_value_needs_key(t)
     }
     match t {
-        DataType::List(f) | DataType::LargeList(f) => varies(f.data_type()),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+            varies(f.data_type())
+        }
         DataType::Struct(fields) => {
             let has = |name| fields.find(name).is_some();
-            let entity =
-                has("_vid") || has("_eid") || uni_common::arrow_value::is_path_layout(fields);
-            !(entity || is_datetime_struct(t) || is_time_struct(t) || is_sparse_vector_struct(t))
-                && fields.iter().any(|f| varies(f.data_type()))
+            if has("_vid") || has("_eid") || uni_common::arrow_value::is_path_layout(fields) {
+                return false;
+            }
+            is_datetime_struct(t)
+                || is_time_struct(t)
+                || is_sparse_vector_struct(t)
+                || fields.iter().any(|f| varies(f.data_type()))
         }
         _ => false,
     }
 }
 
-/// The key of row `row` of a native list or map column.
-pub(super) fn nested_value_key(array: &ArrayRef, row: usize) -> DFResult<Option<Vec<u8>>> {
+/// The key of row `row` of a column that is not encoded.
+fn typed_cell_key(array: &ArrayRef, row: usize) -> DFResult<Option<Vec<u8>>> {
     if array.is_null(row) {
         return Ok(None);
     }
-    let value = canonical_cypher_value(get_value_from_array(array, row, None)?);
-    let canonical = uni_common::cypher_value_codec::encode(&value);
-    Ok(Some(long_key(&canonical).unwrap_or(canonical)))
+    Ok(Some(built_key(&get_value_from_array(array, row, None)?)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -617,7 +594,7 @@ impl ScalarUDFImpl for CypherValueKeyUdf {
             ColumnarValue::Array(array) => {
                 let Some(a) = array.as_any().downcast_ref::<LargeBinaryArray>() else {
                     let keys = (0..array.len())
-                        .map(|row| nested_value_key(array, row))
+                        .map(|row| typed_cell_key(array, row))
                         .collect::<DFResult<LargeBinaryArray>>()?;
                     return Ok(ColumnarValue::Array(Arc::new(keys)));
                 };
@@ -634,7 +611,7 @@ impl ScalarUDFImpl for CypherValueKeyUdf {
                 Ok(ColumnarValue::Array(Arc::new(out)))
             }
             ColumnarValue::Scalar(other) => Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(
-                nested_value_key(&other.to_array_of_size(1)?, 0)?,
+                typed_cell_key(&other.to_array_of_size(1)?, 0)?,
             ))),
         }
     }
@@ -646,8 +623,7 @@ pub const CYPHER_FIRST_SEEN_UDAF: &str = "_cypher_first_seen";
 /// Build the `_cypher_first_seen` aggregate: the first value its group saw.
 ///
 /// Grouping on [`canonical_cypher_value_key`] makes `1` and `1.0` one group,
-/// but the key itself is the canonical form (`1`), not a value the query
-/// produced. openCypher keeps one of the equal values; uni keeps the first
+/// but the key itself is not a value the query produced. openCypher keeps one of the equal values; uni keeps the first
 /// one seen, so `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is `1.0`. A
 /// `CypherValue` group key is grouped on its canonical key and emitted through
 /// this aggregate over the original column. The output field is the input
@@ -853,7 +829,7 @@ mod tests {
         }
     }
 
-    /// Entities and temporal values keep the identity they group on.
+    /// Entities, and lists and maps of plain cells, group on their own cells.
     #[test]
     fn entities_and_plain_lists_group_as_they_are() {
         use arrow::datatypes::{Field, Fields};
@@ -872,7 +848,6 @@ mod tests {
             list(entity),
             list(DataType::Int64),
             row(&[("a", DataType::Utf8)]),
-            DataType::Struct(uni_common::core::schema::datetime_struct_fields()),
         ] {
             assert!(!nested_value_needs_key(&plain), "{plain}");
         }
@@ -881,6 +856,11 @@ mod tests {
             list(DataType::Float64),
             row(&[("l", list(DataType::LargeBinary))]),
             row(&[("a", DataType::Float64), ("b", DataType::Int64)]),
+            // One instant is written with many offsets.
+            DataType::Struct(uni_common::core::schema::datetime_struct_fields()),
+            list(DataType::Struct(
+                uni_common::core::schema::datetime_struct_fields(),
+            )),
         ] {
             assert!(nested_value_needs_key(&keyed), "{keyed}");
         }
@@ -897,17 +877,16 @@ mod tests {
         -f64::NAN,
     ];
 
-    /// The comparison agrees with `cypher_partial_cmp` / `cypher_eq`, the
-    /// value-level reference, on every pair of samples.
+    /// The comparison agrees with the semantics module on every pair of samples.
     #[test]
     fn comparison_matches_the_value_level_reference() {
-        use crate::expr_eval::cypher_eq;
+        use uni_common::semantics::equals;
         for l in SAMPLES {
             for r in SAMPLES {
                 let (lv, rv) = (Value::Float(l), Value::Float(r));
                 assert_eq!(
                     Some(FloatCmp::Eq.apply(l, r)),
-                    cypher_eq(&lv, &rv),
+                    equals(&lv, &rv),
                     "{l} = {r}"
                 );
                 assert_eq!(FloatCmp::NotEq.apply(l, r), !FloatCmp::Eq.apply(l, r));
@@ -940,7 +919,7 @@ mod tests {
         }
     }
 
-    /// Nested floats are canonicalized; values without one are untouched.
+    /// Equivalent numbers have one key at any depth; an integer is its own.
     #[test]
     fn cypher_value_key_canonicalizes_nested_floats() {
         use uni_common::cypher_value_codec::encode;
@@ -966,11 +945,88 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            canonical_cypher_value_key(&encode(&Value::Float(2.5)))
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(key(&Value::Float(3.0)), key(&Value::Int(3)));
+        assert_ne!(key(&Value::Float(2.5)), key(&Value::Float(3.5)));
+    }
+
+    /// The key of an encoded value agrees with the semantics module: two values
+    /// share one exactly when they are equivalent.
+    #[test]
+    fn a_grouping_key_is_the_equivalence_class() {
+        use std::collections::HashMap;
+        use uni_common::TemporalValue as T;
+        use uni_common::cypher_value_codec::encode;
+        use uni_common::semantics::equivalence_key;
+
+        let datetime = |nanos_since_epoch, offset_seconds, zone: Option<&str>| {
+            Value::Temporal(T::DateTime {
+                nanos_since_epoch,
+                offset_seconds,
+                timezone_name: zone.map(str::to_string),
+            })
+        };
+        let time = |nanos_since_midnight, offset_seconds| {
+            Value::Temporal(T::Time {
+                nanos_since_midnight,
+                offset_seconds,
+            })
+        };
+        const HOUR: i64 = 3_600_000_000_000;
+        let point = |z: Option<Value>| {
+            let mut map = HashMap::from([
+                ("type".to_string(), Value::String("Point".into())),
+                ("crs".to_string(), Value::String("cartesian".into())),
+                ("x".to_string(), Value::Float(1.0)),
+                ("y".to_string(), Value::Float(2.0)),
+            ]);
+            map.extend(z.map(|z| ("z".to_string(), z)));
+            Value::Map(map)
+        };
+        let mut values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Float(-0.0),
+            Value::Float(f64::NAN),
+            Value::Float(-f64::NAN),
+            Value::Float(1e300),
+            Value::String("1".into()),
+            Value::String("2020-01-01T00:00Z".into()),
+            Value::String("x".repeat(2 * INTERN_MIN_BYTES)),
+            Value::Bytes(vec![1]),
+            datetime(0, 0, None),
+            datetime(0, 3600, Some("Europe/Paris")),
+            datetime(1, 0, None),
+            Value::Temporal(T::LocalDateTime {
+                nanos_since_epoch: 0,
+            }),
+            time(HOUR, 3600),
+            time(2 * HOUR, 7200),
+            time(HOUR, 0),
+            point(None),
+            point(Some(Value::Null)),
+            Value::Map(HashMap::from([("_vid".to_string(), Value::Int(7))])),
+        ];
+        let nested: Vec<Value> = values
+            .iter()
+            .map(|v| Value::List(vec![v.clone()]))
+            .collect();
+        values.extend(nested);
+        let key = |v: &Value| {
+            let bytes = encode(v);
+            canonical_cypher_value_key(&bytes).unwrap().unwrap_or(bytes)
+        };
+        for a in &values {
+            for b in &values {
+                assert_eq!(
+                    key(a) == key(b),
+                    equivalence_key(a) == equivalence_key(b),
+                    "{a:?} and {b:?}"
+                );
+            }
+        }
     }
 
     /// The array paths, scalar-on-either-side included, propagate nulls.

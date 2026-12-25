@@ -29,7 +29,7 @@ use datafusion::scalar::ScalarValue;
 /// operations between values of potentially different types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TypeCompat {
-    /// Same Arrow type, native comparison works.
+    /// Same Arrow type, and native comparison answers what Cypher does.
     Same,
     /// Both numeric, widen to this common type before comparing.
     NumericWidening(DataType),
@@ -57,8 +57,10 @@ pub(crate) enum TypeCompat {
 pub(crate) fn type_compat(left: &DataType, right: &DataType) -> TypeCompat {
     use TypeCompat::*;
 
-    // Rule 1: Same type → Same
-    if left == right {
+    // Rule 1: Same type → Same, when its cells are the values. Two encoded
+    // values, lists, maps or durations that differ in their cells may be equal,
+    // and two that hold a null are not.
+    if left == right && !needs_value_comparison(left) {
         return Same;
     }
 
@@ -102,15 +104,33 @@ pub(crate) fn type_compat(left: &DataType, right: &DataType) -> TypeCompat {
         return Dynamic;
     }
 
-    // Rule 9: Both non-temporal structs → Dynamic
-    // (Reviewer fix 2.4: require BOTH sides are structs)
-    if let (DataType::Struct(_), DataType::Struct(_)) = (left, right) {
-        // Both are structs, neither is DateTime nor Time (checked above)
+    // Rule 9: Both of one nested kind, or both durations → Dynamic
+    let nested_kind = |t: &DataType| match t {
+        // Neither is a DateTime nor a Time (checked above).
+        DataType::Struct(_) => Some(0),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => Some(1),
+        DataType::Interval(_) => Some(2),
+        _ => None,
+    };
+    if nested_kind(left).is_some() && nested_kind(left) == nested_kind(right) {
         return Dynamic;
     }
 
     // Rule 10: Everything else (including one struct + one non-struct) → Incomparable
     Incomparable
+}
+
+/// Whether two cells of type `t` must be compared as the values they hold.
+fn needs_value_comparison(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::LargeBinary
+            | DataType::Struct(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(..)
+            | DataType::Interval(_)
+    )
 }
 
 /// Returns true if the DataType represents a numeric type in Cypher.
@@ -1085,5 +1105,37 @@ mod tests {
 
         // Both non-temporal structs → Dynamic
         assert_eq!(type_compat(&struct1, &struct2), TypeCompat::Dynamic);
+    }
+
+    /// Two columns of one type compare natively only when their cells are the
+    /// values: encoded `1` and `1.0` are equal, and `[null] = [null]` is null.
+    #[test]
+    fn one_type_is_not_enough_to_compare_natively() {
+        use datafusion::arrow::datatypes::{Field, IntervalUnit, TimeUnit};
+        use uni_common::core::schema::{datetime_struct_fields, time_struct_fields};
+        let map = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
+        for t in [
+            DataType::LargeBinary,
+            DataType::new_list(DataType::Int64, true),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            map,
+        ] {
+            assert_eq!(type_compat(&t, &t), TypeCompat::Dynamic, "{t}");
+        }
+        let datetime = DataType::Struct(datetime_struct_fields());
+        assert_eq!(
+            type_compat(&datetime, &datetime),
+            TypeCompat::DateTimeStruct
+        );
+        let time = DataType::Struct(time_struct_fields());
+        assert_eq!(type_compat(&time, &time), TypeCompat::TimeStruct);
+        for t in [
+            DataType::Boolean,
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Time64(TimeUnit::Nanosecond),
+        ] {
+            assert_eq!(type_compat(&t, &t), TypeCompat::Same, "{t}");
+        }
     }
 }

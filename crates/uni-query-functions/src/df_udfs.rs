@@ -47,22 +47,20 @@ use uni_cypher::ast::BinaryOp;
 use uni_store::storage::arrow_convert::{CRDT, values_to_array};
 
 use super::expr_eval::{
-    cypher_eq, cypher_type_name, eval_substring, eval_toboolean, eval_tointeger, eval_tostring,
+    cypher_type_name, eval_substring, eval_toboolean, eval_tointeger, eval_tostring, is_list_item,
     to_datafusion_err,
 };
 
 mod float_cmp;
 mod in_list;
 mod join_key;
-mod sort_key;
+pub use crate::dated_text::encode_cypher_sort_key;
 pub use float_cmp::{
     CYPHER_FIRST_SEEN_UDAF, CYPHER_FLOAT_KEY_UDF, CYPHER_VALUE_KEY_UDF, FloatCmp,
-    canonical_cypher_value, canonical_cypher_value_key, canonical_float,
-    create_cypher_first_seen_udaf, create_cypher_float_compare_udf, create_cypher_float_key_udf,
-    create_cypher_value_key_udf, nested_value_needs_key,
+    canonical_cypher_value_key, create_cypher_first_seen_udaf, create_cypher_float_compare_udf,
+    create_cypher_float_key_udf, create_cypher_value_key_udf, nested_value_needs_key,
 };
 pub use join_key::encode_cypher_join_key;
-pub use sort_key::encode_cypher_sort_key;
 
 /// Generate a Cypher scalar UDF whose shell is entirely mechanical.
 ///
@@ -233,6 +231,7 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_temporal_property_udf());
     ctx.register_udf(create_tostring_udf());
     ctx.register_udf(create_cypher_sort_key_udf());
+    ctx.register_udf(create_cypher_order_key_udf());
     ctx.register_udf(create_cypher_join_key_udf());
     ctx.register_udf(create_has_null_udf());
     ctx.register_udf(create_cypher_size_udf());
@@ -2665,53 +2664,73 @@ cypher_scalar_udf! {
 }
 
 // ============================================================================
-// _cypher_sort_key(x) -> LargeBinary
-// Order-preserving binary encoding for Cypher ORDER BY.
-// Produces byte sequences where memcmp matches Cypher's orderability rules.
+// _cypher_sort_key(x), _cypher_order_key(x) -> LargeBinary
+// Binary keys whose byte order is Cypher's order.
 // ============================================================================
 
+/// Applies `key` to each value of the one argument, null included.
+fn invoke_ordered_keys(
+    name: &str,
+    args: &ScalarFunctionArgs,
+    key: fn(&Value) -> Vec<u8>,
+) -> DFResult<ColumnarValue> {
+    let [arg] = args.args.as_slice() else {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "{name}(): requires 1 argument"
+        )));
+    };
+    let field = args.arg_fields.first().map(|f| f.as_ref());
+    let key_at = |arr: &ArrayRef, row: usize| -> DFResult<Vec<u8>> {
+        Ok(key(&if arr.is_null(row) {
+            Value::Null
+        } else {
+            get_value_from_array(arr, row, field)?
+        }))
+    };
+    match arg {
+        ColumnarValue::Scalar(s) => {
+            // An untyped null is no null cell of its array.
+            let own = if s.is_null() {
+                key(&Value::Null)
+            } else {
+                key_at(&s.to_array()?, 0)?
+            };
+            Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(own))))
+        }
+        ColumnarValue::Array(arr) => {
+            let keys = (0..arr.len())
+                .map(|row| key_at(arr, row))
+                .collect::<DFResult<Vec<_>>>()?;
+            Ok(ColumnarValue::Array(Arc::new(
+                LargeBinaryArray::from_iter_values(keys),
+            )))
+        }
+    }
+}
+
 cypher_scalar_udf! {
+    /// Create the `_cypher_sort_key` UDF, the key of `ORDER BY`
+    /// ([`encode_cypher_sort_key`]).
     create_cypher_sort_key_udf => CypherSortKeyUdf,
     name: "_cypher_sort_key",
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    if args.args.len() != 1 {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "_cypher_sort_key(): requires 1 argument".to_string(),
-        ));
+        invoke_ordered_keys("_cypher_sort_key", &args, encode_cypher_sort_key)
     }
+}
 
-    let arg = &args.args[0];
-    match arg {
-        ColumnarValue::Scalar(s) => {
-            let val = if s.is_null() {
-                Value::Null
-            } else {
-                scalar_to_value(s)?
-            };
-            let key = encode_cypher_sort_key(&val);
-            Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(key))))
-        }
-        ColumnarValue::Array(arr) => {
-            let field = args.arg_fields.first().map(|f| f.as_ref());
-            let mut keys: Vec<Option<Vec<u8>>> = Vec::with_capacity(arr.len());
-            for i in 0..arr.len() {
-                let val = if arr.is_null(i) {
-                    Value::Null
-                } else {
-                    get_value_from_array(arr, i, field)?
-                };
-                keys.push(Some(encode_cypher_sort_key(&val)));
-            }
-            let array = LargeBinaryArray::from(
-                keys.iter()
-                    .map(|k| k.as_deref())
-                    .collect::<Vec<Option<&[u8]>>>(),
-            );
-            Ok(ColumnarValue::Array(Arc::new(array)))
-        }
-    }
+cypher_scalar_udf! {
+    /// Create the `_cypher_order_key` UDF, the key of a window's `ORDER BY`
+    /// ([`uni_common::semantics::order_key`]).
+    ///
+    /// Rows with the same key are peers.
+    create_cypher_order_key_udf => CypherOrderKeyUdf,
+    name: "_cypher_order_key",
+    signature: Signature::any(1, Volatility::Immutable),
+    return_type: DataType::LargeBinary,
+    invoke(args) {
+        invoke_ordered_keys("_cypher_order_key", &args, uni_common::semantics::order_key)
     }
 }
 
@@ -3585,6 +3604,34 @@ fn compare_cv_vs_i64(bytes: &[u8], rhs: i64, op: &BinaryOp) -> Option<bool> {
     compare_numbers(&cv_bytes_as_number(bytes)?, &Value::Int(rhs), op)
 }
 
+/// `value op cell` for a cell of a typed column, when `value` is of another kind.
+///
+/// Such values are not equal, and compare with nothing. The outer `None` leaves
+/// the answer to the slow path: the bytes are a reference to a value, or do not
+/// tell its kind.
+fn compare_other_kind(bytes: &[u8], op: &BinaryOp) -> Option<Option<bool>> {
+    use uni_common::cypher_value_codec::{TAG_HANDLE, TAG_NULL, peek_tag};
+    match peek_tag(bytes)? {
+        TAG_HANDLE => None,
+        TAG_NULL => Some(None),
+        _ => Some(match op {
+            BinaryOp::Eq => Some(false),
+            BinaryOp::NotEq => Some(true),
+            _ => None,
+        }),
+    }
+}
+
+/// [`compare_other_kind`] for a column of numbers.
+fn compare_non_number(bytes: &[u8], op: &BinaryOp) -> Option<Option<bool>> {
+    use uni_common::cypher_value_codec::{TAG_FLOAT, TAG_INT, peek_tag};
+    // A number that did not decode is corrupt; the slow path reports it.
+    if matches!(peek_tag(bytes), Some(TAG_INT | TAG_FLOAT)) {
+        return None;
+    }
+    compare_other_kind(bytes, op)
+}
+
 /// Fast-path comparison for LargeBinary (CypherValue) vs native Arrow types.
 ///
 /// Returns `Some(ColumnarValue)` if fast path succeeded, `None` to fallback to slow path.
@@ -3595,7 +3642,8 @@ fn try_fast_compare(
 ) -> Option<ColumnarValue> {
     use arrow_array::builder::BooleanBuilder;
     use uni_common::cypher_value_codec::{
-        TAG_INT, TAG_NULL, TAG_STRING, decode_int, decode_string, peek_tag,
+        TAG_DATETIME, TAG_INT, TAG_LOCALDATETIME, TAG_NULL, TAG_STRING, decode_int, decode_string,
+        peek_tag,
     };
 
     let (lhs_arr, rhs_arr) = match (lhs, rhs) {
@@ -3623,7 +3671,7 @@ fn try_fast_compare(
                     // above 2^53 stays exact. (finding uni-query-functions[14])
                     match compare_cv_vs_i64(lb_arr.value(i), int_arr.value(i), op) {
                         Some(result) => builder.append_value(result),
-                        None => builder.append_null(),
+                        None => builder.append_option(compare_non_number(lb_arr.value(i), op)?),
                     }
                 }
             }
@@ -3640,7 +3688,7 @@ fn try_fast_compare(
                 } else {
                     match compare_cv_numeric(lb_arr.value(i), float_arr.value(i), op) {
                         Some(result) => builder.append_value(result),
-                        None => builder.append_null(),
+                        None => builder.append_option(compare_non_number(lb_arr.value(i), op)?),
                     }
                 }
             }
@@ -3675,7 +3723,14 @@ fn try_fast_compare(
                             // rather than nulling this one row.
                             Err(_) => return None,
                         },
-                        _ => builder.append_null(),
+                        // A datetime beyond the range of its type is text, and
+                        // compares with one within it.
+                        Some(TAG_DATETIME | TAG_LOCALDATETIME)
+                            if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) =>
+                        {
+                            return None;
+                        }
+                        _ => builder.append_option(compare_other_kind(bytes, op)?),
                     }
                 }
             }
@@ -4931,45 +4986,36 @@ cypher_scalar_udf! {
             ));
         }
 
-        let left = &val_args[0];
-        let right = &val_args[1];
-        let op_str = match &val_args[2] {
-            Value::String(s) => s.as_str(),
+        let (left, right) = (&val_args[0], &val_args[1]);
+        let holds: fn(std::cmp::Ordering) -> bool = match &val_args[2] {
+            Value::String(op) => match op.as_str() {
+                "lt" => std::cmp::Ordering::is_lt,
+                "lteq" => std::cmp::Ordering::is_le,
+                "gt" => std::cmp::Ordering::is_gt,
+                "gteq" => std::cmp::Ordering::is_ge,
+                _ => {
+                    return Err(datafusion::error::DataFusionError::Execution(format!(
+                        "_cypher_list_compare(): unknown op '{op}'"
+                    )));
+                }
+            },
             _ => {
                 return Err(datafusion::error::DataFusionError::Execution(
                     "_cypher_list_compare(): op must be a string".to_string(),
                 ));
             }
         };
-
-        let (left_items, right_items) = match (left, right) {
-            (Value::List(l), Value::List(r)) => (l, r),
-            (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(
-                    "_cypher_list_compare(): both arguments must be lists".to_string(),
-                ));
-            }
-        };
-
-        // Element-wise comparison using Cypher ordering semantics
-        let cmp = cypher_list_cmp(left_items, right_items);
-
-        let result = match (op_str, cmp) {
-            (_, None) => Value::Null,
-            ("lt", Some(ord)) => Value::Bool(ord == std::cmp::Ordering::Less),
-            ("lteq", Some(ord)) => Value::Bool(ord != std::cmp::Ordering::Greater),
-            ("gt", Some(ord)) => Value::Bool(ord == std::cmp::Ordering::Greater),
-            ("gteq", Some(ord)) => Value::Bool(ord != std::cmp::Ordering::Less),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_list_compare(): unknown op '{}'",
-                    op_str
-                )));
-            }
-        };
-
-        Ok(result)
+        if [left, right]
+            .iter()
+            .any(|v| !matches!(v, Value::List(_) | Value::Null))
+        {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "_cypher_list_compare(): both arguments must be lists".to_string(),
+            ));
+        }
+        Ok(uni_common::semantics::compare(left, right)
+            .test(holds)
+            .map_or(Value::Null, Value::Bool))
     })
     }
 }
@@ -5073,50 +5119,6 @@ cypher_scalar_udf! {
                 .collect(),
         ))
     })
-    }
-}
-
-/// Equality for `IN`, which must reconcile the two ways an entity reaches this
-/// UDF.
-///
-/// `translate_in_expression` rewrites a node/edge variable on the *left* of `IN`
-/// down to its bare `_vid` / `_eid` `Int64` column, because a list injected from
-/// a parameter holds ids rather than entities. It does not rewrite the right
-/// side, so a list built in the query itself — `[countryX, countryY]`, or
-/// anything from `collect()` — still holds whole entities. The comparison was
-/// then `Int` against `Node`, which is unequal for every row: `n IN [n]`
-/// returned false, silently and with no error.
-///
-/// Matching an entity against a bare id here restores the id-list contract the
-/// left-hand rewrite assumes, in the one place that can see both sides. It adds
-/// no new looseness to `IN`: because that rewrite already replaces the entity
-/// with its id, `n IN [1, 2]` compares ids today regardless.
-///
-/// Entity-against-entity is left to `cypher_eq`, which compares by identity.
-fn entity_aware_eq(left: &Value, right: &Value) -> Option<bool> {
-    fn entity_id(v: &Value) -> Option<i64> {
-        // An entity that came through a projection arrives as a map carrying
-        // `_vid` / `_eid` alongside its properties, not as a typed `Node` or
-        // `Edge`. Both encodings are live, and missing one is what made the
-        // first attempt at this fix a no-op — so the question is asked once,
-        // through the accessor, which also covers the `_id` spelling and the
-        // serde string form that the hand-rolled map arm still missed (#234).
-        v.entity_ref().map(|e| match e {
-            EntityRef::Vertex(vid) => vid.as_u64() as i64,
-            EntityRef::Edge(eid) => eid.as_u64() as i64,
-        })
-    }
-    match (entity_id(left), entity_id(right)) {
-        // Exactly one side is an entity and the other is a bare id.
-        (Some(id), None) => match right.as_i64() {
-            Some(other) => Some(id == other),
-            None => cypher_eq(left, right),
-        },
-        (None, Some(id)) => match left.as_i64() {
-            Some(other) => Some(id == other),
-            None => cypher_eq(left, right),
-        },
-        _ => cypher_eq(left, right),
     }
 }
 
@@ -5329,9 +5331,12 @@ fn cv_bool(bytes: &[u8]) -> DFResult<Option<bool>> {
         _ => {
             let value =
                 uni_common::cypher_value_codec::decode(bytes).map_err(|e| cv_decode_error(&e))?;
-            Err(datafusion::error::DataFusionError::Execution(format!(
-                "TypeError: expected a boolean, got {value:?}"
-            )))
+            uni_common::semantics::truth(&value).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "TypeError: expected a boolean, got {}",
+                    e.found()
+                ))
+            })
         }
     }
 }
@@ -5615,42 +5620,6 @@ cypher_scalar_udf! {
             ))),
         }
     })
-    }
-}
-
-/// Compare two lists element-wise using Cypher ordering semantics.
-/// Returns None if comparison is undefined (incompatible types).
-fn cypher_list_cmp(left: &[Value], right: &[Value]) -> Option<std::cmp::Ordering> {
-    let min_len = left.len().min(right.len());
-    for i in 0..min_len {
-        let cmp = cypher_value_cmp(&left[i], &right[i])?;
-        if cmp != std::cmp::Ordering::Equal {
-            return Some(cmp);
-        }
-    }
-    // All compared elements are equal; shorter list is "less"
-    Some(left.len().cmp(&right.len()))
-}
-
-/// Compare two Cypher values for ordering.
-/// Returns None if types are incomparable.
-fn cypher_value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Value::Null, Value::Null) => Some(std::cmp::Ordering::Equal),
-        (Value::Null, _) | (_, Value::Null) => None,
-        // Numbers by exact value; an integer is never widened to `f64`.
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-            crate::expr_eval::cypher_numeric_cmp(a, b).flatten()
-        }
-        (Value::String(l), Value::String(r)) => Some(l.cmp(r)),
-        (Value::Bool(l), Value::Bool(r)) => Some(l.cmp(r)),
-        (Value::List(l), Value::List(r)) => cypher_list_cmp(l, r),
-        // Temporals compare by their numeric representation, matching
-        // `expr_eval::cypher_partial_cmp`. Without this arm they fell through to
-        // `_ => None`, so a list of dates was incomparable on the UDF path only.
-        // Mismatched temporal types and Durations still yield `None`.
-        (Value::Temporal(l), Value::Temporal(r)) => crate::expr_eval::temporal_partial_cmp(l, r),
-        _ => None, // Incomparable types
     }
 }
 
@@ -5993,7 +5962,8 @@ impl AggregateUDFImpl for CypherMinMaxUdaf {
 
 #[derive(Debug)]
 struct CypherMinMaxAccumulator {
-    current: Option<Value>,
+    /// The extreme so far, behind its sort key.
+    current: Option<(Vec<u8>, Value)>,
     is_max: bool,
     return_type: DataType,
     /// Input column is a raw `DataType::Bytes` column (`uni_raw_bytes=true`).
@@ -6006,19 +5976,17 @@ impl CypherMinMaxAccumulator {
         if val.is_null() {
             return;
         }
-        self.current = Some(match self.current.take() {
-            None => val,
-            Some(cur) => {
-                let ord = cypher_value_order(&val, &cur);
-                if (self.is_max && ord == std::cmp::Ordering::Greater)
-                    || (!self.is_max && ord == std::cmp::Ordering::Less)
-                {
-                    val
-                } else {
-                    cur
-                }
+        let key = encode_cypher_sort_key(&val);
+        let replaces = self.current.as_ref().is_none_or(|(extreme, _)| {
+            if self.is_max {
+                key > *extreme
+            } else {
+                key < *extreme
             }
         });
+        if replaces {
+            self.current = Some((key, val));
+        }
     }
 }
 
@@ -6039,7 +6007,7 @@ impl DfAccumulator for CypherMinMaxAccumulator {
                 // Return null of the declared return type
                 ScalarValue::try_from(&self.return_type).map_err(to_datafusion_err)
             }
-            Some(val) => {
+            Some((_, val)) => {
                 // For LargeBinary return type, encode as CypherValue bytes
                 if matches!(self.return_type, DataType::LargeBinary) {
                     let bytes = uni_common::cypher_value_codec::encode(val);
@@ -6087,7 +6055,7 @@ impl DfAccumulator for CypherMinMaxAccumulator {
         }
     }
     fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.current.as_ref().map_or(0, |_| 64)
+        std::mem::size_of_val(self) + self.current.as_ref().map_or(0, |(key, _)| key.len() + 64)
     }
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?])
@@ -6642,9 +6610,8 @@ struct DistinctAccumulator {
     /// Distinct tuples in first-seen order, so a float sum is deterministic.
     /// Each is the first tuple of its equivalence class, as it arrived.
     order: Vec<Vec<ScalarValue>>,
-    /// The equivalence keys ([`DistinctAccumulator::equivalence_key`]) of
-    /// the tuples in `order`.
-    seen: std::collections::HashSet<Vec<ScalarValue>>,
+    /// The keys ([`DistinctAccumulator::key_of`]) of the tuples in `order`.
+    seen: std::collections::HashSet<Vec<u8>>,
     /// Whether `inner` has been fed the set; it is fed once, on evaluate.
     fed: bool,
 }
@@ -6656,46 +6623,43 @@ impl DistinctAccumulator {
                 "DISTINCT aggregate updated after it was evaluated".to_string(),
             ));
         }
-        if self.seen.insert(self.equivalence_key(&tuple)?) {
+        if self.seen.insert(self.key_of(&tuple)?) {
             self.order.push(tuple);
         }
         Ok(())
     }
 
-    /// The tuple with each value replaced by its Cypher equivalence class.
+    /// The equivalence keys of the tuple's values, one after the other.
     ///
-    /// DISTINCT keeps one value per class of equal values, and `1 = 1.0`, as
-    /// `-0.0 = 0.0`; every NaN is one value. The tuple was compared as its
-    /// scalars, so `1` and `1.0` (two CypherValue encodings) were two values
-    /// and `sum(DISTINCT x)` over `[1.0, 1]` was `2.0`. The class decides
+    /// DISTINCT keeps one value per class of equivalent values
+    /// ([`uni_common::semantics::equivalence_key`]). The class decides
     /// membership only: the tuple kept is the first one seen, as
     /// `RETURN DISTINCT` keeps it.
-    fn equivalence_key(&self, tuple: &[ScalarValue]) -> DFResult<Vec<ScalarValue>> {
-        tuple
-            .iter()
-            .zip(&self.cypher_values)
-            .map(|(value, &cypher_value)| {
-                Ok(match value {
-                    ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
-                        canonical_cypher_value_key(bytes)?
-                            .map_or_else(|| value.clone(), |c| ScalarValue::LargeBinary(Some(c)))
-                    }
-                    ScalarValue::Float64(Some(f)) => {
-                        ScalarValue::Float64(Some(canonical_float(*f)))
-                    }
-                    ScalarValue::Float32(Some(f)) => {
-                        ScalarValue::Float32(Some(canonical_float(f64::from(*f)) as f32))
-                    }
-                    other if nested_value_needs_key(&other.data_type()) => {
-                        ScalarValue::LargeBinary(float_cmp::nested_value_key(
-                            &other.to_array_of_size(1)?,
-                            0,
-                        )?)
-                    }
-                    other => other.clone(),
-                })
-            })
-            .collect()
+    fn key_of(&self, tuple: &[ScalarValue]) -> DFResult<Vec<u8>> {
+        let mut key = Vec::with_capacity(16 * tuple.len());
+        for (value, &cypher_value) in tuple.iter().zip(&self.cypher_values) {
+            match value {
+                // A long value is a reference, whose key is kept beside it.
+                ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
+                    let own = canonical_cypher_value_key(bytes)?;
+                    let own = own.as_deref().unwrap_or(bytes);
+                    key.extend_from_slice(&(own.len() as u64).to_le_bytes());
+                    key.extend_from_slice(own);
+                }
+                // An encoded null has a key; this is another null.
+                null if null.is_null() => key.extend_from_slice(&u64::MAX.to_le_bytes()),
+                ScalarValue::LargeBinary(Some(bytes)) => {
+                    uni_common::semantics::push_key(&Value::Bytes(bytes.clone()), &mut key);
+                }
+                ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) => {
+                    uni_common::semantics::push_text_key(text, &mut key);
+                }
+                other => {
+                    uni_common::semantics::push_key(&scalar_to_value(other)?, &mut key);
+                }
+            }
+        }
+        Ok(key)
     }
 
     /// Column `i` of the distinct tuples.
@@ -6887,7 +6851,7 @@ impl AggregateUDFImpl for CypherCollectUdaf {
 struct CypherCollectAccumulator {
     values: Vec<Value>,
     distinct: bool,
-    /// [`Self::distinct_key`] of every value kept, when `distinct`.
+    /// The equivalence key of every value kept, when `distinct`.
     seen: std::collections::HashSet<Vec<u8>>,
     /// Input column is a raw `DataType::Bytes` column (`uni_raw_bytes=true`); its
     /// `LargeBinary` elements are verbatim bytes, not tagged CypherValue payloads.
@@ -6899,76 +6863,14 @@ struct CypherCollectAccumulator {
 impl CypherCollectAccumulator {
     /// Pushes `val` into the accumulator, skipping duplicates when `distinct`.
     fn push_value(&mut self, val: Value) {
-        if self.distinct && !self.seen.insert(Self::distinct_key(&val)) {
+        if self.distinct
+            && !self
+                .seen
+                .insert(uni_common::semantics::equivalence_key(&val))
+        {
             return;
         }
         self.values.push(val);
-    }
-
-    /// Deduplication key for `collect(DISTINCT ...)`.
-    ///
-    /// Entities dedup by identity (`_vid` / `_eid`), so the two encodings of
-    /// one node or edge — a `Value::Node` and an entity map — collapse to one
-    /// regardless of property values (issue #134 family, #234). Every other
-    /// value keys by its structure, with each scalar type-tagged by the codec,
-    /// recursing into lists and maps (keys sorted) so an entity inside one is
-    /// still keyed by identity.
-    ///
-    /// The key used to be the value's display string, which merged values
-    /// that print alike — `1` and `'1'`, `[1]` and `['1']` — and split equal
-    /// maps, whose display follows `HashMap` order.
-    fn distinct_key(val: &Value) -> Vec<u8> {
-        fn write(val: &Value, out: &mut Vec<u8>) {
-            match val.entity_ref() {
-                Some(EntityRef::Vertex(vid)) => {
-                    out.push(b'n');
-                    out.extend_from_slice(&vid.as_u64().to_le_bytes());
-                }
-                Some(EntityRef::Edge(eid)) => {
-                    out.push(b'e');
-                    out.extend_from_slice(&eid.as_u64().to_le_bytes());
-                }
-                None => match val {
-                    Value::List(items) => {
-                        out.push(b'l');
-                        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
-                        for item in items {
-                            write(item, out);
-                        }
-                    }
-                    Value::Map(map) => {
-                        let mut keys: Vec<&String> = map.keys().collect();
-                        keys.sort();
-                        out.push(b'm');
-                        out.extend_from_slice(&(keys.len() as u64).to_le_bytes());
-                        for key in keys {
-                            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
-                            out.extend_from_slice(key.as_bytes());
-                            write(&map[key], out);
-                        }
-                    }
-                    // Equal numbers share a key: `1` and `1.0`, `0` and `-0.0`,
-                    // every NaN.
-                    Value::Float(f) => {
-                        let bytes = uni_common::cypher_value_codec::encode(
-                            &float_cmp::canonical_number(*f),
-                        );
-                        out.push(b's');
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
-                    other => {
-                        let bytes = uni_common::cypher_value_codec::encode(other);
-                        out.push(b's');
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
-                },
-            }
-        }
-        let mut out = Vec::new();
-        write(val, &mut out);
-        out
     }
 }
 
@@ -7733,7 +7635,11 @@ mod tests {
             Some(encode(&Value::Int(2)).as_slice()),
         ]));
         acc.update_batch(&[clean]).expect("a clean batch must work");
-        assert_eq!(acc.current, Some(Value::Int(2)), "min of 5 and 2 is 2");
+        assert_eq!(
+            acc.current.map(|(_, value)| value),
+            Some(Value::Int(2)),
+            "min of 5 and 2 is 2"
+        );
     }
 
     #[test]
@@ -8418,7 +8324,7 @@ mod tests {
         assert_eq!(one_int, one_float, "1 int == 1.0 float");
         assert!(one_int < hundred, "1 < 100");
         assert!(hundred < pos_inf, "100 < +inf");
-        // NaN gets rank 0x09, numbers get rank 0x08, so NaN > any number
+        // NaN has a rank of its own, after the numbers.
         assert!(pos_inf < nan, "+inf < NaN");
     }
 
@@ -8489,7 +8395,7 @@ mod tests {
     #[test]
     fn test_sort_key_null_handling() {
         let null_key = encode_cypher_sort_key(&Value::Null);
-        assert_eq!(null_key, vec![0x0A], "Null produces [0x0A]");
+        assert_eq!(null_key, uni_common::semantics::order_key(&Value::Null));
 
         // Null should sort after everything else
         let number_key = encode_cypher_sort_key(&Value::Int(42));
@@ -8517,9 +8423,9 @@ mod tests {
     fn test_sort_key_order_preserving_f64() {
         // Verify the f64 encoding preserves order
         let vals = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
-        let encoded: Vec<[u8; 8]> = vals
+        let encoded: Vec<Vec<u8>> = vals
             .iter()
-            .map(|f| sort_key::encode_order_preserving_f64(*f))
+            .map(|f| encode_cypher_sort_key(&Value::Float(*f)))
             .collect();
 
         for i in 0..encoded.len() - 1 {
@@ -8534,12 +8440,12 @@ mod tests {
         }
     }
 
-    // Regression tests: human-readable temporal strings must parse via sort_key_string_as_temporal.
+    // Regression tests: human-readable temporal strings must read as the value they name.
     // These broke when the simplification commit removed the classify_temporal fallback.
 
     #[test]
     fn test_sort_key_string_as_temporal_time_with_offset() {
-        let tv = sort_key::sort_key_string_as_temporal("12:35:15+05:00")
+        let tv = crate::expr_eval::temporal_from_human_readable_str("12:35:15+05:00")
             .expect("should parse Time with positive offset");
         match tv {
             uni_common::TemporalValue::Time {
@@ -8557,7 +8463,7 @@ mod tests {
 
     #[test]
     fn test_sort_key_string_as_temporal_time_negative_offset() {
-        let tv = sort_key::sort_key_string_as_temporal("10:35:00-08:00")
+        let tv = crate::expr_eval::temporal_from_human_readable_str("10:35:00-08:00")
             .expect("should parse Time with negative offset");
         match tv {
             uni_common::TemporalValue::Time {

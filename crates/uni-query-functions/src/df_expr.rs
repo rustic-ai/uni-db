@@ -3336,10 +3336,9 @@ fn coerce_temporal_comparisons(
         return None;
     }
 
-    // Durations have no order (a month has no fixed length): `<` between two
-    // is null, as in the row evaluator. Two duration literals were
-    // compared natively, field by field (`duration('P1D') < duration('P2D')`
-    // was true while the same comparison over properties was null).
+    // Durations have no order (a month has no fixed length): two that differ do
+    // not compare, and two that are equal are `<=` and `>=` each other. Arrow
+    // compares them field by field.
     if matches!(left_type, DataType::Interval(_))
         && matches!(right_type, DataType::Interval(_))
         && matches!(
@@ -3347,7 +3346,7 @@ fn coerce_temporal_comparisons(
             Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
         )
     {
-        return Some(lit(ScalarValue::Boolean(None)));
+        return comparison_udf_name(op).map(|name| dummy_udf_expr(name, vec![left, right]));
     }
 
     // A local datetime (a timestamp without a zone) against a zoned
@@ -3365,19 +3364,7 @@ fn coerce_temporal_comparisons(
     if (is_local_ts(left_type) && is_other(right_type))
         || (is_other(left_type) && is_local_ts(right_type))
     {
-        let answer = match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        };
-        return Some(DfExpr::Case(datafusion::logical_expr::expr::Case {
-            expr: None,
-            when_then_expr: vec![(
-                Box::new(left.is_null().or(right.is_null())),
-                Box::new(lit(ScalarValue::Boolean(None))),
-            )],
-            else_expr: Some(Box::new(answer)),
-        }));
+        return Some(compare_across_kinds(left, right, op));
     }
 
     // DateTime struct comparisons
@@ -3455,14 +3442,39 @@ fn coerce_temporal_comparisons(
 
     if (left_is_duration && right_is_temporal_like) || (right_is_duration && left_is_temporal_like)
     {
-        return Some(match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        });
+        return Some(compare_across_kinds(left, right, op));
     }
 
     None
+}
+
+/// `left op right` for operands of two kinds that are never equal and never
+/// compare: `=` is false, `<>` true and the others are null. Any of them is null
+/// when an operand is.
+fn compare_across_kinds(
+    left: DfExpr,
+    right: DfExpr,
+    op: datafusion::logical_expr::Operator,
+) -> DfExpr {
+    use datafusion::logical_expr::Operator;
+    let null = || lit(ScalarValue::Boolean(None));
+    let answer = match op {
+        Operator::Eq => lit(false),
+        Operator::NotEq => lit(true),
+        _ => return null(),
+    };
+    let is_value = |e: &DfExpr| matches!(e, DfExpr::Literal(v, _) if !v.is_null());
+    if is_value(&left) && is_value(&right) {
+        return answer;
+    }
+    DfExpr::Case(datafusion::logical_expr::expr::Case {
+        expr: None,
+        when_then_expr: vec![(
+            Box::new(left.is_null().or(right.is_null())),
+            Box::new(null()),
+        )],
+        else_expr: Some(Box::new(answer)),
+    })
 }
 
 /// Handle type-mismatched binary expressions: numeric coercion, timestamp vs string,
@@ -3535,35 +3547,6 @@ fn coerce_mismatched_types(
         }
     }
 
-    // List comparison with different numeric inner types of one family.
-    // An integer list against a float list is not cast: widening the integers
-    // to `f64` rounds above 2^53, so `[9007199254740993] = [9007199254740992.0]`
-    // was true. It is left to the list comparison UDFs, which compare the
-    // elements by exact value.
-    if is_comparison
-        && let (DataType::List(l_field), DataType::List(r_field)) = (left_type, right_type)
-    {
-        let l_inner = l_field.data_type();
-        let r_inner = r_field.data_type();
-        if l_inner.is_numeric()
-            && r_inner.is_numeric()
-            && l_inner != r_inner
-            && l_inner.is_floating() == r_inner.is_floating()
-        {
-            let target_inner = wider_numeric_type(l_inner, r_inner);
-            let target_type = DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new(
-                "item",
-                target_inner,
-                true,
-            )));
-            return Some(Ok(binary_expr(
-                datafusion::logical_expr::cast(left, target_type.clone()),
-                op,
-                datafusion::logical_expr::cast(right, target_type),
-            )));
-        }
-    }
-
     // Unified primitive type coercion
     if is_primitive_type(left_type) && is_primitive_type(right_type) {
         if op == Operator::Plus {
@@ -3572,6 +3555,10 @@ fn coerce_mismatched_types(
             ));
         }
         if is_comparison {
+            use crate::cypher_type_coerce::{TypeCompat, type_compat};
+            if type_compat(left_type, right_type) == TypeCompat::Incomparable {
+                return Some(Ok(compare_across_kinds(left, right, op)));
+            }
             return Some(Ok(crate::cypher_type_coerce::build_cypher_comparison(
                 left, left_type, right, right_type, op,
             )));
@@ -3579,16 +3566,7 @@ fn coerce_mismatched_types(
     }
 
     if is_comparison && is_map_vs_other(left_type, right_type) {
-        let null = lit(ScalarValue::Boolean(None));
-        return match op {
-            Operator::Eq | Operator::NotEq => Some(
-                datafusion::logical_expr::when(left.is_null().or(right.is_null()), null)
-                    .otherwise(lit(op == Operator::NotEq))
-                    .map_err(|e| anyhow!("{e}")),
-            ),
-            Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => Some(Ok(null)),
-            _ => None,
-        };
+        return Some(Ok(compare_across_kinds(left, right, op)));
     }
 
     None
@@ -3663,6 +3641,14 @@ fn coerce_list_comparisons(
         ));
     }
 
+    // Two vectors: Arrow tells `-0.0` from `0.0`, and matches a NaN with itself.
+    if matches!(
+        (left_type, right_type),
+        (DataType::FixedSizeList(..), DataType::FixedSizeList(..))
+    ) {
+        return comparison_udf_name(op).map(|name| dummy_udf_expr(name, vec![left, right]));
+    }
+
     // List equality
     if left_is_list && right_is_list && matches!(op, Operator::Eq | Operator::NotEq) {
         let udf_name =
@@ -3675,17 +3661,12 @@ fn coerce_list_comparisons(
         && !matches!(left_type, DataType::Null)
         && !matches!(right_type, DataType::Null)
     {
-        return Some(match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        });
+        return Some(compare_across_kinds(left, right, op));
     }
 
     None
 }
 
-/// Coerce a binary expression's operands for type compatibility.
 /// Whether `dt` holds a Cypher temporal value: a date, time, timestamp or
 /// interval, or the struct a `datetime` / `time` with an offset lowers to.
 fn is_temporal_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
@@ -3743,6 +3724,7 @@ fn needs_cypher_temporal_arithmetic(
     !native
 }
 
+/// Coerce a binary expression's operands for type compatibility.
 fn coerce_binary_expr(
     binary: &datafusion::logical_expr::expr::BinaryExpr,
     schema: &datafusion::common::DFSchema,
