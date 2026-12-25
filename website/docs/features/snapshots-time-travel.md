@@ -97,9 +97,13 @@ build on the restored state.
   ends with `UniError::StoreRestored` (Python `UniStoreRestoredError`): nothing
   of it was applied, and it can be begun again. A schema change already running
   finishes first.
-- If a restore fails after it began to replace the data, or the statement that
-  called it times out, the open database refuses reads and writes with
-  `WriterFenced`. Reopen it to complete the restore.
+- If a restore fails after it began to replace the data, the open database
+  refuses reads and writes with `WriterFenced`. Reopen it to complete the
+  restore.
+- A caller that times out or cancels before the restore began to replace the data
+  leaves everything as it was. After that the restore goes on in the background to
+  its end, and closing the database waits for it. The caller gets the timeout or
+  cancel error in both cases; the next statement reads the state that holds.
 - Background index builds wait while a restore runs, and a build already under
   way finishes before the restore starts rewinding. Builds queued meanwhile run
   afterwards, against the restored data.

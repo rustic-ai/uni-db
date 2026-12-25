@@ -78,6 +78,7 @@ nontx::after-capture bare
 nontx::edge-before-write bare
 property-change::after-publish bare
 property-change::after-table bare
+property-change::recover-has-intent bare
 property_manager::scan error
 restore::after-publish bare
 restore::after-table bare

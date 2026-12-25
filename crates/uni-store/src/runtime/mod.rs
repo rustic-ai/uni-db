@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+mod attended;
 pub mod columnar_scan;
 pub mod constraints;
 pub mod context;
@@ -31,6 +32,7 @@ pub mod wal_lineage;
 pub mod working_graph;
 pub mod writer;
 
+pub use attended::TaskTracker;
 pub use l0::L0Buffer;
 pub use l0_manager::{L0Chain, L0Manager, LayerAnswer, PendingBuffers};
 // Threads through the executor as `Option<SnapshotView>`; only ever constructed

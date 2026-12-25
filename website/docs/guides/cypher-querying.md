@@ -2293,8 +2293,10 @@ ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
     - an index, a constraint or a generated column uses the property; drop it first, and declare it again on the new name;
     - the database has a fork; drop it first, since a fork keeps the names it was created with;
     - a node with the label has another label that declares the property, or the new name, too;
-    - a node or relationship has a value under the new name already, in a property that was never declared; remove that value first.
+    - a node or relationship has a value under the new name already, in a property that was never declared; remove that value first;
+    - the transaction that runs the `ALTER` gave a stored node the label, or changed the labels of a node that has it; commit that first.
 - Both write out what is in memory and rewrite the stored property map of every row with the label or type, so on a large label they take a while. Other statements wait meanwhile. A statement, cursor, transaction or bulk load that began before ends with `UniError::StoreRestored` and can be begun again; the transaction that runs the `ALTER` goes on. Like other schema changes, they stay if that transaction is rolled back.
+- If the statement times out or is canceled while it waits or looks at the rows, nothing has changed. Once it has begun to change the rows it goes on in the background to its end, although the statement ends with the timeout or cancel error: the next statement waits for it and sees the new names, and closing the database waits for it too. So check the schema before you run it again after a timeout, or give it a longer one.
 
 ### Drop Schema Elements
 

@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::backend::types::{FilterExpr, Scalar};
+use crate::runtime::attended::{Caller, attended};
 use crate::runtime::constraints::{
     BatchCheck, HorizonProbe, KeySlot, Owner, RowKey, check_row, duplicate_key, key_slots,
 };
@@ -821,20 +822,22 @@ pub struct Writer {
     /// Set while [`Writer::restore_snapshot`] runs; a snapshot deletion
     /// refuses meanwhile.
     restore_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Writer::set_task_tracker`].
+    task_tracker: OnceLock<crate::runtime::TaskTracker>,
 }
 
 /// The statement that renames or drops a property ([`Writer::change_property`]).
-#[derive(Clone, Copy, Default)]
-pub struct RunningStatement<'a> {
+#[derive(Clone, Default)]
+pub struct RunningStatement {
     /// The state of the store it began in.
-    pub seen: Option<&'a crate::storage::store_state::SeenState>,
+    pub seen: Option<crate::storage::store_state::SeenState>,
     /// The writes of its transaction.
-    pub transaction: Option<&'a Arc<RwLock<L0Buffer>>>,
+    pub transaction: Option<Arc<RwLock<L0Buffer>>>,
     /// What its transaction reads besides storage.
-    pub view: Option<&'a crate::runtime::SnapshotView>,
+    pub view: Option<crate::runtime::SnapshotView>,
 }
 
-impl std::fmt::Debug for RunningStatement<'_> {
+impl std::fmt::Debug for RunningStatement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunningStatement")
             .field("seen", &self.seen)
@@ -842,6 +845,15 @@ impl std::fmt::Debug for RunningStatement<'_> {
             .field("view", &self.view.is_some())
             .finish()
     }
+}
+
+/// What keeps commits, flushes, compaction and index builds off the store
+/// while its state is replaced; see [`Writer::hold_store`].
+struct StoreHeld {
+    _commits: DeclarationLock,
+    _compaction: crate::storage::manager::CompactionPause,
+    _builds: crate::storage::manager::IndexBuildPause,
+    _in_progress: RestoreInProgress,
 }
 
 /// The refusal of a restore because of what runs beside it.
@@ -1156,6 +1168,7 @@ impl Writer {
             throttle_stats: Arc::new(WriteThrottleStats::default()),
             restore_epoch: std::sync::atomic::AtomicU64::new(0),
             restore_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            task_tracker: OnceLock::new(),
             unmarked_wal_segments: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -1235,6 +1248,13 @@ impl Writer {
         &self,
     ) -> Option<&Arc<crate::runtime::flush_coordinator::FlushCoordinator>> {
         self.flush_coordinator.as_ref()
+    }
+
+    /// Sets what waits, when the database closes, for a restore or the change
+    /// of a property that goes on without its caller
+    /// ([`crate::runtime::TaskTracker`]). The first call decides.
+    pub fn set_task_tracker(&self, tracker: crate::runtime::TaskTracker) {
+        let _ = self.task_tracker.set(tracker);
     }
 
     /// Set the index rebuild manager for post-flush automatic rebuild scheduling.
@@ -6391,13 +6411,45 @@ impl Writer {
     /// snapshot without a restore point (one written by an ordinary flush),
     /// and for one whose restore point predates catalog recording. Otherwise
     /// any failing step; from the intent of step 3 on, reopening completes the
-    /// restore, and this handle serves nothing any more. The same holds when
-    /// this future is dropped from there on.
+    /// restore, and this handle serves nothing any more.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropped before the intent, the future leaves everything as it was. From
+    /// there on the restore goes on to its end without its caller
+    /// ([`Self::set_task_tracker`]).
     ///
     /// [`StorageManager::pause_index_builds`]: crate::storage::manager::StorageManager::pause_index_builds
     ///
     /// [`RestoreIntent`]: crate::snapshot::manager::RestoreIntent
-    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()> {
+    pub async fn restore_snapshot(self: &Arc<Self>, snapshot_id: &str) -> Result<()> {
+        let (writer, id) = (Arc::clone(self), snapshot_id.to_string());
+        attended(self.task_tracker.get(), |caller| async move {
+            writer.restore_for(&caller, &id).await
+        })
+        .await
+    }
+
+    /// Keeps everything else off the store until the value returned is
+    /// dropped. The caller has the turn of a restore.
+    async fn hold_store(&self) -> Result<StoreHeld> {
+        let in_progress = RestoreInProgress::set(&self.restore_in_progress);
+        self.drain_async_flushes().await?;
+        // Same order as `create_snapshot`. Pausing index builds waits for a
+        // build under way to record its outcome, so none straddles the
+        // replacement.
+        let builds = self.storage.pause_index_builds().await;
+        let compaction = self.storage.pause_compaction().await?;
+        Ok(StoreHeld {
+            _commits: self.declaration_lock().await?,
+            _compaction: compaction,
+            _builds: builds,
+            _in_progress: in_progress,
+        })
+    }
+
+    /// [`Self::restore_snapshot`], in the task it runs in.
+    async fn restore_for(&self, caller: &Caller, snapshot_id: &str) -> Result<()> {
         // A restore rewinds tables before it publishes: refuse it outright on
         // a handle that may no longer write.
         self.storage.write_fence().check()?;
@@ -6435,15 +6487,10 @@ impl Writer {
         // load; both wait for this restore from here on. Before any lock that
         // they take.
         let states = Arc::clone(self.storage.store_states());
-        let turn = states.begin_restore().await?;
-        let _in_progress = RestoreInProgress::set(&self.restore_in_progress);
-        self.drain_async_flushes().await?;
-        // Same order as `create_snapshot`. Pausing index builds waits for a
-        // build under way to record its outcome, so none straddles the
-        // rewind.
-        let _builds = self.storage.pause_index_builds().await;
-        let _paused = self.storage.pause_compaction().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        let turn = caller
+            .while_waiting(async { Ok(states.begin_restore().await?) })
+            .await?;
+        let _held = caller.while_waiting(self.hold_store()).await?;
 
         let open = self.adjacency_manager.pinned_versions().distinct_pinned();
         if open > 0 {
@@ -6519,7 +6566,7 @@ impl Writer {
         // until the new state is whole.
         let fence = self.storage.write_fence();
         let what = format!("restore of snapshot {snapshot_id}");
-        let replacing = turn.replace(fence, &what);
+        let replacing = caller.begin(|| turn.replace(fence, &what))?;
         let replace = self.replace_state(&point, &target, manifest, &intent);
         if let Err(e) = replace.await {
             replacing.fail(&e);
@@ -6632,10 +6679,30 @@ impl Writer {
     /// began in is gone. The property is not declared, or cannot have the new
     /// name. Refused on a fork. Otherwise any failing step; from the intent on
     /// this handle serves nothing any more, and reopening settles the change.
+    ///
+    /// # Cancellation
+    ///
+    /// As for [`Self::restore_snapshot`]: dropped before the intent, the future
+    /// leaves everything as it was, and from there on the change goes on to its
+    /// end.
     pub async fn change_property(
+        self: &Arc<Self>,
+        change: PropertyChange,
+        running: RunningStatement,
+    ) -> Result<()> {
+        let writer = Arc::clone(self);
+        attended(self.task_tracker.get(), |caller| async move {
+            writer.change_for(&caller, &change, &running).await
+        })
+        .await
+    }
+
+    /// [`Self::change_property`], in the task it runs in.
+    async fn change_for(
         &self,
+        caller: &Caller,
         change: &PropertyChange,
-        running: &RunningStatement<'_>,
+        running: &RunningStatement,
     ) -> Result<()> {
         use crate::storage::property_change;
 
@@ -6658,17 +6725,20 @@ impl Writer {
         // The turn of a restore, for the reasons a restore has one; see
         // `restore_snapshot`, which this follows step by step.
         let states = Arc::clone(self.storage.store_states());
-        let turn = states.begin_restore().await.map_err(|e| match e {
-            uni_common::UniError::RestoreBlocked { reason } => change.blocked(vec![reason]),
-            other => other,
-        })?;
-        if let Some(seen) = running.seen {
+        let turn = caller
+            .while_waiting(async {
+                states.begin_restore().await.map_err(|e| match e {
+                    uni_common::UniError::RestoreBlocked { reason } => {
+                        change.blocked(vec![reason]).into()
+                    }
+                    other => other.into(),
+                })
+            })
+            .await?;
+        if let Some(seen) = &running.seen {
             seen.check()?;
         }
-        let _in_progress = RestoreInProgress::set(&self.restore_in_progress);
-        let _builds = self.storage.pause_index_builds().await;
-        let _paused = self.storage.pause_compaction().await?;
-        let _flush_lock_guard = self.declaration_lock().await?;
+        let _held = caller.while_waiting(self.hold_store()).await?;
         if !self.storage.bulk_gate().hidden().is_empty() {
             return Err(change
                 .blocked(vec!["a bulk load is publishing".to_string()])
@@ -6688,20 +6758,9 @@ impl Writer {
         // The unit below must be all that its manifest adds.
         self.storage.publish_cut().await?;
 
-        let mut blockers = property_change::blockers_in_storage(&self.storage, change).await?;
-        if let Some(tx) = running.transaction {
-            let labels = self.labels_for(tx).await?;
-            let schema = self.storage.schema_manager().schema();
-            let mut found = property_change::RowsInTheWay::default();
-            tx.read()
-                .look_for_rows_in_the_way(&schema, change, &labels, &mut found);
-            let uncommitted = found.into_blockers(change);
-            blockers.extend(
-                uncommitted
-                    .into_iter()
-                    .map(|b| format!("in this transaction, {b}")),
-            );
-        }
+        let blockers = caller
+            .while_waiting(self.blockers_in_rows(change, running))
+            .await?;
         if !blockers.is_empty() {
             return Err(change.blocked(blockers).into());
         }
@@ -6733,7 +6792,7 @@ impl Writer {
             change.property,
             change.entity
         );
-        let replacing = turn.replace(fence, &what);
+        let replacing = caller.begin(|| turn.replace(fence, &what))?;
         let replaced = async {
             self.replace_property(change, manifest).await?;
             self.change_running(change, running).await
@@ -6745,8 +6804,9 @@ impl Writer {
         replacing.finish();
         let of_buffer = running
             .transaction
+            .as_ref()
             .and_then(|tx| tx.read().state_seen.clone());
-        for seen in running.seen.into_iter().chain(of_buffer.as_ref()) {
+        for seen in running.seen.iter().chain(of_buffer.as_ref()) {
             seen.catch_up();
         }
         info!(what, "changed a property in the stored rows");
@@ -6766,6 +6826,39 @@ impl Writer {
             return Ok(());
         }
         Err(change.blocked(blockers).into())
+    }
+
+    /// What in the rows is in the way of `change`: the stored ones, everything
+    /// committed being flushed, and those of the transaction of `running`.
+    async fn blockers_in_rows(
+        &self,
+        change: &PropertyChange,
+        running: &RunningStatement,
+    ) -> Result<Vec<String>> {
+        use crate::storage::property_change;
+
+        let mut blockers = property_change::blockers_in_storage(&self.storage, change).await?;
+        let Some(tx) = &running.transaction else {
+            return Ok(blockers);
+        };
+        let labels = self.labels_for(tx).await?;
+        let schema = self.storage.schema_manager().schema();
+        let mut found = property_change::RowsInTheWay::default();
+        if change.covers_nodes(&schema) {
+            let labeled = tx.read().vids_with_labels();
+            let committed = self.labels_of_existing(&labeled, None).await?;
+            tx.read()
+                .look_for_relabeled_nodes(change, &committed, &mut found);
+        }
+        tx.read()
+            .look_for_rows_in_the_way(&schema, change, &labels, &mut found);
+        let uncommitted = found.into_blockers(change);
+        blockers.extend(
+            uncommitted
+                .into_iter()
+                .map(|b| format!("in this transaction, {b}")),
+        );
+        Ok(blockers)
     }
 
     /// The labels of the vertices with properties in `buffer` that it does not
@@ -6848,15 +6941,15 @@ impl Writer {
     async fn change_running(
         &self,
         change: &PropertyChange,
-        running: &RunningStatement<'_>,
+        running: &RunningStatement,
     ) -> Result<()> {
         // Collected: the lazy iterator, held across an await, is not `Send` for
         // every lifetime.
         let buffers: Vec<&Arc<RwLock<L0Buffer>>> = running
             .view
-            .into_iter()
+            .iter()
             .flat_map(|view| std::iter::once(&view.main).chain(view.extra.oldest_first()))
-            .chain(running.transaction)
+            .chain(&running.transaction)
             .collect();
         for buffer in buffers {
             let labels = self.labels_for(buffer).await?;

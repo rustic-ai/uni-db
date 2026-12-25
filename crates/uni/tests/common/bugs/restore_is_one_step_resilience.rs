@@ -7,7 +7,8 @@
 //! after another. A statement that begins meanwhile waits for all of them; what
 //! began before ends with `StoreRestored`, for the state it was reading is gone.
 //! Schema changes and forks wait, a bulk load and a restore exclude each other,
-//! and a restore that stops half way leaves nothing to read until a reopen.
+//! and a restore that fails half way leaves nothing to read until a reopen. One
+//! whose caller leaves goes on to its end.
 //!
 //! fail-rs's registry is process-global; nextest runs each test in its own
 //! process.
@@ -378,24 +379,25 @@ async fn a_restore_is_refused_until_a_bulk_load_is_published() -> Result<()> {
     Ok(())
 }
 
-/// A restore whose future is dropped half way leaves parts of two states: the
-/// handle serves neither, and a reopen completes the restore.
+/// A restore that fails half way leaves parts of two states: the handle serves
+/// neither, and a reopen completes the restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_dropped_part_way_leaves_nothing_to_read_until_a_reopen() -> Result<()> {
+async fn a_restore_that_fails_part_way_leaves_nothing_to_read_until_a_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Arc::new(open(dir.path()).await?);
     let snapshot = diverge(&db).await?;
 
     let (seen, go) = stop_at(SEAMS[0]);
+    fail::cfg(SEAMS[1], "panic").unwrap();
     let restore = restoring(&db, &snapshot);
     reached(seen).await?;
     let session = db.session();
     let waiting = tokio::spawn(async move { edges(&session).await });
-    restore.abort();
     drop(go);
-    let ended = restore.await;
-    fail::remove(SEAMS[0]);
-    assert!(ended.is_err_and(|e| e.is_cancelled()), "premise");
+    assert!(restore.await?.is_err(), "premise");
+    for seam in SEAMS {
+        fail::remove(seam);
+    }
 
     let session = db.session();
     for read in [waiting.await?, edges(&session).await] {
@@ -415,6 +417,51 @@ async fn a_restore_dropped_part_way_leaves_nothing_to_read_until_a_reopen() -> R
 
     let db = open(dir.path()).await?;
     assert_eq!(edges(&db.session()).await?, restored());
+    Ok(())
+}
+
+/// Once it replaces the state, a restore goes on to its end without its caller:
+/// one that drops the future of the call, or cancels the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_restore_goes_on_when_its_caller_leaves() -> Result<()> {
+    for seam in SEAMS {
+        for by_statement in [false, true] {
+            let at = format!("{seam}, by a statement: {by_statement}");
+            let dir = tempfile::tempdir()?;
+            let db = Arc::new(open(dir.path()).await?);
+            let snapshot = diverge(&db).await?;
+            let (seen, go) = stop_at(seam);
+            if by_statement {
+                let session = db.session();
+                let cancel = session.cancel_handle();
+                let call = format!("CALL uni.admin.snapshot.restore('{snapshot}')");
+                let restore = tokio::spawn(async move { session.run(call).await });
+                reached(seen).await?;
+                cancel.cancel();
+                let ended = restore.await?;
+                assert!(matches!(ended, Err(UniError::Cancelled)), "{at}: {ended:?}");
+            } else {
+                let restore = restoring(&db, &snapshot);
+                reached(seen).await?;
+                restore.abort();
+                assert!(restore.await.is_err_and(|e| e.is_cancelled()), "{at}");
+            }
+
+            let session = db.session();
+            let query = tokio::spawn(async move { edges(&session).await });
+            tokio::time::sleep(WATCHED).await;
+            assert!(!query.is_finished(), "{at}: a query waits");
+            drop(go);
+            assert_eq!(query.await??, restored(), "{at}");
+            fail::remove(seam);
+            db.session().run("CREATE (:Seen {k: 1})").await?;
+            db.shutdown_in_place().await?;
+            drop(db);
+            let db = open(dir.path()).await?;
+            assert_eq!(edges(&db.session()).await?, restored(), "{at}: reopened");
+            db.shutdown().await?;
+        }
+    }
     Ok(())
 }
 

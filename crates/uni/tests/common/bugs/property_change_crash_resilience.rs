@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use uni_db::{Session, UniError, Value};
+use uni_db::{Session, Uni, UniError, Value};
 
 use super::labels_follow_the_rows_read_resilience::{open, open_reader, reached, stop_at};
 use crate::crash_harness;
@@ -237,33 +237,209 @@ async fn a_change_is_one_step_for_what_runs_beside_it() -> Result<()> {
 /// A step that fails leaves nothing to read or write until the store is open
 /// again, and then either all of the change or none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_that_is_dropped_part_way_is_settled_at_the_next_open() -> Result<()> {
+async fn a_change_that_fails_part_way_is_settled_at_the_next_open() -> Result<()> {
     let change = CHANGES[0];
+    for (seam, happened) in &SEAMS[..2] {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path()).await?;
+        create(&db.session()).await?;
+        fail::cfg(*seam, "panic").unwrap();
+        let failed = db.session().run(change).await;
+        fail::remove(seam);
+        assert!(failed.is_err(), "{seam}: {failed:?}");
+        let refused = db.session().query("MATCH (d:Doc) RETURN d.k AS k").await;
+        let Err(UniError::WriterFenced { reason }) = refused else {
+            panic!("{seam}: {refused:?}");
+        };
+        assert!(
+            reason.contains("rename of property 'a' of 'Doc'"),
+            "{seam}: {reason}"
+        );
+        // It holds the files until the last handle is gone.
+        let _ = db.shutdown_in_place().await;
+        drop(db);
+        let db = open(dir.path()).await?;
+        let rows = expected(change, *happened);
+        assert_eq!(both(&db.session(), change).await?, rows, "{seam}");
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// How a caller leaves a statement that runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaves {
+    /// Its future is dropped.
+    Dropped,
+    /// `Session::cancel`.
+    Canceled,
+    /// The deadline of the statement passes.
+    TimedOut,
+}
+
+const LEAVES: [Leaves; 3] = [Leaves::Dropped, Leaves::Canceled, Leaves::TimedOut];
+
+/// Long enough for a statement to get to where a test stops it.
+const DEADLINE: Duration = Duration::from_secs(5);
+
+/// Runs `change`, waits for `there`, and leaves it.
+async fn leave(
+    db: &Arc<Uni>,
+    change: &'static str,
+    there: impl Future<Output = Result<()>>,
+    how: Leaves,
+) -> Result<()> {
+    let session = db.session();
+    let cancel = session.cancel_handle();
+    let running = tokio::spawn(async move {
+        let tx = session.tx().await?;
+        let mut statement = tx.query_with(change);
+        if how == Leaves::TimedOut {
+            statement = statement.timeout(DEADLINE);
+        }
+        statement.fetch_all().await
+    });
+    there.await?;
+    match how {
+        Leaves::Dropped => running.abort(),
+        Leaves::Canceled => cancel.cancel(),
+        Leaves::TimedOut => {}
+    }
+    let ended = running.await;
+    let as_told = match how {
+        Leaves::Dropped => ended.as_ref().is_err_and(|e| e.is_cancelled()),
+        Leaves::Canceled => matches!(ended, Ok(Err(UniError::Cancelled))),
+        Leaves::TimedOut => matches!(ended, Ok(Err(UniError::Timeout { .. }))),
+    };
+    assert!(as_told, "{how:?}: {ended:?}");
+    Ok(())
+}
+
+/// Once tables change, the change goes on to its end without its caller, and
+/// the handle with it. It fenced every session of the handle, and on a large
+/// store the next attempt ended in the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_change_goes_on_when_its_caller_leaves() -> Result<()> {
+    let change = CHANGES[0];
+    for (seam, _) in &SEAMS[..2] {
+        for how in LEAVES {
+            let at = format!("{how:?} at {seam}");
+            let dir = tempfile::tempdir()?;
+            let db = Arc::new(open(dir.path()).await?);
+            create(&db.session()).await?;
+            let (seen, go) = stop_at(seam);
+            leave(&db, change, reached(seen), how).await?;
+
+            let session = db.session();
+            let query = tokio::spawn(async move { both(&session, change).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!query.is_finished(), "{at}: a query waits");
+            drop(go);
+            assert_eq!(query.await??, expected(change, true), "{at}");
+            fail::remove(seam);
+            db.session().run("MATCH (d:Doc) SET d.k = 1").await?;
+            db.shutdown_in_place().await?;
+            drop(db);
+            let db = open(dir.path()).await?;
+            let rows = both(&db.session(), change).await?;
+            assert_eq!(rows, expected(change, true), "{at}: reopened");
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A caller that leaves while the change still waits for its turn leaves
+/// everything as it was, and nothing in the way of the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_change_whose_caller_leaves_before_it_began_never_was() -> Result<()> {
+    let change = CHANGES[0];
+    let seam = "schema::save::before-put";
+    for how in LEAVES {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(open(dir.path()).await?);
+        create(&db.session()).await?;
+        // A schema change that runs is what the change waits for.
+        let (seen, go) = stop_at(seam);
+        let session = db.session();
+        let declaring =
+            tokio::spawn(async move { session.run("CREATE LABEL Other (k INT)").await });
+        reached(seen).await?;
+        let waits = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        };
+        leave(&db, change, waits, how).await?;
+        drop(go);
+        declaring.await??;
+        fail::remove(seam);
+
+        let rows = both(&db.session(), change).await?;
+        assert_eq!(rows, expected(change, false), "{how:?}");
+        db.session().run(change).await?;
+        let rows = both(&db.session(), change).await?;
+        assert_eq!(rows, expected(change, true), "{how:?}: run again");
+        db.shutdown_in_place().await?;
+    }
+    Ok(())
+}
+
+/// Closing the database waits for a change that goes on without its caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_shutdown_waits_for_a_change_without_a_caller() -> Result<()> {
+    let change = CHANGES[0];
+    let seam = SEAMS[0].0;
     let dir = tempfile::tempdir()?;
     let db = Arc::new(open(dir.path()).await?);
     create(&db.session()).await?;
-    let seam = "property-change::after-publish";
     let (seen, go) = stop_at(seam);
-    let session = db.session();
-    let changing = tokio::spawn(async move { session.run(change).await });
-    reached(seen).await?;
-    changing.abort();
+    leave(&db, change, reached(seen), Leaves::Dropped).await?;
+    let closing = Arc::clone(&db);
+    let closing = tokio::spawn(async move { closing.shutdown_in_place().await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!closing.is_finished(), "the change is not at its end");
     drop(go);
-    assert!(changing.await.is_err_and(|e| e.is_cancelled()));
+    closing.await??;
     fail::remove(seam);
-    let refused = db.session().query("MATCH (d:Doc) RETURN d.k AS k").await;
-    let Err(UniError::WriterFenced { reason }) = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(
-        reason.contains("rename of property 'a' of 'Doc'"),
-        "{reason}"
-    );
-    // It holds the files until the last handle is gone.
-    let _ = db.shutdown_in_place().await;
+    assert_eq!(db.background_task_count(), 0);
     drop(db);
     let db = open(dir.path()).await?;
     assert_eq!(both(&db.session(), change).await?, expected(change, true));
     db.shutdown().await?;
+    Ok(())
+}
+
+/// A handle opened for reading while a change ends has the rows and the names of
+/// one state. It read the manifest and the old catalog, then found the intent
+/// gone, and kept the old names over the new tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_reader_opened_while_a_change_ends_reads_one_state() -> Result<()> {
+    const OPENING: &str = "property-change::recover-has-intent";
+    let change = CHANGES[0];
+    for (seam, _) in SEAMS {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(open(dir.path()).await?);
+        create(&db.session()).await?;
+        db.flush().await?;
+        let (seen, go) = stop_at(seam);
+        let session = db.session();
+        let changing = tokio::spawn(async move { session.run(change).await });
+        reached(seen).await?;
+
+        let (seen, read_on) = stop_at(OPENING);
+        let path = dir.path().to_path_buf();
+        let opening = tokio::spawn(async move { open_reader(&path).await });
+        reached(seen).await?;
+        drop(go);
+        changing.await??;
+        fail::remove(seam);
+        drop(read_on);
+        let reader = opening.await??;
+        fail::remove(OPENING);
+        let rows = both(&reader.session(), change).await?;
+        assert_eq!(rows, expected(change, true), "{seam}");
+        reader.shutdown().await?;
+        db.shutdown_in_place().await?;
+    }
     Ok(())
 }

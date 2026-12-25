@@ -23,8 +23,9 @@
 //!   running restore; a restore waits for schema changes and refuses while a load
 //!   publishes.
 //!
-//! A restore that starts replacing the state and does not finish, because of an
-//! error or because its future was dropped, leaves parts of two states. The
+//! A restore runs in a task of its own, which goes on without its caller once it
+//! replaces the state (`runtime::attended`). One that does not finish, because of
+//! an error or a panic, leaves parts of two states. The
 //! handle then serves neither: statements fail and its write fence is tripped.
 //! The next open completes the restore, or completes or undoes the change of
 //! the property.
@@ -416,7 +417,7 @@ impl Drop for Replacing<'_> {
         let cause = self
             .failure
             .take()
-            .unwrap_or_else(|| "it was canceled".to_string());
+            .unwrap_or_else(|| "it was cut short".to_string());
         let reason = format!(
             "{} failed part way ({cause}); reopen the database to complete it",
             self.what

@@ -1799,8 +1799,9 @@ impl StorageManager {
     /// `UniError::StoreRestored`, and the catalog is that of the new state.
     ///
     /// # Errors
-    /// The labels or the catalog could not be read, or the writer has not saved
-    /// the catalog yet; the handle then reads as before.
+    /// The labels or the catalog could not be read, the writer has not saved the
+    /// catalog yet, or `manifest` belongs to a state that is replaced already;
+    /// the handle then reads as before.
     pub async fn read_at(&self, manifest: &SnapshotManifest) -> Result<()> {
         let other_state = self.store_states.is_other(manifest.restores);
         let catalog = if other_state {
@@ -1812,6 +1813,11 @@ impl StorageManager {
                     "the catalog of manifest '{}' is not saved yet",
                     manifest.snapshot_id
                 );
+            }
+            // Nor would they be in the catalog of the change after it.
+            let latest = self.snapshot_manager.load_latest_snapshot().await?;
+            if latest.is_none_or(|latest| latest.restores != manifest.restores) {
+                anyhow::bail!("manifest '{}' was replaced", manifest.snapshot_id);
             }
             Some(stored)
         } else {

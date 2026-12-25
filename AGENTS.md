@@ -623,8 +623,11 @@ from each phase for deeper context.
   must be added to `property_change::change_tables`. A label and an edge type
   of one name share their properties: handle both, never pick one kind by name
   (`StorageManager::property_tables_for`). It is refused while any
-  fork exists: a branch keeps the columns it was created with.
-  A fork's merged view (`with_overlay`) refuses both `transact` and
+  fork exists: a branch keeps the columns it was created with. It and a
+  restore run in a task of their own (`runtime::attended`): from
+  `Caller::begin` on they do not stop for a deadline, a cancel or a dropped
+  future. Nothing else may replace the state of the store in its caller's future.
+- A fork's merged view (`with_overlay`) refuses both `transact` and
   `save`: it shares primary's catalog path, and saving it wrote the
   fork's view over primary's catalog file (Cypher DDL and index DDL on
   a forked session did exactly that). The executor refuses index DDL on

@@ -85,6 +85,13 @@ pub fn scope<F: Future>(
     MAY_SHOW.scope(may_show, fut)
 }
 
+/// What the caller may be shown, to [`scope`] a task it starts with; `None`
+/// outside a scope.
+#[must_use]
+pub fn current() -> Option<MayShow> {
+    MAY_SHOW.try_with(Clone::clone).ok()
+}
+
 /// [`scope`] for synchronous work.
 pub fn sync_scope<R>(may_show: MayShow, f: impl FnOnce() -> R) -> R {
     MAY_SHOW.sync_scope(may_show, f)
@@ -93,10 +100,7 @@ pub fn sync_scope<R>(may_show: MayShow, f: impl FnOnce() -> R) -> R {
 /// Runs `fut`, an operation of the database handle itself, which no policy
 /// judges, with every hint shown; inside a [`scope`] it keeps to that one.
 pub fn unjudged<F: Future>(fut: F) -> tokio::task::futures::TaskLocalFuture<MayShow, F> {
-    let may_show = MAY_SHOW
-        .try_with(Clone::clone)
-        .unwrap_or_else(|_| MayShow::all());
-    MAY_SHOW.scope(may_show, fut)
+    MAY_SHOW.scope(current().unwrap_or_else(MayShow::all), fut)
 }
 
 /// Whether the caller may be shown `name`; never outside a scope.

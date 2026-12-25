@@ -145,7 +145,7 @@ pub trait AuthorizeLoad: Send + Sync {
 
 /// Tracks a spawned task until the database shuts down; see
 /// [`BulkBackend::track_task`].
-pub type TaskTracker = Arc<dyn Fn(tokio::task::JoinHandle<()>) + Send + Sync>;
+pub type TaskTracker = uni_store::runtime::TaskTracker;
 
 impl BulkBackend {
     /// What decides about this load's writes, when anything does.

@@ -666,6 +666,45 @@ impl L0Buffer {
             .collect()
     }
 
+    /// The live vertices whose labels this buffer gives.
+    #[must_use]
+    pub fn vids_with_labels(&self) -> HashSet<Vid> {
+        self.vertex_labels
+            .keys()
+            .copied()
+            .filter(|vid| self.labels_given(*vid).is_some())
+            .filter(|vid| !self.vertex_tombstones.contains(vid))
+            .collect()
+    }
+
+    /// Reports the nodes that have or had the label `change` is about, and
+    /// other labels here than in `committed`, which holds the labels of those
+    /// of the [`Self::vids_with_labels`] that are committed.
+    ///
+    /// This buffer has the new labels of such a node and not its properties,
+    /// and the stored rows are looked at and changed by the committed labels.
+    pub fn look_for_relabeled_nodes(
+        &self,
+        change: &PropertyChange,
+        committed: &HashMap<Vid, Vec<String>>,
+        found: &mut RowsInTheWay,
+    ) {
+        for (vid, before) in committed {
+            let Some(given) = self.labels_given(*vid) else {
+                continue;
+            };
+            // Given labels are all there are after `SET n:Label` or `REMOVE`;
+            // from any other write they are added.
+            let gained = given.iter().any(|label| !before.contains(label));
+            let lost = self.vertex_label_overwrites.contains(vid)
+                && before.iter().any(|label| !given.contains(label));
+            let entity = &change.entity;
+            if (gained || lost) && (before.contains(entity) || given.contains(entity)) {
+                found.look_at_relabeled();
+            }
+        }
+    }
+
     /// The type of `eid` as this buffer or `schema` names it.
     fn edge_type_of(&self, eid: Eid, schema: &uni_common::Schema) -> Option<String> {
         self.edge_types.get(&eid).cloned().or_else(|| {
@@ -708,7 +747,8 @@ impl L0Buffer {
     /// Makes `change` in every row it is about that is held here, for a
     /// buffer that a transaction goes on with after the stored rows changed.
     ///
-    /// `labels` is as in [`Self::look_for_rows_in_the_way`].
+    /// `labels` is as in [`Self::look_for_rows_in_the_way`]. As in storage, a
+    /// row that another label shares keeps what it has.
     pub fn change_property(
         &mut self,
         schema: &uni_common::Schema,
@@ -724,7 +764,10 @@ impl L0Buffer {
                 .filter(|vid| {
                     self.labels_given(*vid)
                         .or_else(|| labels.get(vid).map(Vec::as_slice))
-                        .is_some_and(|labels| labels.contains(&change.entity))
+                        .is_some_and(|labels| {
+                            labels.contains(&change.entity)
+                                && change.sharers(schema, labels).next().is_none()
+                        })
                 })
                 .collect();
             for vid in vids {

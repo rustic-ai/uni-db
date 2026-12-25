@@ -1784,8 +1784,13 @@ impl Uni {
     /// restore point) or was taken before restore points recorded the
     /// catalog, or when a step fails. A failure after the rewind started is
     /// completed by the next open; until then this handle refuses reads and
-    /// writes with [`UniError::WriterFenced`], as it does when this future is
-    /// dropped part way.
+    /// writes with [`UniError::WriterFenced`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future before the restore replaces anything leaves
+    /// everything as it was. From there on the restore goes on to its end in the
+    /// background, and [`Self::shutdown`] waits for it.
     ///
     /// What runs meanwhile sees one state or the other: a statement, a
     /// transaction or a schema change that begins while the state is replaced
@@ -3114,11 +3119,31 @@ impl UniBuilder {
 
         // Determine start version and WAL high water mark from latest snapshot.
         // Detects and recovers from a lost manifest pointer.
-        let latest_snapshot = storage
+        let mut latest_snapshot = storage
             .snapshot_manager()
             .load_latest_snapshot()
             .await
             .map_err(UniError::Internal)?;
+        // A writer may have replaced the state since a reader took its cut and
+        // its catalog; both are then taken again.
+        while read_only
+            && latest_snapshot
+                .as_ref()
+                .is_some_and(|latest| storage.store_states().is_other(latest.restores))
+        {
+            storage
+                .begin_read_cut(false)
+                .await
+                .map_err(UniError::Internal)?;
+            uni_store::storage::property_change::recover_interrupted_change(&storage, false)
+                .await
+                .map_err(UniError::Internal)?;
+            latest_snapshot = storage
+                .snapshot_manager()
+                .load_latest_snapshot()
+                .await
+                .map_err(UniError::Internal)?;
+        }
 
         // The manifest the store resumes from, for its ID marks.
         let mut recovered_manifest = latest_snapshot.clone();
@@ -3842,6 +3867,17 @@ impl UniBuilder {
         {
             track_task_with_scratch_claim(&shutdown_handle, scratch_dir.as_ref(), handle);
         }
+        // A restore or a change of a property whose caller has left writes on;
+        // the shutdown waits for it. Weak: the writer must not keep the scratch
+        // directory, which its task claims.
+        writer.set_task_tracker({
+            let shutdown = Arc::clone(&shutdown_handle);
+            let scratch = scratch_dir.as_ref().map(Arc::downgrade);
+            Arc::new(move |handle| {
+                let scratch = scratch.as_ref().and_then(std::sync::Weak::upgrade);
+                track_task_with_scratch_claim(&shutdown, scratch.as_ref(), handle);
+            })
+        });
 
         let (commit_tx, _) = tokio::sync::broadcast::channel(config.commit_channel_capacity);
         // Lift the L0 tier out BEFORE the writer is dropped on a read-only open.

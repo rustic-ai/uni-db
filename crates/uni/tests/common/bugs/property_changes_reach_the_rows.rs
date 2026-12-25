@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use uni_db::api::fork_diff::PromotePattern;
+use uni_db::api::schema::{IndexType, ScalarType, VectorAlgo, VectorIndexCfg, VectorMetric};
 use uni_db::{DataType, Session, Uni, UniConfig, UniError, Value};
 
 type Props = HashMap<String, Value>;
@@ -414,6 +415,256 @@ async fn rows_can_be_in_the_way() -> Result<()> {
     Ok(())
 }
 
+/// A transaction holds the new labels of a node it relabeled and none of its
+/// properties, and the stored rows go by the old ones. The value stayed under
+/// the old name, or was taken from the other label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_relabeled_in_the_transaction_is_in_the_way() -> Result<()> {
+    let undeclared = props(&[("k", Value::Int(1)), ("a", text("x"))]);
+    for change in [RENAME, DROP] {
+        // What is left once the new labels are committed; `Note` declares `a`.
+        let cases = [
+            (":Tag", "SET n:Doc", Some(changed(change, 1))),
+            (":Doc:Tag", "REMOVE n:Doc", Some(undeclared.clone())),
+            (":Doc", "SET n:Note", None),
+            (":Doc:Note", "REMOVE n:Doc", Some(undeclared.clone())),
+        ];
+        for ((labels, relabel, after), flushed) in
+            cases.iter().flat_map(|case| [(case, true), (case, false)])
+        {
+            let at = format!("{labels}, {relabel}, {change}, flushed: {flushed}");
+            let db = Uni::in_memory().config(quiet()).build().await?;
+            declare(&db).await?;
+            let session = db.session();
+            session.run("CREATE LABEL Note (k INT, a STRING)").await?;
+            session
+                .run(&format!("CREATE ({labels} {{k: 1, a: 'x'}})"))
+                .await?;
+            if flushed {
+                db.flush().await?;
+            }
+            let relabel = format!("MATCH (n) WHERE n.k = 1 {relabel}");
+            let alter = format!("ALTER LABEL Doc {change}");
+
+            let tx = session.tx().await?;
+            tx.execute(&relabel).await?;
+            let found = blockers(tx.query(&alter).await);
+            let relabeled = found
+                .iter()
+                .filter(|b| b.contains("in this transaction, 1 node that gained or lost a label"));
+            assert_eq!(relabeled.count(), 1, "{at}: {found:?}");
+            tx.rollback();
+            let was = read(&session, "(x) WHERE x.k = 1").await?;
+            assert_eq!(
+                was,
+                std::slice::from_ref(&undeclared),
+                "{at}: nothing changed"
+            );
+
+            session.run(&relabel).await?;
+            let altered = session.run(&alter).await;
+            if let Some(after) = after {
+                altered?;
+                let found = read(&session, "(x) WHERE x.k = 1").await?;
+                assert_eq!(found, std::slice::from_ref(after), "{at}");
+            } else {
+                let found = blockers(altered);
+                assert!(found[0].contains("'Note'"), "{at}: {found:?}");
+            }
+            db.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A node that a transaction created is all in its buffer, and one that never
+/// had the label has nothing to change, whatever became of their labels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_relabeled_nodes_are_not_in_the_way() -> Result<()> {
+    for change in [RENAME, DROP] {
+        let db = Uni::in_memory().config(quiet()).build().await?;
+        declare(&db).await?;
+        let session = db.session();
+        session.run("CREATE (:Tag {k: 2, a: 'other'})").await?;
+        let tx = session.tx().await?;
+        tx.execute("CREATE (:Tag {k: 1, a: 'x'})").await?;
+        tx.execute("MATCH (n:Tag {k: 1}) SET n:Doc").await?;
+        tx.execute("MATCH (n:Tag {k: 2}) SET n:Seen").await?;
+        tx.execute(&format!("ALTER LABEL Doc {change}")).await?;
+        tx.commit().await?;
+        let other = props(&[("k", Value::Int(2)), ("a", text("other"))]);
+        for at in ["committed", "flushed"] {
+            let found = read(&session, "(x:Tag)").await?;
+            assert_eq!(found, [changed(change, 1), other.clone()], "{change}, {at}");
+            db.flush().await?;
+        }
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// What a node had while another of its labels declared the property, or the
+/// new name, was that label's value too, and a view of that time still has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_version_keeps_what_another_label_declares() -> Result<()> {
+    for (change, declared) in [(DROP, "a"), (RENAME, "a"), (RENAME, "c")] {
+        let at = format!("{change}, Note.{declared}");
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path()).await?;
+        declare(&db).await?;
+        let session = db.session();
+        session
+            .run(&format!("CREATE LABEL Note (k INT, {declared} STRING)"))
+            .await?;
+        let mut was = props(&[("k", Value::Int(1)), ("a", text("x"))]);
+        was.insert(declared.to_string(), text("mine"));
+        let values = if declared == "a" {
+            "a: 'mine'"
+        } else {
+            "a: 'x', c: 'mine'"
+        };
+        session
+            .run(&format!("CREATE (:Doc:Note:Tag {{k: 1, {values}}})"))
+            .await?;
+        db.flush().await?;
+        let flush = latest_flush(&db).await?;
+        session.run("MATCH (n:Doc) REMOVE n:Doc").await?;
+        session.run(&format!("ALTER LABEL Doc {change}")).await?;
+
+        let mut pinned = db.session();
+        pinned.pin_to_version(&flush).await?;
+        for pattern in ["(x) WHERE x.k = 1", "(x:Note)", "(x:Tag)"] {
+            for (view, of) in [(&pinned, "then"), (&session, "now")] {
+                let found = read(view, pattern).await?;
+                assert_eq!(found, [was.clone()], "{at}: {pattern} {of}");
+            }
+        }
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// How many nodes the test of the indexes has.
+const INDEXED: usize = 400;
+
+/// The `k` of what each index of `label` finds, and whether an index was asked.
+async fn indexed(session: &Session, label: &str) -> Result<[(Vec<i64>, bool); 3]> {
+    let near = Value::Vector(vec![37.2, 1.0]);
+    let scalar = session
+        .query(&format!(
+            "MATCH (n:{label}) WHERE n.s = 's7' RETURN n.k AS k"
+        ))
+        .await?;
+    let vector = session
+        .query_with(&format!(
+            "CALL uni.vector.query('{label}', 'emb', $near, 4, null, null, {{}}) \
+             YIELD node, score RETURN node.k AS k"
+        ))
+        .param("near", near)
+        .fetch_all()
+        .await?;
+    let text = session
+        .query(&format!(
+            "CALL uni.fts.query('{label}', 'body', 'word37', 4, null, null, {{}}) \
+             YIELD node RETURN node.k AS k"
+        ))
+        .await?;
+    let ks = |result: &uni_db::QueryResult| -> Result<Vec<i64>> {
+        let ks = result.rows().iter().map(|row| row.get::<i64>("k"));
+        let mut ks = ks.collect::<std::result::Result<Vec<_>, _>>()?;
+        ks.sort_unstable();
+        Ok(ks)
+    };
+    Ok([
+        (ks(&scalar)?, scalar.metrics().index_scans > 0),
+        (ks(&vector)?, vector.metrics().vector_index_scans > 0),
+        (ks(&text)?, text.metrics().fts_index_scans > 0),
+    ])
+}
+
+/// The indexes on the other columns find what they found before: in the table
+/// whose column changed, and in that of a second label, where the property is in
+/// the map of the undeclared ones and the rows are written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn indexes_on_other_properties_stay_right() -> Result<()> {
+    for change in [RENAME, DROP] {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path()).await?;
+        let session = db.session();
+        let shared = "k INT, s STRING, body STRING, emb VECTOR(2)";
+        session
+            .run(&format!("CREATE LABEL Doc ({shared}, a STRING)"))
+            .await?;
+        session.run(&format!("CREATE LABEL Tag ({shared})")).await?;
+        let tx = session.tx().await?;
+        for k in 0..INDEXED {
+            // The map of every other row changes.
+            let a = if k % 2 == 1 { ", a: 'x'" } else { "" };
+            let body = format!("common word{k}");
+            tx.execute(&format!(
+                "CREATE (:Doc:Tag {{k: {k}, s: 's{}', body: '{body}', emb: [{k}.0, 1.0]{a}}})",
+                k % 40
+            ))
+            .await?;
+        }
+        tx.commit().await?;
+        db.flush().await?;
+        for label in ["Doc", "Tag"] {
+            let ivf = VectorIndexCfg {
+                algorithm: VectorAlgo::IvfFlat { partitions: 2 },
+                metric: VectorMetric::L2,
+                embedding: None,
+            };
+            db.schema()
+                .label(label)
+                .index("s", IndexType::Scalar(ScalarType::BTree))
+                .index("emb", IndexType::Vector(ivf))
+                .index("body", IndexType::FullText)
+                .apply()
+                .await?;
+        }
+        db.flush().await?;
+
+        let expected = [
+            (0..INDEXED as i64).filter(|k| k % 40 == 7).collect(),
+            vec![36, 37, 38, 39],
+            vec![37],
+        ];
+        for label in ["Doc", "Tag"] {
+            let found = indexed(&session, label).await?;
+            assert!(found.iter().all(|(_, asked)| *asked), "{label}: {found:?}");
+            assert_eq!(found.map(|(ks, _)| ks), expected, "{label}: premise");
+        }
+        session.run(&format!("ALTER LABEL Doc {change}")).await?;
+        for label in ["Doc", "Tag"] {
+            let found = indexed(&session, label).await?;
+            // The rows of `Doc` did not move, so its indexes still cover them.
+            let covered = label == "Tag" || found.iter().all(|(_, asked)| *asked);
+            assert!(covered, "{change}, {label}: {found:?}");
+            let ks = found.map(|(ks, _)| ks);
+            assert_eq!(ks, expected, "{change}, {label}");
+        }
+
+        // Rows written afterwards, and the tables as a new handle opens them.
+        session
+            .run("MATCH (n:Doc {k: 37}) SET n.s = 's8', n.body = 'common word36'")
+            .await?;
+        drop(session);
+        db.shutdown().await?;
+        let db = open(dir.path()).await?;
+        let mut expected = expected;
+        expected[0].retain(|k| *k != 37);
+        expected[2].clear();
+        for label in ["Doc", "Tag"] {
+            let found = indexed(&db.session(), label).await?;
+            let ks = found.map(|(ks, _)| ks);
+            assert_eq!(ks, expected, "{change}, {label}: reopened");
+        }
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
 /// A fork keeps the columns it was made with, so the change waits until it is
 /// dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,6 +838,15 @@ async fn a_snapshot_from_before_a_change_is_as_it_was() -> Result<()> {
     Ok(())
 }
 
+/// The id of the manifest that the last flush wrote.
+async fn latest_flush(db: &Uni) -> Result<String> {
+    let manifests = db.list_snapshots().await?;
+    let latest = manifests
+        .iter()
+        .max_by_key(|m| (m.version_high_water_mark, m.created_at));
+    Ok(latest.expect("the manifest of a flush").snapshot_id.clone())
+}
+
 /// A session pinned to a flush reads the live tables. Pinned before a change it
 /// has the old names, so it ends; pinned after it, it reads the new ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -597,13 +857,7 @@ async fn a_session_pinned_to_a_flush_ends_at_a_change() -> Result<()> {
     let session = db.session();
     session.run("CREATE (:Doc {k: 1, a: 'x'})").await?;
     db.flush().await?;
-    let manifests = db.list_snapshots().await?;
-    let flush = manifests
-        .iter()
-        .max_by_key(|m| (m.version_high_water_mark, m.created_at))
-        .expect("the manifest of the flush")
-        .snapshot_id
-        .clone();
+    let flush = latest_flush(&db).await?;
     let mut pinned = db.session();
     pinned.pin_to_version(&flush).await?;
     let was = props(&[("k", Value::Int(1)), ("a", text("x"))]);

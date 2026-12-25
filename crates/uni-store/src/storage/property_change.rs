@@ -26,7 +26,10 @@
 //!
 //! Every stored version of a row is rewritten, not only the newest, since a
 //! transaction that began before the change, and a time-travel read, look at
-//! older ones. A row keeps its id, its `_version` and its timestamps.
+//! older ones. A row keeps its id, its `_version` and its timestamps. An older
+//! version of a node that then had another label which declares the property, or
+//! the new name, stays as it is: the value is that label's as well. (A newest
+//! version like that is in the way of the change.)
 //!
 //! # Crashes
 //!
@@ -42,17 +45,18 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow};
 use arrow_array::builder::LargeBinaryBuilder;
-use arrow_array::{Array, BooleanArray, LargeBinaryArray, RecordBatch, UInt64Array};
+use arrow_array::{Array, BooleanArray, LargeBinaryArray, ListArray, RecordBatch, UInt64Array};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use uni_common::core::names::{NameKind, may_show};
 use uni_common::core::schema::{Schema, SchemaDraft, dry_run_draft};
+use uni_common::core::snapshot::SnapshotManifest;
 use uni_common::{Properties, UniError, Value, cypher_value_codec};
 
 use crate::backend::StorageBackend;
 use crate::backend::table_names;
 use crate::backend::types::{FilterExpr, Scalar, ScanRequest};
-use crate::storage::main_vertex::MainVertexDataset;
+use crate::storage::main_vertex::{MainVertexDataset, list_array_to_labels};
 use crate::storage::manager::{StorageManager, merge_insert_batch_with_lance_conflict_retry};
 
 /// Encoded properties held in memory before they are written.
@@ -149,6 +153,21 @@ impl PropertyChange {
         }
     }
 
+    /// Those of a node's `labels`, besides the changed one, that declare the
+    /// property or its new name, too.
+    pub(crate) fn sharers<'l>(
+        &self,
+        schema: &Schema,
+        labels: &'l [String],
+    ) -> impl Iterator<Item = &'l String> {
+        labels.iter().filter(move |label| {
+            let declared = schema.properties.get(*label);
+            let declares = |name: &String| declared.is_some_and(|props| props.contains_key(name));
+            **label != self.entity
+                && (declares(&self.property) || self.renamed_to.as_ref().is_some_and(declares))
+        })
+    }
+
     /// Whether the change covers nodes: whether `schema` declares a label of
     /// this name. Relationships are always covered.
     #[must_use]
@@ -203,12 +222,20 @@ pub struct RowsInTheWay {
     relationships: usize,
     /// Nodes by a second label of theirs that declares the property, too.
     shared: BTreeMap<String, usize>,
+    /// Stored nodes of which a transaction changed the labels.
+    relabeled: usize,
 }
 
 impl RowsInTheWay {
     /// Looks at one live relationship.
     pub fn look_at_relationship(&mut self, change: &PropertyChange, props: &Properties) {
         self.relationships += usize::from(change.finds_new_name(props));
+    }
+
+    /// Counts one node that gained or lost a label in the transaction that
+    /// makes the change.
+    pub(crate) fn look_at_relabeled(&mut self) {
+        self.relabeled += 1;
     }
 
     /// Looks at one live node.
@@ -220,13 +247,8 @@ impl RowsInTheWay {
         props: &Properties,
     ) {
         self.nodes += usize::from(change.finds_new_name(props));
-        let new = change.renamed_to.as_ref();
-        for label in labels.iter().filter(|label| **label != change.entity) {
-            let declared = schema.properties.get(label);
-            let declares = |name: &String| declared.is_some_and(|props| props.contains_key(name));
-            if declares(&change.property) || new.is_some_and(declares) {
-                *self.shared.entry(label.clone()).or_default() += 1;
-            }
+        for label in change.sharers(schema, labels) {
+            *self.shared.entry(label.clone()).or_default() += 1;
         }
     }
 
@@ -234,6 +256,12 @@ impl RowsInTheWay {
     #[must_use]
     pub fn into_blockers(self, change: &PropertyChange) -> Vec<String> {
         let mut blockers = Vec::new();
+        if self.relabeled > 0 {
+            blockers.push(format!(
+                "{} that gained or lost a label; commit that first",
+                counted(self.relabeled, "node")
+            ));
+        }
         let named = [(self.nodes, "node"), (self.relationships, "relationship")];
         for (n, noun) in named {
             if let (Some(new), 1..) = (&change.renamed_to, n) {
@@ -393,18 +421,24 @@ pub async fn change_tables(storage: &StorageManager, change: &PropertyChange) ->
         table: table_names::main_edge_table_name(),
         id: "_eid",
         blob: "props_json",
+        labels: None,
         filter: Some(FilterExpr::equals("type", entity())),
     };
     let of_nodes = Blobs {
         table: table_names::main_vertex_table_name(),
         id: "_vid",
         blob: "props_json",
+        labels: Some("labels"),
         filter: Some(FilterExpr::array_contains("labels", entity())),
+    };
+    // A value that another label declares as well is not this label's to change.
+    let apply = |labels: &[String], props: &mut Properties| {
+        change.sharers(&schema, labels).next().is_none() && change.apply(props)
     };
     let nodes = change.covers_nodes(&schema).then_some(of_nodes);
     let mut rewritten = 0;
     for blobs in nodes.into_iter().chain([of_relationships]) {
-        rewritten += blobs.rewrite(backend, |props| change.apply(props)).await?;
+        rewritten += blobs.rewrite(backend, apply).await?;
     }
 
     // The entity's own overflow may hold a leftover of the declared name. The
@@ -415,10 +449,11 @@ pub async fn change_tables(storage: &StorageManager, change: &PropertyChange) ->
             table,
             id: if *table == label_table { "_vid" } else { "eid" },
             blob: "overflow_json",
+            labels: None,
             filter: None,
         };
         blobs
-            .rewrite(backend, |props| props.remove(&change.property).is_some())
+            .rewrite(backend, |_, props| props.remove(&change.property).is_some())
             .await?;
     }
     if change.covers_nodes(&schema) {
@@ -427,9 +462,10 @@ pub async fn change_tables(storage: &StorageManager, change: &PropertyChange) ->
                 table: &table_names::vertex_table_name(label),
                 id: "_vid",
                 blob: "overflow_json",
+                labels: Some("_labels"),
                 filter: Some(FilterExpr::array_contains("_labels", entity())),
             };
-            blobs.rewrite(backend, |props| change.apply(props)).await?;
+            blobs.rewrite(backend, apply).await?;
         }
     }
     Ok(rewritten)
@@ -441,24 +477,27 @@ struct Blobs<'a> {
     /// The column that, with `_version`, tells a row.
     id: &'a str,
     blob: &'a str,
+    /// The column with the labels of a node.
+    labels: Option<&'a str>,
     /// Which rows to look at; `None` for all.
     filter: Option<FilterExpr>,
 }
 
 impl Blobs<'_> {
-    /// Lets `change` edit the map of every row and writes back those it says
-    /// it changed; returns how many. A table that does not exist has none.
+    /// Lets `change` edit the map of every row, given its labels if it has any,
+    /// and writes back those it says it changed; returns how many. A table that
+    /// does not exist has none.
     async fn rewrite(
         &self,
         backend: &dyn StorageBackend,
-        change: impl Fn(&mut Properties) -> bool,
+        change: impl Fn(&[String], &mut Properties) -> bool,
     ) -> Result<usize> {
         if !backend.table_exists(self.table).await? {
             return Ok(0);
         }
-        let columns = [self.id, "_version", self.blob];
-        let mut request =
-            ScanRequest::all(self.table).with_columns(columns.map(str::to_string).to_vec());
+        let columns = [self.id, "_version", self.blob].into_iter();
+        let columns = columns.chain(self.labels).map(str::to_string).collect();
+        let mut request = ScanRequest::all(self.table).with_columns(columns);
         if let Some(filter) = &self.filter {
             request = request.with_filter(filter.clone());
         }
@@ -470,11 +509,19 @@ impl Blobs<'_> {
             let ids = column::<UInt64Array>(&batch, self.table, self.id)?;
             let versions = column::<UInt64Array>(&batch, self.table, "_version")?;
             let blobs = column::<LargeBinaryArray>(&batch, self.table, self.blob)?;
+            let of_nodes = self.labels.map(|name| column(&batch, self.table, name));
+            let of_nodes: Option<&ListArray> = of_nodes.transpose()?;
             for row in 0..batch.num_rows() {
                 let Some(mut props) = decoded(blobs, row, self.table)? else {
                     continue;
                 };
-                if !change(&mut props) {
+                let labels = match of_nodes {
+                    Some(lists) => list_array_to_labels(lists, row).ok_or_else(|| {
+                        anyhow!("table '{}' holds labels that are no text", self.table)
+                    })?,
+                    None => Vec::new(),
+                };
+                if !change(&labels, &mut props) {
                     continue;
                 }
                 let blob = cypher_value_codec::encode(&Value::Map(props));
@@ -567,8 +614,9 @@ fn decoded(blobs: &LargeBinaryArray, row: usize, table: &str) -> Result<Option<P
 /// [`StorageManager::reconcile_read_cut`] rolls them back.
 ///
 /// A read-only handle (`writable` false) stores nothing: it changes its own
-/// copy of the catalog. It may also have read the catalog before a writer
-/// changed it and the manifest afterwards, and then reads the catalog again.
+/// copy of the catalog. A writer may be at work meanwhile, so the handle may
+/// have read the catalog of an earlier state than its manifest's, and then reads
+/// it again; and it takes the read cut again if the state changed once more.
 ///
 /// # Errors
 ///
@@ -577,16 +625,36 @@ fn decoded(blobs: &LargeBinaryArray, row: usize, table: &str) -> Result<Option<P
 pub async fn recover_interrupted_change(storage: &StorageManager, writable: bool) -> Result<()> {
     let snapshots = storage.snapshot_manager();
     let catalog = storage.schema_manager();
-    let latest = snapshots.load_latest_snapshot().await?;
-    if let Some(manifest) = latest.as_ref().filter(|m| !writable && m.restores > 0)
-        && catalog.schema().schema_version < manifest.schema_version
-    {
-        catalog.replace_schema(catalog.stored_schema().await?);
-    }
+    let (latest, intent) = loop {
+        let cut = match storage.read_cut().published_id() {
+            Some(id) => Some(snapshots.load_snapshot(&id).await?),
+            None => snapshots.load_latest_snapshot().await?,
+        };
+        // Before the catalog: a writer saves the catalog and then clears the
+        // intent, so without one the catalog read next has the change.
+        let intent = snapshots.load_property_change_intent().await?;
+        // Test-only seam: a writer may finish its change here.
+        fail::fail_point!("property-change::recover-has-intent");
+        if writable {
+            break (cut, intent);
+        }
+        let restores = |m: &Option<SnapshotManifest>| m.as_ref().map_or(0, |m| m.restores);
+        if let Some(manifest) = cut.as_ref().filter(|m| m.restores > 0)
+            && catalog.schema().schema_version < manifest.schema_version
+        {
+            catalog.replace_schema(catalog.stored_schema().await?);
+        }
+        // After the catalog: one that is of a later state than the cut was
+        // saved after the manifest of that state.
+        if restores(&snapshots.load_latest_snapshot().await?) == restores(&cut) {
+            break (cut, intent);
+        }
+        storage.begin_read_cut(false).await?;
+    };
     let Some(PropertyChangeIntent {
         change,
         manifest_id,
-    }) = snapshots.load_property_change_intent().await?
+    }) = intent
     else {
         return Ok(());
     };

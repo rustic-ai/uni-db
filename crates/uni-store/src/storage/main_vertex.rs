@@ -82,7 +82,10 @@ fn decode_props_blob(bytes: &[u8]) -> Result<Properties> {
 ///
 /// Returns `None` when the row's values are not a `StringArray`. Nulls within
 /// the list are skipped.
-fn list_array_to_labels(list_arr: &arrow_array::ListArray, row: usize) -> Option<Vec<String>> {
+pub(crate) fn list_array_to_labels(
+    list_arr: &arrow_array::ListArray,
+    row: usize,
+) -> Option<Vec<String>> {
     let values = list_arr.value(row);
     let str_arr = values.as_any().downcast_ref::<arrow_array::StringArray>()?;
     let labels: Vec<String> = (0..str_arr.len())

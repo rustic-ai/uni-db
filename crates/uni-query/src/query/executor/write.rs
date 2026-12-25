@@ -1488,12 +1488,11 @@ impl Executor {
             .as_ref()
             .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
         let running = uni_store::runtime::RunningStatement {
-            seen: self.state_seen.as_ref(),
-            transaction: self.transaction_l0_override.as_ref(),
-            view: self.read_snapshot.as_ref(),
+            seen: self.state_seen.clone(),
+            transaction: self.transaction_l0_override.clone(),
+            view: self.read_snapshot.clone(),
         };
-        // Boxed: it holds the state of a flush and of the storage step.
-        Box::pin(writer.change_property(&change, &running)).await
+        writer.change_property(change, running).await
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush

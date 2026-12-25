@@ -1663,12 +1663,17 @@ The steps:
    being created gives way), look at forks and catalog again, flush L0, publish
    loose commits.
 3. Look at the live rows (`blockers_in_storage`, and the transaction's own
-   buffer): a value under the new name, or another label that declares either.
+   buffer): a value under the new name, or another label that declares either. A
+   stored node whose labels the transaction changed is in the way as well when it
+   has or had the label: the buffer holds its new labels only, and the stored rows
+   go by the old ones.
 4. Store `catalog/property_change_intent.json` with the id of a new manifest. As
    one read-cut unit of that id: `StorageBackend::change_column` (Lance
    `alter_columns` / `drop_columns`, manifest-only commits), then rewrite the maps
    of every stored row *version*, since a pinned reader reads older ones, keyed
-   by `(id, _version)`. Publish the manifest, with `restores` one higher and, for
+   by `(id, _version)`. An older version of a node that then had another label
+   declaring the property or the new name is left alone (`PropertyChange::sharers`):
+   the value is that label's too. Publish the manifest, with `restores` one higher and, for
    a label, without `content_uids_without_nulls`.
 5. Save the catalog (`SchemaManager::transact`, whose `widen` steps 4 are), sync
    it, clear the intent. Change the transaction's buffer and the flushed buffers
@@ -1680,11 +1685,20 @@ two the old catalog names a column that is gone. Hence the intent. At open,
 intent's manifest, the catalog gets the change (a read-only handle changes its
 own copy), otherwise the commits are above the read cut and
 `reconcile_read_cut` rolls them back. In the running handle nothing is served
-from step 4 to the end, as during a restore, and a failure trips the fence.
+from step 4 to the end, as during a restore, and a failure trips the fence. A
+caller that leaves meanwhile does not stop it ("The caller may leave" under the
+snapshot restore).
+
+Indexes on the entity's other columns stay valid. Lance keys an index by field id: a
+rename keeps the ids, and a drop removes the indexes of the dropped field only
+(`retain_relevant_indices`). The rewrite of `overflow_json` moves rows into new
+fragments, which an index does not cover and a search scans, like after any update.
 
 A read-only handle reads the catalog again when `restores` moved
 (`StorageManager::read_at`), and stays on its old cut until the stored
-`schema_version` has reached the manifest's. A label a 6.x rename left without its
+`schema_version` has reached the manifest's. At its open a writer may be at work:
+the handle reads the intent *before* the catalog, since the writer clears it after
+saving the catalog, and takes the cut again if `restores` moved after that. A label a 6.x rename left without its
 column is repaired by renaming the property back: `blockers_in_storage` lets that
 pass when the table has the new name and not the old. An explicit snapshot is read with
 the catalog of its restore point when a property it has is not declared like that
@@ -9332,9 +9346,21 @@ A snapshot is not offered to a statement that began before: an autocommit
 statement holds none, and keeping the old cut, labels and CSRs for it would need
 a pin per statement. A cache is filled only if the number is still the one the
 value was read under (`PropertyManager::cache_put`, `CardinalityCache::put_if`).
-A restore that fails, or whose future is dropped, once the number is odd leaves
-it odd: every read and write of the handle then fails with `WriterFenced`, since
-the next open finds the intent and rewinds again.
+A restore that fails once the number is odd leaves it odd: every read and write of
+the handle then fails with `WriterFenced`, since the next open finds the intent and
+rewinds again.
+
+**The caller may leave** (`uni-store/src/runtime/attended.rs`). A restore and the
+change of a property are asked for by a statement or a future, and either can be
+dropped at any `await`: a deadline, `session.cancel()`, a canceled task. Both run as
+a task on the process-wide runtime (`attended`), which knows whether its `Caller`
+still waits. The waits for the turn and the locks, and the look at the rows, end when
+the caller leaves (`Caller::while_waiting`); the flush before the replacement is not
+interrupted. `Caller::begin` makes the number odd unless the caller has left, one
+before the other; from there on the task goes on to its end. The caller got its
+timeout or `Cancelled` error, and whoever comes next waits and reads the new state.
+The task holds `flush_lock`, so the last flush of a shutdown waits for it, and it is
+tracked (`Writer::set_task_tracker`) like the other background tasks.
 
 What keeps the catalog file consistent with the handle is that
 `SchemaManager::save` is ordered: it holds `save_order` (a

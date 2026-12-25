@@ -2106,7 +2106,7 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "the stored state was read; it does not decode, so it holds nothing to merge, and "
         "refusing would leave the database unopenable; logged as an error",
     ),
-    ("crates/uni-store/src/runtime/writer.rs", "restore_snapshot"): (
+    ("crates/uni-store/src/runtime/writer.rs", "restore_for"): (
         1,
         "waits for a CSR compaction to end; the reset that follows discards its result",
     ),
