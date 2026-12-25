@@ -365,17 +365,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         }
     }
 
-    /// Build a scoped compiler that excludes the given variables from the translation context.
-    ///
-    /// When compiling inner expressions for list comprehensions, reduce, or quantifiers,
-    /// loop variables must be removed from `variable_kinds` so that property access on
-    /// them does not incorrectly generate flat columns that don't exist in the inner schema.
-    ///
-    /// If none of the `exclude_vars` are present in the current context, the returned
-    /// compiler simply reuses `self`'s translation context unchanged.
-    ///
-    /// The caller must own `scoped_ctx_slot` and keep it alive for the returned compiler's
-    /// lifetime.
     /// A scoped compiler that also advertises extra node columns.
     ///
     /// `startNode`/`endNode` resolve by being handed every in-scope node column
@@ -395,7 +384,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     {
         let mut ctx = self.translation_ctx.cloned().unwrap_or_default();
         for v in exclude_vars {
-            ctx.variable_kinds.remove(*v);
+            ctx.bind_loop_variable(v);
         }
         for hint in extra_node_hints {
             if !ctx.node_variable_hints.contains(hint) {
@@ -414,11 +403,18 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             uni_schema: self.uni_schema.clone(),
             session_ctx: self.session_ctx.clone(),
             storage: self.storage.clone(),
-            params: self.params.clone(),
+            params: self.params_within(exclude_vars),
             outer_entity_vars: self.outer_entity_vars.clone(),
         }
     }
 
+    /// Builds a compiler for a body that binds the loop variables `exclude_vars`.
+    ///
+    /// Inside, each is a column of its own: neither the element, the parameter
+    /// nor the columns (`n.g`) that its name stood for outside.
+    ///
+    /// The caller must own `scoped_ctx_slot` and keep it alive for the returned
+    /// compiler's lifetime.
     fn scoped_compiler<'b>(
         &'b self,
         exclude_vars: &[&str],
@@ -427,43 +423,39 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     where
         'a: 'b,
     {
-        let needs_scoping = self.translation_ctx.is_some_and(|ctx| {
-            exclude_vars
-                .iter()
-                .any(|v| ctx.variable_kinds.contains_key(*v))
-        });
-
-        let ctx_ref = if needs_scoping {
-            let ctx = self.translation_ctx.unwrap();
-            let mut new_kinds = ctx.variable_kinds.clone();
+        *scoped_ctx_slot = self.translation_ctx.cloned().map(|mut ctx| {
             for v in exclude_vars {
-                new_kinds.remove(*v);
+                ctx.bind_loop_variable(v);
             }
-            *scoped_ctx_slot = Some(TranslationContext {
-                parameters: ctx.parameters.clone(),
-                outer_values: ctx.outer_values.clone(),
-                variable_labels: ctx.variable_labels.clone(),
-                variable_kinds: new_kinds,
-                node_variable_hints: ctx.node_variable_hints.clone(),
-                mutation_edge_hints: ctx.mutation_edge_hints.clone(),
-                available_columns: ctx.available_columns.clone(),
-                statement_time: ctx.statement_time,
-            });
-            scoped_ctx_slot.as_ref()
-        } else {
-            self.translation_ctx
-        };
+            ctx
+        });
 
         CypherPhysicalExprCompiler {
             state: self.state,
-            translation_ctx: ctx_ref,
+            translation_ctx: scoped_ctx_slot.as_ref(),
             graph_ctx: self.graph_ctx.clone(),
             uni_schema: self.uni_schema.clone(),
             session_ctx: self.session_ctx.clone(),
             storage: self.storage.clone(),
-            params: self.params.clone(),
+            params: self.params_within(exclude_vars),
             outer_entity_vars: self.outer_entity_vars.clone(),
         }
+    }
+
+    /// The parameters of a subquery in a body that binds `loop_variables`.
+    ///
+    /// Without the columns of the enclosing row's variables of those names: a
+    /// body run for a row has them as parameters, and `n.g` in the subquery
+    /// would read them for the loop variable `n`.
+    fn params_within(&self, loop_variables: &[&str]) -> uni_common::Params {
+        let mut params = self.params.clone();
+        params.retain(|name| {
+            !loop_variables.iter().any(|variable| {
+                name.strip_prefix(*variable)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+        });
+        params
     }
 
     /// Build a compiler that treats `entity_vars` as graph entities.

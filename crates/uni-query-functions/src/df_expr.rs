@@ -352,7 +352,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             // When the variable kind is known, return the column representing the whole
             // entity. The struct is built by add_structural_projection() in the planner.
             if let Some(ctx) = context
-                && ctx.variable_kinds.contains_key(name)
+                && (ctx.variable_kinds.contains_key(name) || ctx.loop_variables.contains(name))
             {
                 return Ok(DfExpr::Column(Column::from_name(name)));
             }
@@ -672,6 +672,11 @@ pub struct TranslationContext {
     /// Variable kinds (node, edge, path) for identity column resolution.
     pub variable_kinds: std::collections::HashMap<String, VariableKind>,
 
+    /// Loop variables of the comprehensions, quantifiers and `reduce`s around
+    /// the expression. Each is a column, whatever a parameter of the same name,
+    /// or of a property of it, holds.
+    pub loop_variables: std::collections::HashSet<String>,
+
     /// Node variable names from CREATE/MERGE patterns (separate from variable_kinds
     /// to avoid affecting property access translation). Used by startNode/endNode UDFs.
     pub node_variable_hints: Vec<String>,
@@ -705,6 +710,7 @@ impl Default for TranslationContext {
             outer_values: std::collections::HashMap::new(),
             variable_labels: std::collections::HashMap::new(),
             variable_kinds: std::collections::HashMap::new(),
+            loop_variables: std::collections::HashSet::new(),
             node_variable_hints: Vec::new(),
             mutation_edge_hints: Vec::new(),
             available_columns: None,
@@ -724,6 +730,16 @@ impl TranslationContext {
             self.variable_kinds.get(var),
             Some(VariableKind::Node | VariableKind::Edge)
         )
+    }
+
+    /// Binds the loop variable `name`, which takes the name over from whatever
+    /// it stood for outside.
+    pub fn bind_loop_variable(&mut self, name: &str) {
+        self.variable_kinds.remove(name);
+        self.variable_labels.remove(name);
+        self.node_variable_hints.retain(|hint| hint != name);
+        self.mutation_edge_hints.retain(|hint| hint != name);
+        self.loop_variables.insert(name.to_string());
     }
 
     /// Create a new empty translation context.
@@ -832,11 +848,13 @@ fn translate_property_access(
 
         // Check if this property is available as a correlated parameter
         // (e.g., in CALL subqueries where outer columns are injected as params).
-        // An entity bound here reads its own columns: `CALL { WITH c MATCH (d:R)
+        // A loop variable is another variable than the one of the parameter, and
+        // an entity bound here reads its own columns: `CALL { WITH c MATCH (d:R)
         // WHERE d.v = 1 … }` next to an outer `d` filtered by the outer one's
         // `v`.
         if let Some(ctx) = context
             && !is_graph_entity
+            && !ctx.loop_variables.contains(&var_name)
             && let Some(value) = ctx.parameters.get(&col_name)
         {
             return value_to_scalar(value).map(lit);

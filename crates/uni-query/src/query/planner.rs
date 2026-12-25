@@ -648,7 +648,8 @@ fn over_groups(expr: &Expr, keys: &[Expr]) -> Expr {
             return Some(part.clone());
         }
         let is_key = keys.iter().any(|key| key.is_same(part));
-        (is_key && !windows::reads_any(part, bound)).then(|| Expr::Variable(part.column_name()))
+        (is_key && !uni_cypher::visit::may_read(part, bound))
+            .then(|| Expr::Variable(part.column_name()))
     });
     replace_aggregates_with_columns(&over_keys)
 }
@@ -662,7 +663,7 @@ fn property_keys_as_columns(expr: Expr, keys: &[Expr]) -> Expr {
         (matches!(part, Expr::Property(..))
             && part.is_named_column()
             && keys.iter().any(|key| key.is_same(part))
-            && !windows::reads_any(part, bound))
+            && !uni_cypher::visit::may_read(part, bound))
         .then(|| Expr::Variable(part.column_name()))
     })
 }
@@ -799,7 +800,7 @@ fn validate_compound_aggregates(
             }
         }
         let mut mentioned = HashSet::new();
-        mentioned_by_subqueries(expr, &mut mentioned);
+        mentioned_by_subqueries(expr, &[], &mut mentioned);
         if let Some(variable) = scope.iter().find(|variable| {
             mentioned.contains(&variable.name) && !group_by_reprs.contains(&variable.name)
         }) {
@@ -816,8 +817,9 @@ fn validate_compound_aggregates(
 /// Adds the names that the subqueries of `expr` mention to `names`.
 ///
 /// The arguments of an aggregate are left out, as they are read below the
-/// grouping.
-fn mentioned_by_subqueries(expr: &Expr, names: &mut HashSet<String>) {
+/// grouping, and so are the loop variables around a subquery, which `bound`
+/// holds: they have nothing to do with a variable outside of the same name.
+fn mentioned_by_subqueries(expr: &Expr, bound: &[&str], names: &mut HashSet<String>) {
     match expr {
         Expr::FunctionCall {
             name,
@@ -826,9 +828,49 @@ fn mentioned_by_subqueries(expr: &Expr, names: &mut HashSet<String>) {
         } if is_aggregate_function_name(name) => {}
         Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
             let mentions = uni_cypher::visit::Mentions::of_query(query);
-            names.extend(mentions.names().iter().cloned());
+            names.extend(
+                mentions
+                    .names()
+                    .iter()
+                    .filter(|name| !bound.contains(&name.as_str()))
+                    .cloned(),
+            );
         }
-        other => other.for_each_child(&mut |child| mentioned_by_subqueries(child, names)),
+        Expr::ListComprehension {
+            variable,
+            list,
+            where_clause,
+            map_expr,
+        } => {
+            mentioned_by_subqueries(list, bound, names);
+            let bound = [bound, &[variable.as_str()]].concat();
+            for part in where_clause.iter().chain([map_expr]) {
+                mentioned_by_subqueries(part, &bound, names);
+            }
+        }
+        Expr::Quantifier {
+            variable,
+            list,
+            predicate,
+            ..
+        } => {
+            mentioned_by_subqueries(list, bound, names);
+            let bound = [bound, &[variable.as_str()]].concat();
+            mentioned_by_subqueries(predicate, &bound, names);
+        }
+        Expr::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            expr,
+        } => {
+            mentioned_by_subqueries(init, bound, names);
+            mentioned_by_subqueries(list, bound, names);
+            let bound = [bound, &[accumulator.as_str(), variable.as_str()]].concat();
+            mentioned_by_subqueries(expr, &bound, names);
+        }
+        other => other.for_each_child(&mut |child| mentioned_by_subqueries(child, bound, names)),
     }
 }
 

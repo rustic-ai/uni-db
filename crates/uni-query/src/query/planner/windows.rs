@@ -21,7 +21,9 @@
 // Rust guideline compliant
 
 use uni_cypher::ast::WindowSpec;
-use uni_cypher::visit::{Visitor, walk_clause, walk_expr, walk_return_items, walk_sort_items};
+use uni_cypher::visit::{
+    Visitor, may_read, walk_clause, walk_expr, walk_return_items, walk_sort_items,
+};
 
 use super::required::Reads;
 use super::*;
@@ -136,16 +138,6 @@ pub(super) fn rewrite_with_bound(
             other.map_children_in_scope(&mut |child| rewrite_with_bound(child, bound, rewrite))
         }
     }
-}
-
-/// Whether `expr` reads one of `names`.
-pub(super) fn reads_any(expr: &Expr, names: &[&str]) -> bool {
-    !names.is_empty()
-        && expr
-            .free_variables()
-            .names
-            .iter()
-            .any(|name| names.contains(&name.as_str()))
 }
 
 /// The grouping of a clause that aggregates.
@@ -317,7 +309,7 @@ impl ClauseWindows {
             replace_aggregates_with_columns(&expr),
             &[],
             &|part, bound| {
-                (grouping.keys.iter().any(|key| key.is_same(part)) && !reads_any(part, bound))
+                (grouping.keys.iter().any(|key| key.is_same(part)) && !may_read(part, bound))
                     .then(|| Expr::Variable(part.column_name()))
             },
         );
@@ -475,7 +467,7 @@ fn resolve_aliases(
     }
     let resolved = rewrite_with_bound(window.clone(), &[], &|part, bound| match part {
         Expr::Variable(name) if !bound.contains(&name.as_str()) => renamed()
-            .find(|(alias, source)| *alias == name.as_str() && !reads_any(source, bound))
+            .find(|(alias, source)| *alias == name.as_str() && !may_read(source, bound))
             .map(|(_, source)| source.clone()),
         _ => None,
     });

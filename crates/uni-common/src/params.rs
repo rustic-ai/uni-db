@@ -86,6 +86,25 @@ impl Params {
         Arc::make_mut(&mut self.0).extend(other.0.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
+    /// Keeps the bindings whose name `keep` accepts, sharing their values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::{Params, Value};
+    ///
+    /// let outer: Params = [("n.g".to_string(), Value::Int(1))].into();
+    /// let mut inner = outer.clone();
+    /// inner.retain(|name| !name.starts_with("n."));
+    /// assert!(inner.is_empty());
+    /// assert_eq!(outer.get("n.g"), Some(&Value::Int(1)));
+    /// ```
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        if self.0.keys().any(|name| !keep(name)) {
+            Arc::make_mut(&mut self.0).retain(|name, _| keep(name));
+        }
+    }
+
     /// Refuses a value nested past [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH).
     ///
     /// # Errors

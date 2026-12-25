@@ -25,7 +25,7 @@ use futures::future::BoxFuture;
 use uni_common::datetime::instant_of;
 use uni_common::{Edge, Node, Params, Value};
 use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Query};
-use uni_cypher::visit::Mentions;
+use uni_cypher::visit::{Mentions, may_read};
 use uni_query_functions::functions;
 use uni_query_functions::row_eval::node;
 use uni_store::QueryContext;
@@ -123,6 +123,27 @@ impl<'a> Scope<'a> {
             .or_else(|| self.row.get(name))
     }
 
+    /// Whether a loop variable takes over a name that `expr` reads.
+    ///
+    /// The row's column for `expr` was then computed from another variable of
+    /// the name. A variable is not asked about: [`Self::get`] tells them apart.
+    fn rebinds_in(&self, expr: &Expr) -> bool {
+        if self.local.is_none() || matches!(expr, Expr::Variable(_)) {
+            return false;
+        }
+        let names: Vec<&str> = self.locals().map(|local| local.name).collect();
+        may_read(expr, &names)
+    }
+
+    /// Whether `column` is one of a variable whose name a loop variable took.
+    fn is_hidden(&self, column: &str) -> bool {
+        self.locals().any(|local| {
+            column
+                .strip_prefix(local.name)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
     /// Every value in scope, loop variables first.
     pub(super) fn values(&self) -> impl Iterator<Item = &'a Value> + use<'a> {
         self.locals()
@@ -150,7 +171,9 @@ impl<'a> Scope<'a> {
     /// A column belongs to the variable before its first dot. The planner's own
     /// columns (`_anon_0._vid`, `_hop_count`) stay behind, as `query` has its
     /// own of the same names; only the ends of a relationship, which
-    /// `startNode(r)` in `query` looks up, are passed on unasked.
+    /// `startNode(r)` in `query` looks up, are passed on unasked. The columns of
+    /// a variable whose name a loop variable took stay behind too, those among
+    /// `params` included: `n.g` in `query` would read them.
     ///
     /// # Errors
     ///
@@ -170,10 +193,11 @@ impl<'a> Scope<'a> {
                     .any(|(dot, _)| named(&column[..dot]))
         };
         let mut sub_params = params.clone();
+        sub_params.retain(|name| !self.is_hidden(name));
         sub_params.extend(
             self.row
                 .iter()
-                .filter(|(column, _)| wanted(column))
+                .filter(|(column, _)| wanted(column) && !self.is_hidden(column))
                 .map(|(column, value)| (column.clone(), value.clone())),
         );
         // Outermost first, so the innermost binding of a name is the one kept.
@@ -185,7 +209,9 @@ impl<'a> Scope<'a> {
                 .map(|local| (local.name.to_string(), local.value.clone())),
         );
         let mut names = self.names();
-        names.retain(|name| wanted(name) || self.locals().any(|local| local.name == name));
+        names.retain(|name| {
+            (wanted(name) && !self.is_hidden(name)) || self.locals().any(|local| local.name == name)
+        });
         let used = crate::query::scope::pattern_variables(query);
         for name in names.iter().filter(|name| used.contains(*name)) {
             if let Some(value) = self.get(name) {
@@ -286,6 +312,7 @@ impl Executor {
             // First check if the expression itself is already pre-computed in the row
             if !matches!(expr, Expr::Literal(_) | Expr::Parameter(_))
                 && let Some(val) = scope.get(&expr.column_name())
+                && !scope.rebinds_in(expr)
             {
                 return Ok(Cow::Borrowed(val));
             }

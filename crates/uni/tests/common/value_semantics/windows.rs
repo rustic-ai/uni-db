@@ -284,6 +284,21 @@ async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()>
             [1, 3],
         ),
         ("size([n IN collect({g: n.i}) WHERE n.g > 1])", [1, 1]),
+        // The keys' columns are not the loop variable's, whatever binds it.
+        (
+            "CASE WHEN any(n IN collect({g: n.i}) WHERE n.g > 2) THEN 1 ELSE 0 END",
+            [0, 1],
+        ),
+        ("reduce(t = 0, n IN collect({g: n.i}) | t + n.g)", [2, 4]),
+        (
+            "(reduce(n = {g: 10}, x IN collect(n.i) | {g: n.g + x})).g",
+            [12, 14],
+        ),
+        (
+            "size([n IN collect({g: n.i}) WHERE any(x IN [n.g] WHERE x = 2)])",
+            [1, 0],
+        ),
+        ("size([n IN [{g: n.g}] WHERE n.g = 1]) + count(*)", [1, 3]),
     ] {
         for rows in ["MATCH (n:W)", maps, &row_plan] {
             for clause in [
@@ -301,6 +316,116 @@ async fn an_expression_over_groups_reads_the_keys_in_every_scope() -> Result<()>
             }
         }
     }
+    Ok(())
+}
+
+/// A computed key has a column too, which a body that rebinds a name in it must
+/// not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loop_variable_hides_a_computed_key() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let maps = "UNWIND [{i: 1, g: 1}, {i: 2, g: 0}, {i: 3, g: 1}] AS n";
+    let row_plan = format!("CALL uni.admin.compactionStatus() YIELD l1_runs {maps}");
+    for rows in ["MATCH (n:W)", maps, &row_plan] {
+        for (expr, want) in [
+            ("size([n IN collect({g: n.i}) WHERE n.g + 1 > 2])", [1, 1]),
+            (
+                "reduce(t = 0, n IN collect({g: n.i}) | t + (n.g + 1))",
+                [3, 6],
+            ),
+            ("size([x IN collect(n.i) WHERE x > n.g + 1])", [1, 1]),
+        ] {
+            let query = format!("{rows} RETURN {expr} AS v, n.g + 1 AS k ORDER BY k");
+            assert_eq!(
+                values(&session, &query).await?,
+                want.map(Value::Int),
+                "{query}"
+            );
+        }
+        // The `n` of the subquery is the loop variable, so no key need hold it.
+        let query = format!(
+            "{rows} RETURN size([n IN collect({{g: n.i}}) \
+             WHERE COUNT {{ MATCH (m:W) WHERE m.i = n.g }} = 1]) AS v, n.g AS g ORDER BY g"
+        );
+        assert_eq!(
+            values(&session, &query).await?,
+            [1, 2].map(Value::Int),
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+/// The innermost binding of a name is the one read, also where the outer one
+/// has columns or parameters of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loop_variable_hides_the_variable_of_its_name() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let admin = "CALL uni.admin.compactionStatus() YIELD l1_runs";
+    let node = "MATCH (n:W {i: 1})";
+    let map = "UNWIND [{i: 1, g: 1}] AS n";
+    let mut wrong = Vec::new();
+    for (expr, want) in [
+        ("[n IN [{g: 5}] | n.g][0]", 5),
+        ("[n IN [{g: 5}] | n['g']][0]", 5),
+        ("size([n IN [{g: 5}] WHERE n.g = 5])", 1),
+        (
+            "CASE WHEN all(n IN [{g: 5}] WHERE n.g = 5) THEN 1 ELSE 0 END",
+            1,
+        ),
+        ("reduce(n = 2, x IN [3] | n + x)", 5),
+        ("(reduce(n = {g: 2}, x IN [3] | {g: n.g + x})).g", 5),
+        ("reduce(t = 0, n IN [{g: 5}] | t + n.g)", 5),
+        // A parameter of the name is another thing than the variable.
+        ("[two IN [7] | two + $two][0]", 9),
+        // A subquery in the body reads the loop variable.
+        (
+            "[n IN [{g: 2}] | COUNT { MATCH (m:W) WHERE m.i >= n.g }][0]",
+            2,
+        ),
+        // A body in a subquery binds the name of a variable outside of it.
+        (
+            "COUNT { MATCH (m:W) WHERE any(n IN [{g: 2}, {g: 3}] WHERE n.g = m.i) }",
+            2,
+        ),
+        (
+            "COUNT { MATCH (m:W) WHERE any(n IN [2, 3] WHERE n = m.i) }",
+            2,
+        ),
+        (
+            "COUNT { MATCH (m:W) WHERE any(n IN [{g: 2}] \
+             WHERE EXISTS { MATCH (k:W) WHERE k.i >= n.g AND k.i = m.i }) }",
+            2,
+        ),
+    ] {
+        for rows in [
+            node.to_owned(),
+            map.to_owned(),
+            format!("{admin} {node}"),
+            format!("{admin} {map}"),
+        ] {
+            // Naming `n.g` gives the rows a column of that name.
+            let query = format!("{rows} WITH n, n.g AS g RETURN {expr} AS v, n.g, g");
+            match values(&session, &query).await {
+                Ok(got) if got == [Value::Int(want)] => {}
+                got => wrong.push(format!("{query}: {got:?}, want {want}")),
+            }
+        }
+    }
+    // A pattern comprehension in the body, which the row executor refuses.
+    for rows in [node, map] {
+        let query = format!(
+            "{rows} RETURN [n IN [{{g: 5}}] | \
+             size([(a:W)-[:R]->(b:W) WHERE a.i < n.g | b.i])][0] AS v, n.g"
+        );
+        match values(&session, &query).await {
+            Ok(got) if got == [Value::Int(3)] => {}
+            got => wrong.push(format!("{query}: {got:?}, want 3")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 

@@ -3786,7 +3786,9 @@ their property maps and `SET` values per row (`executor/evaluate.rs`). The
 evaluator returns `Cow<Value>`: a parameter, a column, a loop variable or a part
 of one is borrowed, and the caller copies what it keeps. `$l[i]` copied all of `$l`
 per row (#370). A loop variable is linked into the `Scope`, not inserted into a
-copy of the row, and a subquery gets only the columns it mentions
+copy of the row. It hides the columns and parameters its name had outside (`n.g`,
+the column of a grouping key too), here through `Scope::rebinds_in` and in a compiled
+plan through `TranslationContext::loop_variables`. A subquery gets only the columns it mentions
 (`uni_cypher::visit::Mentions`). Scalar functions take `&[&Value]`. A statement's
 parameters are `uni_common::Params`, shared by its plan nodes and sub-plans;
 adding a binding per outer row copies no other value. `memory::per_row_copies`

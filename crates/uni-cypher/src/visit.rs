@@ -616,6 +616,38 @@ impl Visitor for Mentions {
     }
 }
 
+/// Whether `expr` may read one of `names` from the scope it stands in.
+///
+/// A name that `expr` binds itself is not read. What a subquery or a pattern
+/// comprehension mentions counts as read, whichever scope it means.
+///
+/// # Examples
+///
+/// ```
+/// use uni_cypher::{parse_expression, visit::may_read};
+///
+/// let expr = |text| parse_expression(text).unwrap();
+/// assert!(may_read(&expr("n.g + 1"), &["n"]));
+/// assert!(!may_read(&expr("[n IN xs | n.g]"), &["n"]));
+/// assert!(may_read(&expr("COUNT { MATCH (n) }"), &["n"]));
+/// ```
+#[must_use]
+pub fn may_read(expr: &Expr, names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let free = expr.free_variables();
+    if free.names.iter().any(|name| names.contains(&name.as_str())) {
+        return true;
+    }
+    if free.complete {
+        return false;
+    }
+    let mut mentions = Mentions::default();
+    mentions.visit_expr(expr);
+    names.iter().any(|name| mentions.contains(name))
+}
+
 /// Finds a write clause at any depth.
 #[derive(Default)]
 struct WriteFinder {
