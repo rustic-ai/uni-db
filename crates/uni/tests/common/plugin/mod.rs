@@ -1,4 +1,5 @@
 pub mod call_contract;
+pub mod claimed_names;
 pub mod once_job_across_restarts;
 pub mod optimizer_rule_dispatch;
 pub mod periodic_iterate;
