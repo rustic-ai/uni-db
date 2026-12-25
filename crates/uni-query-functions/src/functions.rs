@@ -22,6 +22,7 @@
 // Rust guideline compliant
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, LazyLock};
@@ -68,6 +69,8 @@ enum Kernel {
     Count(fn(&str, usize) -> &str),
     /// `replace(original, search, replacement)`.
     Replace,
+    /// `lpad` and `rpad`: a text, a number of characters and what to fill with.
+    Pad { at_the_start: bool },
     /// One value of any type to another.
     Value {
         one: fn(&Value) -> Result<Value>,
@@ -94,8 +97,6 @@ struct Row {
 /// How a [`Row`] function is evaluated for a batch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Batch {
-    /// Row by row, through its `eval`.
-    Rows,
     /// By the function of [`crate::df_udfs`] registered under this name.
     Udf(&'static str),
     /// As [`Batch::Udf`] under its first name, or once while planning if every
@@ -516,21 +517,13 @@ static FUNCTIONS: &[Function] = &[
         Batch::Udf("_cypher_split"),
         List
     ),
-    row!(
-        "lpad",
-        &["lpad"],
-        (2, 3),
-        |_, args| pad("lpad", args, true),
-        Batch::Rows,
-        Text
-    ),
-    row!(
+    function!("lpad", &["lpad"], Kernel::Pad { at_the_start: true }),
+    function!(
         "rpad",
         &["rpad"],
-        (2, 3),
-        |_, args| pad("rpad", args, false),
-        Batch::Rows,
-        Text
+        Kernel::Pad {
+            at_the_start: false
+        }
     ),
     // Numbers.
     row!(
@@ -888,30 +881,76 @@ fn pad(name: &str, args: &[&Value], at_the_start: bool) -> Result<Value> {
     if args.iter().any(|arg| arg.is_null()) {
         return Ok(Value::Null);
     }
-    let text = |v: &'_ Value| match v {
-        Value::String(s) => Ok(s.clone()),
-        _ => Err(anyhow!("{name}() expects a string")),
-    };
-    let s = text(args[0])?;
+    let not_a_text = || anyhow!("{name}() expects a string");
+    let s = args[0].as_str().ok_or_else(not_a_text)?;
     let len = char_count(name, args[1])?;
-    let filling = args
-        .get(2)
-        .map_or_else(|| Ok(" ".to_owned()), |v| text(v))?;
+    let filling = match args.get(2) {
+        Some(filling) => filling.as_str().ok_or_else(not_a_text)?,
+        None => " ",
+    };
     let missing = len.saturating_sub(s.chars().count());
-    if missing == 0 {
-        return Ok(Value::String(leftmost(&s, len).to_owned()));
+    if missing == 0 || filling.is_empty() {
+        return Ok(Value::String(leftmost(s, len).to_owned()));
     }
-    if filling.is_empty() {
-        return Ok(Value::String(s));
-    }
-    let widest = filling.chars().map(char::len_utf8).max().unwrap_or(1);
-    statement_limits::reserve(missing.saturating_mul(widest).saturating_add(s.len()))?;
-    let padding = filling.chars().cycle().take(missing);
+    let padding = padding(filling, missing, s)?;
     Ok(Value::String(if at_the_start {
         padding.chain(s.chars()).collect()
     } else {
         s.chars().chain(padding).collect()
     }))
+}
+
+/// `missing` characters of `filling`, over and over, to go beside `text`.
+///
+/// # Errors
+///
+/// `UniError::MemoryLimitExceeded` if the statement has no room for them.
+fn padding<'a>(
+    filling: &'a str,
+    missing: usize,
+    text: &str,
+) -> Result<impl Iterator<Item = char> + 'a, UniError> {
+    let widest = filling.chars().map(char::len_utf8).max().unwrap_or(1);
+    statement_limits::reserve(missing.saturating_mul(widest).saturating_add(text.len()))?;
+    Ok(filling.chars().cycle().take(missing))
+}
+
+/// [`pad`] of a column, to `len` characters with `filling` for every row.
+///
+/// The padding is made once, and again only for a row that takes more of it.
+fn pad_column(
+    texts: &StringArray,
+    len: usize,
+    filling: &str,
+    at_the_start: bool,
+) -> DFResult<Option<ArrayRef>> {
+    let mut size = OutputSize::new();
+    let mut out = TextColumn::new(texts.len(), texts.value_data().len());
+    let mut made = String::new();
+    let mut made_chars = 0;
+    for text in texts {
+        let Some(text) = text else {
+            out.push(None)?;
+            continue;
+        };
+        let missing = len.saturating_sub(text.chars().count());
+        if missing > made_chars && !filling.is_empty() {
+            made.clear();
+            made.extend(padding(filling, missing, text).map_err(to_datafusion_err)?);
+            made_chars = missing;
+        }
+        // Nothing, if nothing is missing or there is nothing to fill with.
+        let fill = leftmost(&made, missing);
+        let text = leftmost(text, len);
+        size.add(fill.len() + text.len())
+            .map_err(to_datafusion_err)?;
+        if at_the_start {
+            out.push_both(fill, text)?;
+        } else {
+            out.push_both(text, fill)?;
+        }
+    }
+    out.finish()
 }
 
 /// The first `n` characters of `s`.
@@ -1092,6 +1131,7 @@ impl Function {
             Kernel::Round => 1..=2,
             Kernel::Count(_) => 2..=2,
             Kernel::Replace => 3..=3,
+            Kernel::Pad { .. } => 2..=3,
             Kernel::Number { .. } | Kernel::Part(_) | Kernel::Rewrite(_) | Kernel::Value { .. } => {
                 1..=1
             }
@@ -1108,16 +1148,18 @@ impl Function {
 
     /// Whether [`FunctionUdf`] is its batch form.
     fn is_registered_here(&self) -> bool {
-        self.row().is_none_or(|row| row.batch == Batch::Rows)
+        self.row().is_none()
     }
 
     /// The Arrow type of a batch of results for arguments of `types`.
     fn output(&self, types: &[DataType]) -> DataType {
         match &self.kernel {
             Kernel::Number { .. } | Kernel::Round => DataType::Float64,
-            Kernel::Part(_) | Kernel::Rewrite(_) | Kernel::Count(_) | Kernel::Replace => {
-                DataType::Utf8
-            }
+            Kernel::Part(_)
+            | Kernel::Rewrite(_)
+            | Kernel::Count(_)
+            | Kernel::Replace
+            | Kernel::Pad { .. } => DataType::Utf8,
             Kernel::Value { output, .. } => output(types.first().unwrap_or(&DataType::Null)),
             Kernel::Row(row) => match row.returns {
                 Returns::Bool => DataType::Boolean,
@@ -1172,6 +1214,7 @@ impl Function {
                 Value::String(replace(s, from, to)?)
             }
             (Kernel::Replace, _) => bail!("replace() expects string arguments"),
+            (Kernel::Pad { at_the_start }, args) => pad(name, args, *at_the_start)?,
             (Kernel::Value { one, .. }, [v]) => one(v)?,
             (Kernel::Row(row), args) => (row.eval)(self.names[0], args)?,
             // A null text, or no text.
@@ -1185,6 +1228,11 @@ impl Function {
     /// The function of a batch, if its arguments are of the types it is for.
     fn eval_batch(&self, args: &ScalarFunctionArgs) -> DFResult<Option<ColumnarValue>> {
         let field = |i: usize| args.arg_fields.get(i).map(AsRef::as_ref);
+        // Null and wrong arguments are for `eval`.
+        let constant = |v: &ColumnarValue| match v {
+            ColumnarValue::Scalar(v) => v.try_as_str().flatten().map(str::to_owned),
+            ColumnarValue::Array(_) => None,
+        };
         match (&self.kernel, args.args.as_slice()) {
             (Kernel::Number { many, .. }, [x]) => {
                 map_column(x, |x| Ok(Some(Arc::new(many(&numbers(self.name, x)?)))))
@@ -1235,11 +1283,6 @@ impl Function {
                 })
             }
             (Kernel::Replace, [s, from, to]) => {
-                // Null and wrong arguments are for `eval`.
-                let constant = |v: &ColumnarValue| match v {
-                    ColumnarValue::Scalar(v) => v.try_as_str().flatten().map(str::to_owned),
-                    ColumnarValue::Array(_) => None,
-                };
                 let (Some(from), Some(to)) = (constant(from), constant(to)) else {
                     return Ok(None);
                 };
@@ -1259,6 +1302,26 @@ impl Function {
                         out.push(made.as_deref())?;
                     }
                     out.finish()
+                })
+            }
+            (
+                Kernel::Pad { at_the_start },
+                [
+                    s,
+                    ColumnarValue::Scalar(ScalarValue::Int64(Some(len))),
+                    filling @ ..,
+                ],
+            ) => {
+                let filling = match filling {
+                    [] => Some(" ".to_owned()),
+                    [filling, ..] => constant(filling),
+                };
+                let (Ok(len), Some(filling)) = (usize::try_from(*len), filling) else {
+                    return Ok(None);
+                };
+                map_column(s, |s| match texts(s, field(0))? {
+                    Some(s) => pad_column(&s, len, &filling, *at_the_start),
+                    None => Ok(None),
                 })
             }
             _ => Ok(None),
@@ -1335,13 +1398,26 @@ impl TextColumn {
     }
 
     fn push(&mut self, text: Option<&str>) -> DFResult<()> {
-        let len = self.0.values_slice().len() + text.map_or(0, str::len);
-        if len > i32::MAX as usize {
+        self.check_room(text.map_or(0, str::len))?;
+        self.0.append_option(text);
+        Ok(())
+    }
+
+    /// Pushes one text, `head` followed by `tail`.
+    fn push_both(&mut self, head: &str, tail: &str) -> DFResult<()> {
+        self.check_room(head.len() + tail.len())?;
+        self.0.write_str(head)?;
+        self.0.append_value(tail);
+        Ok(())
+    }
+
+    /// Fails if `more` bytes do not fit.
+    fn check_room(&self, more: usize) -> DFResult<()> {
+        if self.0.values_slice().len() + more > i32::MAX as usize {
             return Err(DataFusionError::Execution(
                 "a batch of texts is larger than 2 GiB".into(),
             ));
         }
-        self.0.append_option(text);
         Ok(())
     }
 
@@ -1407,9 +1483,14 @@ impl ScalarUDFImpl for FunctionUdf {
         }
         let output = args.return_field.data_type().clone();
         invoke_cypher_udf(args, &output, |row| {
-            self.function
-                .eval(&row.iter().collect::<Vec<_>>())
-                .map_err(to_datafusion_err)
+            // No function here takes more than three arguments.
+            match row {
+                [a] => self.function.eval(&[a]),
+                [a, b] => self.function.eval(&[a, b]),
+                [a, b, c] => self.function.eval(&[a, b, c]),
+                _ => self.function.eval(&row.iter().collect::<Vec<_>>()),
+            }
+            .map_err(to_datafusion_err)
         })
     }
 }
@@ -1480,7 +1561,7 @@ pub(crate) enum Compiled {
 pub(crate) fn compile(name: &str, args: &[DfExpr]) -> Option<Compiled> {
     let function = find(name)?;
     Some(match function.row().map(|row| row.batch) {
-        None | Some(Batch::Rows) => {
+        None => {
             let (_, udf) = &BATCHED[function.names[0]];
             Compiled::Call(DfExpr::ScalarFunction(expr::ScalarFunction::new_udf(
                 Arc::clone(udf),
@@ -1706,7 +1787,10 @@ mod tests {
                 ),
                 Kernel::Value { .. } | Kernel::Row(_) => continue,
                 _ => {
-                    assert!(["left", "right", "replace"].contains(&name), "{name}");
+                    assert!(
+                        ["left", "right", "replace", "lpad", "rpad"].contains(&name),
+                        "{name}"
+                    );
                     continue;
                 }
             };
@@ -1802,6 +1886,56 @@ mod tests {
         }
     }
 
+    /// A batch of `lpad` and `rpad` answers what `eval` answers for the row,
+    /// whatever is missing, and in either form of the column.
+    #[test]
+    fn a_batch_is_filled_as_its_rows_are() {
+        let texts = ["abcdef", "\u{e9}bc", "", "a", "\u{2003}\u{1f600}a", "ab"];
+        let rows: Vec<Value> = texts
+            .iter()
+            .map(|&s| Value::String(s.into()))
+            .chain([Value::Null])
+            .collect();
+        let native: ArrayRef = Arc::new(StringArray::from_iter(
+            texts.iter().map(|&s| Some(s)).chain([None]),
+        ));
+        let encoded: ArrayRef = Arc::new(LargeBinaryArray::from_iter(
+            rows.iter().map(|v| (!v.is_null()).then(|| encode(v))),
+        ));
+        for name in ["lpad", "rpad"] {
+            for len in 0..9 {
+                for filling in [None, Some(""), Some("x"), Some("xyz"), Some("\u{e9}y")] {
+                    let constants: Vec<ScalarValue> = [ScalarValue::Int64(Some(len))]
+                        .into_iter()
+                        .chain(filling.map(ScalarValue::from))
+                        .collect();
+                    let args: Vec<Value> = [Value::Int(len)]
+                        .into_iter()
+                        .chain(filling.map(|s| Value::String(s.into())))
+                        .collect();
+                    let want: Vec<Value> = rows
+                        .iter()
+                        .map(|row| {
+                            let args: Vec<&Value> = [row].into_iter().chain(&args).collect();
+                            find(name).unwrap().eval(&args).unwrap()
+                        })
+                        .collect();
+                    for column in [&native, &encoded] {
+                        let got = batch(name, Arc::clone(column), &constants).unwrap();
+                        assert_eq!(got, want, "{name} {len} {filling:?}");
+                    }
+                }
+            }
+            for refused in [Some(-1), Some(i64::MAX)] {
+                let refused = [ScalarValue::Int64(refused)];
+                assert!(batch(name, Arc::clone(&native), &refused).is_err());
+            }
+            let null = [ScalarValue::Int64(None)];
+            let made = batch(name, Arc::clone(&native), &null).unwrap();
+            assert!(made.iter().all(Value::is_null), "{name}");
+        }
+    }
+
     #[test]
     fn a_value_of_another_type_is_refused_in_a_batch_too() {
         let mixed = || {
@@ -1813,7 +1947,9 @@ mod tests {
         for name in ["trim", "toupper", "sqrt", "log"] {
             assert!(batch(name, mixed(), &[]).is_err(), "{name}");
         }
-        assert!(batch("left", mixed(), &[ScalarValue::Int64(Some(1))]).is_err());
+        for name in ["left", "lpad", "rpad"] {
+            assert!(batch(name, mixed(), &[ScalarValue::Int64(Some(1))]).is_err());
+        }
     }
 
     #[test]
