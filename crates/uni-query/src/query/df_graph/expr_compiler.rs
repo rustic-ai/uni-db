@@ -2325,7 +2325,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     /// branch, then builds a `CaseExpr` physical expression.
     ///
     /// Applies two fixes for TCK compliance:
-    /// 1. Reads each WHEN as a condition ([`as_condition`])
+    /// 1. Reads each WHEN as a condition ([`Self::as_condition`])
     /// 2. Unifies branch types when mixing LargeList and LargeBinary to avoid cast errors
     fn compile_case(
         &self,

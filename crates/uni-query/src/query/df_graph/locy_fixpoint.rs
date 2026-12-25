@@ -389,7 +389,7 @@ fn extract_f64(col: &dyn arrow_array::Array, row_idx: usize) -> Option<f64> {
 /// reference §6.2). The fixpoint gets this from its delta computation; a
 /// non-recursive rule, evaluated in one pass, has none, so three parallel edges
 /// derived `(a, b)` three times. Rows compare exactly: only a fixpoint rounds
-/// (see [`locy_keys`]).
+/// (see [`super::locy_keys`]).
 pub(crate) fn dedup_fact_rows(facts: Vec<RecordBatch>) -> DFResult<Vec<RecordBatch>> {
     let Some(schema) = facts.first().map(RecordBatch::schema) else {
         return Ok(facts);
