@@ -158,6 +158,10 @@
   listed is taken with `Path::parse`; `Path::from` percent-encodes it and finds
   nothing of a label `Café`. `check_source_patterns.py` (rule `file-name`) lists
   every function that builds a path from more than constants, with what makes it safe.
+- **Create a tag or branch only through a dataset from `open_for_refs`**
+  (`lance_directory`). Through any other, Lance writes the ref into a
+  percent-encoded copy of the table's path first: beside the table, under a name
+  that may be too long. A ref has `fork::MAX_REF` bytes at most.
 - **A file or ref never needs the whole name.** Long ones are cut behind a hash
   (`table_names::cut`), so `table_of` knows only names asked for before: call
   `StorageManager::learn_file_names` with the names you compare a listing with.

@@ -511,7 +511,7 @@ mod index_datasets {
         let mut out = BTreeMap::new();
         for rel in list(storage).await? {
             let uri = uri(storage, &rel);
-            let dataset = crate::backend::lance_directory::open_dataset_uri(&uri)
+            let dataset = crate::backend::lance_directory::open_for_refs(&uri)
                 .await
                 .with_context(|| format!("open index dataset {uri}"))?;
             let version = dataset.version().version;

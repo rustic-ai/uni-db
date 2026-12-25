@@ -33,9 +33,15 @@ pub fn branch_name(fork_id: &ForkId, table: &str) -> String {
     format!("fork_{fork_id}_{}", ref_part(table))
 }
 
-/// The longest [`ref_part`]. A ref is a file, whose name has 255 bytes at most,
-/// and a tag has the id of the fork and a text of the user in it too.
-const MAX_REF_PART: usize = 134;
+/// The longest name of a tag or branch, in bytes.
+///
+/// A ref is a file, whose name has 255 at most. While it is written it is called
+/// `{ref}.json.tmp.{32 digits}#{number}`; the number has room for three digits.
+pub const MAX_REF: usize = 255 - ".json.tmp.".len() - 32 - "#000".len();
+
+/// The longest [`ref_part`]. A tag of a fork is `fork_{id}_{tag}_{part}`: this
+/// leaves 64 bytes of [`MAX_REF`] for the text of the user.
+const MAX_REF_PART: usize = MAX_REF - "fork___".len() - 26 - 64;
 
 /// `table` as part of the name of a branch or tag.
 ///
@@ -49,7 +55,10 @@ pub fn ref_part(table: &str) -> std::borrow::Cow<'_, str> {
     }
     // Escaped: a beginning of it could end with a `.`.
     let escaped = uni_common::core::names::escaped(table);
-    crate::backend::table_names::cut(table, &escaped).into()
+    let mut part = crate::backend::table_names::cut(table, &escaped);
+    // All of it is ASCII.
+    part.truncate(MAX_REF_PART);
+    part.into()
 }
 
 /// All of `table` as part of the name of a branch or tag, however long; what
@@ -153,7 +162,11 @@ mod tests {
                 if whole_ref_part(&table).len() <= MAX_REF_PART {
                     assert_eq!(part, whole_ref_part(&table));
                 }
-                assert!(branch_name(&id, &table).len() + ".json".len() < 200);
+                // With what is added while the file of a tag is written.
+                let tag = format!("fork_{id}_{}_{part}", "t".repeat(64));
+                let file = format!("{tag}.json.tmp.{}#999", "0".repeat(32));
+                assert!(file.len() <= 255, "{file}");
+                assert!(branch_name(&id, &table).len() <= MAX_REF);
                 assert!(seen.insert(part.into_owned()), "{table}");
             }
         }

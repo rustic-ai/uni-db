@@ -821,12 +821,13 @@ impl Uni {
     ///
     /// - [`UniError::ForkNotFound`] if the fork is unknown.
     /// - [`UniError::ReadOnly`] on a read-only handle.
-    /// - [`UniError::InvalidArgument`] for an empty tag name, and for one too
-    ///   long for the name of a file; 64 bytes always fit.
+    /// - [`UniError::InvalidArgument`] for an empty tag name, for one with
+    ///   another character than an ASCII letter, a digit, `.`, `-` or `_`, and
+    ///   for one too long for the name of a file; 64 bytes always fit.
     /// - [`UniError::ForkLifecycle`] (stage = `tag`) when the fork has no
     ///   branched datasets even after the flush (nothing to tag), when it
-    ///   already has this tag, or on Lance failures (invalid tag
-    ///   characters, IO).
+    ///   already has this tag, or on Lance failures (a tag name
+    ///   with `..`, IO).
     pub async fn tag_fork(&self, fork_name: &str, tag: &str) -> Result<()> {
         // A tag is a Lance ref written to the store: a read-only handle
         // writes none, and a fenced one no longer may.
@@ -839,6 +840,19 @@ impl Uni {
             return Err(UniError::InvalidArgument {
                 arg: "tag".to_string(),
                 message: "a fork tag name cannot be empty".to_string(),
+            });
+        }
+        // Lance writes a tag with a letter beyond ASCII, and then neither lists
+        // the tags of the table nor removes this one.
+        if let Some(c) = tag
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        {
+            return Err(UniError::InvalidArgument {
+                arg: "tag".to_string(),
+                message: format!(
+                    "a fork tag name has only ASCII letters, digits, '.', '-' and '_', not {c:?}"
+                ),
             });
         }
         self.inner
@@ -871,13 +885,13 @@ impl Uni {
             .map(|dataset| fork_lance_tag_name(info.id, tag, dataset).len())
             .max()
             .unwrap_or_default();
-        if longest > MAX_LANCE_TAG {
+        if longest > uni_store::fork::MAX_REF {
             return Err(UniError::InvalidArgument {
                 arg: "tag".to_string(),
                 message: format!(
                     "a fork tag name of {} bytes is too long here: use at most {}",
                     tag.len(),
-                    (tag.len() + MAX_LANCE_TAG).saturating_sub(longest)
+                    (tag.len() + uni_store::fork::MAX_REF).saturating_sub(longest)
                 ),
             });
         }
@@ -1049,10 +1063,6 @@ struct ForkBranchTag {
     tag: String,
 }
 
-/// The longest Lance tag, in bytes: the name of its file, with an extension and
-/// what a store appends while it writes, has 255 at most.
-const MAX_LANCE_TAG: usize = 240;
-
 /// The Lance tag name for fork tag `tag` on `dataset`.
 ///
 /// Lance tags are table-wide, so the fork id is part of the name: two forks
@@ -1147,11 +1157,11 @@ mod tests {
     fn a_tag_of_a_dataset_with_a_long_name_leads_back_too() {
         let id = ForkId::new();
         let tag = "t".repeat(64);
-        for len in [100, 118, 119, 120, 200, 1_000] {
+        for len in [100, 102, 103, 104, 124, 125, 126, 200, 1_000] {
             for unit in ["x", "\u{65e5}"] {
                 let dataset = format!("vertices_{}", unit.repeat(len));
                 let name = fork_lance_tag_name(id, &tag, &dataset);
-                assert!(name.len() <= MAX_LANCE_TAG, "{name}");
+                assert!(name.len() <= uni_store::fork::MAX_REF, "{name}");
                 assert_eq!(fork_tag_from_lance_name(&name, id, &dataset), tag);
                 // As an earlier release wrote it.
                 let whole = uni_store::fork::whole_ref_part(&dataset).into_owned();

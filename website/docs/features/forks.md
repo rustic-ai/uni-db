@@ -450,7 +450,7 @@ db.untag_fork("audit-fork", "2026-q1-close").await?;  // idempotent
 db.drop_fork("audit-fork").await?;
 ```
 
-Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written by earlier releases as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names.
+Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written by earlier releases as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names. A tag name has ASCII letters, digits, `.`, `-` and `_`; 64 bytes always fit, and more where the names of the labels leave room.
 
 **Cancellation.** Forked sessions inherit a child cancellation token from their parent. Cancelling a parent cascades to every descendant; cancelling a child does not affect the parent. Each level is independent of its siblings:
 

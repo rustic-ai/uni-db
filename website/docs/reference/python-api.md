@@ -1021,6 +1021,8 @@ unflushed writes are in the tagged version, and raises `UniForkLifecycleError`
 dropped: `drop_fork` raises `UniForkTaggedError` (with `name` and `tags`) and
 leaves the fork as it was, so `untag_fork` each tag first. Tags belong to their
 fork: two forks can use the same tag name, and each lists and removes only its own.
+A tag name has ASCII letters, digits, `.`, `-` and `_`, 64 bytes at least; another one
+raises `UniInvalidArgumentError`.
 
 | Method | Returns | Description |
 |---|---|---|

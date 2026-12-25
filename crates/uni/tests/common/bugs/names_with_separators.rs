@@ -501,13 +501,26 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
     let mut names: Vec<String> = [
         // Around what stays readable, what fits with a mark, what fits without
         // one, what an earlier release could store, and what a file name holds.
-        99, 100, 101, 163, 164, 165, 171, 172, 173, 182, 183, 188, 189, 190, 200, 201, 217, 218,
-        235, 236, 255, 256, 1_000,
+        99, 100, 101, 163, 164, 165, 182, 183, 200, 201, 217, 218, 235, 236, 255, 256, 1_000,
     ]
     .iter()
     .zip(["X", "x"].iter().cycle())
     .map(|(len, unit)| unit.repeat(*len))
     .collect();
+    // One byte below the limit of each kind of table, at it, and one above:
+    // `adjacency_`, `deltas_` and `vertices_`, with a mark and without one.
+    for len in (167..=174).chain(185..=190) {
+        names.push("X".repeat(len));
+        names.push("x".repeat(len));
+    }
+    for len in [190, 191, 192] {
+        names.push(format!("X{}", "x".repeat(len - 1)));
+    }
+    // The same limits in characters of two bytes. Percent-encoded they have six,
+    // and with 37 or 38 the first files would be too long.
+    for units in [35, 36, 37, 38, 39, 83, 84, 85, 87, 88, 90, 91, 92] {
+        names.push("\u{e9}".repeat(units));
+    }
     for units in [25, 34, 50, 60, 67, 78, 86, 128] {
         names.push("\u{e9}".repeat(units));
         names.push("\u{65e5}".repeat(units));
@@ -568,6 +581,8 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir.path().join("storage"))? {
         let name = entry?.file_name();
         assert!(name.len() <= 215, "{name:?}");
+        // No name here has a `%`: it would be the directory of another path.
+        assert!(!name.to_string_lossy().contains('%'), "{name:?}");
         cut += usize::from(name.to_string_lossy().starts_with('h'));
     }
     assert!(cut > 20, "{cut} files with a cut name");
@@ -594,8 +609,25 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
     db.tag_fork("f", "kept").await?;
     assert_eq!(db.list_fork_tags("f").await?, ["kept"]);
     db.untag_fork("f", "kept").await?;
+    // The longest tag, as the error gives it, and one byte more or less.
     let error = db.tag_fork("f", &"t".repeat(200)).await.unwrap_err();
-    assert!(error.to_string().contains("too long"), "{error}");
+    let error = error.to_string();
+    let (_, longest) = error.rsplit_once("too long here: use at most ").unwrap();
+    let longest: usize = longest.trim().parse()?;
+    assert!(longest >= 64, "{longest}");
+    for len in [longest - 1, longest] {
+        let tag = "t".repeat(len);
+        db.tag_fork("f", &tag).await?;
+        assert_eq!(db.list_fork_tags("f").await?, [tag.as_str()]);
+        db.untag_fork("f", &tag).await?;
+    }
+    db.tag_fork("f", &"t".repeat(longest + 1))
+        .await
+        .unwrap_err();
+    // It was written, and no tag of the table could be listed after that.
+    let error = db.tag_fork("f", "Caf\u{e9}").await.unwrap_err();
+    assert!(error.to_string().contains("ASCII"), "{error}");
+    assert_eq!(db.list_fork_tags("f").await?, Vec::<String>::new());
     db.shutdown().await?;
 
     let db = Uni::open(&uri).build().await?;
@@ -604,6 +636,126 @@ async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
     check_long_names(&fork, &names, 2, "fork reopened").await?;
     drop(fork);
     db.drop_fork("f").await?;
+    db.shutdown().await?;
+    Ok(())
+}
+
+/// A tag or branch was first written into a percent-encoded copy of the path:
+/// beside the table, beside the whole store if its own path has such a
+/// character, and nowhere if the encoded name was too long for a file. Earlier
+/// releases called a table's file by the table's name, however long that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tags_and_branches_stay_in_the_directory_of_their_table() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("Donn\u{e9}es");
+    let storage = root.join("storage");
+    let uri = root.display().to_string();
+    // The last fills a file name as it is: `adjacency_{name}_fwd.lance`.
+    let names = [
+        "Caf\u{e9}",
+        "a|b~c",
+        &"\u{e9}".repeat(40),
+        &"\u{e9}".repeat(117),
+    ]
+    .map(str::to_owned);
+    let check = |session: uni_db::Session, rows: i64| {
+        let names = names.clone();
+        async move {
+            for name in &names {
+                let name = quoted(name);
+                for statement in [
+                    format!("MATCH (n:{name}) RETURN count(n) AS c"),
+                    format!("MATCH ()-[r:{name}]->() RETURN count(r) AS c"),
+                ] {
+                    assert_eq!(count(&session, &statement).await?, rows, "{statement}");
+                }
+            }
+            anyhow::Ok(())
+        }
+    };
+    let write = |session: uni_db::Session| {
+        let names = names.clone();
+        async move {
+            for name in names.iter().map(|name| quoted(name)) {
+                session
+                    .run(format!("CREATE (a:{name})-[:{name}]->(a)"))
+                    .await?;
+            }
+            anyhow::Ok(())
+        }
+    };
+    // What lies beside the store and beside its tables.
+    let beside = || -> anyhow::Result<Vec<String>> {
+        let mut found = Vec::new();
+        for at in [dir.path(), storage.as_path()] {
+            for entry in std::fs::read_dir(at)? {
+                found.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+        }
+        found.retain(|name| name.contains('%'));
+        Ok(found)
+    };
+
+    let db = Uni::open(&uri).build().await?;
+    let mut schema = db.schema();
+    for name in &names {
+        schema = schema.label(name).done();
+        schema = schema
+            .edge_type(name, &[name.as_str()], &[name.as_str()])
+            .done();
+    }
+    schema.apply().await?;
+    write(db.session()).await?;
+    db.flush().await?;
+    db.shutdown().await?;
+    // As an earlier release called them. The files of a long name are cut, so
+    // each table is asked for its file.
+    let stored = uni_store::backend::table_names::StoredNames::default();
+    let mut renamed = 0;
+    for name in &names {
+        for table in [
+            format!("vertices_{name}"),
+            format!("deltas_{name}_fwd"),
+            format!("deltas_{name}_bwd"),
+            format!("adjacency_{name}_fwd"),
+            format!("adjacency_{name}_bwd"),
+        ] {
+            let marked = storage.join(format!("{}.lance", stored.table(&table)));
+            if marked.exists() {
+                std::fs::rename(marked, storage.join(format!("{table}.lance")))?;
+                renamed += 1;
+            }
+        }
+    }
+    assert!(renamed >= 3 * names.len(), "{renamed} tables");
+
+    let db = Uni::open(&uri).build().await?;
+    check(db.session(), 1).await?;
+    let snapshot = db.create_snapshot("one").await?;
+    write(db.session()).await?;
+    db.flush().await?;
+    let fork = db.session().fork("f").await?;
+    write(fork.clone()).await?;
+    fork.flush().await?;
+    check(fork.clone(), 3).await?;
+    let child = fork.fork("child").await?;
+    write(child.clone()).await?;
+    child.flush().await?;
+    check(child.clone(), 4).await?;
+    drop((fork, child));
+    db.tag_fork("f", "kept").await?;
+    assert_eq!(db.list_fork_tags("f").await?, ["kept"]);
+    assert_eq!(beside()?, Vec::<String>::new());
+    db.untag_fork("f", "kept").await?;
+    db.drop_fork_cascade("f").await?;
+    check(db.session(), 2).await?;
+    db.restore_snapshot(&snapshot).await?;
+    check(db.session(), 1).await?;
+    db.shutdown().await?;
+
+    let db = Uni::open(&uri).build().await?;
+    check(db.session(), 1).await?;
+    assert_eq!(beside()?, Vec::<String>::new());
     db.shutdown().await?;
     Ok(())
 }

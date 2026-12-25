@@ -617,6 +617,10 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a path the store listed, taken as it is",
     ),
     ("crates/uni-store/src/backend/lance_directory.rs", "table_path"): (2, STORED),
+    ("crates/uni-store/src/backend/lance_refs.rs", "in_place"): (
+        1,
+        "the path of a ref, as it was before Lance encoded it",
+    ),
     ("crates/uni-store/src/backend/table_names.rs", "uid_index"): (1, "`StoredNames` itself"),
     ("crates/uni-store/src/cloud.rs", "copy_store_prefix"): (
         1,

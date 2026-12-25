@@ -2076,7 +2076,11 @@ digits and the first 100 bytes of the readable part; a file system takes 255, an
 `StorageManager::learn_file_names` asks for those of the catalog and the manifest before an open, a
 fork or a restore lists tables. A table nobody knows (its first flush crashed before the catalog had
 the name) is listed under its file name, which stands for it everywhere, and emptied like any table
-no manifest names. Branches and tags of forks use `fork::ref_part`, cut in the same way at 134 bytes.
+no manifest names. Branches and tags of forks use `fork::ref_part`, cut in the same way at 112 bytes, so that a tag with 64
+bytes of the user's fits in `fork::MAX_REF` (209): Lance writes a ref as `{ref}.json.tmp.{32 digits}#{n}`
+first. It makes that path anew from the text of the final one, percent-encoded, which for a table or a
+store directory called `Café` is a directory beside it. `backend::lance_refs` takes the encoding back;
+tags and branches are created only through a dataset opened with it (`open_for_refs`).
 
 Each label gets its own Lance table with typed columns:
 

@@ -1407,7 +1407,7 @@ impl StorageBackend for LanceDbBackend {
 
     async fn tag_table_version(&self, table_name: &str, tag: &str, version: u64) -> Result<()> {
         self.ensure_writable(table_name)?;
-        let dataset = self.directory.open(table_name).await?;
+        let dataset = self.directory.open_for_refs(table_name).await?;
         dataset.tags().create(tag, version).await.map_err(|e| {
             anyhow!(
                 "Failed to tag '{}' v{} as '{}': {}",

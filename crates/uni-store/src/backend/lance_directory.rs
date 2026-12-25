@@ -146,6 +146,23 @@ pub(crate) async fn open_dataset_uri(uri: &str) -> lance::Result<Dataset> {
     dataset_builder(uri).load().await
 }
 
+/// Opens the dataset at `uri` to create a tag or branch through it.
+///
+/// See [`super::lance_refs`] for what is different.
+///
+/// # Errors
+///
+/// Whatever Lance reports: the dataset does not exist or cannot be read.
+pub(crate) async fn open_for_refs(uri: &str) -> lance::Result<Dataset> {
+    let builder = super::lance_refs::staging_in_place(DatasetBuilder::from_uri(uri));
+    match storage_options_for(uri) {
+        Some(options) => builder.with_storage_options(options),
+        None => builder,
+    }
+    .load()
+    .await
+}
+
 /// `params` with the storage options of the directory `uri` lies in, for a
 /// write addressed by URI. Parameters that already carry a store are kept.
 pub(crate) fn with_store_params(uri: &str, mut params: WriteParams) -> WriteParams {
@@ -467,6 +484,23 @@ impl LanceDirectory {
             .with_context(|| format!("open table '{table}' at '{uri}'"))
     }
 
+    /// Open `table` at its latest version to create a tag or branch through it.
+    ///
+    /// See [`super::lance_refs`] for what is different.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dataset does not exist or cannot be opened.
+    pub(crate) async fn open_for_refs(&self, table: &str) -> Result<Dataset> {
+        let uri = self.dataset_uri(table);
+        self.with_options(super::lance_refs::staging_in_place(
+            DatasetBuilder::from_uri(&uri),
+        ))
+        .load()
+        .await
+        .with_context(|| format!("open table '{table}' at '{uri}'"))
+    }
+
     /// Open `table` pinned at `version`.
     ///
     /// # Errors
@@ -484,7 +518,12 @@ impl LanceDirectory {
     /// A [`DatasetBuilder`] for `uri` carrying this directory's storage
     /// options.
     fn builder(&self, uri: &str) -> DatasetBuilder {
-        let builder = DatasetBuilder::from_uri(uri).with_session(self.session.clone());
+        self.with_options(DatasetBuilder::from_uri(uri))
+    }
+
+    /// `builder` with this directory's session and storage options.
+    fn with_options(&self, builder: DatasetBuilder) -> DatasetBuilder {
+        let builder = builder.with_session(self.session.clone());
         match &self.storage_options {
             Some(opts) => builder.with_storage_options(opts.clone()),
             None => builder,

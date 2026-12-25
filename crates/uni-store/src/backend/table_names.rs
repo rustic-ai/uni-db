@@ -49,7 +49,10 @@ pub const INDEX_ROOTS: [&str; 2] = ["indexes", "indexes_x"];
 /// The longest name, in bytes, that a file gets from the engine.
 ///
 /// A file system takes 255. What comes after the name fits in the rest: the
-/// extension, the kind of an index, the suffix of a file being written.
+/// kind of an index (`_inverted`) and `.lance`. Lance adds nothing to the name of
+/// the directory of a table and puts nothing beside it, given
+/// [`super::lance_refs`]; what lies in it is called by a number or an id, but for
+/// tags and branches, which have a limit of their own (`fork::MAX_REF`).
 const MAX_FILE_NAME: usize = 200;
 
 /// How much of a name, in bytes, stays readable in a file name or ref that has

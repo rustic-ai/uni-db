@@ -42,6 +42,13 @@ pub async fn open_dataset(uri: &str) -> Result<Dataset> {
         .with_context(|| format!("open lance dataset at {uri}"))
 }
 
+/// Open the dataset at `uri` on its main branch, to create a tag or branch.
+async fn open_for_refs(uri: &str) -> Result<Dataset> {
+    super::lance_directory::open_for_refs(uri)
+        .await
+        .with_context(|| format!("open lance dataset at {uri}"))
+}
+
 /// Open the dataset at `uri` on the given branch.
 ///
 /// Returns a `Dataset` whose subsequent reads resolve through the branch
@@ -94,7 +101,7 @@ pub async fn current_version(uri: &str) -> Result<u64> {
 /// is process-local; no real production path reads this variable.
 pub async fn create_branch(uri: &str, branch: &str, parent_version: u64) -> Result<()> {
     inject_fault_create_branch()?;
-    let mut dataset = open_dataset(uri).await?;
+    let mut dataset = open_for_refs(uri).await?;
     dataset
         .create_branch(branch, parent_version, None)
         .await
@@ -139,7 +146,11 @@ pub async fn create_branch_from(
     parent_version: u64,
 ) -> Result<()> {
     inject_fault_create_branch()?;
-    let mut on_parent = open_branch(uri, parent_branch).await?;
+    let mut on_parent = open_for_refs(uri)
+        .await?
+        .checkout_branch(parent_branch)
+        .await
+        .with_context(|| format!("checkout branch {parent_branch} on {uri}"))?;
     on_parent
         .create_branch(new_branch, parent_version, None)
         .await
@@ -501,7 +512,7 @@ pub async fn create_fts_index_on_branch(
 pub async fn create_tag(uri: &str, tag: &str, branch: &str) -> Result<()> {
     let on_branch = open_branch(uri, branch).await?;
     let version = on_branch.version().version;
-    let dataset = open_dataset(uri).await?;
+    let dataset = open_for_refs(uri).await?;
     dataset
         .tags()
         .create(tag, (branch, version))
