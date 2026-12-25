@@ -33,7 +33,7 @@ tokio-util = { workspace = true }
 # §1.2 / Phase 5: `host::principal::CURRENT_PRINCIPAL` lives here as a
 # `tokio::task_local!` so host-crate execute boundaries can install the
 # authenticated principal for plugin-procedure invocation sites to read.
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 
 # Direct dependencies (not in workspace.dependencies)
 semver = { version = "1.0", features = ["serde"] }

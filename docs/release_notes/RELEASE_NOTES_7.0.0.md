@@ -322,7 +322,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
     - A quota the host grants also binds a plugin that does not mention it. Only the manifests of WASM and Extism plugins counted.
     - A `FuelPerCall` grant below 10,000,000 now lowers the budget of a Rhai script. It was raised to that number.
     - A `MemoryBytes` grant bounds a Rhai string to that many bytes, and arrays and maps to about as many. It was a quarter of the number for each, whatever an entry takes.
-    - At most 16 calls of one WASM or Extism plugin run at once and one more fails; set `max_concurrent_calls` for more. A call returns at most 1 GiB.
+    - As many calls of one WASM or Extism plugin run at once as the machine has cores, and at least 16; set `max_concurrent_calls` for another number. A call over it waits, for at most `call_timeout`. A call made inside another call of the same plugin fails at once instead when no place is free.
+    - A call returns at most 1 GiB.
     - `ConcurrentInstances`, `TotalMemoryBytes` and `MaxResultRows` are enforced; they were accepted and ignored. A quota of zero, or one the runtime cannot enforce, fails the load.
     - A limit reached is `UniError::PluginLimitExceeded`, in Python `UniPluginLimitError`, with the plugin and the limit. It was a query error with only a message.
 - **Under restricted `HostQuery` scopes a projection must name both `nodeLabels` and `edgeTypes`.** An omitted one read every label or type.

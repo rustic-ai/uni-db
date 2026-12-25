@@ -247,6 +247,138 @@ mod rhai {
         Ok(())
     }
 
+    /// Statements that run side by side share the places of a plugin: those
+    /// that find none wait, however few threads the runtime has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queries_over_the_concurrency_limit_all_succeed() -> anyhow::Result<()> {
+        let db = Uni::in_memory().build().await?;
+        load(&db, "t.many", "", &[Capability::ConcurrentInstances(2)])?;
+        let queries: Vec<_> = (0..64)
+            .map(|n| {
+                let session = db.session();
+                let query = format!("RETURN t.many.work({}) AS n", 1000 + n);
+                tokio::spawn(async move { session.query(&query).await })
+            })
+            .collect();
+        for (n, query) in (1000..).zip(queries) {
+            let rows = query.await??;
+            assert_eq!(rows.rows()[0].get::<i64>("n")?, n);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_statement_stops_waiting_for_a_place() -> anyhow::Result<()> {
+        let db = Uni::in_memory().build().await?;
+        let quotas = [
+            Capability::FuelPerCall(u64::MAX),
+            Capability::WallClockMillisPerCall(FAR),
+            Capability::ConcurrentInstances(1),
+        ];
+        load(&db, "t.busy", "", &quotas)?;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let holder = tokio::spawn({
+            let (session, stop) = (db.session(), stop.clone());
+            async move {
+                session
+                    .query_with("RETURN t.busy.spin() AS n")
+                    .timeout(Duration::from_millis(FAR))
+                    .cancellation_token(stop)
+                    .fetch_all()
+                    .await
+            }
+        });
+        // Until the holder has the one place, this call answers.
+        let started = Instant::now();
+        loop {
+            let probe = db
+                .session()
+                .query_with("RETURN t.busy.work(1) AS n")
+                .timeout(Duration::from_millis(300))
+                .fetch_all()
+                .await;
+            if probe.is_err() {
+                break;
+            }
+            assert!(started.elapsed() < PROMPT, "the holder does not start");
+        }
+        assert_statement_stops_guest(&db, "RETURN t.busy.work(1) AS n").await;
+        stop.cancel();
+        assert!(matches!(holder.await?, Err(UniError::Cancelled)));
+        let rows = db.session().query("RETURN t.busy.work(1) AS n").await?;
+        assert_eq!(rows.rows()[0].get::<i64>("n")?, 1);
+        Ok(())
+    }
+
+    /// A script whose host function runs a statement that calls the script
+    /// again: the inner call would wait for the outer one, which waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_call_fails_at_the_limit_instead_of_waiting() -> anyhow::Result<()> {
+        use std::sync::{Arc, Mutex, Weak};
+        use uni_plugin_rhai::{RhaiHostFnSpec, RhaiLoader};
+
+        const SCRIPT: &str = r#"
+            fn uni_manifest() {
+                #{ id: "t.nest", version: "0.1.0", determinism: "volatile",
+                   scalar_fns: [
+                       #{ name: "outer", args: [], returns: "int" },
+                       #{ name: "inner", args: [], returns: "int" },
+                   ] }
+            }
+            fn outer() { ask() }
+            fn inner() { 7 }
+        "#;
+
+        for (places, answer) in [(1, None), (2, Some(7))] {
+            let db = Arc::new(Uni::in_memory().build().await?);
+            let failure = Arc::new(Mutex::new(None));
+            let mut loader = RhaiLoader::new();
+            let (host, seen): (Weak<Uni>, _) = (Arc::downgrade(&db), Arc::clone(&failure));
+            let ask = move || -> i64 {
+                let session = host.upgrade().expect("the query holds it").session();
+                let inner = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(async { session.query("RETURN t.nest.inner() AS n").await })
+                });
+                match inner {
+                    Ok(rows) => rows.rows()[0].get::<i64>("n").expect("an integer"),
+                    Err(e) => {
+                        *seen.lock().expect("not poisoned") = Some(e);
+                        -1
+                    }
+                }
+            };
+            loader.host_fns_mut().register(RhaiHostFnSpec {
+                name: "ask".to_owned(),
+                required_capability: None,
+                docs: String::new(),
+                register: Arc::new(move |engine, _| {
+                    engine.register_fn("ask", ask.clone());
+                }),
+            });
+            let quotas = [
+                Capability::ConcurrentInstances(places),
+                Capability::WallClockMillisPerCall(FAR),
+            ];
+            db.load_rhai_plugin(&loader, SCRIPT, &caps(quotas))?;
+
+            let started = Instant::now();
+            let rows = db.session().query("RETURN t.nest.outer() AS n").await?;
+            assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
+            assert_eq!(rows.rows()[0].get::<i64>("n")?, answer.unwrap_or(-1));
+            let failure = failure.lock().expect("not poisoned").take();
+            match answer {
+                None => assert_limit(
+                    &failure.expect("the inner call has no place"),
+                    "t.nest",
+                    PluginLimit::ConcurrentCalls,
+                ),
+                Some(_) => assert!(failure.is_none(), "{failure:?}"),
+            }
+        }
+        Ok(())
+    }
+
     /// A write statement stopped at a limit may have written half: its
     /// transaction cannot commit, and nothing of it is there.
     #[tokio::test]

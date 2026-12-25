@@ -118,7 +118,9 @@ unchanged. Writes always reject an invalid CRDT payload.
 `max_concurrent_calls`: the default and the ceiling of every guest plugin load.
 Every plugin load method takes `limits=` with the same keys for one plugin, e.g.
 `db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000})`. A call over
-a limit raises `UniPluginLimitError` (`.plugin`, `.limit`).
+a limit raises `UniPluginLimitError` (`.plugin`, `.limit`). A call over
+`max_concurrent_calls` waits up to `call_timeout` instead; one made inside another
+call of the same plugin raises at once.
 
 Locy `.with_config(...)` accepts a `LocyConfig` or dictionary. Dictionary
 `timeout` uses seconds/timedelta; the object constructor uses `timeout_secs`.

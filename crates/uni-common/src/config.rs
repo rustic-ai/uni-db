@@ -160,7 +160,7 @@ impl Default for WriteThrottleConfig {
 /// | `max_memory_bytes` | per value: 64 MiB of text, 4 Mi array and 1 Mi map entries | 1 GiB per instance | refused |
 /// | `max_output_bytes` | 1 GiB | 1 GiB | 1 GiB |
 /// | `max_call_depth` | 64 (also the most) | refused | refused |
-/// | `max_concurrent_calls` | not limited | 16 | not limited |
+/// | `max_concurrent_calls` | not limited | number of cores, at least 16 | not limited |
 ///
 /// # Examples
 ///
@@ -196,9 +196,10 @@ pub struct PluginLimits {
     /// Script functions that may be active at once in one call.
     pub max_call_depth: Option<u32>,
 
-    /// Calls of one plugin that may run at once. A call over it fails; it does
-    /// not wait, so that a plugin calling itself through a query cannot
-    /// deadlock.
+    /// Calls of one plugin that may run at once. A call over it waits for
+    /// another to end, for as long as one call may run and while its statement
+    /// may. Only a call made inside another call of the same plugin fails at
+    /// once: the calls it would wait for may be waiting for it.
     pub max_concurrent_calls: Option<u32>,
 }
 

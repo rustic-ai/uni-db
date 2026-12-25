@@ -473,7 +473,7 @@ not limited.
 | `max_memory_bytes` | `MemoryBytes` | per value: 64 MiB of text, 4,194,304 array entries, 1,048,576 map entries | 1 GiB per instance | refused |
 | `max_output_bytes` | `MaxOutputBytes` | 1 GiB | 1 GiB | 1 GiB |
 | `max_call_depth` | `MaxCallDepth` | 64, which is also the most | refused | refused |
-| `max_concurrent_calls` | `ConcurrentInstances` | not limited | 16 | not limited |
+| `max_concurrent_calls` | `ConcurrentInstances` | not limited | the number of cores, at least 16 | not limited |
 
 The table shows what holds when nothing is set. "Refused" means that the runtime
 cannot enforce the limit: a load that sets it fails, so a limit is never accepted
@@ -562,9 +562,25 @@ kernels use up the time.
 Cancelling a statement, or its timeout, also stops the guest code it is running,
 with `UniError::Cancelled` or `UniError::Timeout`.
 
-A call over `max_concurrent_calls` fails at once and does not wait, so a plugin
-that calls itself through a query cannot deadlock. A query calls a function from
-one thread per partition: raise the limit on a machine with many cores.
+### Waiting for a place
+
+A call over `max_concurrent_calls` waits until another call of the plugin ends, in
+the order of arrival. It waits no longer than `call_timeout`, and stops waiting when
+its statement is cancelled or times out. The time of the call itself starts after
+the wait. A query calls a function from one thread per partition, so its own
+partitions may wait for each other under a low limit.
+
+Two calls do not wait. They fail at once with `UniError::PluginLimitExceeded` and
+the limit `max_concurrent_calls` when every place is taken:
+
+- A call made inside another call of the same plugin, such as a function whose host
+  function runs a query that calls the plugin again. The outer call holds a place
+  and waits for the inner one. A plugin that does this needs a place for each level.
+- A call on a single-threaded runtime whose thread a running call needs.
+
+A guest that starts a thread of its own and runs a query there is not seen as the
+outer call, and neither are two plugins that call each other. Such calls wait, and
+fail after `call_timeout`.
 
 ### What cannot be stopped
 

@@ -8,6 +8,8 @@ Python host could name the quota of a Rhai script but give it no number (#377),
 and a Python plugin function that never returned hung its query for good.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 import uni_db
@@ -123,6 +125,22 @@ def test_a_config_without_room_for_a_call_is_refused():
         uni_db.UniBuilder.in_memory().config(
             {"plugin_limits": {"max_output_bytes": 0}}
         ).build()
+
+
+@pytest.mark.parametrize("runtime", ["rhai", "python"])
+def test_calls_over_the_concurrency_limit_wait(db, runtime):
+    limits = {"max_concurrent_calls": 2}
+    if runtime == "rhai":
+        db.load_rhai_plugin(RHAI, grants=["ScalarFn"], limits=limits)
+        query = "RETURN t.rhai.work({}) AS n"
+    else:
+        db.load_python_plugin(PYTHON, "t.py", grants=["ScalarFn"], limits=limits)
+        query = "RETURN t.py.same({}) AS n"
+    with ThreadPoolExecutor(max_workers=64) as threads:
+        answers = threads.map(
+            lambda n: scalar(db.session(), query.format(n)), range(256)
+        )
+        assert list(answers) == list(range(256))
 
 
 def test_a_python_function_is_limited_in_time(db):

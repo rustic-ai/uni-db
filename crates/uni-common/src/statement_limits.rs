@@ -29,6 +29,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::api::error::UniError;
+use crate::open_calls::StartedIn;
 
 /// `UniConfig::max_query_memory` when nothing sets it.
 pub const DEFAULT_MAX_QUERY_MEMORY: usize = 1024 * 1024 * 1024;
@@ -52,6 +53,8 @@ pub struct StatementLimits {
     timeout: Duration,
     interrupted: Option<Arc<Interrupted>>,
     used: Option<Arc<Used>>,
+    /// The guest calls the statement was started in: see [`crate::open_calls`].
+    started_in: Option<Arc<StartedIn>>,
 }
 
 impl fmt::Debug for StatementLimits {
@@ -66,6 +69,9 @@ impl fmt::Debug for StatementLimits {
 impl StatementLimits {
     /// Limits of `max_bytes` (`0` for none) and a `timeout`, which is only what
     /// a refusal reports: [`Self::with_interrupt`] says when it has passed.
+    ///
+    /// Made where the statement starts: they note the guest calls the running
+    /// code is inside of ([`crate::open_calls`]).
     #[must_use]
     pub fn new(max_bytes: usize, timeout: Duration) -> Self {
         Self {
@@ -73,6 +79,7 @@ impl StatementLimits {
             timeout,
             interrupted: None,
             used: None,
+            started_in: StartedIn::here().map(Arc::new),
         }
     }
 
@@ -92,6 +99,11 @@ impl StatementLimits {
     pub fn with_used(mut self, used: impl Fn() -> usize + Send + Sync + 'static) -> Self {
         self.used = Some(Arc::new(used));
         self
+    }
+
+    /// The guest calls the statement was started in, if any.
+    pub(crate) fn started_in(&self) -> Option<&StartedIn> {
+        self.started_in.as_deref()
     }
 
     /// Bytes the statement may use in all; `0` for no limit.

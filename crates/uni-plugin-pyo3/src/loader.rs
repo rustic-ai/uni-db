@@ -155,6 +155,8 @@ impl PyPluginLoader {
             Some(limit) => PyPluginError::Limits(limit),
             None => PyPluginError::Internal(e.to_string()),
         };
+        // Never waits, which it must not with the interpreter's lock held: the
+        // limits are new, so the plugin has no other call.
         let call = limits.begin().map_err(stopped)?;
         run_attached(py, &call, |_| {
             Ok(py.run(

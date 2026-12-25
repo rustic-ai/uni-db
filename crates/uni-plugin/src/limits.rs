@@ -9,8 +9,8 @@
 //! force. A loader keeps that value and opens a [`GuestCall`] around every
 //! piece of guest code it runs:
 //!
-//! - [`GuestLimits::begin`] counts the call against `max_concurrent_calls` and
-//!   starts its clock;
+//! - [`GuestLimits::begin`] waits for a place among `max_concurrent_calls` and
+//!   starts the clock of the call;
 //! - [`GuestCall::stop_check`] tells whatever can interrupt the guest (an
 //!   epoch callback, a progress callback, the [`crate::watchdog`]) that it
 //!   must, for its own deadline or for the statement's timeout or
@@ -32,7 +32,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use uni_common::statement_limits::{self, StatementLimits};
@@ -40,6 +40,10 @@ use uni_common::{PluginLimit, PluginLimits, PluginRefusal, UniError};
 
 use crate::capability::{Capability, CapabilitySet};
 use crate::errors::FnError;
+
+mod places;
+
+use places::{NoPlace, Place, Places};
 
 /// Wall-clock time of one call when nothing sets it.
 ///
@@ -64,12 +68,25 @@ pub const DEFAULT_WASM_MEMORY_BYTES: u64 = 1 << 30;
 /// `UniConfig::max_query_memory`.
 pub const DEFAULT_OUTPUT_BYTES: u64 = 1 << 30;
 
-/// Calls into one WebAssembly plugin at once when nothing sets it.
+/// Fewest calls into one WebAssembly plugin at once when nothing sets it.
+///
+/// See [`default_wasm_concurrent_calls`].
+pub const MIN_DEFAULT_WASM_CONCURRENT_CALLS: u32 = 16;
+
+/// Calls into one WebAssembly plugin at once when nothing sets it: the number
+/// of cores, and at least [`MIN_DEFAULT_WASM_CONCURRENT_CALLS`].
 ///
 /// Each call has an instance of its own, so with [`DEFAULT_WASM_MEMORY_BYTES`]
 /// this bounds the memory of the plugin. A query calls a function from one
-/// thread per partition; 16 leaves room for those of a usual machine.
-pub const DEFAULT_WASM_CONCURRENT_CALLS: u32 = 16;
+/// thread per partition, of which there are as many as cores: more places would
+/// not make it faster, and with fewer its partitions would wait for each other.
+#[must_use]
+pub fn default_wasm_concurrent_calls() -> u32 {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    u32::try_from(cores)
+        .unwrap_or(u32::MAX)
+        .max(MIN_DEFAULT_WASM_CONCURRENT_CALLS)
+}
 
 /// Size of a WebAssembly memory page.
 const WASM_PAGE_BYTES: u64 = 64 << 10;
@@ -135,7 +152,7 @@ impl GuestRuntime {
             max_memory_bytes: wasm.then_some(DEFAULT_WASM_MEMORY_BYTES),
             max_output_bytes: Some(DEFAULT_OUTPUT_BYTES),
             max_call_depth: rhai.then_some(MAX_RHAI_CALL_DEPTH),
-            max_concurrent_calls: wasm.then_some(DEFAULT_WASM_CONCURRENT_CALLS),
+            max_concurrent_calls: wasm.then(default_wasm_concurrent_calls),
         }
     }
 
@@ -336,7 +353,8 @@ pub struct GuestLimits {
     depth: Option<u32>,
     calls: Option<u32>,
     rows: Option<u64>,
-    running: AtomicU32,
+    /// `None` when the number of calls is not limited.
+    places: Option<Arc<Places>>,
 }
 
 impl GuestLimits {
@@ -470,6 +488,7 @@ impl GuestLimits {
         }
 
         let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let calls = ceiling.calls.map(small);
         Ok(Arc::new(Self {
             plugin,
             runtime,
@@ -478,9 +497,9 @@ impl GuestLimits {
             memory: ceiling.memory,
             output: ceiling.output.unwrap_or(DEFAULT_OUTPUT_BYTES),
             depth: ceiling.depth.map(small),
-            calls: ceiling.calls.map(small),
+            calls,
             rows: ceiling.rows,
-            running: AtomicU32::new(0),
+            places: calls.map(|n| Arc::new(Places::new(n))),
         }))
     }
 
@@ -586,6 +605,10 @@ impl GuestLimits {
             }
             _ => format!("the call went over {value}"),
         };
+        self.over(limit, &message)
+    }
+
+    fn over(&self, limit: PluginLimit, message: &str) -> UniError {
         UniError::PluginLimitExceeded {
             plugin: self.plugin.clone(),
             limit,
@@ -602,23 +625,58 @@ impl GuestLimits {
 
     /// Opens a call on the current thread.
     ///
-    /// The call is over, for `max_concurrent_calls`, when the value is dropped.
+    /// When `max_concurrent_calls` calls are open, waits for one of them to
+    /// end, in the order of arrival, and blocks the thread meanwhile; a worker
+    /// of a multi-threaded runtime hands its other tasks on first. The clock of
+    /// the call starts after the wait. The call is over, and its place free,
+    /// when the value is dropped.
+    ///
+    /// Do not hold a lock that a running call may need, the interpreter's among
+    /// them.
     ///
     /// # Errors
     ///
-    /// When `max_concurrent_calls` calls are open already.
+    /// - [`PluginLimit::ConcurrentCalls`] when no call ended within
+    ///   `call_timeout`. At once, without a wait, when the call is made inside
+    ///   another call of the plugin, which itself holds a place, and when a
+    ///   running call needs the single thread of this runtime.
+    /// - The statement's [`UniError::Timeout`] or [`UniError::Cancelled`] when
+    ///   it ends first.
     pub fn begin(self: &Arc<Self>) -> Result<GuestCall, FnError> {
-        let limit = self.calls.unwrap_or(u32::MAX);
-        self.running
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .map_err(|_| self.exceeded(PluginLimit::ConcurrentCalls))?;
+        let place = match &self.places {
+            Some(places) => Some(
+                places
+                    .take(|| self.start_clock())
+                    .map_err(|why| self.no_place(why))?,
+            ),
+            None => None,
+        };
         Ok(GuestCall {
             stop: self.start_clock(),
             limits: Arc::clone(self),
             output: AtomicU64::new(0),
+            _place: place,
         })
+    }
+
+    fn no_place(&self, why: NoPlace) -> FnError {
+        let calls = self.calls.unwrap_or(u32::MAX);
+        let message = match why {
+            NoPlace::Statement(e) => return limit_error(e),
+            NoPlace::TimedOut => format!(
+                "none of the {calls} calls of the plugin that may run at once ended within {} ms",
+                self.millis
+            ),
+            NoPlace::Inside => format!(
+                "the call is made inside another call of the plugin, and {calls} are already \
+                 running; it does not wait for them, because one of them waits for it"
+            ),
+            NoPlace::RuntimeNeeded => format!(
+                "{calls} calls of the plugin are already running, and one of them needs the \
+                 single thread of the runtime that would wait for it"
+            ),
+        };
+        limit_error(self.over(PluginLimit::ConcurrentCalls, &message))
     }
 }
 
@@ -665,6 +723,10 @@ impl StopCheck {
                 .is_some_and(|s| s.interrupted().is_some())
     }
 
+    fn check_statement(&self) -> Result<(), UniError> {
+        self.statement.as_ref().map_or(Ok(()), |s| s.check())
+    }
+
     fn timed_out(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
@@ -672,11 +734,14 @@ impl StopCheck {
 
 /// One call into guest code: its clock, its output and its place among the
 /// plugin's concurrent calls.
+///
+/// Stays on the thread that opened it, whose further calls are inside this one.
 #[derive(Debug)]
 pub struct GuestCall {
     limits: Arc<GuestLimits>,
     stop: StopCheck,
     output: AtomicU64,
+    _place: Option<Place>,
 }
 
 impl GuestCall {
@@ -736,10 +801,7 @@ impl GuestCall {
     ///
     /// As [`Self::check`], without the call's own time.
     pub fn check_statement(&self) -> Result<(), FnError> {
-        match &self.stop.statement {
-            Some(statement) => statement.check().map_err(limit_error),
-            None => Ok(()),
-        }
+        self.stop.check_statement().map_err(limit_error)
     }
 
     /// Counts `bytes` more of output.
@@ -772,12 +834,6 @@ impl GuestCall {
             }
             _ => Ok(()),
         }
-    }
-}
-
-impl Drop for GuestCall {
-    fn drop(&mut self) {
-        self.limits.running.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -942,7 +998,7 @@ mod tests {
         assert_eq!(of(3 << 20).max_concurrent_calls, Some(3));
         assert_eq!(
             of(100 << 20).max_concurrent_calls,
-            Some(DEFAULT_WASM_CONCURRENT_CALLS)
+            Some(default_wasm_concurrent_calls().min(100))
         );
         let small = of(1 << 19);
         assert_eq!(small.max_memory_bytes, Some(1 << 19));
@@ -964,25 +1020,199 @@ mod tests {
         assert!(matches!(raised, Err(UniError::InvalidArgument { .. })));
     }
 
+    /// Limits of a plugin that may have `calls` running and wait `ms` for one.
+    fn at_most(calls: u32, ms: u64) -> Arc<GuestLimits> {
+        resolve(
+            GuestRuntime::Python,
+            [
+                Capability::ConcurrentInstances(calls),
+                Capability::WallClockMillisPerCall(ms),
+            ],
+            PluginLimits::default(),
+        )
+        .unwrap()
+    }
+
+    /// Long enough that no test waits for it to pass.
+    const FAR: u64 = 600_000;
+
+    /// Makes `calls` calls of 1 ms and returns the most that ran at once.
+    fn most_at_once(limits: &Arc<GuestLimits>, running: &AtomicU64, calls: usize) -> u64 {
+        (0..calls)
+            .map(|_| {
+                let _call = limits.begin().unwrap();
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::sleep(Duration::from_millis(1));
+                running.fetch_sub(1, Ordering::SeqCst);
+                now
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn concurrent_calls_are_counted_per_plugin() {
-        let of = || {
-            resolve(
-                GuestRuntime::Python,
-                [Capability::ConcurrentInstances(2)],
-                PluginLimits::default(),
-            )
-            .unwrap()
-        };
-        let (limits, other) = (of(), of());
-        let first = limits.begin().unwrap();
-        let _second = limits.begin().unwrap();
+    fn calls_over_the_limit_wait_for_a_place() {
+        let (limits, running) = (at_most(2, FAR), AtomicU64::new(0));
+        let most = std::thread::scope(|threads| {
+            let all: Vec<_> = (0..64)
+                .map(|_| threads.spawn(|| most_at_once(&limits, &running, 3)))
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).max()
+        });
+        assert_eq!(most, Some(2));
+    }
+
+    /// More calls wait than the runtime has workers, and the calls they wait
+    /// for need a worker to end.
+    #[test]
+    fn a_wait_leaves_the_workers_of_a_runtime_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let limits = at_most(2, FAR);
+            let calls: Vec<_> = (0..64)
+                .map(|_| {
+                    let limits = Arc::clone(&limits);
+                    tokio::spawn(async move {
+                        let _call = limits.begin().unwrap();
+                        tokio::task::block_in_place(|| {
+                            let work = tokio::spawn(tokio::time::sleep(Duration::from_millis(1)));
+                            tokio::runtime::Handle::current().block_on(work).unwrap();
+                        });
+                    })
+                })
+                .collect();
+            for call in calls {
+                call.await.unwrap();
+            }
+        });
+    }
+
+    /// A `LocalSet` refuses to hand its thread's work on; the wait still works.
+    #[test]
+    fn a_wait_inside_a_local_set_blocks_its_thread() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let limits = at_most(1, FAR);
+        std::thread::scope(|threads| {
+            let (held, holds) = std::sync::mpsc::channel();
+            let holder = Arc::clone(&limits);
+            threads.spawn(move || {
+                let _call = holder.begin().unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            holds.recv().unwrap();
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&runtime, async {
+                assert!(limits.begin().is_ok());
+            });
+        });
+    }
+
+    #[test]
+    fn a_call_inside_another_fails_at_the_limit_without_a_wait() {
+        let (limits, other) = (at_most(2, FAR), at_most(1, FAR));
+        let outer = limits.begin().unwrap();
+        let inner = limits.begin().expect("below the limit");
         let refused = limits.begin().unwrap_err();
         assert_eq!(limit_of(&refused), PluginLimit::ConcurrentCalls);
         assert!(refused.retryable);
-        assert!(other.begin().is_ok(), "another plugin has its own count");
-        drop(first);
-        assert!(limits.begin().is_ok());
+        assert!(refused.message.contains("inside another call"), "{refused}");
+        assert!(other.begin().is_ok(), "another plugin has its own places");
+        drop(outer);
+        assert!(limits.begin().is_ok(), "one place is free again");
+        drop(inner);
+    }
+
+    /// The statement a host function runs is evaluated on other threads.
+    #[test]
+    fn a_call_of_a_nested_statement_is_inside_on_every_thread() {
+        let limits = at_most(1, FAR);
+        let outer = limits.begin().unwrap();
+        let nested = Arc::new(StatementLimits::new(0, Duration::from_secs(30)));
+        let begin = || nested.enter(|| limits.begin().map(drop));
+        let refused = std::thread::scope(|threads| threads.spawn(begin).join().unwrap());
+        assert_eq!(
+            limit_of(&refused.unwrap_err()),
+            PluginLimit::ConcurrentCalls
+        );
+        drop(outer);
+        begin().unwrap();
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_statement_and_after_the_time_of_a_call() {
+        let wait = |limits: &Arc<GuestLimits>, statement: Option<Arc<StatementLimits>>| {
+            let _running = limits.begin().unwrap();
+            let begin = || match &statement {
+                Some(statement) => statement.enter(|| limits.begin().map(drop)),
+                None => limits.begin().map(drop),
+            };
+            std::thread::scope(|threads| threads.spawn(begin).join().unwrap()).unwrap_err()
+        };
+        let started = Instant::now();
+        // Made here, outside of the running call.
+        let cancelled = Arc::new(
+            StatementLimits::new(0, Duration::from_secs(600)).with_interrupt(move || {
+                (started.elapsed() > Duration::from_millis(50)).then_some(Interrupt::Cancelled)
+            }),
+        );
+        let slow = at_most(1, FAR);
+        let e = wait(&slow, Some(cancelled));
+        assert!(matches!(UniError::recover(&e), Some(UniError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // It has left the queue: the next call does not wait behind it.
+        assert!(slow.begin().is_ok());
+
+        let e = wait(&at_most(1, 20), None);
+        assert_eq!(limit_of(&e), PluginLimit::ConcurrentCalls);
+        assert!(e.message.contains("within 20 ms"), "{e}");
+    }
+
+    /// The thread that would wait is the one the running call needs.
+    #[test]
+    fn a_wait_does_not_block_a_runtime_a_running_call_needs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let limits = at_most(1, FAR);
+        std::thread::scope(|threads| {
+            let (started, statement_runs) = std::sync::mpsc::channel();
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            let (holder, handle) = (Arc::clone(&limits), runtime.handle().clone());
+            threads.spawn(move || {
+                let _call = holder.begin().unwrap();
+                let _on = handle.enter();
+                let _statement = StatementLimits::new(0, Duration::ZERO);
+                started.send(()).unwrap();
+                ends.recv().unwrap();
+            });
+            statement_runs.recv().unwrap();
+            let refused = runtime.block_on(async { limits.begin().map(drop) });
+            end.send(()).unwrap();
+            assert_eq!(
+                limit_of(&refused.unwrap_err()),
+                PluginLimit::ConcurrentCalls
+            );
+        });
+        // The same call waits where nothing needs the thread.
+        runtime
+            .block_on(async { limits.begin().map(drop) })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_webassembly_plugin_has_a_place_for_every_core() {
+        let places = default_wasm_concurrent_calls();
+        assert!(places >= MIN_DEFAULT_WASM_CONCURRENT_CALLS);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert!(places as usize >= cores);
     }
 
     #[test]

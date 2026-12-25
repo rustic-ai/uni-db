@@ -135,7 +135,7 @@ struct PluginLimitArgs {
     /// Script functions that may call each other at once, at most 64 [default: 64]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_call_depth: Option<u32>,
-    /// Calls of the plugin that may run at once [default: not limited]
+    /// Calls of the plugin that may run at once; more wait [default: not limited]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_concurrent_calls: Option<u32>,
 }
