@@ -14,6 +14,7 @@
 // Rust guideline compliant
 
 use crate::Value;
+use crate::datetime::CypherDuration;
 use crate::value::TemporalValue;
 use anyhow::{Result, anyhow};
 
@@ -131,11 +132,13 @@ impl CypherSum {
                 days: d,
                 nanos: n,
             } => {
-                let overflow = || anyhow!("sum() of durations overflows");
+                let sum = CypherDuration::new(m, d, n)
+                    .add(&CypherDuration::new(months, days, nanos))
+                    .map_err(|e| anyhow::Error::from(e).context("sum() of durations overflows"))?;
                 Self::Duration {
-                    months: m.checked_add(months).ok_or_else(overflow)?,
-                    days: d.checked_add(days).ok_or_else(overflow)?,
-                    nanos: n.checked_add(nanos).ok_or_else(overflow)?,
+                    months: sum.months,
+                    days: sum.days,
+                    nanos: sum.nanos,
                 }
             }
             Self::Int(_) | Self::Float(_) => return Err(mixed()),
@@ -191,11 +194,10 @@ impl CypherSum {
                 months,
                 days,
                 nanos,
-            } => {
-                let (months, days, nanos) =
-                    crate::datetime::scale_duration(months, days, nanos, 1.0 / count as f64);
-                duration(months, days, nanos)
-            }
+            } => CypherDuration::new(months, days, nanos)
+                .mean_of(count)
+                .expect("a mean over one or more is no larger than the sum")
+                .to_temporal_value(),
         }
     }
 

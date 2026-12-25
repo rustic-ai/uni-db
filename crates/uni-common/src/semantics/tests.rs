@@ -636,3 +636,44 @@ fn types_with_a_second_form_have_no_native_key() {
     assert_eq!(key_domain(&Date32), Some(KeyDomain::Date));
     assert_ne!(key_domain(&DataType::Boolean), key_domain(&DataType::Int8));
 }
+
+/// Text is ordered by its characters; a datetime past the range of a value,
+/// which exists as text alone, by its instant.
+#[test]
+fn text_is_text_unless_it_carries_a_datetime() {
+    use Comparison::{Greater, Less, Unknown};
+
+    for (a, b, want) in [
+        ("10", "9", Less),
+        ("P30D", "P4D", Less),
+        ("P1M", "P30D", Less),
+        // 14:00Z and 10:00Z.
+        ("2020-01-01T09:00-05:00", "2020-01-01T10:00Z", Less),
+        // 05:00Z and 04:30Z, in a year no value reaches.
+        ("1600-01-01T00:00-05:00", "1600-01-01T04:30Z", Greater),
+        ("9999-01-01T00:00", "+12000-01-01T00:00", Less),
+        ("1600-01-01T00:00", "paris", Less),
+    ] {
+        assert_eq!(compare(&text(a), &text(b)), want, "{a} {b}");
+    }
+
+    let local =
+        |nanos_since_epoch| Value::Temporal(TemporalValue::LocalDateTime { nanos_since_epoch });
+    let rows = [
+        text("2020-01-01T00:00"),
+        text("P1D"),
+        text("0001-01-01T00:00"),
+        text("1600-01-01T00:00"),
+        local(i64::MIN),
+        local(0),
+        local(i64::MAX),
+        text("9999-01-01T00:00"),
+        text("1600-01-01T00:00-05:00"),
+        datetime(0, 0, None),
+        text("9999-01-01T00:00Z"),
+    ];
+    for pair in rows.windows(2) {
+        assert!(order_key(&pair[0]) < order_key(&pair[1]), "{pair:?}");
+    }
+    assert_eq!(compare(&text("9999-01-01T00:00"), &local(0)), Unknown);
+}

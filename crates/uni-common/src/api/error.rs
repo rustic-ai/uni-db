@@ -1184,6 +1184,7 @@ impl GraphComputeIncomplete {
 enum TypedRef<'a> {
     Uni(&'a UniError),
     Option(&'a crate::options::OptionError),
+    TemporalRange(&'a crate::datetime::TemporalRangeError),
 }
 
 /// The first typed engine error among `layers`, outermost first.
@@ -1201,6 +1202,8 @@ fn find_typed<'a>(
             }
         } else if let Some(opt) = layer.downcast_ref::<crate::options::OptionError>() {
             return Some(TypedRef::Option(opt));
+        } else if let Some(range) = layer.downcast_ref::<crate::datetime::TemporalRangeError>() {
+            return Some(TypedRef::TemporalRange(range));
         }
     }
     None
@@ -1214,6 +1217,7 @@ impl TypedRef<'_> {
                 arg: e.context().to_owned(),
                 message: e.detail().to_owned(),
             },
+            Self::TemporalRange(e) => (*e).clone().into(),
         }
     }
 }
@@ -1234,7 +1238,9 @@ impl UniError {
     /// The typed engine error behind `err`: `err` itself or the first error
     /// in its source chain that is a [`UniError`] (other than the generic
     /// `Query` and `Internal`) or an
-    /// [`OptionError`](crate::options::OptionError) (as `InvalidArgument`).
+    /// [`OptionError`](crate::options::OptionError) or
+    /// [`TemporalRangeError`](crate::datetime::TemporalRangeError) (as
+    /// `InvalidArgument`).
     ///
     /// Layers that add context keep the error they wrap as its source (see
     /// [`crate::CarriedError`]), so the variant survives them; the API calls

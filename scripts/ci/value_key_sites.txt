@@ -10,7 +10,6 @@
 crates/uni-common/src/cypher_value_codec.rs | fn group_key | 1 | stays | orders the groups of a sparse vector's encoding
 crates/uni-common/src/value.rs | .to_bits() | 6 | stays | `Value ==` and `Hash`: structural equality for Rust callers
 crates/uni-plugin-custom/src/eval.rs | fn values_equal | 1 | B4b | the declared-function evaluator's `=`
-crates/uni-query-functions/src/dated_text.rs | fn encode_cypher_sort_key | 1 | stays | `order_key`, except text that reads as a date (issue 378)
 crates/uni-query-functions/src/df_udfs.rs | fn create_cypher_equal_udf | 1 | stays | the `=` UDF: numbers natively, the rest by `equals`
 crates/uni-query-functions/src/df_udfs.rs | fn create_cypher_not_equal_udf | 1 | stays | the `<>` UDF: numbers natively, the rest by `equals`
 crates/uni-query-functions/src/df_udfs/float_cmp.rs | fn canonical_cypher_value_key | 1 | stays | a value's own encoding or its `push_key`, by its kind

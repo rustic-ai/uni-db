@@ -9,15 +9,11 @@
 use anyhow::{Result, anyhow};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use uni_common::datetime::{CypherDuration, carried_instant, instant_of, plus_duration};
 use uni_common::value::EntityRef;
 use uni_common::{TemporalValue, UniError, Value, semantics, statement_limits};
 
-use crate::datetime::{
-    CypherDuration, TemporalType, add_cypher_duration_to_date, add_cypher_duration_to_datetime,
-    add_cypher_duration_to_localdatetime, add_cypher_duration_to_localtime,
-    add_cypher_duration_to_time, classify_temporal, eval_datetime_function, is_duration_value,
-    parse_datetime_utc, parse_duration_from_value, parse_duration_to_cypher,
-};
+use crate::datetime::{TemporalType, classify_temporal, eval_datetime_function};
 use crate::df_udfs::checked_int_op;
 use crate::spatial::eval_spatial_function;
 use uni_cypher::ast::{BinaryOp, UnaryOp};
@@ -408,76 +404,37 @@ where
 // Temporal-aware arithmetic operations
 // ============================================================================
 
-/// Add a duration to a temporal value, dispatching by temporal type.
-/// Accepts both Value::Temporal and Value::String temporal values.
-fn add_temporal_duration_to_value(val: &Value, dur: &CypherDuration) -> Result<Value> {
-    match val {
-        Value::Temporal(tv) => add_temporal_duration_typed(tv, dur),
-        Value::Map(map) => {
-            if let Some(tv) = temporal_from_map_wrapper(map) {
-                add_temporal_duration_typed(&tv, dur)
-            } else {
-                Err(anyhow!("Expected temporal value for duration arithmetic"))
-            }
-        }
-        Value::String(s) => {
-            let ttype = classify_temporal(s)
-                .ok_or_else(|| anyhow!("Cannot classify temporal value: {}", s))?;
-            let result_str = match ttype {
-                TemporalType::Date => add_cypher_duration_to_date(s, dur)?,
-                TemporalType::LocalTime => add_cypher_duration_to_localtime(s, dur)?,
-                TemporalType::Time => add_cypher_duration_to_time(s, dur)?,
-                TemporalType::LocalDateTime => add_cypher_duration_to_localdatetime(s, dur)?,
-                TemporalType::DateTime => add_cypher_duration_to_datetime(s, dur)?,
-                TemporalType::Duration => {
-                    return Err(anyhow!("Cannot add duration to Duration this way"));
-                }
-                TemporalType::Btic => {
-                    return Err(anyhow!(
-                        "TypeError: Cannot add duration to BTIC interval. \
-                         BTIC represents a time interval, not a point. \
-                         Use btic_span() to combine intervals or construct a new btic() literal."
-                    ));
-                }
-            };
-            Ok(Value::String(result_str))
-        }
-        _ => Err(anyhow!("Expected temporal value for duration arithmetic")),
+/// `value` as a duration: one itself, or the map a duration serializes to.
+///
+/// Text is text, whatever it looks like: `date('2020-01-01') + 'P1D'` joins
+/// two texts, and `duration('P1D')` is the way to write the duration.
+fn duration_of(value: &Value) -> Option<CypherDuration> {
+    match temporal_from_value(value)? {
+        TemporalValue::Duration {
+            months,
+            days,
+            nanos,
+        } => Some(CypherDuration::new(months, days, nanos)),
+        _ => None,
     }
 }
 
-/// Add a CypherDuration to a typed TemporalValue, returning a new Value::Temporal.
-fn add_temporal_duration_typed(tv: &TemporalValue, dur: &CypherDuration) -> Result<Value> {
-    // Convert to string, perform the operation, and re-parse the result.
-    // This reuses the existing well-tested string-based arithmetic.
-    let s = tv.to_string();
-    let ttype = tv.temporal_type();
-    let result_str = match ttype {
-        TemporalType::Date => add_cypher_duration_to_date(&s, dur)?,
-        TemporalType::LocalTime => add_cypher_duration_to_localtime(&s, dur)?,
-        TemporalType::Time => add_cypher_duration_to_time(&s, dur)?,
-        TemporalType::LocalDateTime => add_cypher_duration_to_localdatetime(&s, dur)?,
-        TemporalType::DateTime => add_cypher_duration_to_datetime(&s, dur)?,
-        TemporalType::Duration => {
-            return Err(anyhow!("Cannot add duration to Duration this way"));
-        }
-        TemporalType::Btic => {
-            return Err(anyhow!(
-                "TypeError: Cannot add duration to BTIC interval. \
-                 BTIC represents a time interval, not a point. \
-                 Use btic_span() to combine intervals or construct a new btic() literal."
-            ));
-        }
-    };
-    // Re-parse through the datetime constructor to get a Value::Temporal
-    let args = [Value::String(result_str)];
-    match ttype {
-        TemporalType::Date => eval_datetime_function("DATE", &args),
-        TemporalType::LocalTime => eval_datetime_function("LOCALTIME", &args),
-        TemporalType::Time => eval_datetime_function("TIME", &args),
-        TemporalType::LocalDateTime => eval_datetime_function("LOCALDATETIME", &args),
-        TemporalType::DateTime => eval_datetime_function("DATETIME", &args),
-        TemporalType::Duration | TemporalType::Btic => unreachable!(),
+/// `start + by`, or `None` if `start` is no date or time.
+///
+/// # Errors
+///
+/// Fails if the result is out of range, and for an interval, which is no
+/// point in time.
+fn move_by(start: &Value, by: &CypherDuration) -> Result<Option<Value>> {
+    match temporal_from_value(start) {
+        Some(TemporalValue::Btic { .. }) => Err(anyhow!(
+            "TypeError: Cannot add duration to BTIC interval. \
+             BTIC represents a time interval, not a point. \
+             Use btic_span() to combine intervals or construct a new btic() literal."
+        )),
+        Some(temporal) => plus_duration(&Value::Temporal(temporal), by),
+        // A datetime no value can hold is carried as text.
+        None => plus_duration(start, by),
     }
 }
 
@@ -534,84 +491,25 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Float(l + r));
     }
 
-    // Temporal string + Duration / Duration + Temporal string
-    if let Value::String(s) = left
-        && classify_temporal(s).is_some_and(|t| t != TemporalType::Duration)
-        && let Ok(dur) = parse_duration_from_value(right)
-    {
-        return add_temporal_duration_to_value(left, &dur);
-    }
-    if let Value::String(s) = right
-        && classify_temporal(s).is_some_and(|t| t != TemporalType::Duration)
-        && let Ok(dur) = parse_duration_from_value(left)
-    {
-        return add_temporal_duration_to_value(right, &dur);
-    }
-
-    // Temporal + Duration (supports typed temporals and map-wrapped temporals).
     // A number is not a duration: `datetime(..) + 1` is a type error, as in
     // openCypher, not an offset in microseconds.
-    if let Some(tv) = temporal_from_value(left)
-        && !matches!(tv, TemporalValue::Duration { .. })
-        && is_duration_value(right)
-    {
-        let dur = parse_duration_from_value(right)?;
-        return add_temporal_duration_typed(&tv, &dur);
-    }
-    // Duration + Temporal
-    if let Some(tv) = temporal_from_value(right)
-        && !matches!(tv, TemporalValue::Duration { .. })
-        && is_duration_value(left)
-    {
-        let dur = parse_duration_from_value(left)?;
-        return add_temporal_duration_typed(&tv, &dur);
-    }
-    // Duration + Duration
-    if let (
-        Some(TemporalValue::Duration {
-            months: m1,
-            days: d1,
-            nanos: n1,
-        }),
-        Some(TemporalValue::Duration {
-            months: m2,
-            days: d2,
-            nanos: n2,
-        }),
-    ) = (temporal_from_value(left), temporal_from_value(right))
-    {
-        return Ok(Value::Temporal(TemporalValue::Duration {
-            months: m1 + m2,
-            days: d1 + d2,
-            nanos: n1 + n2,
-        }));
-    }
-
-    // String concatenation (with temporal awareness for backward compat)
-    if let (Value::String(l), Value::String(r)) = (left, right) {
-        let l_type = classify_temporal(l);
-        let r_type = classify_temporal(r);
-
-        match (l_type, r_type) {
-            // temporal + duration
-            (Some(lt), Some(TemporalType::Duration)) if lt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(r)?;
-                return add_temporal_duration_to_value(left, &dur);
+    match (duration_of(left), duration_of(right)) {
+        (Some(l), Some(r)) => return Ok(l.add(&r)?.to_temporal_value()),
+        (None, Some(by)) => {
+            if let Some(moved) = move_by(left, &by)? {
+                return Ok(moved);
             }
-            // duration + temporal
-            (Some(TemporalType::Duration), Some(rt)) if rt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(l)?;
-                return add_temporal_duration_to_value(right, &dur);
-            }
-            // duration + duration (component-wise)
-            (Some(TemporalType::Duration), Some(TemporalType::Duration)) => {
-                let d1 = parse_duration_to_cypher(l)?;
-                let d2 = parse_duration_to_cypher(r)?;
-                return Ok(Value::String(d1.add(&d2).to_iso8601()));
-            }
-            // Not temporal: string concatenation
-            _ => return concat_strings(l, r),
         }
+        (Some(by), None) => {
+            if let Some(moved) = move_by(right, &by)? {
+                return Ok(moved);
+            }
+        }
+        (None, None) => {}
+    }
+
+    if let (Value::String(l), Value::String(r)) = (left, right) {
+        return concat_strings(l, r);
     }
 
     // String + number, boolean or temporal: concatenate the other operand's
@@ -650,6 +548,24 @@ fn cypher_to_string(value: &Value) -> Result<String> {
     }
 }
 
+/// The type of a value that has a distance to another of its type.
+///
+/// A datetime no value can hold, carried as text, has the type it spells.
+fn instant_kind(value: &Value) -> Option<TemporalType> {
+    match value {
+        Value::Temporal(TemporalValue::Duration { .. }) => None,
+        Value::Temporal(temporal) => Some(temporal.temporal_type()),
+        Value::String(text) => carried_instant(text).map(|carried| {
+            if carried.zoned {
+                TemporalType::DateTime
+            } else {
+                TemporalType::LocalDateTime
+            }
+        }),
+        _ => None,
+    }
+}
+
 /// Evaluate subtraction with temporal-aware dispatch.
 fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
     // Null propagation
@@ -657,77 +573,22 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
 
-    // Temporal - Duration (Value::Temporal)
-    if let Value::Temporal(tv) = left
-        && !matches!(tv, TemporalValue::Duration { .. })
-    {
-        if let Value::Temporal(TemporalValue::Duration {
-            months,
-            days,
-            nanos,
-        }) = right
-        {
-            let dur = CypherDuration::new(-months, -days, -nanos);
-            return add_temporal_duration_typed(tv, &dur);
+    match (duration_of(left), duration_of(right)) {
+        (Some(l), Some(r)) => return Ok(l.sub(&r)?.to_temporal_value()),
+        (None, Some(by)) => {
+            if let Some(moved) = move_by(left, &by.negate()?)? {
+                return Ok(moved);
+            }
         }
-        if is_duration_value(right) {
-            let dur = parse_duration_from_value(right)?.negate()?;
-            return add_temporal_duration_typed(tv, &dur);
-        }
+        _ => {}
     }
-    // Duration - Duration (Value::Temporal)
-    if let (
-        Value::Temporal(TemporalValue::Duration {
-            months: m1,
-            days: d1,
-            nanos: n1,
-        }),
-        Value::Temporal(TemporalValue::Duration {
-            months: m2,
-            days: d2,
-            nanos: n2,
-        }),
-    ) = (left, right)
-    {
-        return Ok(Value::Temporal(TemporalValue::Duration {
-            months: m1 - m2,
-            days: d1 - d2,
-            nanos: n1 - n2,
-        }));
-    }
-    // Same temporal type - temporal difference
-    if let (Value::Temporal(l), Value::Temporal(r)) = (left, right)
-        && l.temporal_type() == r.temporal_type()
-        && l.temporal_type() != TemporalType::Duration
+    // Two temporal values of one type: the time between them.
+    if let (Some(l), Some(r)) = (instant_kind(left), instant_kind(right))
+        && l == r
     {
         // `duration.between(a, b)` is `b - a`, so `left - right` is `between(right, left)`.
         let args = [right.clone(), left.clone()];
         return crate::datetime::eval_datetime_function("DURATION.BETWEEN", &args);
-    }
-
-    // String temporal - duration (backward compat)
-    if let (Value::String(l), Value::String(r)) = (left, right) {
-        let l_type = classify_temporal(l);
-        let r_type = classify_temporal(r);
-
-        match (l_type, r_type) {
-            (Some(lt), Some(TemporalType::Duration)) if lt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(r)?.negate()?;
-                return add_temporal_duration_to_value(left, &dur);
-            }
-            (Some(TemporalType::Duration), Some(TemporalType::Duration)) => {
-                let d1 = parse_duration_to_cypher(l)?;
-                let d2 = parse_duration_to_cypher(r)?;
-                return Ok(Value::String(d1.sub(&d2).to_iso8601()));
-            }
-            (Some(lt), Some(rt))
-                if lt != TemporalType::Duration && rt != TemporalType::Duration && lt == rt =>
-            {
-                let args = [right.clone(), left.clone()];
-                return crate::datetime::eval_datetime_function("DURATION.BETWEEN", &args);
-            }
-            _ => {}
-        }
     }
 
     // Integer - integer uses checked subtraction (rejects overflow, stays exact above 2^53).
@@ -738,35 +599,6 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
     }
 
     eval_numeric_op(left, right, |a, b| a - b)
-}
-
-/// Extract a CypherDuration from a Value, if it is a duration type.
-///
-/// Handles both `Value::Temporal(Duration { .. })` and duration strings.
-fn extract_cypher_duration(val: &Value) -> Option<Result<(CypherDuration, bool)>> {
-    match val {
-        Value::Temporal(TemporalValue::Duration {
-            months,
-            days,
-            nanos,
-        }) => Some(Ok((CypherDuration::new(*months, *days, *nanos), true))),
-        Value::String(s) if is_duration_value(val) => {
-            Some(parse_duration_to_cypher(s).map(|d| (d, false)))
-        }
-        _ => None,
-    }
-}
-
-/// Convert a `CypherDuration` result back to the appropriate `Value` type.
-///
-/// `is_temporal` indicates whether the source was a `Value::Temporal` (returns temporal)
-/// or a `Value::String` (returns ISO 8601 string).
-fn duration_to_value(result: CypherDuration, is_temporal: bool) -> Value {
-    if is_temporal {
-        result.to_temporal_value()
-    } else {
-        Value::String(result.to_iso8601())
-    }
 }
 
 /// Evaluates `NOT x` or `-x`. Null in, null out.
@@ -799,20 +631,9 @@ pub fn eval_unary_op(op: &UnaryOp, value: &Value) -> Result<Value> {
         )),
         (UnaryOp::Neg, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(overflow),
         (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
-        (
-            UnaryOp::Neg,
-            Value::Temporal(TemporalValue::Duration {
-                months,
-                days,
-                nanos,
-            }),
-        ) => {
-            let part = |i: &i64| i.checked_neg().ok_or_else(overflow);
-            Ok(Value::Temporal(TemporalValue::Duration {
-                months: part(months)?,
-                days: part(days)?,
-                nanos: part(nanos)?,
-            }))
+        (UnaryOp::Neg, Value::Temporal(TemporalValue::Duration { .. })) => {
+            let negated = duration_of(value).map(|duration| duration.negate());
+            Ok(negated.ok_or_else(overflow)??.to_temporal_value())
         }
         (UnaryOp::Neg, _) => Err(anyhow!("Cannot negate non-numeric value: {value:?}")),
     }
@@ -825,17 +646,11 @@ fn eval_mul(left: &Value, right: &Value) -> Result<Value> {
     }
 
     // duration * number (either side)
-    if let Some(dur_result) = extract_cypher_duration(left)
-        && let Some(factor) = right.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.multiply(factor), is_temporal));
+    if let (Some(duration), Some(factor)) = (duration_of(left), right.as_f64()) {
+        return Ok(duration.multiply(factor)?.to_temporal_value());
     }
-    if let Some(dur_result) = extract_cypher_duration(right)
-        && let Some(factor) = left.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.multiply(factor), is_temporal));
+    if let (Some(factor), Some(duration)) = (left.as_f64(), duration_of(right)) {
+        return Ok(duration.multiply(factor)?.to_temporal_value());
     }
 
     // Integer * integer uses checked multiplication (rejects overflow, stays exact above 2^53).
@@ -855,11 +670,8 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
     }
 
     // duration / number (left side only -- division is not commutative)
-    if let Some(dur_result) = extract_cypher_duration(left)
-        && let Some(divisor) = right.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.divide(divisor), is_temporal));
+    if let (Some(duration), Some(divisor)) = (duration_of(left), right.as_f64()) {
+        return Ok(duration.divide(divisor)?.to_temporal_value());
     }
 
     // OpenCypher: integer / integer = integer (truncated toward zero)
@@ -881,21 +693,19 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
 /// The answer is NULL when the values do not compare
 /// ([`uni_common::semantics::compare`]).
 fn eval_comparison(left: &Value, right: &Value, holds: fn(Ordering) -> bool) -> Value {
-    crate::dated_text::compare(left, right)
+    semantics::compare(left, right)
         .test(holds)
         .map_or(Value::Null, Value::Bool)
 }
 
-/// Extract a `TemporalValue` from any `Value` variant that can represent one.
+/// The temporal value `value` is, itself or as the map one serializes to.
 ///
-/// Handles `Value::Temporal`, `Value::Map` (JSON-serialized temporal wrappers),
-/// and `Value::String` in ISO 8601 form, like `"2024-01-15"` or
-/// `"12:35:15+05:00"`. Text in the wrapper's JSON form is only text.
-pub fn temporal_from_value(v: &Value) -> Option<TemporalValue> {
-    match v {
-        Value::Temporal(tv) => Some(tv.clone()),
+/// Text is never one, whatever it looks like: `'2024-01-15'` compares, sorts
+/// and adds as the text it is.
+pub fn temporal_from_value(value: &Value) -> Option<TemporalValue> {
+    match value {
+        Value::Temporal(temporal) => Some(temporal.clone()),
         Value::Map(map) => temporal_from_map_wrapper(map),
-        Value::String(s) => temporal_from_human_readable_str(s),
         _ => None,
     }
 }
@@ -1827,36 +1637,17 @@ fn eval_valid_at(args: &[&Value]) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("end_prop must be a string"))?;
 
-    let time_str = match &args[3] {
-        Value::String(s) => s,
-        _ => return Err(anyhow!("time argument must be a datetime string")),
+    let query_time = instant_of(args[3]).map_err(|e| anyhow!("Invalid query time format: {e}"))?;
+    let bound = |property: &str| match node_map.get(property) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => instant_of(value)
+            .map(Some)
+            .map_err(|e| anyhow!("Invalid datetime in property {property}: {e}")),
     };
-
-    let query_time = parse_datetime_utc(time_str)
-        .map_err(|_| anyhow!("Invalid query time format: {}", time_str))?;
-
-    let valid_from_val = node_map.get(start_prop);
-    let valid_from = match valid_from_val {
-        Some(Value::String(s)) => parse_datetime_utc(s)
-            .map_err(|_| anyhow!("Invalid datetime in property {}: {}", start_prop, s))?,
-        Some(Value::Null) | None => return Ok(Value::Bool(false)),
-        _ => return Err(anyhow!("Property {} must be a datetime string", start_prop)),
+    let Some(valid_from) = bound(start_prop)? else {
+        return Ok(Value::Bool(false));
     };
-
-    let valid_to_val = node_map.get(end_prop);
-    let valid_to = match valid_to_val {
-        Some(Value::String(s)) => Some(
-            parse_datetime_utc(s)
-                .map_err(|_| anyhow!("Invalid datetime in property {}: {}", end_prop, s))?,
-        ),
-        Some(Value::Null) | None => None,
-        _ => {
-            return Err(anyhow!(
-                "Property {} must be a datetime string or null",
-                end_prop
-            ));
-        }
-    };
+    let valid_to = bound(end_prop)?;
 
     // Half-open interval: [valid_from, valid_to)
     let is_valid = valid_from <= query_time && valid_to.is_none_or(|vt| query_time < vt);
@@ -3025,33 +2816,112 @@ mod tests {
         }
     }
 
+    /// `text` read by the constructor `name`.
+    fn temporal(name: &str, text: &str) -> Value {
+        eval_datetime_function(name, &[s(text)]).unwrap()
+    }
+
+    #[test]
+    fn arithmetic_takes_text_for_text() {
+        for (left, right, joined) in [
+            (s("2020-01-01"), s("P1D"), "2020-01-01P1D"),
+            (s("P1D"), s("P1D"), "P1DP1D"),
+            (
+                s("2020-01-01"),
+                temporal("DURATION", "P1D"),
+                "2020-01-01P1D",
+            ),
+            (temporal("DATE", "2020-01-01"), s("P1D"), "2020-01-01P1D"),
+            (s("2020-01-01"), Value::Int(1), "2020-01-011"),
+        ] {
+            assert_eq!(
+                eval_binary_op(&left, &BinaryOp::Add, &right).unwrap(),
+                s(joined),
+                "{left:?} + {right:?}"
+            );
+        }
+        for (left, op, right) in [
+            (s("P1D"), BinaryOp::Mul, Value::Int(2)),
+            (s("P1D"), BinaryOp::Div, Value::Int(2)),
+            (s("2020-01-02"), BinaryOp::Sub, s("2020-01-01")),
+            (s("2020-01-02"), BinaryOp::Sub, temporal("DURATION", "P1D")),
+        ] {
+            assert!(
+                eval_binary_op(&left, &op, &right).is_err(),
+                "{left:?} {op:?} {right:?}"
+            );
+        }
+        assert!(eval_unary_op(&UnaryOp::Neg, &s("P1D")).is_err());
+    }
+
+    #[test]
+    fn duration_arithmetic_out_of_range_is_an_error() {
+        let duration = |months, days, nanos| {
+            Value::Temporal(TemporalValue::Duration {
+                months,
+                days,
+                nanos,
+            })
+        };
+        let most = duration(i64::MAX, 0, 0);
+        let least = duration(0, i64::MIN, 0);
+        let day = duration(0, 1, 0);
+        for (left, op, right) in [
+            (&most, BinaryOp::Add, &duration(1, 0, 0)),
+            (&least, BinaryOp::Sub, &day),
+            (&most, BinaryOp::Mul, &Value::Int(2)),
+            (&day, BinaryOp::Div, &Value::Int(0)),
+            (&day, BinaryOp::Mul, &Value::Float(f64::NAN)),
+            (&temporal("DATE", "2020-01-01"), BinaryOp::Add, &most),
+            (&temporal("DATE", "2020-01-01"), BinaryOp::Sub, &least),
+        ] {
+            assert!(
+                eval_binary_op(left, &op, right).is_err(),
+                "{left:?} {op:?} {right:?}"
+            );
+        }
+        assert!(eval_unary_op(&UnaryOp::Neg, &least).is_err());
+    }
+
+    #[test]
+    fn a_datetime_carried_as_text_still_moves() {
+        let far = temporal("LOCALDATETIME", "3000-01-01T00:00");
+        assert!(matches!(far, Value::String(_)));
+        let day = temporal("DURATION", "P1D");
+        let next = eval_binary_op(&far, &BinaryOp::Add, &day).unwrap();
+        assert_eq!(next.to_string(), "3000-01-02T00:00");
+        assert_eq!(eval_binary_op(&next, &BinaryOp::Sub, &day).unwrap(), far);
+        let apart = eval_binary_op(&next, &BinaryOp::Sub, &far).unwrap();
+        assert_eq!(apart.to_string(), "PT24H");
+    }
+
     #[test]
     fn test_temporal_arithmetic() {
         // datetime + duration (1 hour)
-        let dt = s("2024-01-15T10:00:00Z");
-        let dur = Value::Int(3_600_000_000_i64);
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let dur = temporal("DURATION", "PT1H");
         let result = eval_binary_op(&dt, &BinaryOp::Add, &dur).unwrap();
         assert!(result.to_string().contains("11:00"));
 
         // date + duration (1 day)
-        let d = s("2024-01-01");
-        let dur_day = Value::Int(86_400_000_000_i64);
+        let d = temporal("DATE", "2024-01-01");
+        let dur_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&d, &BinaryOp::Add, &dur_day).unwrap();
         assert_eq!(result.to_string(), "2024-01-02");
 
         // datetime - datetime (returns ISO 8601 duration)
-        let dt1 = s("2024-01-02T00:00:00Z");
-        let dt2 = s("2024-01-01T00:00:00Z");
+        let dt1 = temporal("DATETIME", "2024-01-02T00:00:00Z");
+        let dt2 = temporal("DATETIME", "2024-01-01T00:00:00Z");
         let result = eval_binary_op(&dt1, &BinaryOp::Sub, &dt2).unwrap();
-        // Result is now ISO 8601 duration string (1 day = PT24H for datetime types)
+        // Two datetimes are hours apart, not days (1 day = PT24H for datetime types)
         assert_eq!(result.to_string(), "PT24H");
         // and the reverse order is negative
         let result = eval_binary_op(&dt2, &BinaryOp::Sub, &dt1).unwrap();
         assert_eq!(result.to_string(), "PT-24H");
 
         // date - date
-        let d1 = s("2024-03-10");
-        let d2 = s("2024-03-01");
+        let d1 = temporal("DATE", "2024-03-10");
+        let d2 = temporal("DATE", "2024-03-01");
         let result = eval_binary_op(&d1, &BinaryOp::Sub, &d2).unwrap();
         assert_eq!(result.to_string(), "P9D");
         let result = eval_binary_op(&d2, &BinaryOp::Sub, &d1).unwrap();
@@ -3064,42 +2934,42 @@ mod tests {
     #[test]
     fn test_temporal_arithmetic_edge_cases() {
         // Negative duration (subtracting time)
-        let dt = s("2024-01-15T10:00:00Z");
-        let neg_dur = Value::Int(-3_600_000_000_i64); // -1 hour
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let neg_dur = temporal("DURATION", "PT-1H"); // -1 hour
         let result = eval_binary_op(&dt, &BinaryOp::Add, &neg_dur).unwrap();
         assert!(result.to_string().contains("09:00"));
 
         // Duration subtraction resulting in negative duration
-        let dur1 = s("PT1H"); // 1 hour as ISO 8601
-        let dur2 = s("PT2H"); // 2 hours as ISO 8601
+        let dur1 = temporal("DURATION", "PT1H"); // 1 hour as ISO 8601
+        let dur2 = temporal("DURATION", "PT2H"); // 2 hours as ISO 8601
         let result = eval_binary_op(&dur1, &BinaryOp::Sub, &dur2).unwrap();
         // Result is ISO 8601 duration string (negative 1 hour)
         let dur_str = result.to_string();
         assert!(dur_str.starts_with('P') || dur_str.starts_with("-P"));
 
         // Zero duration addition
-        let dt = s("2024-01-15T10:00:00Z");
-        let zero_dur = Value::Int(0_i64);
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let zero_dur = temporal("DURATION", "PT0S");
         let result = eval_binary_op(&dt, &BinaryOp::Add, &zero_dur).unwrap();
         assert!(result.to_string().contains("10:00"));
 
         // Date crossing year boundary
-        let d = s("2023-12-31");
-        let one_day = Value::Int(86_400_000_000_i64);
+        let d = temporal("DATE", "2023-12-31");
+        let one_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&d, &BinaryOp::Add, &one_day).unwrap();
         assert_eq!(result.to_string(), "2024-01-01");
 
         // Same datetime subtraction yields zero duration
-        let dt1 = s("2024-01-15T10:00:00Z");
-        let dt2 = s("2024-01-15T10:00:00Z");
+        let dt1 = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let dt2 = temporal("DATETIME", "2024-01-15T10:00:00Z");
         let result = eval_binary_op(&dt1, &BinaryOp::Sub, &dt2).unwrap();
         // Zero duration should be "PT0S" or similar
         let dur_str = result.to_string();
         assert!(dur_str.starts_with('P'));
 
         // Leap year handling
-        let leap_day = s("2024-02-28");
-        let one_day = Value::Int(86_400_000_000_i64);
+        let leap_day = temporal("DATE", "2024-02-28");
+        let one_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&leap_day, &BinaryOp::Add, &one_day).unwrap();
         assert_eq!(result.to_string(), "2024-02-29");
     }

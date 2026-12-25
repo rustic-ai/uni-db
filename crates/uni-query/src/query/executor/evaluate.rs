@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
+use uni_common::datetime::instant_of;
 use uni_common::{Edge, Node, Params, Value};
 use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query};
 use uni_cypher::visit::Mentions;
@@ -25,31 +26,7 @@ use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
 use super::core::Executor;
-use crate::query::datetime::parse_datetime_utc;
 use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_unary_op, eval_vector_similarity};
-
-/// Convert a `Value` to `chrono::DateTime<Utc>`, handling both `Value::Temporal` and `Value::String`.
-fn value_to_datetime_utc(val: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    match val {
-        Value::Temporal(tv) => {
-            use uni_common::TemporalValue;
-            match tv {
-                TemporalValue::DateTime {
-                    nanos_since_epoch, ..
-                }
-                | TemporalValue::LocalDateTime {
-                    nanos_since_epoch, ..
-                } => Some(chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch)),
-                TemporalValue::Date { days_since_epoch } => {
-                    chrono::DateTime::from_timestamp(*days_since_epoch as i64 * 86400, 0)
-                }
-                _ => None,
-            }
-        }
-        Value::String(s) => parse_datetime_utc(s).ok(),
-        _ => None,
-    }
-}
 
 /// Loads the properties of a node or relationship that carries none.
 ///
@@ -395,23 +372,20 @@ impl Executor {
                     // Check if base_val is a temporal value and prop_name is a temporal accessor
                     {
                         use crate::query::datetime::{
-                            eval_duration_accessor, eval_temporal_accessor, is_duration_accessor,
-                            is_duration_string, is_temporal_accessor, is_temporal_string,
+                            eval_duration_accessor, eval_temporal_accessor,
+                            eval_temporal_accessor_value, is_duration_accessor, is_duration_string,
+                            is_temporal_accessor, is_temporal_string,
                         };
 
-                        // Handle Value::Temporal directly (no string parsing needed)
-                        if let Value::Temporal(tv) = &*base_val {
-                            if matches!(tv, uni_common::TemporalValue::Duration { .. }) {
-                                if is_duration_accessor(prop_name) {
-                                    // Convert to string for the existing accessor logic
-                                    return eval_duration_accessor(
-                                        &base_val.to_string(),
-                                        prop_name,
-                                    )
+                        if let Value::Temporal(temporal) = &*base_val {
+                            let is_duration =
+                                matches!(temporal, uni_common::TemporalValue::Duration { .. });
+                            if is_duration && is_duration_accessor(prop_name) {
+                                return eval_duration_accessor(&base_val.to_string(), prop_name)
                                     .map(Cow::Owned);
-                                }
-                            } else if is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(&base_val.to_string(), prop_name)
+                            }
+                            if !is_duration && is_temporal_accessor(prop_name) {
+                                return eval_temporal_accessor_value(&base_val, prop_name)
                                     .map(Cow::Owned);
                             }
                         }
@@ -1137,8 +1111,8 @@ impl Executor {
                             .eval(&args[3], scope, prop_manager, params, ctx)
                             .await?;
 
-                        let query_time = value_to_datetime_utc(&time_val).ok_or_else(|| {
-                            anyhow!("time argument must be a datetime value or string")
+                        let query_time = instant_of(&time_val).map_err(|e| {
+                            anyhow!("time argument must be a datetime value or string: {e}")
                         })?;
 
                         // Fetch temporal property values - supports both vertices and edges
@@ -1159,10 +1133,10 @@ impl Executor {
                             };
 
                         let valid_from = match valid_from_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => dt,
-                                None if v.is_null() => return Ok(Value::Bool(false)),
-                                None => {
+                            Some(ref v) => match instant_of(v) {
+                                Ok(dt) => dt,
+                                Err(_) if v.is_null() => return Ok(Value::Bool(false)),
+                                Err(_) => {
                                     return Err(anyhow!(
                                         "Property {} must be a datetime value or string",
                                         start_prop
@@ -1189,10 +1163,10 @@ impl Executor {
                             };
 
                         let valid_to = match valid_to_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => Some(dt),
-                                None if v.is_null() => None,
-                                None => {
+                            Some(ref v) => match instant_of(v) {
+                                Ok(dt) => Some(dt),
+                                Err(_) if v.is_null() => None,
+                                Err(_) => {
                                     return Err(anyhow!(
                                         "Property {} must be a datetime value or null",
                                         end_prop

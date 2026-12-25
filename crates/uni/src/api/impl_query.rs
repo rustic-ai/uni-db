@@ -2158,11 +2158,9 @@ impl crate::api::UniInner {
         match spec {
             uni_query::TimeTravelSpec::Version(id) => Ok(id.clone()),
             uni_query::TimeTravelSpec::Timestamp(ts_str) => {
-                let ts = chrono::DateTime::parse_from_rfc3339(ts_str)
-                    .map_err(|e| {
-                        into_parse_error(format!("Invalid timestamp '{}': {}", ts_str, e))
-                    })?
-                    .with_timezone(&chrono::Utc);
+                let ts = uni_common::datetime::parse_datetime_utc(ts_str).map_err(|e| {
+                    into_parse_error(format!("Invalid timestamp '{}': {}", ts_str, e))
+                })?;
                 self.resolve_time_travel_timestamp(ts).await
             }
         }

@@ -72,7 +72,6 @@ impl Want {
 const KERNEL: Owner = Owner("B4a", "R4 kernel");
 const CONTROL: Owner = Owner("B4b", "R4 evaluators");
 const CONVERT: Owner = Owner("B4b", "R4 conversion functions");
-const TEXT: Owner = Owner("issue 378", "R6 text shaped like a date");
 
 /// The smallest integer parses alone (Literals2 \[8\]), and not in parentheses.
 const PARENTHESES: Owner = Owner("unplanned", "the smallest integer in parentheses");
@@ -188,8 +187,8 @@ const CASES: &[(&str, &str, Want, Owner)] = &[
         CONTROL,
     ),
     // `+` over two strings appends (p. 51), whatever they look like.
-    ("@ + 'P1D'", "'2020-01-01'", Text("2020-01-01P1D"), TEXT),
-    ("@ * 2", "'P1D'", Fails, TEXT),
+    ("@ + 'P1D'", "'2020-01-01'", Text("2020-01-01P1D"), KERNEL),
+    ("@ * 2", "'P1D'", Fails, KERNEL),
 ];
 
 /// `vs.<type>(v)`: yields its argument, which it takes in that type.
@@ -255,12 +254,8 @@ fn register_echoes(db: &Uni) -> Result<()> {
 }
 
 /// The package for a cell outside the engines that share the kernel.
-fn apart(owner: Owner) -> Owner {
-    if owner.0 == TEXT.0 {
-        owner
-    } else {
-        Owner("B4b", "R4 evaluators")
-    }
+fn apart(_: Owner) -> Owner {
+    CONTROL
 }
 
 async fn check(

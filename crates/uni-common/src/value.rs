@@ -167,10 +167,9 @@ impl TemporalValue {
 
     /// Extract a NaiveDate from types that have a date component.
     pub fn to_date(&self) -> Option<chrono::NaiveDate> {
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
         match self {
             TemporalValue::Date { days_since_epoch } => {
-                epoch.checked_add_signed(chrono::Duration::days(*days_since_epoch as i64))
+                crate::datetime::date_of_epoch_days(i64::from(*days_since_epoch)).ok()
             }
             TemporalValue::LocalDateTime { nanos_since_epoch } => {
                 let dt = chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch);
@@ -231,7 +230,7 @@ fn nanos_to_time(nanos: i64) -> Option<chrono::NaiveTime> {
 }
 
 /// Format an offset in seconds as "+HH:MM" or "Z".
-fn format_offset(offset_seconds: i32) -> String {
+pub(crate) fn format_offset(offset_seconds: i32) -> String {
     if offset_seconds == 0 {
         return "Z".to_string();
     }
@@ -273,7 +272,7 @@ fn format_time_component(hour: u32, minute: u32, second: u32, nanos: u32) -> Str
 }
 
 /// Format a NaiveTime as a canonical time string.
-fn format_naive_time(t: &chrono::NaiveTime) -> String {
+pub(crate) fn format_naive_time(t: &chrono::NaiveTime) -> String {
     format_time_component(t.hour(), t.minute(), t.second(), t.nanosecond())
 }
 
@@ -286,13 +285,11 @@ impl fmt::Display for TemporalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TemporalValue::Date { days_since_epoch } => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
                 // Use a checked add (like `to_date`) so an out-of-range
                 // `days_since_epoch` degrades gracefully instead of panicking
                 // inside `Display`. On overflow, saturate to chrono's
                 // representable range so we still render a valid date string.
-                let date = epoch
-                    .checked_add_signed(chrono::Duration::days(*days_since_epoch as i64))
+                let date = crate::datetime::date_of_epoch_days(i64::from(*days_since_epoch))
                     .unwrap_or(if *days_since_epoch >= 0 {
                         chrono::NaiveDate::MAX
                     } else {

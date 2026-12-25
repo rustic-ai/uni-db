@@ -10,7 +10,6 @@ use uni_db::{DataType, Uni, Value};
 
 use super::*;
 
-const TEXT: Owner = Owner("issue 378", "R2 text shaped like a date");
 const ORDER: Owner = Owner("B2", "R2 order");
 /// `[null, 0.0 / 0.0]` fails while its type is worked out.
 const NULL_FIRST: Owner = Owner("unplanned", "a list literal with null before a float");
@@ -54,10 +53,10 @@ const ASCENDING: &[(&str, &str, Owner)] = &[
     ("{_type: 'x'}", "n", MARKED),
     ("{_type: 'x'}", "[]", MARKED),
     // Text compares as text (Comparison3 [5]-[8]).
-    ("'10'", "'9'", TEXT),
-    ("'P1M'", "'P30D'", TEXT),
-    ("'P30D'", "'P4D'", TEXT),
-    ("'2020-01-01T09:00-05:00'", "'2020-01-01T10:00Z'", TEXT),
+    ("'10'", "'9'", ORDER),
+    ("'P1M'", "'P30D'", ORDER),
+    ("'P30D'", "'P4D'", ORDER),
+    ("'2020-01-01T09:00-05:00'", "'2020-01-01T10:00Z'", ORDER),
 ];
 
 /// `(a < b, answer)`: Comparison2 \[3\]-\[6\], Comparison3, OC9 pp. 27-28.
@@ -74,10 +73,10 @@ const LESS: &[(&str, &str, Option<bool>, Owner)] = &[
     ("0.0 / 0.0", "1", Some(false), ORDER),
     ("0.0 / 0.0", "'a'", None, ORDER),
     ("9007199254740992.0", "9007199254740993", Some(true), ORDER),
-    ("'10'", "'9'", Some(true), TEXT),
-    ("'09:30+05:00'", "'10:00+01:00'", Some(true), TEXT),
-    ("'10:00Z'", "'11:00+05:00'", Some(true), TEXT),
-    ("'P30D'", "'P4D'", Some(true), TEXT),
+    ("'10'", "'9'", Some(true), ORDER),
+    ("'09:30+05:00'", "'10:00+01:00'", Some(true), ORDER),
+    ("'10:00Z'", "'11:00+05:00'", Some(true), ORDER),
+    ("'P30D'", "'P4D'", Some(true), ORDER),
     (
         "date('2020-01-01')",
         "datetime('2020-01-02T00:00Z')",
@@ -86,13 +85,9 @@ const LESS: &[(&str, &str, Option<bool>, Owner)] = &[
     ),
 ];
 
-/// `owner` for a route of the Locy engine, unless its row waits on an issue.
+/// `owner` for a route of the Locy engine.
 fn locy_owner(owner: Owner) -> Owner {
-    if owner.0 == TEXT.0 {
-        owner
-    } else {
-        Owner("B3", owner.1)
-    }
+    Owner("B3", owner.1)
 }
 
 /// The rows of a query as one answer.

@@ -41,6 +41,7 @@ use std::sync::Arc;
 use uni_common::Value;
 use uni_common::arrow_value::{CellType, cell_to_value, is_raw_bytes};
 use uni_common::cypher_value_codec::handle::HandleScope;
+use uni_common::semantics::order_key;
 use uni_common::statement_limits::OutputSize;
 use uni_common::value::EntityRef;
 use uni_cypher::ast::BinaryOp;
@@ -54,7 +55,6 @@ use super::expr_eval::{
 mod float_cmp;
 mod in_list;
 mod join_key;
-pub use crate::dated_text::encode_cypher_sort_key;
 pub use float_cmp::{
     CYPHER_FIRST_SEEN_UDAF, CYPHER_FLOAT_KEY_UDF, CYPHER_VALUE_KEY_UDF, FloatCmp,
     canonical_cypher_value_key, create_cypher_first_seen_udaf, create_cypher_float_compare_udf,
@@ -231,7 +231,6 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_temporal_property_udf());
     ctx.register_udf(create_tostring_udf());
     ctx.register_udf(create_cypher_sort_key_udf());
-    ctx.register_udf(create_cypher_order_key_udf());
     ctx.register_udf(create_cypher_join_key_udf());
     ctx.register_udf(create_has_null_udf());
     ctx.register_udf(create_cypher_size_udf());
@@ -2664,7 +2663,7 @@ cypher_scalar_udf! {
 }
 
 // ============================================================================
-// _cypher_sort_key(x), _cypher_order_key(x) -> LargeBinary
+// _cypher_sort_key(x) -> LargeBinary
 // Binary keys whose byte order is Cypher's order.
 // ============================================================================
 
@@ -2709,28 +2708,16 @@ fn invoke_ordered_keys(
 }
 
 cypher_scalar_udf! {
-    /// Create the `_cypher_sort_key` UDF, the key of `ORDER BY`
-    /// ([`encode_cypher_sort_key`]).
+    /// Create the `_cypher_sort_key` UDF, the key of `ORDER BY`, a window's too
+    /// ([`order_key`]).
+    ///
+    /// Rows with the same key are peers.
     create_cypher_sort_key_udf => CypherSortKeyUdf,
     name: "_cypher_sort_key",
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-        invoke_ordered_keys("_cypher_sort_key", &args, encode_cypher_sort_key)
-    }
-}
-
-cypher_scalar_udf! {
-    /// Create the `_cypher_order_key` UDF, the key of a window's `ORDER BY`
-    /// ([`uni_common::semantics::order_key`]).
-    ///
-    /// Rows with the same key are peers.
-    create_cypher_order_key_udf => CypherOrderKeyUdf,
-    name: "_cypher_order_key",
-    signature: Signature::any(1, Volatility::Immutable),
-    return_type: DataType::LargeBinary,
-    invoke(args) {
-        invoke_ordered_keys("_cypher_order_key", &args, uni_common::semantics::order_key)
+        invoke_ordered_keys("_cypher_sort_key", &args, order_key)
     }
 }
 
@@ -5830,7 +5817,7 @@ pub fn cypher_number_expr(arg: datafusion::logical_expr::Expr) -> datafusion::lo
 ///
 /// `min` and `max`, in Cypher and in a Locy FOLD, follow Cypher's
 /// orderability, the order `ORDER BY` sorts by, so they compare the values'
-/// sort keys ([`encode_cypher_sort_key`]): one definition for all three. A
+/// sort keys ([`order_key`]): one definition for all three. A
 /// hand-written comparison here ranked temporal values all equal, so `min` /
 /// `max` over dates or durations kept whichever value came first.
 ///
@@ -5849,7 +5836,7 @@ pub fn cypher_number_expr(arg: datafusion::logical_expr::Expr) -> datafusion::lo
 /// ```
 #[must_use]
 pub fn cypher_value_order(a: &Value, b: &Value) -> std::cmp::Ordering {
-    encode_cypher_sort_key(a).cmp(&encode_cypher_sort_key(b))
+    order_key(a).cmp(&order_key(b))
 }
 
 /// Decode a LargeBinary scalar into a Value.
@@ -5976,7 +5963,7 @@ impl CypherMinMaxAccumulator {
         if val.is_null() {
             return;
         }
-        let key = encode_cypher_sort_key(&val);
+        let key = order_key(&val);
         let replaces = self.current.as_ref().is_none_or(|(extreme, _)| {
             if self.is_max {
                 key > *extreme
@@ -8292,7 +8279,7 @@ mod tests {
             &null_val,
         ];
 
-        let keys: Vec<Vec<u8>> = values.iter().map(|v| encode_cypher_sort_key(v)).collect();
+        let keys: Vec<Vec<u8>> = values.iter().map(|v| order_key(v)).collect();
 
         // Each key must be strictly less than the next
         for i in 0..keys.len() - 1 {
@@ -8309,16 +8296,16 @@ mod tests {
 
     #[test]
     fn test_sort_key_numbers() {
-        let neg_inf = encode_cypher_sort_key(&Value::Float(f64::NEG_INFINITY));
-        let neg_100 = encode_cypher_sort_key(&Value::Float(-100.0));
-        let neg_1 = encode_cypher_sort_key(&Value::Int(-1));
-        let zero_int = encode_cypher_sort_key(&Value::Int(0));
-        let zero_float = encode_cypher_sort_key(&Value::Float(0.0));
-        let one_int = encode_cypher_sort_key(&Value::Int(1));
-        let one_float = encode_cypher_sort_key(&Value::Float(1.0));
-        let hundred = encode_cypher_sort_key(&Value::Int(100));
-        let pos_inf = encode_cypher_sort_key(&Value::Float(f64::INFINITY));
-        let nan = encode_cypher_sort_key(&Value::Float(f64::NAN));
+        let neg_inf = order_key(&Value::Float(f64::NEG_INFINITY));
+        let neg_100 = order_key(&Value::Float(-100.0));
+        let neg_1 = order_key(&Value::Int(-1));
+        let zero_int = order_key(&Value::Int(0));
+        let zero_float = order_key(&Value::Float(0.0));
+        let one_int = order_key(&Value::Int(1));
+        let one_float = order_key(&Value::Float(1.0));
+        let hundred = order_key(&Value::Int(100));
+        let pos_inf = order_key(&Value::Float(f64::INFINITY));
+        let nan = order_key(&Value::Float(f64::NAN));
 
         assert!(neg_inf < neg_100, "-inf < -100");
         assert!(neg_100 < neg_1, "-100 < -1");
@@ -8334,17 +8321,17 @@ mod tests {
 
     #[test]
     fn test_sort_key_booleans() {
-        let f = encode_cypher_sort_key(&Value::Bool(false));
-        let t = encode_cypher_sort_key(&Value::Bool(true));
+        let f = order_key(&Value::Bool(false));
+        let t = order_key(&Value::Bool(true));
         assert!(f < t, "false < true");
     }
 
     #[test]
     fn test_sort_key_strings() {
-        let empty = encode_cypher_sort_key(&Value::String(String::new()));
-        let a = encode_cypher_sort_key(&Value::String("a".to_string()));
-        let ab = encode_cypher_sort_key(&Value::String("ab".to_string()));
-        let b = encode_cypher_sort_key(&Value::String("b".to_string()));
+        let empty = order_key(&Value::String(String::new()));
+        let a = order_key(&Value::String("a".to_string()));
+        let ab = order_key(&Value::String("ab".to_string()));
+        let b = order_key(&Value::String("b".to_string()));
 
         assert!(empty < a, "'' < 'a'");
         assert!(a < ab, "'a' < 'ab'");
@@ -8353,10 +8340,10 @@ mod tests {
 
     #[test]
     fn test_sort_key_lists() {
-        let empty = encode_cypher_sort_key(&Value::List(vec![]));
-        let one = encode_cypher_sort_key(&Value::List(vec![Value::Int(1)]));
-        let one_two = encode_cypher_sort_key(&Value::List(vec![Value::Int(1), Value::Int(2)]));
-        let two = encode_cypher_sort_key(&Value::List(vec![Value::Int(2)]));
+        let empty = order_key(&Value::List(vec![]));
+        let one = order_key(&Value::List(vec![Value::Int(1)]));
+        let one_two = order_key(&Value::List(vec![Value::Int(1), Value::Int(2)]));
+        let two = order_key(&Value::List(vec![Value::Int(2)]));
 
         assert!(empty < one, "[] < [1]");
         assert!(one < one_two, "[1] < [1,2]");
@@ -8367,19 +8354,19 @@ mod tests {
     fn test_sort_key_temporal() {
         use uni_common::TemporalValue;
 
-        let date1 = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date1 = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: 100,
         }));
-        let date2 = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date2 = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: 200,
         }));
         assert!(date1 < date2, "earlier date < later date");
 
         // Different temporal variants should sort by variant rank
-        let date = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: i32::MAX,
         }));
-        let local_time = encode_cypher_sort_key(&Value::Temporal(TemporalValue::LocalTime {
+        let local_time = order_key(&Value::Temporal(TemporalValue::LocalTime {
             nanos_since_midnight: 0,
         }));
         assert!(date < local_time, "Date < LocalTime (by variant rank)");
@@ -8390,19 +8377,19 @@ mod tests {
         let inner_a = Value::List(vec![Value::Int(1)]);
         let inner_b = Value::List(vec![Value::Int(2)]);
 
-        let list_a = encode_cypher_sort_key(&Value::List(vec![inner_a.clone()]));
-        let list_b = encode_cypher_sort_key(&Value::List(vec![inner_b.clone()]));
+        let list_a = order_key(&Value::List(vec![inner_a.clone()]));
+        let list_b = order_key(&Value::List(vec![inner_b.clone()]));
 
         assert!(list_a < list_b, "[[1]] < [[2]]");
     }
 
     #[test]
     fn test_sort_key_null_handling() {
-        let null_key = encode_cypher_sort_key(&Value::Null);
-        assert_eq!(null_key, uni_common::semantics::order_key(&Value::Null));
+        let null_key = order_key(&Value::Null);
+        assert_eq!(null_key, order_key(&Value::Null));
 
         // Null should sort after everything else
-        let number_key = encode_cypher_sort_key(&Value::Int(42));
+        let number_key = order_key(&Value::Int(42));
         assert!(number_key < null_key, "number < null");
     }
 
@@ -8413,9 +8400,9 @@ mod tests {
         let s2 = Value::String("a\x00c".to_string());
         let s3 = Value::String("a\x01".to_string());
 
-        let k1 = encode_cypher_sort_key(&s1);
-        let k2 = encode_cypher_sort_key(&s2);
-        let k3 = encode_cypher_sort_key(&s3);
+        let k1 = order_key(&s1);
+        let k2 = order_key(&s2);
+        let k3 = order_key(&s3);
 
         assert!(k1 < k2, "a\\x00b < a\\x00c");
         // After stuffing: "a\x00\xFFb" vs "a\x01"
@@ -8427,10 +8414,7 @@ mod tests {
     fn test_sort_key_order_preserving_f64() {
         // Verify the f64 encoding preserves order
         let vals = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
-        let encoded: Vec<Vec<u8>> = vals
-            .iter()
-            .map(|f| encode_cypher_sort_key(&Value::Float(*f)))
-            .collect();
+        let encoded: Vec<Vec<u8>> = vals.iter().map(|f| order_key(&Value::Float(*f))).collect();
 
         for i in 0..encoded.len() - 1 {
             assert!(
@@ -8444,7 +8428,7 @@ mod tests {
         }
     }
 
-    // Regression tests: human-readable temporal strings must read as the value they name.
+    // Regression tests: human-readable temporal strings must parse.
     // These broke when the simplification commit removed the classify_temporal fallback.
 
     #[test]
@@ -8488,8 +8472,7 @@ mod tests {
 
     #[test]
     fn test_sort_key_string_as_temporal_date() {
-        use super::super::expr_eval::temporal_from_value;
-        let tv = temporal_from_value(&Value::String("2024-01-15".into()))
+        let tv = crate::expr_eval::temporal_from_human_readable_str("2024-01-15")
             .expect("should parse Date string");
         match tv {
             uni_common::TemporalValue::Date { days_since_epoch } => {

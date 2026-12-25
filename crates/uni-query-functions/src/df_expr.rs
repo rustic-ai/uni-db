@@ -1438,9 +1438,14 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
                     months,
                     days,
                     nanos,
-                } => Ok(ScalarValue::IntervalMonthDayNano(Some(
-                    crate::datetime::to_interval(*months, *days, *nanos)?,
-                ))),
+                } => {
+                    let (months, days, nanos) =
+                        uni_common::datetime::CypherDuration::new(*months, *days, *nanos)
+                            .to_interval_parts()?;
+                    Ok(ScalarValue::IntervalMonthDayNano(Some(
+                        arrow::datatypes::IntervalMonthDayNano::new(months, days, nanos),
+                    )))
+                }
                 TemporalValue::Btic { lo, hi, meta } => {
                     let btic = uni_btic::Btic::new(*lo, *hi, *meta)
                         .map_err(|e| anyhow::anyhow!("invalid BTIC value: {}", e))?;

@@ -1079,11 +1079,11 @@ fn local_time_nanos(value: &Value) -> Option<i64> {
     }
 }
 
-/// The days since 1970 of a date spelled `YYYY-MM-DD`.
+/// The days since 1970 of a text that is a date and nothing more.
 fn days_of(text: &str) -> Option<i32> {
-    let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-    let days = date.signed_duration_since(chrono::NaiveDate::default());
-    i32::try_from(days.num_days()).ok()
+    let read = crate::datetime::TemporalParts::parse(text).ok()?;
+    (read.time.is_none() && read.zone.is_none()).then_some(())?;
+    Some(crate::datetime::epoch_days(read.date?))
 }
 
 /// Every value in the encoding of [`cypher_value_codec`].
@@ -1183,9 +1183,10 @@ pub(crate) fn instant_nanos(value: &Value) -> Option<i64> {
             | TemporalValue::LocalDateTime { nanos_since_epoch },
         ) => Some(*nanos_since_epoch),
         Value::Int(nanos) => Some(*nanos),
-        Value::String(text) => crate::datetime::parse_datetime_utc(text)
-            .ok()?
-            .timestamp_nanos_opt(),
+        Value::String(text) => {
+            let at = crate::datetime::parse_datetime_utc(text).ok()?;
+            crate::datetime::nanos_from_civil(at.naive_utc()).ok()
+        }
         _ => None,
     }
 }

@@ -23,6 +23,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::api::error::UniError;
+use crate::datetime::TemporalRangeError;
 use crate::options::OptionError;
 
 /// A message that keeps the typed error it was built from as its source.
@@ -122,8 +123,9 @@ impl Carried {
 }
 
 /// `error` as a boxed `std::error::Error`, when its type is one this crate
-/// knows: `anyhow::Error`, [`UniError`], [`OptionError`], `std::io::Error`,
-/// a [`CarriedError`], or an already boxed error. `Err(error)` otherwise.
+/// knows: `anyhow::Error`, [`UniError`], [`OptionError`],
+/// [`TemporalRangeError`], `std::io::Error`, a [`CarriedError`], or an already
+/// boxed error. `Err(error)` otherwise.
 ///
 /// Crates with error types of their own (DataFusion, plugin `FnError`) try
 /// those first and fall back to this.
@@ -148,6 +150,10 @@ where
         Err(any) => any,
     };
     let any = match any.downcast::<OptionError>() {
+        Ok(e) => return Ok(e),
+        Err(any) => any,
+    };
+    let any = match any.downcast::<TemporalRangeError>() {
         Ok(e) => return Ok(e),
         Err(any) => any,
     };

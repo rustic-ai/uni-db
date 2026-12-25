@@ -38,7 +38,8 @@
 //! - Numbers compare by exact value: `1` is `1.0`, `0.0` is `-0.0`, and
 //!   `2^53 + 1` is not the float `2^53`.
 //! - Values of different kinds are never equal: `1` and `'1'`, a date and its
-//!   text. Text is only text, whatever it looks like.
+//!   text. Text is only text, whatever it looks like: `'10:00' + 'P1D'` joins
+//!   two texts, and `'P30D' < 'P4D'`.
 //! - Lists and maps compare member by member, at any depth. A map with a key
 //!   the other lacks is not equal to it, whatever the key's value (TCK
 //!   Comparison1 \[7\]).
@@ -65,6 +66,16 @@
 //!   by components. `<` does not use that order: two durations are equal or
 //!   incomparable.
 //! - Maps compare as their entries sorted by key.
+//!
+//! # Datetimes no value can hold
+//!
+//! A [`TemporalValue`] counts nanoseconds in 64 bits, so a datetime outside
+//! 1677 to 2262 is carried as text (see [`carried_instant`]). [`order_key`]
+//! places such text among the datetimes, and [`compare`] compares two of them
+//! by their instants, so that `ORDER BY` a datetime works at any year. With
+//! any other text it compares as text, where the last law above does not hold;
+//! with a [`TemporalValue`] it does not compare. A text that only spells such
+//! a datetime cannot be told from one.
 
 // Rust guideline compliant
 
@@ -72,6 +83,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use arrow_schema::{DataType, TimeUnit};
+
+use crate::datetime::carried_instant;
 
 use crate::value::EntityRef;
 use crate::{Path, TemporalValue, Value, cmp_i64_f64, f64_to_exact_i64};
@@ -560,8 +573,7 @@ pub fn compare(a: &Value, b: &Value) -> Comparison {
         (Value::Int(a), Value::Float(b)) => compare_mixed(*a, *b, false),
         (Value::Float(a), Value::Int(b)) => compare_mixed(*b, *a, true),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b).into(),
-        // UTF-8 keeps the order of code points.
-        (Value::String(a), Value::String(b)) => a.cmp(b).into(),
+        (Value::String(a), Value::String(b)) => compare_text(a, b),
         (Value::List(a), Value::List(b)) => {
             first_difference(a.iter().zip(b).map(|(a, b)| compare(a, b)))
                 .unwrap_or_else(|| a.len().cmp(&b.len()).into())
@@ -599,6 +611,22 @@ pub fn compare(a: &Value, b: &Value) -> Comparison {
         _ if equals(a, b) == Some(true) => Comparison::Equal,
         _ => Comparison::Unknown,
     }
+}
+
+/// Compares text by its characters: UTF-8 keeps the order of code points.
+///
+/// Text that looks like a date is text (OC9 p. 28). Only two datetimes no value
+/// can hold, which exist as text alone, compare by their instants.
+fn compare_text(a: &str, b: &str) -> Comparison {
+    if a != b
+        && let (Some(x), Some(y)) = (carried_instant(a), carried_instant(b))
+        && x.zoned == y.zoned
+    {
+        // As equality is of the text, two spellings of one instant differ, in
+        // the order `ORDER BY` gives them.
+        return x.nanos.cmp(&y.nanos).then_with(|| a.cmp(b)).into();
+    }
+    a.cmp(b).into()
 }
 
 /// The first comparison that is not [`Comparison::Equal`].
@@ -709,7 +737,15 @@ fn push_order(value: &Value, buf: &mut Vec<u8>) {
         Value::Float(f) if f.is_nan() => buf.push(rank::NAN),
         Value::Float(f) => order_number(*f, 0, buf),
         Value::String(s) => {
-            buf.push(rank::STRING);
+            // A datetime no value can hold stands among the datetimes. In range
+            // there is no text of one, so the instant alone tells them apart.
+            if let Some(at) = carried_instant(s) {
+                buf.push(rank::TEMPORAL);
+                buf.push(if at.zoned { DATETIME } else { LOCAL_DATETIME });
+                buf.extend_from_slice(&ordered_i128(at.nanos));
+            } else {
+                buf.push(rank::STRING);
+            }
             order_bytes(s.as_bytes(), buf);
         }
         Value::Bytes(b) => {
@@ -820,6 +856,11 @@ fn ordered_i128(i: i128) -> [u8; 16] {
     (i.cast_unsigned() ^ (1 << 127)).to_be_bytes()
 }
 
+/// The order keys of a `LOCAL DATETIME` and a `DATETIME` among the temporal
+/// values; 128 bits of nanoseconds follow, so one carried as text fits between.
+const LOCAL_DATETIME: u8 = 3;
+const DATETIME: u8 = 4;
+
 fn order_temporal(t: &TemporalValue, buf: &mut Vec<u8>) {
     /// 2 629 746 s, a twelfth of the average Gregorian year.
     const MONTH: i128 = 2_629_746 * NANOS_PER_SECOND;
@@ -844,14 +885,14 @@ fn order_temporal(t: &TemporalValue, buf: &mut Vec<u8>) {
             buf.extend_from_slice(&ordered_i128(utc));
         }
         TemporalValue::LocalDateTime { nanos_since_epoch } => {
-            buf.push(3);
-            buf.extend_from_slice(&ordered_i64(*nanos_since_epoch));
+            buf.push(LOCAL_DATETIME);
+            buf.extend_from_slice(&ordered_i128((*nanos_since_epoch).into()));
         }
         TemporalValue::DateTime {
             nanos_since_epoch, ..
         } => {
-            buf.push(4);
-            buf.extend_from_slice(&ordered_i64(*nanos_since_epoch));
+            buf.push(DATETIME);
+            buf.extend_from_slice(&ordered_i128((*nanos_since_epoch).into()));
         }
         TemporalValue::Duration {
             months,

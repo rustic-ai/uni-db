@@ -14,11 +14,12 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs};
 use datafusion::scalar::ScalarValue;
 
 use uni_common::cypher_value_codec::{encode, encode_int, encode_string};
+use uni_common::semantics::order_key;
 use uni_common::{TemporalValue, Value};
 
 use uni_query_functions::df_udfs::{
     create_cypher_equal_udf, create_cypher_list_compare_udf, create_cypher_lt_eq_udf,
-    create_range_udf, encode_cypher_sort_key, invoke_cypher_string_op,
+    create_range_udf, invoke_cypher_string_op,
 };
 
 /// Build `ScalarFunctionArgs` from two ready-made `ColumnarValue`s.
@@ -174,22 +175,22 @@ fn repro_finding_07_range_udf_overflow() {
 #[test]
 fn repro_finding_13_sort_key_int_collapse() {
     // 2^53 and 2^53 + 1 differ by 1 and both round to the same f64.
-    let k_lo = encode_cypher_sort_key(&Value::Int(9_007_199_254_740_992));
-    let k_hi = encode_cypher_sort_key(&Value::Int(9_007_199_254_740_993));
+    let k_lo = order_key(&Value::Int(9_007_199_254_740_992));
+    let k_hi = order_key(&Value::Int(9_007_199_254_740_993));
 
     // FIXED: distinct i64 above 2^53 now produce distinct, correctly-ordered keys.
     assert_ne!(k_lo, k_hi, "distinct i64 above 2^53 must not collapse");
     assert!(k_lo < k_hi, "2^53 must sort before 2^53 + 1");
 
     // Cross-type interleaving still holds (Int and Float share one key space).
-    let f_1_5 = encode_cypher_sort_key(&Value::Float(1.5));
-    let i_1 = encode_cypher_sort_key(&Value::Int(1));
-    let i_2 = encode_cypher_sort_key(&Value::Int(2));
+    let f_1_5 = order_key(&Value::Float(1.5));
+    let i_1 = order_key(&Value::Int(1));
+    let i_2 = order_key(&Value::Int(2));
     assert!(i_1 < f_1_5 && f_1_5 < i_2, "Int(1) < Float(1.5) < Int(2)");
 
     // Near 2^53: Int(2^53) == Float(2^53.0) (equality preserved for joins), and
     // Int(2^53 + 1) sorts strictly after the float bucket.
-    let f_2p53 = encode_cypher_sort_key(&Value::Float(9_007_199_254_740_992.0));
+    let f_2p53 = order_key(&Value::Float(9_007_199_254_740_992.0));
     assert_eq!(
         k_lo, f_2p53,
         "Int(2^53) and Float(2^53.0) must be byte-identical"
@@ -201,8 +202,8 @@ fn repro_finding_13_sort_key_int_collapse() {
 
     // Equality preservation for a small exactly-representable value.
     assert_eq!(
-        encode_cypher_sort_key(&Value::Int(2)),
-        encode_cypher_sort_key(&Value::Float(2.0)),
+        order_key(&Value::Int(2)),
+        order_key(&Value::Float(2.0)),
         "Int(2) and Float(2.0) must produce identical keys"
     );
 }

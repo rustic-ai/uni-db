@@ -245,7 +245,7 @@ fn the_list_of_known_failures_is_well_formed() {
         let columns: Vec<_> = line.split(" | ").collect();
         assert_eq!(columns.len(), 6, "{line}");
         assert!(
-            ["B2", "B3", "B4a", "B4b", "issue 378", "unplanned"].contains(&columns[0]),
+            ["B2", "B3", "B4a", "B4b", "unplanned"].contains(&columns[0]),
             "{line}"
         );
         assert!(

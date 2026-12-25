@@ -19,7 +19,6 @@ use uni_common::core::names::plan_as_written;
 use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
 use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
-use uni_query_functions::df_udfs::encode_cypher_sort_key;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -2773,7 +2772,7 @@ impl Executor {
                 } else {
                     val
                 };
-                keys.push(encode_cypher_sort_key(&val));
+                keys.push(order_key(&val));
             }
             rows_with_keys.push((row, keys));
         }

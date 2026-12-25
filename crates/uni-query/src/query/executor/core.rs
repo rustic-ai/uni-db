@@ -1210,7 +1210,6 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
     use uni_common::TemporalValue;
-    use uni_query_functions::df_udfs::encode_cypher_sort_key;
 
     // ── Accumulator tests ────────────────────────────────────────────
 
@@ -1443,7 +1442,7 @@ mod tests {
 
     /// The order in which `ORDER BY` puts two values.
     fn compare_values(a: &Value, b: &Value) -> Ordering {
-        encode_cypher_sort_key(a).cmp(&encode_cypher_sort_key(b))
+        order_key(a).cmp(&order_key(b))
     }
 
     #[test]

@@ -12078,7 +12078,7 @@ fn window_order_key(
         }
         dt if orders_natively(&dt) => expr,
         _ => {
-            let udf = Arc::new(crate::query::df_udfs::create_cypher_order_key_udf());
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_sort_key_udf());
             wrap_with_unary_udf(expr, udf, DataType::LargeBinary)
         }
     })
