@@ -121,9 +121,15 @@ def test_a_python_algorithm_returns_a_dict(db):
 async def test_the_async_api_gets_the_same_row():
     db = await uni_db.AsyncUni.in_memory()
     try:
-        await db.schema().label("Node").property("name", "string").done().edge_type(
-            "LINKS", ["Node"], ["Node"]
-        ).done().apply()
+        await (
+            db.schema()
+            .label("Node")
+            .property("name", "string")
+            .done()
+            .edge_type("LINKS", ["Node"], ["Node"])
+            .done()
+            .apply()
+        )
         session = db.session()
         tx = await session.tx()
         await tx.execute(NODES)

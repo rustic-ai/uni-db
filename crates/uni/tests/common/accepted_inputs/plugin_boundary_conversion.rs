@@ -27,7 +27,7 @@ use uni_db::{Session, Uni, Value};
 use uni_plugin::adapter_common::batch_builder::batch_into_stream;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin::traits::locy::{
-    BatchHint, GenSignature, GeneratorOutput, LocyGenerator, LocyPredicate, PredSignature,
+    GenSignature, GeneratorOutput, LocyGenerator, LocyPredicate, PredSignature,
 };
 use uni_plugin::traits::procedure::{
     NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
@@ -873,7 +873,6 @@ async fn db_with_locy_plugins() -> Result<Uni> {
         args: vec![ArgType::Primitive(DataType::Float64)],
         volatility: Volatility::Immutable,
         supports_fuzzy: false,
-        batch_hint: BatchHint::Small,
     };
     r.locy_predicate(
         QName::new("bl", "pos"),

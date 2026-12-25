@@ -96,6 +96,8 @@ MUST_REPORT = [
     "silent-default: `StorageBackend::notify` (crates/uni-store/src/backend/traits.rs:11)",
     # text-classifier.
     "text-classifier: `constraint_from_message` at crates/demo/src/classifier.rs:5",
+    # discarded-field.
+    "discarded-field: `let _ = &entry.filter;` at crates/demo/src/discard.rs:5",
     # name-lookup.
     "name-lookup: `schema.labels.get(` at crates/demo/src/names.rs:4",
     "name-lookup: `schema().edge_types.contains_key(` at crates/demo/src/names.rs:6",

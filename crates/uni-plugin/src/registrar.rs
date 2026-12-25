@@ -304,7 +304,10 @@ impl<'a> PluginRegistrar<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::LocyAggregate`] is absent.
+    /// Returns [`PluginError::CapabilityRequired`] if [`Capability::LocyAggregate`] is absent,
+    /// and [`PluginError::SurfaceUnsupported`] for an aggregate that does not
+    /// declare itself commutative and associative: a `FOLD` accumulates its
+    /// rows in no particular order, so its answers would vary.
     pub fn locy_aggregate(
         &mut self,
         qname: QName,
@@ -312,6 +315,16 @@ impl<'a> PluginRegistrar<'a> {
     ) -> Result<&mut Self, PluginError> {
         self.require(&Capability::LocyAggregate)?;
         self.validate_qname(&qname)?;
+        let lattice = a.semilattice();
+        if !(lattice.commutative && lattice.associative) {
+            return Err(self.unsupported(
+                "locy_aggregate",
+                format!(
+                    "aggregate `{qname}` declares that its result depends on the order of its \
+                     rows, and FOLD gives them in no particular order"
+                ),
+            ));
+        }
         self.staged
             .locy_aggregates
             .push(SmolStr::new(qname.local()));

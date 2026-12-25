@@ -858,7 +858,7 @@ mod predicate_dispatch_tests {
     use datafusion::logical_expr::{ColumnarValue, Volatility};
     use std::sync::Arc;
     use uni_plugin::FnError;
-    use uni_plugin::traits::locy::{BatchHint, LocyPredicate, PredSignature};
+    use uni_plugin::traits::locy::{LocyPredicate, PredSignature};
     use uni_plugin::traits::scalar::ArgType;
 
     /// Test predicate: `is_positive(f64) -> bool`.
@@ -874,7 +874,6 @@ mod predicate_dispatch_tests {
                     args: vec![ArgType::Primitive(arrow_schema::DataType::Float64)],
                     volatility: Volatility::Immutable,
                     supports_fuzzy: false,
-                    batch_hint: BatchHint::Small,
                 },
             }
         }

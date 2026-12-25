@@ -72,6 +72,15 @@ live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature an
 live crates/uni-bulk/src/bulk.rs BulkConfig -- bulk loader options, Rust and Python
 live crates/uni-plugin-host/src/observability.rs OtelConfig -- plugin tracing export
 live crates/uni-plugin/src/circuit_breaker.rs BreakerConfig -- plugin circuit breaker
+live crates/uni-plugin/src/traits/scalar.rs FnSignature -- what a plugin function declares
+live crates/uni-plugin/src/traits/aggregate.rs AggSignature -- what a plugin aggregate declares
+live crates/uni-plugin/src/traits/window.rs WindowSignature -- what a plugin window function declares
+live crates/uni-plugin/src/traits/procedure.rs ProcedureSignature -- what a plugin procedure declares
+live crates/uni-plugin/src/traits/procedure.rs NamedArgType -- one argument a procedure declares
+live crates/uni-plugin/src/traits/algorithm.rs AlgorithmSignature -- what an algorithm declares
+live crates/uni-plugin/src/traits/locy.rs GenSignature -- what a Locy generator declares
+live crates/uni-plugin/src/traits/locy.rs PredSignature -- what a Locy predicate declares
+live crates/uni-plugin/src/traits/trigger.rs TriggerSubscription -- the events a trigger selects
 live crates/uni-store/src/runtime/writer.rs WriterConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
 live crates/uni-common/src/core/schema/index_types.rs VectorIndexConfig -- vector index definition (DDL, procedures, Python)
 live crates/uni-common/src/core/schema/index_types.rs SparseVectorIndexConfig -- sparse index definition

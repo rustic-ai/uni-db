@@ -120,6 +120,12 @@ allowlist entry carrying its reason. The rules:
                       (`AuthorizationDenied` among them) reached the caller
                       as `Query` (w13).
 
+  discarded-field     no `let _ = &value.field;` in non-test code outside
+                      DISCARD_ALLOWLIST: it reads nothing, and hides from the
+                      compiler and from consumed-inputs that nothing does. The
+                      property list of a trigger subscription was ignored
+                      behind one. Use the field, refuse it or remove it.
+
   query-text          statement and filter text is not built from values.
                       In non-test code: (a) no `.replace(..)` of a backtick or
                       a single quote outside `uni_common::cypher_text` and the
@@ -862,6 +868,28 @@ def check_name_lookups(root: Path) -> list[str]:
                 f"name-lookup: `{found}(` at {rel}:{line} looks a label or relationship type up "
                 "beside the catalog's lookup"
             )
+    return problems
+
+
+DISCARDED_FIELD = re.compile(r"\blet\s+_\s*=\s*(&?\s*\w+(?:\s*\.\s*(?!await\b)\w+)+)\s*;")
+DISCARD_ALLOWLIST = {
+    # The probe checks only that reading the field does not fail.
+    ("crates/uni-plugin-conformance/src/lib.rs", "&manifest.capabilities"),
+}
+
+
+def check_discarded_fields(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for found, line in production_matches(text, DISCARDED_FIELD):
+            found = re.sub(r"\s+", "", found)
+            if (rel, found) not in DISCARD_ALLOWLIST:
+                problems.append(
+                    f"discarded-field: `let _ = {found};` at {rel}:{line} hides that nothing "
+                    "reads the field"
+                )
     return problems
 
 
@@ -1973,6 +2001,7 @@ def main() -> int:
     plugin_scope_problems = check_plugin_scope(root)
     thread_problems = check_statement_threads(root)
     classifier_problems = check_text_classifiers(root)
+    discard_problems = check_discarded_fields(root)
     name_lookup_problems = check_name_lookups(root)
     constraint_problems = check_constraint_keys(root)
     value_key_problems = check_value_keys(root, value_keys)
@@ -1995,6 +2024,7 @@ def main() -> int:
         + plugin_scope_problems
         + thread_problems
         + classifier_problems
+        + discard_problems
         + name_lookup_problems
         + constraint_problems
         + value_key_problems

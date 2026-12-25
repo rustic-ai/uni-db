@@ -128,6 +128,42 @@ impl LocyAggregate for MaxLocyAgg {
     }
 }
 
+/// Keeps the first value it is given, so its result depends on the order.
+#[derive(Debug)]
+struct FirstLocyAgg;
+
+impl LocyAggregate for FirstLocyAgg {
+    fn semilattice(&self) -> Semilattice {
+        Semilattice {
+            commutative: false,
+            ..Semilattice::NON_MONOTONE
+        }
+    }
+
+    fn output_type(&self) -> DataType {
+        DataType::Float64
+    }
+
+    fn create(&self) -> Box<dyn LocyAggState> {
+        Box::new(MaxLocyState { current: f64::MIN })
+    }
+}
+
+/// A fold gives its rows in no particular order.
+#[test]
+fn an_order_dependent_locy_aggregate_is_refused() {
+    let registry = PluginRegistry::new();
+    let caps = CapabilitySet::from_iter_of([Capability::LocyAggregate]);
+    let mut r = PluginRegistrar::new(PluginId::new("order"), &caps, &registry);
+    let err = r
+        .locy_aggregate(QName::new("order", "FIRST"), Arc::new(FirstLocyAgg))
+        .map(|_| ())
+        .expect_err("its answers would vary");
+    assert!(err.to_string().contains("order.FIRST"), "{err}");
+    r.locy_aggregate(QName::new("order", "MAX"), Arc::new(MaxLocyAgg))
+        .expect("the order does not matter to a maximum");
+}
+
 struct MaxLocyState {
     current: f64,
 }

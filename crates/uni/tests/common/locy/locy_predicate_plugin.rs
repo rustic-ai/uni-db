@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::{Array, BooleanArray, Float64Array};
 use datafusion::logical_expr::{ColumnarValue, Volatility};
 use uni_db::{DataType, Uni};
-use uni_plugin::traits::locy::{BatchHint, LocyPredicate, PredSignature};
+use uni_plugin::traits::locy::{LocyPredicate, PredSignature};
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{
     AbiRange, Capability, CapabilitySet, Determinism, FnError, Plugin, PluginError, PluginManifest,
@@ -34,7 +34,6 @@ impl IsPositive {
                 args: vec![ArgType::Primitive(arrow_schema::DataType::Float64)],
                 volatility: Volatility::Immutable,
                 supports_fuzzy: false,
-                batch_hint: BatchHint::Small,
             },
         }
     }

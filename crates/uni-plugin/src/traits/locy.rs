@@ -290,24 +290,26 @@ pub use uni_common::locy::FoldDirection;
 
 /// Lattice properties of an aggregate.
 ///
-/// Used by the Locy fixpoint engine to verify monotonicity and prove
-/// termination. The flags are not independent: `monotone_join` typically
-/// implies `commutative` and `associative`.
+/// `monotone_join` decides whether a recursive rule may use the aggregate.
+/// `commutative` and `associative` must both be true: a `FOLD` accumulates its
+/// rows in no particular order, so [`PluginRegistrar::locy_aggregate`] refuses
+/// an aggregate whose result depends on one. `idempotent` and `has_top`
+/// describe the aggregate only; the engine does nothing different for them.
+///
+/// [`PluginRegistrar::locy_aggregate`]: crate::PluginRegistrar::locy_aggregate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Semilattice {
-    /// `f(x, x) == x`. Idempotent aggregates can deduplicate inputs.
+    /// `f(x, x) == x`.
     pub idempotent: bool,
-    /// `f(x, y) == f(y, x)`. Commutative aggregates are order-independent.
+    /// `f(x, y) == f(y, x)`. Required.
     pub commutative: bool,
-    /// `f(f(x, y), z) == f(x, f(y, z))`. Associative aggregates can be
-    /// partial-aggregated.
+    /// `f(f(x, y), z) == f(x, f(y, z))`. Required.
     pub associative: bool,
     /// `f` preserves or raises the partial order. Monotone aggregates
     /// produce sound fixpoints; non-monotone ones cannot be used inside
     /// recursive Locy clauses.
     pub monotone_join: bool,
-    /// Bounded domain — `is_at_top()` may return `true`. Enables fixpoint
-    /// shortcuts (no further ingest can change the state).
+    /// Bounded domain — `is_at_top()` may return `true`.
     pub has_top: bool,
 }
 
@@ -428,22 +430,6 @@ pub struct PredSignature {
     pub volatility: Volatility,
     /// Whether `evaluate_fuzzy` returns `Some(...)`.
     pub supports_fuzzy: bool,
-    /// Hint for batch sizing — neural predicates often prefer larger batches.
-    pub batch_hint: BatchHint,
-}
-
-/// Preferred batch size for predicate evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum BatchHint {
-    /// Small batches; row-at-a-time is acceptable.
-    Small,
-    /// Medium batches; the default.
-    #[default]
-    Medium,
-    /// Large batches; the host should accumulate many rows before invoking
-    /// (neural predicates benefit dramatically).
-    Large,
 }
 
 /// Provenance / derivation tracker — placeholder.
