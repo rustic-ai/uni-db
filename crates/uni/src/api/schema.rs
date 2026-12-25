@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::api::Uni;
+use crate::api::statement::StatementRun;
 use std::path::Path;
 use uni_common::core::names;
 use uni_common::core::schema::{
@@ -1895,7 +1896,7 @@ impl Uni {
         let query = "MATCH (n) RETURN DISTINCT labels(n) AS labels";
         let result = self
             .inner
-            .execute_internal(query, uni_common::Params::new())
+            .run_text(StatementRun::new(query, uni_common::Params::new()))
             .await?;
         for row in result.rows() {
             all_labels.extend(row.get::<Vec<String>>("labels")?);
@@ -1947,7 +1948,7 @@ impl Uni {
             let query = format!("MATCH (n:{quoted}) RETURN count(n) AS cnt");
             let result = self
                 .inner
-                .execute_internal(&query, uni_common::Params::new())
+                .run_text(StatementRun::new(&query, uni_common::Params::new()))
                 .await?;
             let count = counted(&result)?;
 
@@ -1998,7 +1999,7 @@ impl Uni {
             let query = format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS cnt");
             let result = self
                 .inner
-                .execute_internal(&query, uni_common::Params::new())
+                .run_text(StatementRun::new(&query, uni_common::Params::new()))
                 .await?;
             counted(&result)?
         };

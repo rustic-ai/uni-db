@@ -11,71 +11,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::api::UniInner;
-use crate::api::hooks::{QueryType, SessionHook};
-use crate::api::impl_locy::{LocyRuleRegistry, map_compile_error, merge_registered_rules};
+use crate::api::hooks::QueryType;
+use crate::api::impl_locy::{
+    LocyEngine, LocyRuleRegistry, map_compile_error, merge_registered_rules,
+};
+use crate::api::impl_query::{CancelScope, QueryOverrides};
 use crate::api::locy_result::LocyResult;
-use crate::api::statement_stack::{limits, run_statement, stack_for, stack_for_locy};
+use crate::api::statement::{CacheUse, StatementRun};
+use crate::api::statement_hooks::{ProgramObservation, StatementObserver};
+use crate::api::statement_stack::{stack_for, stack_for_locy};
 use crate::api::tx_gate::{Statement, TxGate};
 use uni_common::{Result, UniError, Value};
 use uni_locy::LocyConfig;
 use uni_query::QueryResult;
 use uni_query::deep_stack::{self, DropOnStack};
-
-/// Authorization + before-query-hook context captured from the preparing
-/// `Session`/`Transaction`, so each prepared execution re-runs the same guards
-/// the live `Session::query` / `Transaction::execute` paths apply.
-///
-/// Without this, a `PreparedQuery` executed an `AuthzPolicy`-governed statement
-/// (and fired before-query hooks) only at prepare time — never on the repeated
-/// executions, letting a cached handle bypass authorization (review #5b).
-pub(crate) struct PreparedGuards {
-    /// The preparing session's or transaction's plugin context: every
-    /// execution runs under it, as the live paths do, so a procedure the
-    /// statement calls sees the caller's principal at its capability gate and
-    /// a plugin registered on the session resolves as it does through
-    /// `Session::query`.
-    plugins: uni_query::PluginContext,
-    hooks: Vec<Arc<dyn SessionHook>>,
-    session_id: String,
-}
-
-impl PreparedGuards {
-    /// Build the guard context of the preparing session or transaction.
-    pub(crate) fn new(
-        plugins: uni_query::PluginContext,
-        hooks: Vec<Arc<dyn SessionHook>>,
-        session_id: String,
-    ) -> Self {
-        Self {
-            plugins,
-            hooks,
-            session_id,
-        }
-    }
-
-    /// Run authorization and before-query hooks against `db`.
-    ///
-    /// The statement `ast` is classified now, not when it was prepared: a
-    /// procedure it calls may have been declared again since, with a mode
-    /// that needs another verb.
-    fn run(
-        &self,
-        db: &UniInner,
-        cypher: &str,
-        ast: &uni_query::CypherQuery,
-        params: &HashMap<String, Value>,
-    ) -> Result<()> {
-        db.judge(self.plugins.clone()).statement(cypher, ast)?;
-        crate::api::session::run_before_query_hooks_raw(
-            db,
-            &self.hooks,
-            &self.session_id,
-            cypher,
-            QueryType::Cypher,
-            params,
-        )
-    }
-}
 
 // ── PreparedQuery ─────────────────────────────────────────────────
 
@@ -115,12 +64,16 @@ pub struct PreparedQuery {
     /// The scope this statement executes under, captured from the session or
     /// transaction that prepared it. Without it a prepared query would be the
     /// one execution path `cancel()` could not reach.
-    cancel: crate::api::impl_query::CancelScope,
+    cancel: CancelScope,
     /// The default query timeout of the session or transaction that
     /// prepared it (a session template's), for executions that set none.
     query_timeout: Option<std::time::Duration>,
-    /// Authorization + before-query-hook context, replayed on every execution.
-    guards: PreparedGuards,
+    /// The preparing session's or transaction's plugin context: every
+    /// execution is authorized for its principal and resolves plugins in its
+    /// registries, as a live statement is.
+    plugins: uni_query::PluginContext,
+    /// Shows every execution to the hooks, as a live statement is shown.
+    observer: StatementObserver,
     /// Every parameter the query references, checked on each execution.
     parameters: Vec<String>,
     inner: std::sync::RwLock<DropOnStack<PreparedQueryInner>>,
@@ -145,8 +98,8 @@ impl PreparedQuery {
     pub(crate) async fn new(
         db: Arc<UniInner>,
         cypher: &str,
-        guards: PreparedGuards,
-        cancel: crate::api::impl_query::CancelScope,
+        (plugins, observer): (uni_query::PluginContext, StatementObserver),
+        cancel: CancelScope,
         query_timeout: Option<std::time::Duration>,
         replacement_scans: bool,
     ) -> Result<Self> {
@@ -154,13 +107,13 @@ impl PreparedQuery {
         // Session-prepared queries must be read-only, mirroring `Session::query`
         // — including its procedure classification, so a registered write
         // procedure is refused here as it is there.
-        check_session_read_only(&ast, cypher, &guards.plugins)?;
+        check_session_read_only(&ast, cypher, &plugins)?;
         Self::build(
             db,
             cypher,
             (ast, parameters),
             None,
-            guards,
+            (plugins, observer),
             (cancel, query_timeout),
             replacement_scans,
         )
@@ -172,8 +125,8 @@ impl PreparedQuery {
         db: Arc<UniInner>,
         cypher: &str,
         gate: Arc<TxGate>,
-        guards: PreparedGuards,
-        cancel: crate::api::impl_query::CancelScope,
+        (plugins, observer): (uni_query::PluginContext, StatementObserver),
+        cancel: CancelScope,
         query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         let parsed = parse_cypher_with_parameters(cypher)?;
@@ -184,7 +137,7 @@ impl PreparedQuery {
             cypher,
             parsed,
             Some(gate),
-            guards,
+            (plugins, observer),
             (cancel, query_timeout),
             false,
         )
@@ -196,11 +149,8 @@ impl PreparedQuery {
         cypher: &str,
         (ast, parameters): (uni_query::CypherQuery, Vec<String>),
         tx: Option<Arc<TxGate>>,
-        guards: PreparedGuards,
-        (cancel, query_timeout): (
-            crate::api::impl_query::CancelScope,
-            Option<std::time::Duration>,
-        ),
+        (plugins, observer): (uni_query::PluginContext, StatementObserver),
+        (cancel, query_timeout): (CancelScope, Option<std::time::Duration>),
         replacement_scans: bool,
     ) -> Result<Self> {
         let schema_version = db.schema.schema().schema_version;
@@ -209,12 +159,10 @@ impl PreparedQuery {
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
         // Planned under the caller's plugin context, as a live statement is.
         let stack = stack_for(cypher);
-        let timeout = query_timeout.unwrap_or(db.config.query_timeout);
-        let plan = guards
-            .plugins
+        let limits = QueryOverrides::new(query_timeout, None).limits(&db.config, &cancel);
+        let plan = plugins
             .sync_scope(|| {
-                limits(timeout, db.config.max_query_memory, &cancel)
-                    .enter(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
+                limits.enter(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
             })
             .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
 
@@ -222,7 +170,8 @@ impl PreparedQuery {
             db,
             query_text: cypher.to_string(),
             tx,
-            guards,
+            plugins,
+            observer,
             cancel,
             query_timeout,
             parameters,
@@ -273,18 +222,33 @@ impl PreparedQuery {
         statement: Option<&Statement>,
         params: HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        // Re-run authorization + before-query hooks on every execution, matching
-        // the live `Session::query` / `Transaction::execute` paths — a cached
-        // prepared handle must not bypass an `AuthzPolicy` or hook (review #5b).
+        // Each execution passes what a live statement does, in its order. The
+        // statement is classified now, not when it was prepared: a procedure it
+        // calls may have been declared again since, with a mode that needs
+        // another verb.
         deep_stack::run(stack_for(&self.query_text), || {
             let inner = self.inner.read().unwrap();
-            self.guards
-                .run(&self.db, &self.query_text, &inner.ast, &params)?;
-            if statement.is_none() {
-                check_session_read_only(&inner.ast, &self.query_text, &self.guards.plugins)?;
-            }
-            Ok::<_, UniError>(())
+            self.db
+                .judge(self.plugins.clone())
+                .statement(&self.query_text, &inner.ast)
         })?;
+        let observation = self
+            .observer
+            .start(&self.query_text, QueryType::Cypher, &params)?;
+        let result = self
+            .plugins
+            .scope(self.execute_started(statement, params))
+            .await;
+        observation.finish(result)
+    }
+
+    /// Execute once the policies and the before hooks have passed: through the
+    /// transaction when bound to one, else the cached read-only plan.
+    async fn execute_started(
+        &self,
+        statement: Option<&Statement>,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         crate::api::impl_query::check_parameters(&self.parameters, |name| {
             params.contains_key(name)
         })?;
@@ -293,71 +257,49 @@ impl PreparedQuery {
                 .gate()
                 .lock_for_update(&self.query_text, &params)
                 .await?;
+        } else {
+            let inner = self.inner.read().unwrap();
+            check_session_read_only(&inner.ast, &self.query_text, &self.plugins)?;
         }
-        let params = uni_common::Params::from(params);
-        // Execute under the preparing caller's plugin context, as the live
-        // paths do.
-        let limits = self.limits();
-        self.guards
-            .plugins
-            .scope(run_statement(
-                &self.query_text,
-                &params.clone(),
-                limits,
-                self.execute_unguarded(statement, params),
-            ))
-            .await
-    }
-
-    /// The limits an execution starting now is held to.
-    fn limits(&self) -> Arc<uni_common::statement_limits::StatementLimits> {
-        crate::api::impl_query::QueryOverrides::new(self.query_timeout, None)
-            .limits(&self.db.config, &self.cancel)
-    }
-
-    /// Execute after the guards have passed: through the transaction's L0 when
-    /// bound to one, else the cached read-only plan.
-    async fn execute_unguarded(
-        &self,
-        statement: Option<&Statement>,
-        params: uni_common::Params,
-    ) -> Result<QueryResult> {
+        let run = StatementRun {
+            overrides: QueryOverrides::new(self.query_timeout, None),
+            cancel: self.cancel.for_execution(),
+            ..StatementRun::new(&self.query_text, params.into())
+        };
         if let Some(statement) = statement {
-            let tx = statement.view();
             return self
                 .db
-                .execute_internal_with_tx_l0(
-                    &self.query_text,
-                    params,
-                    tx.l0,
-                    Some(tx.id_reservoir),
-                    tx.snapshot,
-                    self.cancel.for_execution(),
-                    crate::api::impl_query::QueryOverrides::new(self.query_timeout, None),
-                )
+                .run_text(StatementRun {
+                    // After the row lock, which can re-pin the snapshot.
+                    tx: Some(statement.view()),
+                    plans: Some(CacheUse {
+                        plans: &self.db.plan_cache,
+                        metrics: None,
+                    }),
+                    ..run
+                })
                 .await;
         }
+        let (plan, env) = self.fresh_plan(&run)?;
+        self.db.run_plan(plan, env, run).await
+    }
 
-        self.ensure_plan_fresh()?;
-        let (plan, env) = {
-            let inner = self.inner.read().unwrap();
-            let env = inner
-                .env
-                .with_params(uni_query::ParamBinding::bound(params.clone()));
-            (inner.plan.clone(), Arc::new(env))
-        };
-
-        self.db
-            .execute_plan_internal(
-                plan,
-                &env,
-                &self.query_text,
-                params,
-                crate::api::impl_query::QueryOverrides::new(self.query_timeout, None)
-                    .apply(&self.db.config),
-                self.cancel.for_execution(),
-            )
-            .await
+    /// The plan, made again if the schema changed, with `run`'s parameters
+    /// bound to its environment.
+    fn fresh_plan(
+        &self,
+        run: &StatementRun<'_>,
+    ) -> Result<(uni_query::LogicalPlan, uni_query::PlannerEnv)> {
+        run.overrides
+            .limits(&self.db.config, &run.cancel)
+            .enter(|| {
+                deep_stack::run(stack_for(&self.query_text), || {
+                    self.ensure_plan_fresh()?;
+                    let inner = self.inner.read().unwrap();
+                    let params = uni_query::ParamBinding::bound(run.params.clone());
+                    Ok((inner.plan.clone(), inner.env.with_params(params)))
+                })
+            })
     }
 
     /// Fluent parameter builder for executing a prepared query.
@@ -397,7 +339,6 @@ impl PreparedQuery {
             uni_query::ParamBinding::Deferred,
             inner.env.replacement_scans,
         );
-        // Runs under `run_statement`, as all of an execution does.
         inner.plan = env
             .planner()
             .plan(inner.ast.clone())
@@ -497,13 +438,15 @@ pub struct PreparedLocy {
     /// `Some` for a transaction-prepared program: the gate every execution
     /// passes, and reads and writes the transaction through.
     tx: Option<Arc<TxGate>>,
-    /// The scope every execution runs under: the transaction's for a
-    /// transaction-prepared program.
-    cancel: crate::api::impl_query::CancelScope,
+    /// The scope every execution runs under: that of the session or
+    /// transaction that prepared it.
+    cancel: CancelScope,
     /// The plugin context of the session or transaction that prepared the
     /// program: it is compiled against its registries, every execution runs
     /// under it and is authorized for its principal.
     plugins: uni_query::PluginContext,
+    /// Shows every execution to the hooks, as a live program is shown.
+    observer: StatementObserver,
     /// The default query timeout of the session or transaction that
     /// prepared it, the evaluation timeout when none is set.
     query_timeout: Option<std::time::Duration>,
@@ -516,7 +459,8 @@ impl PreparedLocy {
         db: Arc<UniInner>,
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
-        plugins: uni_query::PluginContext,
+        caller: (uni_query::PluginContext, StatementObserver),
+        cancel: CancelScope,
         query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::build(
@@ -524,10 +468,8 @@ impl PreparedLocy {
             rule_registry,
             program,
             None,
-            // A session-prepared program is owned by the instance, not a
-            // session, so it has no enclosing scope to inherit.
-            crate::api::impl_query::CancelScope::default(),
-            (plugins, query_timeout),
+            caller,
+            (cancel, query_timeout),
         )
     }
 
@@ -538,8 +480,8 @@ impl PreparedLocy {
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
         gate: Arc<TxGate>,
-        cancel: crate::api::impl_query::CancelScope,
-        plugins: uni_query::PluginContext,
+        caller: (uni_query::PluginContext, StatementObserver),
+        cancel: CancelScope,
         query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::build(
@@ -547,8 +489,8 @@ impl PreparedLocy {
             rule_registry,
             program,
             Some(gate),
-            cancel,
-            (plugins, query_timeout),
+            caller,
+            (cancel, query_timeout),
         )
     }
 
@@ -557,8 +499,8 @@ impl PreparedLocy {
         rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
         program: &str,
         tx: Option<Arc<TxGate>>,
-        cancel: crate::api::impl_query::CancelScope,
-        (plugins, query_timeout): (uni_query::PluginContext, Option<std::time::Duration>),
+        (plugins, observer): (uni_query::PluginContext, StatementObserver),
+        (cancel, query_timeout): (CancelScope, Option<std::time::Duration>),
     ) -> Result<Self> {
         let (compiled, parameters) = compile_locy_with_registry(program, &rule_registry, &plugins)?;
         let schema_version = db.schema.schema().schema_version;
@@ -570,6 +512,7 @@ impl PreparedLocy {
             tx,
             cancel,
             plugins,
+            observer,
             query_timeout,
             inner: std::sync::RwLock::new(PreparedLocyInner {
                 compiled,
@@ -623,6 +566,22 @@ impl PreparedLocy {
         statement: Option<&Statement>,
         params: HashMap<String, Value>,
     ) -> Result<LocyResult> {
+        let observation = ProgramObservation::new(self.observer.clone());
+        let result = self
+            .plugins
+            .scope(self.evaluate(statement, params.clone(), &observation))
+            .await;
+        observation.finish(&self.program_text, &params, result)
+    }
+
+    /// Evaluate the compiled program; `observation` is told once a policy has
+    /// allowed it.
+    async fn evaluate(
+        &self,
+        statement: Option<&Statement>,
+        params: HashMap<String, Value>,
+        observation: &ProgramObservation,
+    ) -> Result<LocyResult> {
         self.ensure_compiled_fresh()?;
 
         // Clone the compiled program and merge rules
@@ -645,37 +604,19 @@ impl PreparedLocy {
             ..LocyConfig::default()
         };
 
-        // A transaction-prepared program is `tx.locy`: reads and writes go
-        // through the transaction's L0, under its current snapshot (read
-        // live, as `PreparedQuery` does: it is pinned at the transaction's
-        // first read and released at commit or rollback).
-        let (tx_l0, read_snapshot) = match statement.map(Statement::view) {
-            Some(tx) => (Some(tx.l0), tx.snapshot),
-            None => (None, None),
+        let cancel = self.cancel.for_execution();
+        let plugins = self.plugins.clone();
+        let engine = match statement.map(Statement::view) {
+            // As `tx.locy`: under the transaction's current snapshot, which is
+            // pinned at its first read and released when it ends.
+            Some(tx) => {
+                LocyEngine::in_transaction(&self.db, tx, &self.rule_registry, cancel, plugins)
+            }
+            None => LocyEngine::on_session(&self.db, &self.rule_registry, cancel, plugins),
         };
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.db,
-            tx_l0_override: tx_l0.clone(),
-            locy_l0: tx_l0,
-            collect_derive: statement.is_none(),
-            read_snapshot,
-            cancel: self.cancel.for_execution(),
-            // No per-call override on this path; the database
-            // setting applies.
-            max_memory: None,
-            plugins: self.plugins.clone(),
-            // A session-prepared program can derive left-out rules later; a
-            // transaction's state cannot be held past the call.
-            handle: statement.is_none().then(|| Arc::downgrade(&self.db)),
-        };
-        // The plugin context `LocyBuilder::run` / `Transaction::locy` run
-        // under: the preparing session's registry resolved first, the
-        // instance registry as the fallback, and the principal for procedure
-        // capability gates.
-        self.plugins
-            .scope(engine.evaluate_compiled_with_config(compiled, &self.program_text, &config))
+        engine
+            .observed_by(observation)
+            .evaluate_compiled_with_config(compiled, &self.program_text, &config)
             .await
     }
 

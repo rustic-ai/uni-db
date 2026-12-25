@@ -32,6 +32,7 @@ use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::{SnapshotView, TxIdReservoir};
 
 use crate::api::UniInner;
+use crate::api::statement::TxView;
 
 /// Longest wait for one `FOR UPDATE` row lock.
 ///
@@ -101,13 +102,6 @@ impl std::fmt::Debug for TxGate {
             .field("state", &*self.state.lock())
             .finish_non_exhaustive()
     }
-}
-
-/// What a statement reads and writes through.
-pub(crate) struct TxView {
-    pub(crate) l0: Arc<RwLock<L0Buffer>>,
-    pub(crate) id_reservoir: Arc<TxIdReservoir>,
-    pub(crate) snapshot: Option<SnapshotView>,
 }
 
 impl TxGate {
@@ -469,7 +463,7 @@ impl Statement {
     pub(crate) fn view(&self) -> TxView {
         TxView {
             l0: Arc::clone(&self.gate.l0),
-            id_reservoir: Arc::clone(&self.gate.id_reservoir),
+            id_reservoir: Some(Arc::clone(&self.gate.id_reservoir)),
             snapshot: self.gate.snapshot.lock().clone(),
         }
     }

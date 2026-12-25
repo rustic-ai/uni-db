@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use crate::api::statement_stack::{limits, run_statement, stack_for};
+use crate::api::hooks::QueryType;
+use crate::api::statement::{StatementRun, TxView};
+use crate::api::statement_hooks::hook_query_type;
+use crate::api::statement_stack::{limits, poll_limits, stack_for};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uni_common::core::names::as_written;
+use uni_common::statement_limits::Limited;
 use uni_common::{Result, UniConfig, UniError};
-use uni_query::{
-    ExplainOutput, LogicalPlan, ProfileOutput, QueryCursor, QueryMetrics, QueryResult,
-    ResultNormalizer, Row, Value as ApiValue,
-};
+use uni_query::{LogicalPlan, QueryCursor, ResultNormalizer, Row, Value as ApiValue};
 
 /// Normalize backend/planner error text into canonical Cypher/TCK codes.
 ///
@@ -139,7 +140,7 @@ where
 /// `timeout` is the effective `query_timeout` for the statement. The lower
 /// layers signal an elapsed deadline with a bare `anyhow!("Query timed out")`
 /// and cannot know the budget they blew, so it is reattached here.
-fn into_execution_error<E>(
+pub(crate) fn into_execution_error<E>(
     e: E,
     cypher: &str,
     timeout: std::time::Duration,
@@ -152,28 +153,6 @@ where
         return typed;
     }
     classify_execution_text(&e.to_string(), cypher, timeout, max_mem)
-}
-
-/// Map a streaming-execution error into the appropriate `UniError`.
-///
-/// Mirrors [`into_execution_error`], including its cancellation and timeout
-/// arms. Those arms were previously absent on the grounds that only the
-/// cursor's own guard in [`UniInner::build_guarded_cursor`] could raise an
-/// abort, and it raises one already typed. That held solely because
-/// `GraphExecutionContext` carried no deadline or token, so no operator-level
-/// `check_timeout` could fire; once #207 plumbed them through, an operator
-/// aborting mid-stream reached this function and was reported as a generic
-/// `UniError::Query`. Both now share [`classify_execution_text`].
-fn into_stream_error<E>(
-    e: E,
-    cypher: &str,
-    timeout: std::time::Duration,
-    max_mem: usize,
-) -> UniError
-where
-    E: std::fmt::Display + Send + Sync + 'static,
-{
-    into_execution_error(e, cypher, timeout, max_mem)
 }
 
 /// The text classification of [`into_execution_error`], for an error with no
@@ -211,13 +190,10 @@ fn classify_execution_text(
 /// Resolving the spec is the API layer's responsibility: both
 /// `QueryPlanner::plan_with_scope` and the expression rewriter declare a
 /// `Query::TimeTravel` that reaches them `unreachable!`, since neither can
-/// open a snapshot. Every terminal that parses Cypher must therefore split
-/// first and re-dispatch against a pinned instance.
+/// open a snapshot.
 ///
-/// This exists as a named function rather than an inline `match` because it
-/// was inlined at two call sites and simply absent from three others, and the
-/// three that omitted it panicked.
-fn split_time_travel(
+/// The runner ([`crate::api::statement`]) does so for every statement.
+pub(crate) fn split_time_travel(
     ast: uni_cypher::ast::Query,
 ) -> (uni_cypher::ast::Query, Option<uni_query::TimeTravelSpec>) {
     match ast {
@@ -242,11 +218,11 @@ const INTERNAL_COLUMN_SUFFIXES: [&str; 6] = [
 
 /// The columns of a result, in order.
 #[derive(Clone, Debug)]
-struct ResultColumns {
+pub(crate) struct ResultColumns {
     /// What the rows of the plan call them.
     keys: Arc<Vec<String>>,
     /// What the statement calls them, as the caller sees them.
-    names: Arc<Vec<String>>,
+    pub(crate) names: Arc<Vec<String>>,
 }
 
 impl ResultColumns {
@@ -280,7 +256,7 @@ impl ResultColumns {
 /// which reads column 0, would receive the label list instead of the node
 /// (#190). Failing here is the loud version of a defect that was silent for as
 /// long as this function was allowed to guess.
-fn columns_for_results(
+pub(crate) fn columns_for_results(
     results: &[HashMap<String, ApiValue>],
     projection_order: Option<Vec<String>>,
 ) -> Result<ResultColumns> {
@@ -316,7 +292,7 @@ fn columns_for_results(
 /// [`ResultNormalizer::normalize_value`] so Node/Edge/Path types are produced;
 /// the streaming cursor paths skip normalization (it is applied downstream).
 /// Missing columns become `Null`.
-fn rows_for_results(
+pub(crate) fn rows_for_results(
     results: Vec<HashMap<String, ApiValue>>,
     columns: &ResultColumns,
     normalize: bool,
@@ -425,7 +401,7 @@ pub(crate) fn classify_limit_refusal(
 /// produced this variant; the session surface used to disagree, so the same
 /// condition surfaced as two different classes depending on which terminal the
 /// caller reached for.
-fn query_timed_out_error(timeout: std::time::Duration) -> UniError {
+pub(crate) fn query_timed_out_error(timeout: std::time::Duration) -> UniError {
     UniError::Timeout {
         timeout_ms: timeout.as_millis() as u64,
     }
@@ -475,33 +451,39 @@ pub(crate) struct CancelScope {
 
 /// Fires the registry's `SessionHook::on_execute_start` once per statement.
 ///
-/// Carried by the statement's [`CancelScope`], which every execution
-/// terminal receives, so the hook runs at the one point all of them share:
-/// right before the executor starts. Clones share the `fired` flag, so the
+/// Carried by the statement's [`CancelScope`], so the hook runs right before
+/// the executor starts. Clones share the `fired` flag, so the
 /// commands a Locy program runs, which reuse its scope, do not fire it again.
 #[derive(Clone)]
 pub(crate) struct ExecuteStartHooks {
     registry: Arc<uni_plugin::PluginRegistry>,
     session_id: Arc<str>,
+    kind: QueryType,
     fired: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ExecuteStartHooks {
-    pub(crate) fn new(registry: Arc<uni_plugin::PluginRegistry>, session_id: &str) -> Self {
+    pub(crate) fn new(
+        registry: Arc<uni_plugin::PluginRegistry>,
+        session_id: &str,
+        kind: QueryType,
+    ) -> Self {
         Self {
             registry,
             session_id: Arc::from(session_id),
+            kind,
             fired: Arc::default(),
         }
     }
 
-    /// Run the hooks unless this statement already ran them.
-    fn fire(&self) -> Result<()> {
+    /// Run the hooks for `source` unless this statement already ran them.
+    fn fire(&self, source: &str) -> Result<()> {
         if self.fired.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Ok(());
         }
         let hooks = self.registry.hooks();
-        let ctx = uni_plugin::traits::hook::ExecuteContext::new(&self.session_id);
+        let ctx = uni_plugin::traits::hook::ExecuteContext::new(&self.session_id)
+            .with_statement(source, hook_query_type(self.kind));
         for hook in hooks.iter() {
             if let uni_plugin::errors::HookOutcome::Reject { reason } = hook.on_execute_start(&ctx)
             {
@@ -538,6 +520,7 @@ impl CancelScope {
             next.execute_start = Some(ExecuteStartHooks::new(
                 Arc::clone(&h.registry),
                 &h.session_id,
+                h.kind,
             ));
         }
         next
@@ -554,15 +537,15 @@ impl CancelScope {
         }
     }
 
-    /// The statement is parsed and planned and about to execute: fire its
+    /// The statement `source` is planned and about to execute: fire its
     /// `on_execute_start` hooks (once per statement).
     ///
     /// # Errors
     /// [`UniError::HookRejected`] when a hook rejects the statement.
-    pub(crate) fn begin_execution(&self) -> Result<()> {
+    pub(crate) fn begin_execution(&self, source: &str) -> Result<()> {
         self.execute_start
             .as_ref()
-            .map_or(Ok(()), ExecuteStartHooks::fire)
+            .map_or(Ok(()), |hooks| hooks.fire(source))
     }
 
     /// Resolve as soon as any source is cancelled; pend forever if there are
@@ -681,45 +664,13 @@ impl QueryOverrides {
     }
 }
 
-/// Run `Executor::profile` under the same limits `fetch_all` runs under.
-///
-/// The profile terminals used to call `executor.profile(..)` bare: no
-/// cancellation race, no wall-clock bound beyond the operators' cooperative
-/// checks, and no post-run result-size check. So `.profile()` was the one
-/// terminal a cancelled token or an elapsed `.timeout()` could not stop, and a
-/// result `fetch_all` refused for size was returned when profiled. `config` is
-/// the statement's effective config ([`QueryOverrides::apply`]).
-async fn run_profile(
-    executor: &uni_query::Executor,
-    plan: LogicalPlan,
-    params: &uni_common::Params,
-    cypher: &str,
-    cancel: &CancelScope,
-    config: &UniConfig,
-) -> Result<(Vec<HashMap<String, ApiValue>>, ProfileOutput)> {
-    let timeout = config.query_timeout;
-    let max_mem = config.max_query_memory;
-    let exec_start = Instant::now();
-    let out = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(UniError::Cancelled),
-        res = tokio::time::timeout(timeout, executor.profile(plan, params)) => res
-            .map_err(|_| query_timed_out_error(timeout))?
-            .map_err(|e| into_execution_error(e, cypher, timeout, max_mem))?,
-    };
-    // `tokio::time::timeout` never fires on a future that completes in its
-    // first poll; see `execute_plan_internal`.
-    if exec_start.elapsed() > timeout {
-        return Err(query_timed_out_error(timeout));
-    }
-    enforce_memory_limit(&out.0, max_mem)?;
-    Ok(out)
-}
-
 /// Reject a result set whose estimated in-memory size exceeds `max_mem` bytes.
 ///
 /// A `max_mem` of `0` disables the limit.
-fn enforce_memory_limit(results: &[HashMap<String, ApiValue>], max_mem: usize) -> Result<()> {
+pub(crate) fn enforce_memory_limit(
+    results: &[HashMap<String, ApiValue>],
+    max_mem: usize,
+) -> Result<()> {
     if max_mem == 0 {
         return Ok(());
     }
@@ -738,7 +689,7 @@ fn enforce_memory_limit(results: &[HashMap<String, ApiValue>], max_mem: usize) -
 /// so those two shapes fell through to the row-key guess in
 /// [`columns_for_results`] and returned an internal helper column where the
 /// user asked for a node (#190).
-fn extract_projection_order(plan: &LogicalPlan) -> Option<Vec<String>> {
+pub(crate) fn extract_projection_order(plan: &LogicalPlan) -> Option<Vec<String>> {
     uni_query::query::planner::projection_columns(plan)
 }
 
@@ -831,22 +782,6 @@ impl crate::api::UniInner {
         Arc::new(self.statement_executor(self.config.clone(), &env))
     }
 
-    /// Plan `ast` under `env` and apply the statement-level rewrites
-    /// ([`uni_query::PlannerEnv::finish`]): fork-index fusion and CREATE/SET
-    /// fusion.
-    fn plan_statement(
-        &self,
-        env: &uni_query::PlannerEnv,
-        ast: uni_cypher::ast::Query,
-        cypher: &str,
-    ) -> Result<LogicalPlan> {
-        let plan = env
-            .planner()
-            .plan(ast)
-            .map_err(|e| into_query_error(e, cypher))?;
-        Ok(env.finish(plan))
-    }
-
     /// [`check_parameters`] for a parsed statement, letting a semantic error
     /// win.
     ///
@@ -877,21 +812,13 @@ impl crate::api::UniInner {
         }
     }
 
-    /// Parse `cypher` and refuse it if it references a parameter `params`
-    /// lacks; see [`Self::check_statement_parameters`].
-    pub(crate) fn parse_checking_parameters(
-        &self,
-        cypher: &str,
-        params: &uni_common::Params,
-    ) -> Result<uni_cypher::ast::Query> {
-        let (ast, names) = uni_cypher::parse_with_parameters(cypher).map_err(into_parse_error)?;
-        self.check_statement_parameters(&ast, &names, params, cypher)?;
-        Ok(ast)
-    }
-
     /// Refuses a time-travel statement that does anything but read, a
     /// registered procedure judged by its declared mode included.
-    fn validate_time_travel(&self, ast: &uni_cypher::ast::Query, cypher: &str) -> Result<()> {
+    pub(crate) fn validate_time_travel(
+        &self,
+        ast: &uni_cypher::ast::Query,
+        cypher: &str,
+    ) -> Result<()> {
         let plugins = uni_query::PluginContext::current_or(Some(self.plugin_registry.clone()));
         uni_query::validate_read_only_with(ast, &|name| {
             crate::api::plugins::procedure_is_write(&plugins, name)
@@ -901,343 +828,44 @@ impl crate::api::UniInner {
 
     /// Resolve a time-travel spec to an instance pinned at that snapshot.
     ///
-    /// Every terminal that accepts `VERSION AS OF` / `TIMESTAMP AS OF` has to
-    /// do this *before* planning: both the planner and the expression rewriter
+    /// This has to happen *before* planning: both the planner and the expression rewriter
     /// treat a `Query::TimeTravel` that reaches them as `unreachable!`, because
     /// resolving a snapshot is the API layer's job and neither layer can do it.
-    async fn pinned_at(&self, spec: &uni_query::TimeTravelSpec) -> Result<crate::api::UniInner> {
+    pub(crate) async fn pinned_at(
+        &self,
+        spec: &uni_query::TimeTravelSpec,
+    ) -> Result<crate::api::UniInner> {
         let snapshot_id = self.resolve_time_travel(spec).await?;
         self.at_snapshot(&snapshot_id).await
     }
 
-    /// Explain a Cypher query plan without executing it.
+    /// Assemble the streaming cursor of `run` from its configured executor.
     ///
-    /// `params` are the query's parameters: EXPLAIN reports an index as used
-    /// only when the value it is compared with can be served by it (a keyed
-    /// index needs the parameter's type).
-    pub(crate) async fn explain_internal(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        replacement_scans: bool,
-    ) -> Result<ExplainOutput> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(
-                self.config.query_timeout,
-                self.config.max_query_memory,
-                &CancelScope::default(),
-            ),
-            self.explain_internal_on_stack(cypher, params, replacement_scans),
-        )
-        .await
-    }
-
-    /// [`Self::explain_internal`], with the stack the statement needs.
-    async fn explain_internal_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        replacement_scans: bool,
-    ) -> Result<ExplainOutput> {
-        let ast = uni_cypher::parse(cypher).map_err(into_parse_error)?;
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if let Some(spec) = tt_spec {
-            // Plan against the pinned instance, not the live one. Stripping the
-            // spec and explaining the current version would answer a different
-            // question than the caller asked -- quietly, which is worse than
-            // the panic this replaces.
-            //
-            // Read-only validation is deliberately *not* applied, matching the
-            // non-time-travel explain path: EXPLAIN never executes, so
-            // describing a write plan is legitimate introspection.
-            return Box::pin(self.pinned_at(&spec).await?.explain_ast_internal(
-                ast,
-                cypher,
-                params,
-                replacement_scans,
-            ))
-            .await;
-        }
-
-        self.explain_ast_internal(ast, cypher, params, replacement_scans)
-            .await
-    }
-
-    async fn explain_ast_internal(
-        &self,
-        ast: uni_cypher::ast::Query,
-        cypher: &str,
-        params: uni_common::Params,
-        replacement_scans: bool,
-    ) -> Result<ExplainOutput> {
-        let env = Arc::new(self.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            replacement_scans,
-        ));
-        // Phase 5a-impl: `plan_statement` applies the fork-aware fusion
-        // rewrite so explain output reflects the operators the executor will
-        // actually pick on a forked session.
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-        // Refuse what running the statement would refuse at planning (an
-        // unknown function, an argument type a plugin never accepts): the
-        // physical plan is built and dropped, nothing runs.
-        //
-        // EXPLAIN describes the plan for any parameter values, so a parameter
-        // the caller did not supply is checked as NULL, and a refusal that
-        // comes from such a parameter (its absence, or NULL where a value is
-        // required) is not EXPLAIN's to raise; running the statement raises
-        // it.
-        let executor = self.statement_executor(self.config.clone(), &env);
-        let inner = match &logical_plan {
-            LogicalPlan::Explain { plan } => plan.as_ref(),
-            other => other,
-        };
-        let missing: Vec<String> = uni_cypher::parse_with_parameters(cypher)
-            .map(|(_, names)| names)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|n| !params.contains_key(n))
-            .collect();
-        let mut check_params = params.clone();
-        for name in &missing {
-            check_params.insert(name.clone(), ApiValue::Null);
-        }
-        if let Err(e) = executor
-            .check_plan(inner, &self.properties, &check_params)
-            .await
-        {
-            let err = into_query_error(e, cypher);
-            let from_missing = matches!(err, UniError::ParameterMissing { .. })
-                || missing
-                    .iter()
-                    .any(|n| err.to_string().contains(&format!("${n}")));
-            if !from_missing {
-                return Err(err);
-            }
-        }
-        env.planner()
-            .explain_logical_plan(&logical_plan)
-            .map_err(|e| into_query_error(e, cypher))
-    }
-
-    /// Profile a Cypher query execution.
-    pub(crate) async fn profile_internal(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-        replacement_scans: bool,
-    ) -> Result<(QueryResult, ProfileOutput)> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            overrides.limits(&self.config, &cancel),
-            self.profile_internal_on_stack(cypher, params, cancel, overrides, replacement_scans),
-        )
-        .await
-    }
-
-    /// [`Self::profile_internal`], with the stack the statement needs.
-    async fn profile_internal_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-        replacement_scans: bool,
-    ) -> Result<(QueryResult, ProfileOutput)> {
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if let Some(spec) = tt_spec {
-            // `profile` executes, so pinning is mandatory rather than cosmetic:
-            // profiling the live version would report timings for rows the
-            // caller did not ask about.
-            self.validate_time_travel(&ast, cypher)?;
-            return Box::pin(self.pinned_at(&spec).await?.profile_ast_internal(
-                ast,
-                cypher,
-                params,
-                cancel,
-                overrides,
-                replacement_scans,
-            ))
-            .await;
-        }
-
-        self.profile_ast_internal(ast, cypher, params, cancel, overrides, replacement_scans)
-            .await
-    }
-
-    async fn profile_ast_internal(
-        &self,
-        ast: uni_cypher::ast::Query,
-        cypher: &str,
-        params: uni_common::Params,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-        replacement_scans: bool,
-    ) -> Result<(QueryResult, ProfileOutput)> {
-        let plan_start = Instant::now();
-        // One environment for the plan and for PROFILE's embedded EXPLAIN: it
-        // used to plan without the parameters (`LIMIT $k` failed) and explain
-        // without the cardinality cache (#365).
-        let env = Arc::new(self.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            replacement_scans,
-        ));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-        let plan_time = plan_start.elapsed();
-
-        let config = overrides.apply(&self.config);
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&logical_plan);
-
-        let (results, mut profile_output) =
-            run_profile(&executor, logical_plan, &params, cypher, &cancel, &config).await?;
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        // PROFILE used to return `Default::default()` here, i.e. a result whose
-        // every metric read zero — the one query form a user runs *specifically*
-        // to see metrics.
-        profile_output.logical_planning_ms = plan_time.as_secs_f64() * 1000.0;
-        let metrics = QueryMetrics {
-            plan_time,
-            rows_returned: rows.len(),
-            ..Default::default()
-        };
-        let mut result = QueryResult::new(columns.names, rows, Vec::new(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok((result, profile_output))
-    }
-
-    pub(crate) async fn execute_cursor_internal_with_config(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryCursor> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_cursor_internal_with_config_on_stack(
-                cypher,
-                params,
-                config,
-                cancel,
-                replacement_scans,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_cursor_internal_with_config`], with the stack the statement needs.
-    async fn execute_cursor_internal_with_config_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryCursor> {
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if let Some(spec) = tt_spec {
-            // Streaming executes too, so the cursor must be built on the pinned
-            // instance -- its storage is what the stream reads from.
-            self.validate_time_travel(&ast, cypher)?;
-            return Box::pin(self.pinned_at(&spec).await?.cursor_from_ast(
-                ast,
-                cypher,
-                params,
-                config,
-                cancel,
-                replacement_scans,
-            ))
-            .await;
-        }
-
-        self.cursor_from_ast(ast, cypher, params, config, cancel, replacement_scans)
-            .await
-    }
-
-    async fn cursor_from_ast(
-        &self,
-        ast: uni_cypher::ast::Query,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryCursor> {
-        let env = Arc::new(self.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            replacement_scans,
-        ));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        Ok(self.build_guarded_cursor(executor, logical_plan, params, cypher, &config, cancel))
-    }
-
-    /// Assemble the streaming cursor shared by the session and transaction
-    /// entry points.
-    ///
-    /// The two callers differ only in how they *prepare* — the session one
-    /// takes a per-query config override, the transaction one rejects
-    /// time-travel and installs the tx-private L0. From the configured executor
-    /// onward the work is identical: batches to rows, re-chunk to `batch_size`,
-    /// and guard the stream against the deadline, the memory ceiling and the
-    /// cancellation token.
-    ///
-    /// That tail used to be copy-pasted into both functions, and the copies
-    /// drifted: every limit added to the session cursor was absent from the
-    /// transaction one, so a transaction cursor streamed unbounded while the
-    /// builder happily accepted `.timeout()` and `.cancellation_token()`.
-    /// Keeping one body is what stops that recurring.
-    fn build_guarded_cursor(
+    /// Turns batches into rows, re-chunks them to `batch_size`, and guards the
+    /// stream against the deadline, the memory ceiling and the cancellation of
+    /// the statement, which executes as the stream is polled.
+    pub(crate) fn build_guarded_cursor(
         &self,
         executor: uni_query::Executor,
         logical_plan: LogicalPlan,
-        params: uni_common::Params,
-        cypher: &str,
-        config: &UniConfig,
-        cancel: CancelScope,
+        run: &StatementRun<'_>,
     ) -> QueryCursor {
         let projection_order = extract_projection_order(&logical_plan);
         let projection_order_for_rows = projection_order.clone();
-        let cypher_for_error = cypher.to_string();
-        let batch_size = config.batch_size;
-        let max_mem = config.max_query_memory;
+        let cypher_for_error = run.cypher.to_string();
+        let batch_size = self.config.batch_size;
+        let max_mem = run.overrides.max_memory_or(&self.config);
+        let cancel = run.cancel.clone();
 
-        // Mirrors `execute_plan_internal`, which enforces the deadline twice:
-        // a `tokio::time::timeout` around execution (installed below) plus an
-        // explicit post-execution comparison. The second one is load-bearing —
-        // an in-memory query can finish the whole plan inside a single poll
+        // The deadline is enforced twice: a `tokio::time::timeout` around each
+        // poll (installed below) and an explicit comparison after it. An
+        // in-memory query can finish the whole plan inside a single poll
         // without ever returning `Pending`, so the timer never gets a chance to
         // fire and only the elapsed-time comparison catches the overrun.
-        let query_timeout = config.query_timeout;
+        let query_timeout = run.overrides.timeout_or(&self.config);
 
-        let stream = executor.execute_stream(logical_plan, self.properties.clone(), params);
+        let stream =
+            executor.execute_stream(logical_plan, self.properties.clone(), run.params.clone());
 
         // Time spent inside the executor, accumulated across polls — not wall
         // clock from cursor creation.
@@ -1262,17 +890,34 @@ impl crate::api::UniInner {
         // capability gate and no session-scoped plugins. Capture both here and
         // re-install them around every poll of the executor.
         let plugins = uni_query::PluginContext::current();
+        // A write is applied whole before its first row, so the statement's
+        // scope on the transaction's buffer covers the first poll. Held longer
+        // it would take in the statements run while the cursor is open.
+        let first = run.tx.clone();
+        // The statement's clock, as planning read it: the operators are built
+        // on the first poll, and `datetime()` has one value in a statement.
+        let clock = uni_common::statement_limits::statement_time();
         let stream = {
             let executed_micros = Arc::clone(&executed_micros);
-            futures::stream::unfold(stream, move |mut inner| {
+            let cancel = run.cancel.clone();
+            futures::stream::unfold((stream, first), move |(mut inner, first)| {
                 let executed_micros = Arc::clone(&executed_micros);
                 let plugins = plugins.clone();
+                let spent = Duration::from_micros(executed_micros.load(Ordering::Relaxed));
+                let limits = poll_limits(
+                    clock,
+                    query_timeout.saturating_sub(spent),
+                    query_timeout,
+                    max_mem,
+                    &cancel,
+                );
                 async move {
+                    let _statement = first.as_ref().map(TxView::statement_scope);
                     let started = Instant::now();
-                    let item = plugins.scope(inner.next()).await;
+                    let item = Limited::new(plugins.scope(inner.next()), limits).await;
                     let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     executed_micros.fetch_add(spent, Ordering::Relaxed);
-                    item.map(|item| (item, inner))
+                    item.map(|item| (item, (inner, None)))
                 }
             })
         };
@@ -1290,8 +935,9 @@ impl crate::api::UniInner {
         // Convert raw hash-map batches to Row batches, chunked by batch_size.
         let row_stream = stream
             .map(move |batch_res| {
-                let results = batch_res
-                    .map_err(|e| into_stream_error(e, &cypher_for_error, query_timeout, max_mem))?;
+                let results = batch_res.map_err(|e| {
+                    into_execution_error(e, &cypher_for_error, query_timeout, max_mem)
+                })?;
                 // Applied to the executor's own output, not to the re-chunked
                 // pieces below, so a slow consumer paging an already-computed
                 // result is not charged against the query's execution budget.
@@ -1341,12 +987,6 @@ impl crate::api::UniInner {
             );
 
         // Wall-clock ceiling and cooperative cancellation.
-        //
-        // The materializing path gets both from `execute_plan_internal`, which
-        // wraps execution in `tokio::time::timeout` and hands the token to the
-        // executor. Neither reached the cursor, so `.timeout()`,
-        // `.max_memory()` and `.cancellation_token()` were all accepted by the
-        // builder and silently ignored once `.cursor()` was the terminal.
         //
         // `GraphContext::check_timeout` is not sufficient on its own: it fires
         // only where an operator happens to call it, and no scan/join/traverse
@@ -1398,759 +1038,13 @@ impl crate::api::UniInner {
         // tolerated it, so dropping the fuse turns a supported call into a
         // panic that crosses the pyo3 boundary.
         let rows = guarded.fuse();
-        match stack_for(cypher) {
+        match stack_for(run.cypher) {
             0 => QueryCursor::new(columns, Box::pin(rows)),
             bytes => QueryCursor::new(
                 columns,
                 Box::pin(uni_query::deep_stack::OnStack::new(rows, bytes)),
             ),
         }
-    }
-
-    pub(crate) async fn execute_internal(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-    ) -> Result<QueryResult> {
-        self.execute_internal_with_config(
-            cypher,
-            params,
-            self.config.clone(),
-            CancelScope::default(),
-            false,
-        )
-        .await
-    }
-
-    /// Execute a Cypher query with a private transaction L0 buffer.
-    /// The tx_l0 is installed on the executor so both reads and mutations
-    /// are routed through the caller's private L0 (commit-time serialization).
-    /// `overrides` replace `UniConfig::query_timeout` / `max_query_memory` for
-    /// this statement alone, which is how the transaction builders' `.timeout()`
-    /// and `.max_memory()` bind. When nothing is overridden the executor keeps
-    /// the template's config, so the executor-template fast path — the reason
-    /// this entry point exists — is untouched.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction read path already carries the full tx context"
-    )]
-    pub(crate) async fn execute_internal_with_tx_l0(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            overrides.limits(&self.config, &cancel),
-            self.execute_internal_with_tx_l0_on_stack(
-                cypher,
-                params,
-                tx_l0,
-                id_reservoir,
-                read_snapshot,
-                cancel,
-                overrides,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_internal_with_tx_l0`], with the stack the statement needs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction read path already carries the full tx context"
-    )]
-    async fn execute_internal_with_tx_l0_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
-
-        // Write-path plan cache: a hit skips parse + planning for a repeated
-        // statement shape (the dominant ingest pattern, e.g. `UNWIND … CREATE`).
-        // The cached value is the *pre-rewrite* logical plan — the rewrites and
-        // parameter binding still run per execution below, so reuse is
-        // independent of both live fork-index state and parameter values.
-        let schema_version = self.schema.schema().schema_version;
-        let text_key = crate::api::session::plan_cache_key(cypher);
-        // The effective key folds in the values of any LIMIT/SKIP parameters the
-        // planner baked into the cached plan, so a `LIMIT $n` read inside a tx is
-        // never served another value's plan.
-        let cached_plan = self.plan_cache.lock().ok().and_then(|mut cache| {
-            let key = cache.effective_key(text_key, &params);
-            cache
-                .get(key, cypher, schema_version)
-                .map(|e| (e.plan.clone(), Arc::clone(&e.parameters)))
-        });
-
-        let (logical_plan_raw, parse_time, plan_time, plan_cache_hit) =
-            if let Some((plan, parameters)) = cached_plan {
-                check_parameters(&parameters, |name| params.contains_key(name))?;
-                (
-                    plan,
-                    std::time::Duration::ZERO,
-                    std::time::Duration::ZERO,
-                    true,
-                )
-            } else {
-                let parse_start = Instant::now();
-                let (ast, parameters) =
-                    uni_cypher::parse_with_parameters(cypher).map_err(into_parse_error)?;
-                let parse_time = parse_start.elapsed();
-                self.check_statement_parameters(&ast, &parameters, &params, cypher)?;
-
-                let (ast, tt_spec) = split_time_travel(ast);
-                if tt_spec.is_some() {
-                    return Err(UniError::Query {
-                        message: "Time-travel queries are not supported within transactions"
-                            .to_string(),
-                        query: Some(cypher.to_string()),
-                    });
-                }
-
-                let procedures = uni_query::called_procedures(&ast).into();
-                let plan_start = Instant::now();
-                let (lp, folded) = {
-                    let planner = env.planner();
-                    let lp = planner.plan(ast).map_err(|e| into_query_error(e, cypher))?;
-                    let folded = planner.folded_limit_skip_params();
-                    (lp, folded)
-                };
-                let plan_time = plan_start.elapsed();
-
-                // Cache the pre-rewrite logical plan for subsequent batches,
-                // under the effective key (folding in any LIMIT/SKIP parameter
-                // values baked into this plan).
-                let lp = Arc::new(lp);
-                //
-                // Not a deep plan: the cache drops an entry on whatever stack
-                // the statement that evicts it has.
-                if stack_for(cypher) == 0
-                    && let Ok(mut cache) = self.plan_cache.lock()
-                {
-                    cache.note_folded_params(text_key, folded);
-                    let key = cache.effective_key(text_key, &params);
-                    cache.insert(
-                        key,
-                        crate::api::session::PlanCacheEntry {
-                            plan: Arc::clone(&lp),
-                            query: cypher.to_string(),
-                            parameters: parameters.into(),
-                            procedures,
-                            schema_version,
-                            hit_count: 0,
-                        },
-                    );
-                }
-                (lp, parse_time, plan_time, false)
-            };
-
-        // Rewrites run on every execution: cheap tree-walks that must reflect
-        // live fork-index state, so they are intentionally not cached. The
-        // owned plan is produced here, outside the plan-cache mutex.
-        let logical_plan = env.finish(Arc::unwrap_or_clone(logical_plan_raw));
-
-        self.storage.refresh_read_cut().await;
-        // Overrides have to reach the executor's config before execution: the
-        // DataFusion pool is built from `config.max_query_memory` at plan time,
-        // and every operator's deadline from `config.query_timeout`, so setting
-        // either afterwards would bound nothing.
-        let mut executor = self.statement_executor(overrides.apply(&self.config), &env);
-        let timeout_duration = overrides.timeout_or(&self.config);
-        let max_mem = overrides.max_memory_or(&self.config);
-        // The statement's scope on the transaction buffer: its writes pay the
-        // write throttle once, and its side-effect counts see what it created.
-        let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
-        executor.set_transaction_l0(tx_l0);
-        executor.set_read_snapshot(read_snapshot);
-        if let Some(r) = id_reservoir {
-            executor.set_id_reservoir(r);
-        }
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&logical_plan);
-
-        let exec_start = Instant::now();
-        // Measured from the start of the statement, parse and plan included:
-        // the transaction builders used to enforce their `.timeout()` with a
-        // `tokio::time::timeout` wrapped around this whole call, which bounded
-        // planning too but could not loosen the database setting below it. The
-        // deadline now lives here, once, at its effective value.
-        let deadline = uni_common::deadline::deadline_after(total_start, timeout_duration);
-        // The transaction's own scope reaches execution here. Without this the
-        // token accepted by `TxQueryBuilder::cancellation_token` was discarded
-        // for want of a parameter to put it in, and `Transaction::cancel()`
-        // cancelled a token nothing was listening to.
-        //
-        // `query_timeout` is enforced here too, for the same reason the memory
-        // ceiling below is: the session paths wrapped execution in
-        // `tokio::time::timeout` and the transaction paths did not, so a
-        // statement run inside a transaction had a cancellation scope but no
-        // wall-clock bound whatsoever. An asymmetry between the two surfaces is
-        // the shape of defect this work removes, not one to add to.
-        let results = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(UniError::Cancelled),
-            res = tokio::time::timeout(
-                deadline.saturating_duration_since(exec_start),
-                executor.execute(logical_plan, &self.properties, &params),
-            ) => res
-                .map_err(|_| query_timed_out_error(timeout_duration))?
-                .map_err(|e| into_execution_error(e, cypher, timeout_duration, max_mem))?,
-        };
-        let exec_time = exec_start.elapsed();
-
-        // A query that completes inside a single poll never lets the timer
-        // fire, so the elapsed time is compared directly as well — the same
-        // guard the session paths carry.
-        if Instant::now() > deadline {
-            return Err(query_timed_out_error(timeout_duration));
-        }
-
-        // `max_query_memory` was previously enforced only on the session's
-        // materializing paths, so a transaction query had no ceiling at all.
-        // Adding it to the cursor without adding it here would have handed the
-        // transaction surface a fresh asymmetry — streaming stricter than
-        // materializing — which is the shape of defect this work removes.
-        enforce_memory_limit(&results, max_mem)?;
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        let metrics = QueryMetrics {
-            parse_time,
-            plan_time,
-            exec_time,
-            total_time: total_start.elapsed(),
-            rows_returned: rows.len(),
-            plan_cache_hit,
-            ..Default::default()
-        };
-
-        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok(result)
-    }
-
-    /// Profile a Cypher query within a transaction's private L0 buffer.
-    ///
-    /// Parallel to [`Self::execute_internal_with_tx_l0`] but invokes
-    /// `Executor::profile`, returning per-operator timing/memory stats
-    /// alongside the result rows. The tx_l0 is installed on the executor
-    /// so mutations land in the caller's private L0 (commit-time
-    /// serialization) — this is what lets `ExecuteBuilder::profile()`
-    /// profile a transaction write end-to-end.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction profile path carries the same tx context as execute"
-    )]
-    pub(crate) async fn profile_internal_with_tx_l0(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-    ) -> Result<(QueryResult, ProfileOutput)> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            overrides.limits(&self.config, &cancel),
-            self.profile_internal_with_tx_l0_on_stack(
-                cypher,
-                params,
-                tx_l0,
-                id_reservoir,
-                read_snapshot,
-                cancel,
-                overrides,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::profile_internal_with_tx_l0`], with the stack the statement needs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction profile path carries the same tx context as execute"
-    )]
-    async fn profile_internal_with_tx_l0_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        cancel: CancelScope,
-        overrides: QueryOverrides,
-    ) -> Result<(QueryResult, ProfileOutput)> {
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if tt_spec.is_some() {
-            return Err(UniError::Query {
-                message: "Time-travel queries are not supported within transactions".to_string(),
-                query: Some(cypher.to_string()),
-            });
-        }
-
-        let plan_start = Instant::now();
-        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-        let plan_time = plan_start.elapsed();
-
-        let config = overrides.apply(&self.config);
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        // The statement's scope on the transaction buffer: its writes pay the
-        // write throttle once, and its side-effect counts see what it created.
-        let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
-        executor.set_transaction_l0(tx_l0);
-        executor.set_read_snapshot(read_snapshot);
-        if let Some(r) = id_reservoir {
-            executor.set_id_reservoir(r);
-        }
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&logical_plan);
-
-        let (results, mut profile_output) =
-            run_profile(&executor, logical_plan, &params, cypher, &cancel, &config).await?;
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        profile_output.logical_planning_ms = plan_time.as_secs_f64() * 1000.0;
-        let metrics = QueryMetrics {
-            plan_time,
-            rows_returned: rows.len(),
-            ..Default::default()
-        };
-        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok((result, profile_output))
-    }
-
-    /// Execute a cursor query with a private transaction L0 buffer.
-    ///
-    /// Mirrors `execute_cursor_internal_with_config` but installs the
-    /// caller's private L0 so reads see uncommitted transaction writes, and the
-    /// transaction's pinned read snapshot and id reservoir, exactly as
-    /// [`Self::execute_internal_with_tx_l0`] does.
-    ///
-    /// The snapshot used to be missing here, so under `ssi_enabled` a cursor
-    /// read the *live* L0 while `fetch_all` on the same transaction read the
-    /// pinned one: a row another session committed after the transaction began
-    /// was invisible to one terminal and visible to the other.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction cursor path carries the same tx context as execute"
-    )]
-    pub(crate) async fn execute_cursor_internal_with_tx_l0(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        config: UniConfig,
-        cancel: CancelScope,
-    ) -> Result<QueryCursor> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_cursor_internal_with_tx_l0_on_stack(
-                cypher,
-                params,
-                tx_l0,
-                id_reservoir,
-                read_snapshot,
-                config,
-                cancel,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_cursor_internal_with_tx_l0`], with the stack the statement needs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transaction cursor path carries the same tx context as execute"
-    )]
-    async fn execute_cursor_internal_with_tx_l0_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
-        read_snapshot: Option<uni_store::runtime::SnapshotView>,
-        config: UniConfig,
-        cancel: CancelScope,
-    ) -> Result<QueryCursor> {
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if tt_spec.is_some() {
-            return Err(UniError::Query {
-                message: "Time-travel queries are not supported within transactions".to_string(),
-                query: Some(cypher.to_string()),
-            });
-        }
-
-        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        executor.set_transaction_l0(tx_l0);
-        executor.set_read_snapshot(read_snapshot);
-        if let Some(r) = id_reservoir {
-            executor.set_id_reservoir(r);
-        }
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        Ok(self.build_guarded_cursor(executor, logical_plan, params, cypher, &config, cancel))
-    }
-
-    pub(crate) async fn execute_internal_with_config(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_internal_with_config_on_stack(
-                cypher,
-                params,
-                config,
-                cancel,
-                replacement_scans,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_internal_with_config`], with the stack the statement needs.
-    async fn execute_internal_with_config_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-
-        // Single parse: extract time-travel clause if present
-        let parse_start = Instant::now();
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-        let parse_time = parse_start.elapsed();
-
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if let Some(spec) = tt_spec {
-            self.validate_time_travel(&ast, cypher)?;
-            // Resolve to snapshot and execute on pinned instance
-            let snapshot_id = self.resolve_time_travel(&spec).await?;
-            let pinned = self.at_snapshot(&snapshot_id).await?;
-            return pinned
-                .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
-                .await;
-        }
-
-        let mut result = self
-            .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
-            .await?;
-        result.update_parse_timing(parse_time, total_start.elapsed());
-        Ok(result)
-    }
-
-    /// Like `execute_internal_with_config` but also accepts a cancellation token.
-    pub(crate) async fn execute_internal_with_config_and_token(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_internal_with_config_and_token_on_stack(
-                cypher,
-                params,
-                config,
-                cancel,
-                replacement_scans,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_internal_with_config_and_token`], with the stack the statement needs.
-    async fn execute_internal_with_config_and_token_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-
-        let parse_start = Instant::now();
-        let ast = self.parse_checking_parameters(cypher, &params)?;
-        let parse_time = parse_start.elapsed();
-
-        let (ast, tt_spec) = split_time_travel(ast);
-
-        if let Some(spec) = tt_spec {
-            self.validate_time_travel(&ast, cypher)?;
-            let snapshot_id = self.resolve_time_travel(&spec).await?;
-            let pinned = self.at_snapshot(&snapshot_id).await?;
-            return pinned
-                .execute_ast_internal(ast, cypher, params, config, cancel, replacement_scans)
-                .await;
-        }
-
-        let env = Arc::new(self.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            replacement_scans,
-        ));
-        let logical_plan = env
-            .planner()
-            .plan(ast)
-            .map_err(|e| into_query_error(e, cypher))?;
-
-        let mut result = self
-            .execute_plan_internal(logical_plan, &env, cypher, params, config, cancel)
-            .await?;
-        result.update_parse_timing(parse_time, total_start.elapsed());
-        Ok(result)
-    }
-
-    /// Execute a pre-parsed Cypher AST with a private transaction L0 override.
-    pub(crate) async fn execute_ast_internal_with_tx_l0(
-        &self,
-        ast: uni_query::CypherQuery,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        cancel: CancelScope,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_ast_internal_with_tx_l0_on_stack(
-                ast, cypher, params, config, tx_l0, cancel,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_ast_internal_with_tx_l0`], with the stack the statement needs.
-    async fn execute_ast_internal_with_tx_l0_on_stack(
-        &self,
-        ast: uni_query::CypherQuery,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        tx_l0: std::sync::Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        cancel: CancelScope,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-
-        let plan_start = Instant::now();
-        let env = Arc::new(self.planner_env(uni_query::ParamBinding::bound(params.clone()), false));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-        let plan_time = plan_start.elapsed();
-
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        // The statement's scope on the transaction buffer: its writes pay the
-        // write throttle once, and its side-effect counts see what it created.
-        let _statement = uni_store::runtime::l0::StatementScope::begin(tx_l0.clone());
-        executor.set_transaction_l0(tx_l0);
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&logical_plan);
-
-        let exec_start = Instant::now();
-        let timeout_duration = config.query_timeout;
-        let deadline = uni_common::deadline::deadline_after(exec_start, timeout_duration);
-        // Mirrors `execute_ast_internal`: the executor's own token only reaches
-        // operators that happen to call `check_timeout`, so correctness comes
-        // from racing the scope against execution here. This twin was the one
-        // AST path that did neither, which is why `Transaction::cancel()` was
-        // inert for `Transaction::apply` and tx-bound Locy.
-        //
-        // The wall-clock bound is here for the same reason as in
-        // `execute_tx_query_internal`: without it a transaction statement was
-        // cancellable but not time-bounded.
-        let results = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(UniError::Cancelled),
-            res = tokio::time::timeout(
-                timeout_duration,
-                executor.execute(logical_plan, &self.properties, &params),
-            ) => res
-                .map_err(|_| query_timed_out_error(timeout_duration))?
-                .map_err(|e| into_execution_error(e, cypher, config.query_timeout, config.max_query_memory))?,
-        };
-        let exec_time = exec_start.elapsed();
-
-        if Instant::now() > deadline {
-            return Err(query_timed_out_error(timeout_duration));
-        }
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        let metrics = QueryMetrics {
-            parse_time: std::time::Duration::ZERO,
-            plan_time,
-            exec_time,
-            total_time: total_start.elapsed(),
-            rows_returned: rows.len(),
-            ..Default::default()
-        };
-
-        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok(result)
-    }
-
-    /// Execute a pre-parsed Cypher AST through the planner and executor.
-    ///
-    /// The `cypher` parameter is the original query string, used only for
-    /// error messages.
-    pub(crate) async fn execute_ast_internal(
-        &self,
-        ast: uni_query::CypherQuery,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_ast_internal_on_stack(
-                ast,
-                cypher,
-                params,
-                config,
-                cancel,
-                replacement_scans,
-            ),
-        )
-        .await
-    }
-
-    /// [`Self::execute_ast_internal`], with the stack the statement needs.
-    async fn execute_ast_internal_on_stack(
-        &self,
-        ast: uni_query::CypherQuery,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-        replacement_scans: bool,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-        let deadline = uni_common::deadline::deadline_after(total_start, config.query_timeout);
-
-        let plan_start = Instant::now();
-        let env = Arc::new(self.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            replacement_scans,
-        ));
-        let logical_plan = self.plan_statement(&env, ast, cypher)?;
-        let plan_time = plan_start.elapsed();
-
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), &env);
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&logical_plan);
-
-        let exec_start = Instant::now();
-        let timeout_duration = config.query_timeout;
-        // See `execute_plan_internal` for why the scope is raced here rather
-        // than left to the executor's cooperative checks.
-        let results = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(UniError::Cancelled),
-            res = tokio::time::timeout(
-                timeout_duration,
-                executor.execute(logical_plan, &self.properties, &params),
-            ) => res
-                .map_err(|_| query_timed_out_error(timeout_duration))?
-                .map_err(|e| into_execution_error(e, cypher, config.query_timeout, config.max_query_memory))?,
-        };
-        let exec_time = exec_start.elapsed();
-
-        // Instant-based deadline check for sub-millisecond timeouts that
-        // tokio::time::timeout cannot catch due to timer wheel resolution.
-        if Instant::now() > deadline {
-            return Err(query_timed_out_error(timeout_duration));
-        }
-
-        enforce_memory_limit(&results, config.max_query_memory)?;
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        let metrics = QueryMetrics {
-            parse_time: std::time::Duration::ZERO,
-            plan_time,
-            exec_time,
-            total_time: total_start.elapsed(),
-            rows_returned: rows.len(),
-            ..Default::default()
-        };
-
-        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok(result)
     }
 
     /// Resolve a time-travel spec to a snapshot ID.
@@ -2183,97 +1077,6 @@ impl crate::api::UniInner {
                 query: None,
             })?;
         Ok(manifest.snapshot_id)
-    }
-
-    /// Execute a pre-built logical plan, skipping parse and plan phases.
-    ///
-    /// Used by the plan cache and prepared statements to re-execute
-    /// previously planned queries. `plan` is the planner's output before the
-    /// statement-level rewrites, which are applied here under `env` on every
-    /// execution (fork-index fusion must reflect live fork state): the plan
-    /// cache and prepared statements used to execute their plans without
-    /// them.
-    pub(crate) async fn execute_plan_internal(
-        &self,
-        plan: uni_query::LogicalPlan,
-        env: &Arc<uni_query::PlannerEnv>,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-    ) -> Result<QueryResult> {
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits(config.query_timeout, config.max_query_memory, &cancel),
-            self.execute_plan_internal_on_stack(plan, env, cypher, params, config, cancel),
-        )
-        .await
-    }
-
-    /// [`Self::execute_plan_internal`], with the stack the statement needs.
-    async fn execute_plan_internal_on_stack(
-        &self,
-        plan: uni_query::LogicalPlan,
-        env: &Arc<uni_query::PlannerEnv>,
-        cypher: &str,
-        params: uni_common::Params,
-        config: UniConfig,
-        cancel: CancelScope,
-    ) -> Result<QueryResult> {
-        let total_start = Instant::now();
-        let plan = env.finish(plan);
-
-        self.storage.refresh_read_cut().await;
-        let mut executor = self.statement_executor(config.clone(), env);
-        cancel.begin_execution()?;
-        cancel.install(&mut executor);
-
-        let projection_order = extract_projection_order(&plan);
-
-        let exec_start = Instant::now();
-        let deadline = uni_common::deadline::deadline_after(exec_start, config.query_timeout);
-        let timeout_duration = config.query_timeout;
-        // Race execution against the cancellation scope. Handing the token to
-        // the executor is not sufficient on its own: it only reaches
-        // `GraphContext::check_timeout`, which no scan/join/traverse plan
-        // calls, so a cancelled statement previously ran to completion and
-        // returned its rows. `biased` makes an already-cancelled scope win
-        // deterministically instead of racing the first poll.
-        let results = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(UniError::Cancelled),
-            res = tokio::time::timeout(
-                timeout_duration,
-                executor.execute(plan, &self.properties, &params),
-            ) => res
-                .map_err(|_| query_timed_out_error(timeout_duration))?
-                .map_err(|e| into_execution_error(e, cypher, config.query_timeout, config.max_query_memory))?,
-        };
-        let exec_time = exec_start.elapsed();
-
-        if Instant::now() > deadline {
-            return Err(query_timed_out_error(timeout_duration));
-        }
-
-        enforce_memory_limit(&results, config.max_query_memory)?;
-
-        let columns = columns_for_results(&results, projection_order)?;
-        let rows = rows_for_results(results, &columns, true);
-
-        let metrics = QueryMetrics {
-            parse_time: std::time::Duration::ZERO,
-            plan_time: std::time::Duration::ZERO,
-            exec_time,
-            total_time: total_start.elapsed(),
-            rows_returned: rows.len(),
-            ..Default::default()
-        };
-
-        let mut result = QueryResult::new(columns.names, rows, executor.take_warnings(), metrics);
-        result.set_counters(executor.take_counters());
-        result.set_declined_reasons(executor.take_declined_reasons());
-        Ok(result)
     }
 }
 

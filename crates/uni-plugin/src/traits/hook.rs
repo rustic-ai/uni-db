@@ -60,8 +60,14 @@ pub struct PluginCommitResult {
 /// only the phases they need. Phased dispatch lets a hook plugin perform
 /// audit at `on_execute_end` without paying parse-time cost, etc.
 pub trait SessionHook: Send + Sync {
-    /// Called after the query source is parsed; the hook may reject parse
-    /// failures or annotate the parse for downstream phases.
+    /// Called once for every statement a policy allowed, before anything of
+    /// it runs, on every entry point: queries, writes, cursors, `EXPLAIN`,
+    /// `PROFILE`, prepared statements, Locy programs and
+    /// `Transaction::apply` (as `<locy-apply>`), in a transaction or not.
+    ///
+    /// Returning [`HookOutcome::Reject`] refuses the statement; the caller gets
+    /// `UniError::HookRejected`, and in a transaction a refused Cypher
+    /// statement makes it rollback-only, as any failed one does.
     fn on_parse(&self, _ctx: &ParseContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
@@ -115,7 +121,13 @@ pub trait SessionHook: Send + Sync {
         HookOutcome::Continue
     }
 
-    /// Called once execution finishes with the collected metrics.
+    /// Called once for every statement [`Self::on_parse`] let through, when
+    /// it ends.
+    ///
+    /// Runs for a statement that failed or was cancelled too, `EXPLAIN`
+    /// included: [`ExecuteContext::outcome`] tells them apart. A cursor ends
+    /// when it is exhausted, fails or is dropped. `metrics` of a statement that
+    /// did not complete hold its duration and the rows a cursor had returned.
     fn on_execute_end(&self, _ctx: &ExecuteContext<'_>, _metrics: &QueryMetrics) {}
 
     /// Called before commit; may reject the transaction.
@@ -231,24 +243,60 @@ impl<'a> PlanContext<'a> {
     }
 }
 
+/// How a statement ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StatementOutcome {
+    /// It returned its result; a cursor was read to its end.
+    Completed,
+    /// It returned an error.
+    Failed,
+    /// It was cancelled, or its future or cursor was dropped before the end.
+    Cancelled,
+}
+
 /// Execute-phase context.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ExecuteContext<'a> {
     /// Session identifier.
     pub session_id: &'a str,
+    /// Source text of the statement; empty when the host gave none.
+    pub source: &'a str,
+    /// Query language classification.
+    pub query_type: QueryType,
+    /// How the statement ended; `None` before its end.
+    pub outcome: Option<StatementOutcome>,
     /// Lifetime marker.
     pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> ExecuteContext<'a> {
-    /// Construct an execute context.
+    /// Construct an execute context without a statement text or outcome.
     #[must_use]
     pub fn new(session_id: &'a str) -> Self {
         Self {
             session_id,
+            source: "",
+            query_type: QueryType::default(),
+            outcome: None,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    /// Name the statement.
+    #[must_use]
+    pub fn with_statement(mut self, source: &'a str, query_type: QueryType) -> Self {
+        self.source = source;
+        self.query_type = query_type;
+        self
+    }
+
+    /// Say how the statement ended.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: StatementOutcome) -> Self {
+        self.outcome = Some(outcome);
+        self
     }
 }
 

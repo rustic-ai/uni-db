@@ -17,15 +17,18 @@ use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
 use crate::api::UniInner;
-use crate::api::impl_locy::{self, LocyRuleRegistry};
-use crate::api::impl_query::QueryOverrides;
+use crate::api::hooks::QueryType;
+use crate::api::impl_locy::LocyRuleRegistry;
+use crate::api::impl_query::{CancelScope, ExecuteStartHooks, QueryOverrides};
 use crate::api::session::Session;
+use crate::api::statement::{CacheUse, StatementRun, TxView};
+use crate::api::statement_hooks::{Observation, StatementObserver};
 use crate::api::triggers::{MutationEvents, TriggerRouter, tx_id_to_u64};
 use crate::api::tx_gate::TxGate;
 use crate::shutdown::ShutdownHandle;
 use uni_common::core::names;
 use uni_common::{Result, UniError};
-use uni_locy::{DerivedFactSet, LocyConfig};
+use uni_locy::DerivedFactSet;
 use uni_plugin::traits::trigger::TriggerContext;
 
 use crate::api::locy_result::LocyResult;
@@ -37,36 +40,32 @@ struct L0Snapshot {
     mutation_stats: uni_store::runtime::l0::MutationStats,
 }
 
-/// Await `fut`, bounded by `timeout` when the builder set one.
+/// Await `fut`, bounded by `timeout`.
 ///
-/// A `None` timeout awaits unbounded; an elapsed deadline surfaces as
-/// [`UniError::Timeout`] rather than a `tokio` `Elapsed`.
-async fn with_optional_timeout<T>(
-    timeout: Option<Duration>,
+/// An elapsed deadline surfaces as [`UniError::Timeout`] rather than a `tokio`
+/// `Elapsed`.
+async fn within<T>(
+    timeout: Duration,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let Some(t) = timeout else {
-        return fut.await;
+    let elapsed = || UniError::Timeout {
+        timeout_ms: timeout.as_millis() as u64,
     };
-    let started = std::time::Instant::now();
-    let out = tokio::time::timeout(t, fut)
+    let started = Instant::now();
+    let out = tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| UniError::Timeout {
-            timeout_ms: t.as_millis() as u64,
-        })??;
+        .map_err(|_| elapsed())??;
     // `tokio::time::timeout` polls the inner future before arming its timer, so
-    // a statement that finishes inside a single poll returns `Ok` no matter how
-    // small the budget — the timer never gets a chance to fire. Comparing the
-    // elapsed time closes that hole, which is why the session terminals carry
-    // the same check; without it `.timeout()` was silently inert on every
-    // transaction statement fast enough not to yield.
-    if started.elapsed() > t {
-        return Err(UniError::Timeout {
-            timeout_ms: t.as_millis() as u64,
-        });
+    // a call that finishes inside a single poll returns `Ok` no matter how
+    // small the budget. Comparing the elapsed time closes that hole.
+    if started.elapsed() > timeout {
+        return Err(elapsed());
     }
     Ok(out)
 }
+
+/// What hooks and policies see as the text of [`Transaction::apply`].
+const APPLY: &str = "<locy-apply>";
 
 /// Transaction isolation level.
 ///
@@ -124,7 +123,7 @@ pub struct Transaction {
     /// Session's rule registry (for rule promotion on commit)
     session_rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
     /// Transaction-scoped rule registry
-    rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
+    pub(crate) rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
     /// Session's metrics counters (for commit/rollback tracking)
     session_metrics: Arc<crate::api::session::SessionMetricsInner>,
     /// The state this transaction shares with the handles prepared in it:
@@ -149,6 +148,9 @@ pub struct Transaction {
     cancellation_token: CancellationToken,
     /// Hooks inherited from the session.
     hooks: Vec<Arc<dyn crate::api::hooks::SessionHook>>, // Flattened from session's HashMap
+    /// The session's observer: this transaction's statements report to the
+    /// session's hooks and counters.
+    pub(crate) observer: StatementObserver,
     /// The session's plugin context, captured at begin: its plugin registry
     /// (resolved first) and the instance registry, which every statement of
     /// this transaction resolves procedures, functions and aggregates in and
@@ -286,13 +288,10 @@ impl Transaction {
         &'a self,
         fut: impl std::future::Future<Output = Result<T>> + Send + 'a,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>> {
-        Box::pin(with_optional_timeout(
-            Some(
-                self.statement_overrides(None, None)
-                    .timeout_or(&self.db.config),
-            ),
-            fut,
-        ))
+        let timeout = self
+            .statement_overrides(None, None)
+            .timeout_or(&self.db.config);
+        Box::pin(within(timeout, fut))
     }
 
     pub(crate) async fn new(session: &Session) -> Result<Self> {
@@ -441,6 +440,7 @@ impl Transaction {
             query_timeout: session.query_timeout,
             cancellation_token,
             hooks: session.hooks.values().cloned().collect(),
+            observer: session.observer(),
             plugins: session.plugin_context().with_effects(Arc::clone(&effects)),
             effects,
             snapshot,
@@ -484,27 +484,115 @@ impl Transaction {
     /// Inner body of [`Self::query`]; [`Self::query`] runs it
     /// through the gate so any failure poisons the transaction (bug #15).
     async fn query_inner(&self, cypher: &str) -> Result<QueryResult> {
-        self.check_completed()?;
-        // Authorization: `query_inner` is the execution choke point for BOTH
-        // reads and writes — `Session::run` routes writes here (via `tx.query`)
-        // to preserve trailing `RETURN` rows, and direct `tx.query` calls also
-        // land here. Only `tx.execute`/the parameterized builders authorized
-        // before, so a write run through `tx.query` bypassed the `AuthzPolicy`
-        // chain. This is the only check on the `tx.query` / `tx.execute` path:
-        // `execute_inner` delegates here and must not authorize again, or a
-        // policy sees every statement twice.
-        self.authorize(cypher)?;
-        self.gate.lock_for_update(cypher, &HashMap::new()).await?;
-        let fut = self.db.execute_internal_with_tx_l0(
+        self.query_as(
             cypher,
-            uni_common::Params::new(),
-            self.tx_l0.clone(),
-            Some(self.id_reservoir.clone()),
-            self.read_snapshot(),
-            self.cancel_scope(None),
+            QueryType::Cypher,
+            HashMap::new(),
+            None,
             self.statement_overrides(None, None),
-        );
-        self.with_plugin_scope(fut).await
+        )
+        .await
+    }
+
+    /// Runs one statement of this transaction for its rows. The caller runs it
+    /// through the gate.
+    async fn query_as(
+        &self,
+        cypher: &str,
+        kind: QueryType,
+        params: HashMap<String, Value>,
+        token: Option<CancellationToken>,
+        overrides: QueryOverrides,
+    ) -> Result<QueryResult> {
+        let observation = self.start_statement(cypher, kind, &params).await?;
+        let run = self.statement_run(cypher, kind, params, token, overrides);
+        let result = self.with_plugin_scope(self.db.run_text(run)).await;
+        observation.finish(result)
+    }
+
+    /// [`Self::query_as`], with the profile of the operators.
+    async fn profile_as(
+        &self,
+        cypher: &str,
+        kind: QueryType,
+        params: HashMap<String, Value>,
+        token: Option<CancellationToken>,
+        overrides: QueryOverrides,
+    ) -> Result<(QueryResult, ProfileOutput)> {
+        let observation = self.start_statement(cypher, kind, &params).await?;
+        let run = self.statement_run(cypher, kind, params, token, overrides);
+        let result = self.with_plugin_scope(self.db.profile_text(run)).await;
+        observation.finish(result)
+    }
+
+    /// What every statement of this transaction passes before it runs.
+    ///
+    /// In this order: the transaction still takes statements, the policies
+    /// allow it, the before hooks let it through, and the row locks its `FOR
+    /// UPDATE` asks for are held. The returned observation reports its end.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of any of them; [`UniError::LockTimeout`] for a row lock
+    /// not acquired.
+    async fn start_statement(
+        &self,
+        cypher: &str,
+        kind: QueryType,
+        params: &HashMap<String, Value>,
+    ) -> Result<Observation> {
+        self.check_completed()?;
+        self.authorize(cypher)?;
+        let observation = self.observer.start(cypher, kind, params)?;
+        match self.gate.lock_for_update(cypher, params).await {
+            Ok(()) => Ok(observation),
+            Err(e) => Err(observation.fail(e)),
+        }
+    }
+
+    /// `cypher` as this transaction runs it. Built after
+    /// [`Self::start_statement`], whose row lock can re-pin the snapshot.
+    fn statement_run<'s>(
+        &'s self,
+        cypher: &'s str,
+        kind: QueryType,
+        params: HashMap<String, Value>,
+        token: Option<CancellationToken>,
+        overrides: QueryOverrides,
+    ) -> StatementRun<'s> {
+        StatementRun {
+            overrides,
+            cancel: self.cancel_scope(token, kind),
+            tx: Some(self.view()),
+            plans: Some(CacheUse {
+                plans: &self.db.plan_cache,
+                metrics: None,
+            }),
+            ..StatementRun::new(cypher, params.into())
+        }
+    }
+
+    /// `cypher`, a statement of the database's own rather than the caller's,
+    /// run in this transaction: no hook sees it.
+    fn internal_run<'s>(
+        &'s self,
+        cypher: &'s str,
+        params: HashMap<String, Value>,
+        overrides: QueryOverrides,
+    ) -> StatementRun<'s> {
+        StatementRun {
+            cancel: CancelScope::new(Some(self.cancellation_token.clone()), None),
+            ..self.statement_run(cypher, QueryType::Cypher, params, None, overrides)
+        }
+    }
+
+    /// What a statement starting now reads and writes through.
+    pub(crate) fn view(&self) -> TxView {
+        TxView {
+            l0: self.tx_l0.clone(),
+            id_reservoir: Some(self.id_reservoir.clone()),
+            snapshot: self.read_snapshot(),
+        }
     }
 
     /// Run `fut` under this transaction's plugin context: its session's
@@ -546,15 +634,14 @@ impl Transaction {
     /// Inner body of [`Self::execute`]; [`Self::execute`] runs it
     /// through the gate so any failure (authorization or statement execution)
     /// poisons the transaction (bug #15).
-    ///
-    /// Authorization happens once, in [`Self::query_inner`]. This body used to
-    /// authorize as well, so a policy saw every `tx.execute` statement twice.
     async fn execute_inner(&self, cypher: &str) -> Result<ExecuteResult> {
-        self.check_completed()?;
-        let before = self.snapshot_l0();
-        let result = self.query_inner(cypher).await?;
-        let after = self.snapshot_l0();
-        Ok(Self::compute_execute_result(&before, &after, &result))
+        self.run_tx_mutation(
+            cypher,
+            HashMap::new(),
+            None,
+            self.statement_overrides(None, None),
+        )
+        .await
     }
 
     /// Consult the plugin registry's `AuthzPolicy` chain for a statement
@@ -604,18 +691,14 @@ impl Transaction {
         ids.sort_unstable();
         ids.dedup();
         let given = ids.len() as i64;
-        let stored = self.db.execute_internal_with_tx_l0(
+        let stored = self.db.run_text(self.internal_run(
             "MATCH (n) WHERE id(n) IN $vids RETURN labels(n) AS labels, count(*) AS n",
-            uni_common::Params::from([(
+            HashMap::from([(
                 "vids".to_owned(),
                 Value::List(ids.into_iter().map(Value::Int).collect()),
             )]),
-            self.tx_l0.clone(),
-            Some(self.id_reservoir.clone()),
-            self.read_snapshot(),
-            self.cancel_scope(None),
             self.statement_overrides(None, None),
-        );
+        ));
         let stored = self.with_plugin_scope(stored).await?;
         let mut named: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
         let mut labelled = 0;
@@ -646,24 +729,6 @@ impl Transaction {
                 .is_ok()
             })
         })
-    }
-
-    /// Per-statement guards shared by the typed `execute`/`query` entry points
-    /// and their parameterized builders: authorization and `FOR UPDATE` lock
-    /// acquisition **with the statement's actual parameters**.
-    ///
-    /// The builders previously called `execute_internal_with_tx_l0` directly,
-    /// skipping both — so a parameterized `tx.query(cypher, params)` carrying
-    /// `FOR UPDATE` silently took no row locks, and an `AuthzPolicy` was
-    /// bypassed by parameterizing the statement. Centralizing the guards keeps a
-    /// new builder method from re-opening either gap.
-    ///
-    /// # Errors
-    /// Returns an authorization error, or [`UniError::LockTimeout`] if a
-    /// `FOR UPDATE` lock cannot be acquired.
-    async fn run_exec_guards(&self, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
-        self.authorize(cypher)?;
-        self.gate.lock_for_update(cypher, params).await
     }
 
     /// Execute a mutation with parameters using a builder.
@@ -755,48 +820,39 @@ impl Transaction {
             );
         }
 
+        // One statement to the hooks, whatever the number of facts. Started
+        // before the gate, so a hook's refusal, which writes nothing, does not
+        // poison the transaction either.
+        let observation = self
+            .observer
+            .start(APPLY, QueryType::Locy, &derived.mutation_params)?;
         // From here on a failure can leave a partially-replayed `DerivedFactSet`
         // in `tx_l0`, so poison the transaction on any error (bug #15).
-        self.gate
-            .run(Self::replay_facts(
-                &self.db,
-                &self.tx_l0,
-                derived,
-                version_gap,
-                self.statement_overrides(None, None).apply(&self.db.config),
-                self.cancel_scope(None),
-            ))
-            .await
+        let replay = self.with_plugin_scope(self.replay_facts(derived, version_gap));
+        observation.finish(self.gate.run(replay).await)
     }
 
-    /// Replays a `DerivedFactSet`'s mutation queries into `tx_l0`.
+    /// Replays a `DerivedFactSet`'s mutation queries into the transaction.
     ///
     /// Factored out of [`Self::apply_internal`] so the caller can wrap exactly
     /// this — the only part that can leave half-applied rows — in the gate,
     /// while the pre-flight staleness guard remains a clean (non-poisoning)
     /// early return.
-    async fn replay_facts(
-        db: &Arc<UniInner>,
-        tx_l0: &Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
-        derived: DerivedFactSet,
-        version_gap: u64,
-        config: uni_common::UniConfig,
-        cancel: crate::api::impl_query::CancelScope,
-    ) -> Result<ApplyResult> {
+    async fn replay_facts(&self, derived: DerivedFactSet, version_gap: u64) -> Result<ApplyResult> {
         let mut facts_applied = 0;
+        let cancel = self.cancel_scope(None, QueryType::Locy);
         // Each statement runs with the parameters the program was evaluated
         // with: a Cypher write command reading `$param` stored NULL when
         // replayed without them.
+        let params = uni_common::Params::from(derived.mutation_params);
         for query in derived.mutation_queries {
-            db.execute_ast_internal_with_tx_l0(
-                query,
-                "<locy-apply>",
-                derived.mutation_params.clone().into(),
-                config.clone(),
-                tx_l0.clone(),
-                cancel.clone(),
-            )
-            .await?;
+            let run = StatementRun {
+                overrides: self.statement_overrides(None, None),
+                cancel: cancel.clone(),
+                tx: Some(self.view()),
+                ..StatementRun::new(APPLY, params.clone())
+            };
+            self.db.run_ast(query, run).await?;
             facts_applied += 1;
         }
 
@@ -1147,32 +1203,7 @@ impl Transaction {
     /// fails before leaves it as it was.
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn locy(&self, program: &str) -> Result<LocyResult> {
-        self.check_completed()?;
-        // Create a LocyEngine directly from UniInner (which sees tx L0).
-        // Transaction path: auto-apply DERIVE mutations to the private L0.
-        let engine = impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.db,
-            tx_l0_override: Some(self.tx_l0.clone()),
-            locy_l0: Some(self.tx_l0.clone()),
-            collect_derive: false,
-            read_snapshot: self.read_snapshot(),
-            cancel: self.cancel_scope(None),
-            // No per-call override on this path; the database
-            // setting applies.
-            max_memory: None,
-            plugins: self.plugins.clone(),
-            // A transaction's state cannot be held past the call.
-            handle: None,
-        };
-        let config = LocyConfig {
-            timeout: self.query_timeout,
-            ..LocyConfig::default()
-        };
-        self.gate
-            .run_program(self.with_plugin_scope(engine.evaluate_with_config(program, &config)))
-            .await
+        self.locy_with(program).run().await
     }
 
     /// Evaluate a Locy program with parameters using a builder.
@@ -1195,11 +1226,6 @@ impl Transaction {
     #[instrument(skip(self), fields(transaction_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
         self.check_completed()?;
-        let guards = crate::api::prepared::PreparedGuards::new(
-            self.plugins.clone(),
-            self.hooks.clone(),
-            self.session_id.clone(),
-        );
         crate::api::prepared::PreparedQuery::new_tx_bound(
             self.db.clone(),
             cypher,
@@ -1207,8 +1233,8 @@ impl Transaction {
             // writes through the private L0 while the transaction is open, and
             // is refused once it ended.
             self.gate.clone(),
-            guards,
-            self.cancel_scope(None),
+            (self.plugins.clone(), self.observer.clone()),
+            self.cancel_scope(None, QueryType::Cypher),
             self.query_timeout,
         )
         .await
@@ -1230,8 +1256,8 @@ impl Transaction {
             self.rule_registry.clone(),
             program,
             self.gate.clone(),
-            self.cancel_scope(None),
-            self.plugins.clone(),
+            (self.plugins.clone(), self.observer.clone()),
+            self.cancel_scope(None, QueryType::Locy),
             self.query_timeout,
         )
     }
@@ -1312,20 +1338,12 @@ impl Transaction {
             instance: Some(Arc::clone(&self.db.plugin_registry)),
             ..Default::default()
         };
-        context
-            .scope(self.db.execute_internal_with_tx_l0(
-                &cypher,
-                params.into(),
-                self.tx_l0.clone(),
-                Some(self.id_reservoir.clone()),
-                self.read_snapshot(),
-                self.cancel_scope(None),
-                QueryOverrides {
-                    system_record: true,
-                    ..Default::default()
-                },
-            ))
-            .await?;
+        let overrides = QueryOverrides {
+            system_record: true,
+            ..Default::default()
+        };
+        let run = self.internal_run(&cypher, params, overrides);
+        context.scope(self.db.run_text(run)).await?;
         Ok(())
     }
 
@@ -1960,12 +1978,11 @@ impl Transaction {
     pub(crate) fn cancel_scope(
         &self,
         caller: Option<CancellationToken>,
-    ) -> crate::api::impl_query::CancelScope {
-        crate::api::impl_query::CancelScope::new(Some(self.cancellation_token.clone()), caller)
-            .with_execute_start(crate::api::impl_query::ExecuteStartHooks::new(
-                Arc::clone(&self.db.plugin_registry),
-                &self.session_id,
-            ))
+        kind: QueryType,
+    ) -> CancelScope {
+        CancelScope::new(Some(self.cancellation_token.clone()), caller).with_execute_start(
+            ExecuteStartHooks::new(Arc::clone(&self.db.plugin_registry), &self.session_id, kind),
+        )
     }
 
     /// The limits a statement in this transaction runs under: the caller's
@@ -1982,8 +1999,8 @@ impl Transaction {
     /// Run a parameterized mutation against this transaction's private L0 and
     /// report the affected-row counters derived from the before/after L0 diff.
     ///
-    /// Shared by the `ExecuteBuilder::run` and `TxQueryBuilder::execute`
-    /// terminals, which differ only in which builder holds the inputs. The
+    /// Shared by [`Self::execute`], `ExecuteBuilder::run` and
+    /// `TxQueryBuilder::execute`. The
     /// caller runs it through the gate.
     pub(crate) async fn run_tx_mutation(
         &self,
@@ -1992,25 +2009,16 @@ impl Transaction {
         cancellation_token: Option<CancellationToken>,
         overrides: QueryOverrides,
     ) -> Result<ExecuteResult> {
-        self.check_completed()?;
-        self.run_exec_guards(cypher, &params).await?;
         let before = self.snapshot_l0();
-        let cancel = self.cancel_scope(cancellation_token);
-        // The timeout is enforced inside, at its effective value. It used to be
-        // a `tokio::time::timeout` wrapped around this call while execution
-        // stayed bounded by `UniConfig::query_timeout`, so a builder timeout
-        // could only tighten the database setting, and `max_memory` was
-        // dropped here altogether.
-        let fut = self.db.execute_internal_with_tx_l0(
-            cypher,
-            params.into(),
-            self.tx_l0.clone(),
-            Some(self.id_reservoir.clone()),
-            self.read_snapshot(),
-            cancel,
-            overrides,
-        );
-        let result = self.with_plugin_scope(fut).await?;
+        let result = self
+            .query_as(
+                cypher,
+                QueryType::Execute,
+                params,
+                cancellation_token,
+                overrides,
+            )
+            .await?;
         let after = self.snapshot_l0();
         Ok(Self::compute_execute_result(&before, &after, &result))
     }
@@ -2167,20 +2175,18 @@ impl<'a> ExecuteBuilder<'a> {
     /// Inner body of [`Self::profile`]; the public method runs it
     /// through the gate so any failure poisons the transaction (bug #15).
     async fn profile_inner(self) -> Result<(ExecuteResult, ProfileOutput)> {
-        self.tx.check_completed()?;
-        self.tx.run_exec_guards(&self.cypher, &self.params).await?;
         let before = self.tx.snapshot_l0();
         let overrides = self.overrides();
-        let fut = self.tx.db.profile_internal_with_tx_l0(
-            &self.cypher,
-            self.params.into(),
-            self.tx.tx_l0.clone(),
-            Some(self.tx.id_reservoir.clone()),
-            self.tx.read_snapshot(),
-            self.tx.cancel_scope(self.cancellation_token),
-            overrides,
-        );
-        let (result, profile) = self.tx.with_plugin_scope(fut).await?;
+        let (result, profile) = self
+            .tx
+            .profile_as(
+                &self.cypher,
+                QueryType::Execute,
+                self.params,
+                self.cancellation_token,
+                overrides,
+            )
+            .await?;
         let after = self.tx.snapshot_l0();
         Ok((
             Transaction::compute_execute_result(&before, &after, &result),
@@ -2278,38 +2284,31 @@ impl<'a> TxQueryBuilder<'a> {
     /// Inner body of [`Self::profile`]; the public method runs it
     /// through the gate so any failure poisons the transaction (bug #15).
     async fn profile_inner(self) -> Result<(QueryResult, ProfileOutput)> {
-        self.tx.check_completed()?;
-        self.tx.run_exec_guards(&self.cypher, &self.params).await?;
         let overrides = self.overrides();
-        let fut = self.tx.db.profile_internal_with_tx_l0(
-            &self.cypher,
-            self.params.into(),
-            self.tx.tx_l0.clone(),
-            Some(self.tx.id_reservoir.clone()),
-            self.tx.read_snapshot(),
-            self.tx.cancel_scope(self.cancellation_token),
-            overrides,
-        );
-        self.tx.with_plugin_scope(fut).await
+        self.tx
+            .profile_as(
+                &self.cypher,
+                QueryType::Cypher,
+                self.params,
+                self.cancellation_token,
+                overrides,
+            )
+            .await
     }
 
     /// Inner body of [`Self::fetch_all`]; the public method runs it
     /// through the gate so any failure poisons the transaction (bug #15).
     async fn fetch_all_inner(self) -> Result<QueryResult> {
-        self.tx.check_completed()?;
-        self.tx.run_exec_guards(&self.cypher, &self.params).await?;
-        let cancel = self.tx.cancel_scope(self.cancellation_token);
-        let overrides = self.tx.statement_overrides(self.timeout, self.max_memory);
-        let fut = self.tx.db.execute_internal_with_tx_l0(
-            &self.cypher,
-            self.params.into(),
-            self.tx.tx_l0.clone(),
-            Some(self.tx.id_reservoir.clone()),
-            self.tx.read_snapshot(),
-            cancel,
-            overrides,
-        );
-        self.tx.with_plugin_scope(fut).await
+        let overrides = self.overrides();
+        self.tx
+            .query_as(
+                &self.cypher,
+                QueryType::Cypher,
+                self.params,
+                self.cancellation_token,
+                overrides,
+            )
+            .await
     }
 
     /// Execute the query and return the first row, or `None` if empty.
@@ -2327,39 +2326,35 @@ impl<'a> TxQueryBuilder<'a> {
     /// Inner body of [`Self::cursor`]; the public method runs it
     /// through the gate so any failure poisons the transaction (bug #15).
     async fn cursor_inner(self) -> Result<QueryCursor> {
-        self.tx.check_completed()?;
-        self.tx.run_exec_guards(&self.cypher, &self.params).await?;
-
-        // `execute`/`fetch_all` apply `.timeout()` by wrapping their future in
-        // `tokio::time::timeout`. A cursor returns a stream that outlives this
-        // call, so the ceiling has to travel with the stream instead: it goes
-        // into the config the cursor guard reads. The token likewise has to be
-        // handed down rather than awaited here — until now `cursor_inner`
-        // dropped both on the floor, so a transaction cursor ran unbounded and
-        // uncancellable while the builder accepted the options.
-        let config = self.overrides().apply(&self.tx.db.config);
-
-        // Built inside the plugin scope: the cursor captures the scope it
-        // was built in and re-installs it around every poll, since the stream
-        // executes after this call returns.
-        let fut = self.tx.db.execute_cursor_internal_with_tx_l0(
+        let overrides = self.overrides();
+        let kind = QueryType::Cypher;
+        let observation = self
+            .tx
+            .start_statement(&self.cypher, kind, &self.params)
+            .await?;
+        // The limits and the token travel with the stream, which outlives this
+        // call; so does the plugin scope the cursor is built in.
+        let run = self.tx.statement_run(
             &self.cypher,
-            self.params.into(),
-            self.tx.tx_l0.clone(),
-            Some(self.tx.id_reservoir.clone()),
-            self.tx.read_snapshot(),
-            config,
-            self.tx.cancel_scope(self.cancellation_token),
+            kind,
+            self.params,
+            self.cancellation_token,
+            overrides,
         );
-        let cursor = self.tx.with_plugin_scope(fut).await?;
+        let opened = self.tx.with_plugin_scope(self.tx.db.cursor_text(run)).await;
+        let cursor = match opened {
+            Ok(cursor) => cursor,
+            Err(e) => return Err(observation.fail(e)),
+        };
         // A cursor runs as it is drained, past this call and possibly past the
         // transaction. A read then still answers from its snapshot; a write
         // must not land in a buffer nothing commits any more.
-        Ok(if self.tx.only_reads(&self.cypher) {
+        let cursor = if self.tx.only_reads(&self.cypher) {
             cursor
         } else {
             self.tx.gate.gate_cursor(cursor)
-        })
+        };
+        Ok(observation.watch(cursor))
     }
 }
 

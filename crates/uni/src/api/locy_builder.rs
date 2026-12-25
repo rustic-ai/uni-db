@@ -7,8 +7,11 @@ use tokio_util::sync::CancellationToken;
 use uni_common::{Result, Value};
 use uni_locy::LocyConfig;
 
-use crate::api::locy_result::LocyResult;
+use crate::api::impl_locy::LocyEngine;
+use crate::api::locy_result::{LocyExplainOutput, LocyProfileOutput, LocyResult};
+use crate::api::statement_hooks::{ProgramObservation, StatementObserver};
 
+use crate::api::hooks::QueryType;
 use crate::api::session::Session;
 use crate::api::transaction::Transaction;
 
@@ -142,30 +145,27 @@ impl<'a> InnerLocyBuilder<'a> {
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: self.db,
-            tx_l0_override: None,
-            locy_l0: None,
-            collect_derive: true,
-            read_snapshot: None,
-            // `InnerLocyBuilder` is the internal `&UniInner` entry point; it has
-            // no session or transaction to inherit a scope from and exposes no
-            // token setter.
-            cancel: crate::api::impl_query::CancelScope::default(),
-            max_memory: None,
-            // Nor a principal (it is authorized as the anonymous one) or a
-            // session registry: the instance registry alone.
-            plugins: uni_query::PluginContext {
+        let config = self.setters.applied(&self.config, None);
+        // This entry point has no session or transaction to inherit a scope or
+        // plugins from: the program is authorized as the anonymous principal
+        // and resolves plugins in the instance registry alone. Without a handle
+        // on the database `Auto` evaluates in full.
+        let engine = LocyEngine::new(
+            self.db,
+            &self.db.locy_rule_registry,
+            crate::api::impl_query::CancelScope::default(),
+            uni_query::PluginContext {
                 instance: Some(std::sync::Arc::clone(&self.db.plugin_registry)),
                 ..Default::default()
             },
-            // No handle either: `Auto` evaluates in full here.
-            handle: None,
-        };
-        let config = self.setters.applied(&self.config, None);
-        engine.evaluate_with_config(&self.program, &config).await
+        );
+        let registry = std::sync::Arc::clone(&self.db.plugin_registry);
+        let observation = ProgramObservation::new(StatementObserver::without_session(registry));
+        let result = engine
+            .observed_by(&observation)
+            .evaluate_with_config(&self.program, &config)
+            .await;
+        observation.finish(&self.program, &config.params, result)
     }
 }
 
@@ -289,83 +289,98 @@ impl<'a> LocyBuilder<'a> {
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
         let config = self.config_with_session_params();
+        let observation = ProgramObservation::new(self.session.observer());
+        let engine = self.engine().observed_by(&observation);
         // The session's plugin context, as a Cypher statement on this session
-        // has it: the program is compiled against it, and it is installed as
-        // the task-locals the executor's resolvers, the in-memory Locy
-        // dispatch and the Locy gates read.
-        let plugins = self.session.plugin_context();
-        plugins
-            .scope(crate::api::impl_locy::evaluate_with_db_and_config(
+        // has it: installed as the task-locals the executor's resolvers, the
+        // in-memory Locy dispatch and the Locy gates read.
+        let result = engine
+            .plugins
+            .scope(engine.evaluate_with_config(&self.program, &config))
+            .await;
+        observation.finish(&self.program, &config.params, result)
+    }
+
+    /// The engine this program runs on: the session's rules and plugins, and
+    /// this builder's limits.
+    fn engine(&self) -> LocyEngine<'_> {
+        LocyEngine {
+            max_memory: self.max_memory,
+            ..LocyEngine::on_session(
                 &self.session.db,
-                &self.program,
-                &config,
                 self.session.rule_registry(),
-                self.session.cancel_scope(self.cancellation_token.clone()),
-                self.max_memory,
-                plugins.clone(),
-            ))
-            .await
+                self.session
+                    .cancel_scope(self.cancellation_token.clone(), QueryType::Locy),
+                self.session.plugin_context(),
+            )
+        }
     }
 
     /// Explain the program without executing it.
     ///
     /// Compiles the program and returns plan introspection data (strata,
     /// rule names, recursion info, compiler warnings).
-    pub fn explain(self) -> Result<crate::api::locy_result::LocyExplainOutput> {
+    pub fn explain(self) -> Result<LocyExplainOutput> {
         let config = self.config_with_session_params();
+        let observation = ProgramObservation::new(self.session.observer());
+        let explained = self.explain_observed(&config, &observation);
+        observation.finish(&self.program, &config.params, explained)
+    }
+
+    fn explain_observed(
+        &self,
+        config: &LocyConfig,
+        observation: &ProgramObservation,
+    ) -> Result<LocyExplainOutput> {
         let compiled = self
             .session
-            .compile_locy_with_config(&self.program, &config)?;
+            .compile_locy_with_config(&self.program, config)?;
         // Under the verbs of what the program does, as a Cypher `EXPLAIN` is.
-        crate::api::locy_authz::authorize_locy_program(
+        let allowed = crate::api::locy_authz::authorize_locy_program(
             self.session.db(),
             &self.session.plugin_context(),
             &self.program,
             &compiled,
-        )?;
-        Ok(crate::api::locy_result::LocyExplainOutput::from_compiled(
-            &compiled,
-        ))
+        );
+        observation.begin(&self.program, &config.params, allowed)?;
+        Ok(LocyExplainOutput::from_compiled(&compiled))
     }
 
     /// Evaluate the program and return the result plus a structured execution
     /// profile (per-stratum / per-rule / per-iteration timing, fact deltas, and
     /// per-operator metrics). The Locy analog of Cypher's `query.profile()`.
-    pub async fn profile(self) -> Result<(LocyResult, crate::api::locy_result::LocyProfileOutput)> {
+    pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
         let config = self.config_with_session_params();
-        let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
-            &self
-                .session
-                .compile_locy_with_config(&self.program, &config)?,
-        );
-        let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observation = ProgramObservation::new(self.session.observer());
+        let engine = self.engine().observed_by(&observation);
         // The same plugin context `run` uses: profiling executes the program,
         // so a procedure it calls must see the session's principal and plugins.
-        let plugins = self.session.plugin_context();
-        let result = plugins
-            .scope(
-                crate::api::impl_locy::evaluate_with_db_and_config_capturing(
-                    &self.session.db,
-                    &self.program,
-                    &config,
-                    self.session.rule_registry(),
-                    Some(&capture),
-                    self.session.cancel_scope(self.cancellation_token.clone()),
-                    self.max_memory,
-                    plugins.clone(),
-                ),
-            )
-            .await?;
-        let profile = capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        Ok((
-            result,
-            crate::api::locy_result::LocyProfileOutput::new(explain, profile),
-        ))
+        let result = engine
+            .plugins
+            .scope(profile_on(&engine, &self.program, &config))
+            .await;
+        observation.finish(&self.program, &config.params, result)
     }
+}
+
+/// Evaluates `program` on `engine`, with its plan and execution profile.
+async fn profile_on(
+    engine: &LocyEngine<'_>,
+    program: &str,
+    config: &LocyConfig,
+) -> Result<(LocyResult, LocyProfileOutput)> {
+    let explain =
+        LocyExplainOutput::from_compiled(&engine.compile_only_with_config(program, config)?);
+    let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = engine
+        .evaluate_with_config_capturing(program, config, Some(&capture))
+        .await?;
+    let profile = capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    Ok((result, LocyProfileOutput::new(explain, profile)))
 }
 
 /// Builder for constructing and evaluating Locy programs (Transaction-level).
@@ -471,68 +486,46 @@ impl<'a> TxLocyBuilder<'a> {
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.tx.db,
-            tx_l0_override: Some(self.tx.tx_l0.clone()),
-            locy_l0: Some(self.tx.tx_l0.clone()),
-            collect_derive: false,
-            read_snapshot: self.tx.read_snapshot(),
-            cancel: self.tx.cancel_scope(self.cancellation_token.clone()),
-            max_memory: self.max_memory,
-            plugins: self.tx.plugins.clone(),
-            // A transaction's state cannot be held past the call.
-            handle: None,
-        };
         let config = self.setters.applied(&self.config, self.tx.query_timeout);
-        let run = engine.evaluate_with_config(&self.program, &config);
         self.tx
             .gate
-            .run_program(self.tx.with_plugin_scope(run))
+            .run_program(self.tx.with_plugin_scope(async {
+                let observation = ProgramObservation::new(self.tx.observer.clone());
+                let engine = self.engine().observed_by(&observation);
+                let result = engine.evaluate_with_config(&self.program, &config).await;
+                observation.finish(&self.program, &config.params, result)
+            }))
             .await
+    }
+
+    /// The engine this program runs on: the transaction's view, rules and
+    /// plugins, and this builder's limits.
+    fn engine(&self) -> LocyEngine<'_> {
+        LocyEngine {
+            max_memory: self.max_memory,
+            ..LocyEngine::in_transaction(
+                &self.tx.db,
+                self.tx.view(),
+                &self.tx.rule_registry,
+                self.tx
+                    .cancel_scope(self.cancellation_token.clone(), QueryType::Locy),
+                self.tx.plugins.clone(),
+            )
+        }
     }
 
     /// Evaluate the program and return the result plus a structured execution
     /// profile. Transaction-level analog of [`LocyBuilder::profile`].
-    pub async fn profile(self) -> Result<(LocyResult, crate::api::locy_result::LocyProfileOutput)> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.tx.db,
-            tx_l0_override: Some(self.tx.tx_l0.clone()),
-            locy_l0: Some(self.tx.tx_l0.clone()),
-            collect_derive: false,
-            read_snapshot: self.tx.read_snapshot(),
-            cancel: self.tx.cancel_scope(self.cancellation_token.clone()),
-            max_memory: self.max_memory,
-            plugins: self.tx.plugins.clone(),
-            // A transaction's state cannot be held past the call.
-            handle: None,
-        };
-        let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
+    pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
         let config = self.setters.applied(&self.config, self.tx.query_timeout);
-        let (explain, result) = self
-            .tx
+        self.tx
             .gate
             .run_program(self.tx.with_plugin_scope(async {
-                let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
-                    &engine.compile_only(&self.program)?,
-                );
-                let result = engine
-                    .evaluate_with_config_capturing(&self.program, &config, Some(&capture))
-                    .await?;
-                Ok((explain, result))
+                let observation = ProgramObservation::new(self.tx.observer.clone());
+                let engine = self.engine().observed_by(&observation);
+                let result = profile_on(&engine, &self.program, &config).await;
+                observation.finish(&self.program, &config.params, result)
             }))
-            .await?;
-        let profile = capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        Ok((
-            result,
-            crate::api::locy_result::LocyProfileOutput::new(explain, profile),
-        ))
+            .await
     }
 }

@@ -80,6 +80,8 @@ MUST_REPORT = [
     "statement-thread: `thread::scope` at crates/uni-query/src/threads.rs:4, "
     "`tokio::task::spawn_blocking` at crates/uni-query/src/threads.rs:5, "
     "`.spawn` at crates/uni-query/src/threads.rs:6 starts a thread",
+    # statement-runner.
+    "statement-runner: `.statement_executor(` at crates/demo/src/runner.rs:4 runs a statement",
     # swallowed-lookup.
     "swallowed-lookup: `.await.unwrap_or(..)` at crates/demo/src/swallow.rs:4 in `probe`",
     "swallowed-lookup: `.await.unwrap_or_default(..)` at crates/demo/src/swallow.rs:10 in `wrapped`",
@@ -139,6 +141,9 @@ MUST_NOT_REPORT = [
     "crates/demo/src/paths.rs:16",
     "crates/demo/src/paths.rs:17",
     "crates/demo/src/paths.rs:23",
+    # statement-runner in prose and in a unit-test module.
+    "crates/demo/src/runner.rs:7",
+    "crates/demo/src/runner.rs:15",
     # A spawn in prose, another type's `spawn` and one in a unit-test module.
     "crates/uni-query/src/threads.rs:9",
     "crates/uni-query/src/threads.rs:11",

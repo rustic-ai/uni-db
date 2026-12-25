@@ -118,6 +118,15 @@ allowlist entry carrying its reason. The rules:
                       principal's, and refused a CRDT the database is
                       configured to read. Start it with
                       `StatementScope::on_thread`.
+  statement-runner    an executor of the database's (`.statement_executor(`)
+                      is taken in non-test code only where
+                      RUNNER_ALLOWLIST says: the statement runner
+                      (crates/uni/src/api/statement.rs), the strata of a Locy
+                      program and background work. Eight functions each ran a
+                      statement their own way, and each lost another part of
+                      it: the transaction's snapshot, the program's limits, the
+                      warnings, the timings. Describe the statement as a
+                      `StatementRun` and call a terminal of the runner.
   text-classifier     no `fn <name>_from_message(` in non-test code: a typed
                       error is never re-parsed from its text. A layer that
                       adds context keeps the error as the source of what it
@@ -997,6 +1006,39 @@ def check_statement_threads(root: Path) -> list[str]:
             problems.append(
                 f"statement-thread: {where} starts a thread or task without the statement's "
                 f"scope ({allowed} allowed)"
+            )
+    return problems
+
+
+RUNNER = re.compile(r"\.(statement_executor)\s*\(")
+# path -> (allowed occurrences, reason).
+RUNNER_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni/src/api/statement.rs": (
+        2,
+        "the runner: `begin` for a statement that runs, `explain_ast` to check one that does not",
+    ),
+    "crates/uni/src/api/impl_locy.rs": (
+        1,
+        "LocyEngine::program_executor, the strata of a program, which are no statement",
+    ),
+    "crates/uni/src/api/impl_query.rs": (
+        1,
+        "background_executor, for work no statement owns",
+    ),
+}
+
+
+def check_statement_runner(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        found = production_matches(path.read_text(encoding="utf-8", errors="replace"), RUNNER)
+        allowed, _reason = RUNNER_ALLOWLIST.get(rel, (0, ""))
+        if len(found) > allowed:
+            where = ", ".join(f"{rel}:{line}" for _, line in found)
+            problems.append(
+                f"statement-runner: `.statement_executor(` at {where} runs a statement outside "
+                f"the runner ({allowed} allowed)"
             )
     return problems
 
@@ -2220,6 +2262,7 @@ def main() -> int:
     consumed_problems = check_consumed_inputs(root, consumed)
     plugin_scope_problems = check_plugin_scope(root)
     thread_problems = check_statement_threads(root)
+    runner_problems = check_statement_runner(root)
     classifier_problems = check_text_classifiers(root)
     discard_problems = check_discarded_fields(root)
     name_lookup_problems = check_name_lookups(root)
@@ -2245,6 +2288,7 @@ def main() -> int:
         + consumed_problems
         + plugin_scope_problems
         + thread_problems
+        + runner_problems
         + classifier_problems
         + discard_problems
         + name_lookup_problems
@@ -2299,6 +2343,11 @@ def main() -> int:
                 "`Expr::to_source`; build a storage filter from `FilterExpr` variants, or "
                 "from a caller's text with `FilterExpr::from_text`; then list the site with "
                 "what makes it safe"
+            )
+        if runner_problems:
+            print(
+                "\nfix: describe the statement as a `StatementRun` and call a terminal of "
+                "crates/uni/src/api/statement.rs (`run_text`, `run_ast`, `run_plan`, ..)"
             )
         if thread_problems:
             print(

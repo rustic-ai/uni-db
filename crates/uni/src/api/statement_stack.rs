@@ -71,6 +71,24 @@ pub(crate) fn program_limits(
     limits_until(backstop, timeout, max_memory, cancel)
 }
 
+/// [`limits`] for one poll of a cursor, whose statement `started` earlier.
+///
+/// The time its consumer takes between polls is not the statement's, so each
+/// poll gets what `remaining` of its `timeout`; its clock stays the same.
+pub(crate) fn poll_limits(
+    started: chrono::DateTime<chrono::Utc>,
+    remaining: Duration,
+    timeout: Duration,
+    max_memory: usize,
+    cancel: &CancelScope,
+) -> Arc<StatementLimits> {
+    statement_limits_from(
+        StatementLimits::new(max_memory, timeout).with_statement_time(started),
+        remaining,
+        cancel,
+    )
+}
+
 /// Limits that expire after `after` and report `timeout`.
 ///
 /// They interrupt nothing for the first moments. Planning an ordinary statement
@@ -82,21 +100,28 @@ fn limits_until(
     max_memory: usize,
     cancel: &CancelScope,
 ) -> Arc<StatementLimits> {
+    statement_limits_from(StatementLimits::new(max_memory, timeout), after, cancel)
+}
+
+/// `base`, interrupted by `cancel` or once `after` has passed from now.
+fn statement_limits_from(
+    base: StatementLimits,
+    after: Duration,
+    cancel: &CancelScope,
+) -> Arc<StatementLimits> {
     const UNINTERRUPTED: Duration = Duration::from_millis(250);
     let start = Instant::now();
     let deadline = uni_common::deadline::deadline_after(start, after);
     let cancel = cancel.clone();
-    Arc::new(
-        StatementLimits::new(max_memory, timeout).with_interrupt(move || {
-            if start.elapsed() < UNINTERRUPTED {
-                None
-            } else if cancel.is_cancelled() {
-                Some(Interrupt::Cancelled)
-            } else {
-                (Instant::now() > deadline).then_some(Interrupt::TimedOut)
-            }
-        }),
-    )
+    Arc::new(base.with_interrupt(move || {
+        if start.elapsed() < UNINTERRUPTED {
+            None
+        } else if cancel.is_cancelled() {
+            Some(Interrupt::Cancelled)
+        } else {
+            (Instant::now() > deadline).then_some(Interrupt::TimedOut)
+        }
+    }))
 }
 
 /// `work`, polled and dropped with `bytes` of stack.

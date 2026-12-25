@@ -43,11 +43,10 @@ pub struct QueryMetrics {
     pub bytes_read: usize,
     /// Whether the plan was served from cache.
     ///
-    /// **Write path only.** The sole assignment site is the transaction
-    /// execution path; on the read path (`Session::query`) this is permanently
-    /// `false`, because the read plan cache is session-local and reports its hits
-    /// on `SessionMetrics::plan_cache_hits` instead. Do not use this to detect a
-    /// warm cache on a read — use the session-metrics delta.
+    /// A statement of a session uses the session's cache and one of a
+    /// transaction the database's. `false` where no cache is consulted: a
+    /// cursor, a profile, a prepared statement (planned once, when it was
+    /// prepared) and a query with limits of its own.
     pub plan_cache_hit: bool,
     /// Number of rows served from an L0 buffer (in-memory, unflushed).
     pub l0_reads: usize,
@@ -451,36 +450,6 @@ impl QueryResult {
     /// Returns execution timing metrics.
     pub fn metrics(&self) -> &QueryMetrics {
         &self.metrics
-    }
-
-    /// Update the parse timing and total time on the metrics.
-    ///
-    /// Used when the parse phase happens outside `execute_ast_internal` (e.g.,
-    /// in `execute_internal_with_config` which parses first, then delegates).
-    #[doc(hidden)]
-    pub fn update_parse_timing(
-        &mut self,
-        parse_time: std::time::Duration,
-        total_time: std::time::Duration,
-    ) {
-        self.metrics.parse_time = parse_time;
-        self.metrics.total_time = total_time;
-    }
-
-    /// Fill in parse and plan timing measured upstream of result assembly.
-    ///
-    /// The cached read path parses and plans in the session layer and only then
-    /// calls into execution, so the assembling function has no way to observe
-    /// either duration. Without this the two fields report zero on every cached
-    /// read — measurements taken and thrown away.
-    #[doc(hidden)]
-    pub fn set_frontend_timing(
-        &mut self,
-        parse_time: std::time::Duration,
-        plan_time: std::time::Duration,
-    ) {
-        self.metrics.parse_time = parse_time;
-        self.metrics.plan_time = plan_time;
     }
 
     /// Attach execution counters harvested from the executor.

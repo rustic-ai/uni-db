@@ -18,30 +18,17 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::api::UniInner;
-use crate::api::hooks::{HookContext, QueryType, SessionHook};
+use crate::api::hooks::{QueryType, SessionHook};
 use crate::api::impl_locy::LocyRuleRegistry;
+use crate::api::impl_query::{CancelScope, ExecuteStartHooks, QueryOverrides};
 use crate::api::locy_result::LocyResult;
 use crate::api::retry::RetryOptions;
-use crate::api::statement_stack::{run_statement, stack_for};
+use crate::api::statement::{CacheUse, StatementRun};
+use crate::api::statement_hooks::{Observation, StatementObserver};
+use crate::api::statement_stack::stack_for;
 use crate::api::transaction::{IsolationLevel, Transaction};
 use uni_common::{Result, UniError, Value};
 use uni_query::{ExecuteResult, ExplainOutput, ProfileOutput, QueryCursor, QueryResult, Row};
-
-/// Build the [`UniError::Query`] returned when a `session.query()` /
-/// `QueryBuilder::fetch_all` is rejected for containing mutation clauses.
-///
-/// Shared by `execute_cached` and `QueryBuilder::fetch_all` so the
-/// user-facing wording lives in exactly one place.
-fn read_only_violation(cypher: &str) -> UniError {
-    UniError::Query {
-        message: "Session.query() is read-only. Mutation clauses (CREATE, MERGE, DELETE, SET, \
-             REMOVE) and mutating procedures require a transaction. Use session.tx() to start \
-             one, or session.run() for an administrative procedure such as \
-             uni.admin.snapshot.restore()."
-            .to_string(),
-        query: Some(cypher.to_string()),
-    }
-}
 
 /// Atomic counters for plan cache hits/misses, shared between Session and its
 /// query execution helpers.
@@ -540,25 +527,13 @@ impl Session {
         }
         self.authorize(cypher)?;
         let params = self.merge_params(HashMap::new());
-        self.run_before_query_hooks(cypher, QueryType::Cypher, &params)?;
-        let result = self
-            .plugin_context()
-            .scope(self.db.execute_internal_with_config(
-                cypher,
-                params.clone().into(),
-                self.statement_config(),
-                self.cancel_scope(None),
-                self.replacement_scans_enabled(),
-            ))
-            .await;
-        self.metrics_inner
-            .queries_executed
-            .fetch_add(1, Ordering::Relaxed);
-        self.db.total_queries.fetch_add(1, Ordering::Relaxed);
-        if let Ok(ref qr) = result {
-            self.run_after_query_hooks(cypher, QueryType::Cypher, &params, qr.metrics());
-        }
-        result
+        let observation = self.observer().start(cypher, QueryType::Cypher, &params)?;
+        let run = StatementRun {
+            read_only: false,
+            ..self.statement_run(cypher, params, None, self.query_overrides(None, None))
+        };
+        let result = self.plugin_context().scope(self.db.run_text(run)).await;
+        observation.finish(result)
     }
 
     /// Load a PyO3 (Python source) plugin into this **session**'s
@@ -713,25 +688,57 @@ impl Session {
         self.judge().request(verb, action, fields)
     }
 
-    /// Run the read-path guards `Session::query` applies, for the builder entry
-    /// points (`fetch_all`/`cursor`/`profile`) that otherwise bypass them:
-    /// authorization, before-query hooks, and read-only validation (including
-    /// writes nested in `CALL { … }` and registered write procedures).
-    ///
-    /// Centralizing them here means a new builder method inherits the guards by
-    /// calling this, rather than silently re-opening the bypass.
+    /// What a read of this session passes before it runs: authorization, then
+    /// the before hooks. The returned observation reports its end.
     ///
     /// # Errors
-    /// Returns an authorization, hook, parse, or read-only-violation error.
-    fn run_query_guards(&self, cypher: &str, params: &HashMap<String, Value>) -> Result<()> {
+    ///
+    /// The refusal of a policy or a hook.
+    fn start_statement(
+        &self,
+        cypher: &str,
+        params: &HashMap<String, Value>,
+    ) -> Result<Observation> {
         self.authorize(cypher)?;
-        self.run_before_query_hooks(cypher, QueryType::Cypher, params)?;
-        uni_query::deep_stack::run(stack_for(cypher), || {
-            let ast =
-                uni_cypher::parse(cypher).map_err(crate::api::impl_query::into_parse_error)?;
-            uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
-                .map_err(|_| read_only_violation(cypher))
-        })
+        self.observer().start(cypher, QueryType::Cypher, params)
+    }
+
+    /// `cypher` as this session runs it: read-only, under the session's
+    /// cancellation and replacement-scan setting, without the plan cache.
+    fn statement_run<'s>(
+        &self,
+        cypher: &'s str,
+        params: HashMap<String, Value>,
+        caller: Option<CancellationToken>,
+        overrides: QueryOverrides,
+    ) -> StatementRun<'s> {
+        StatementRun {
+            overrides,
+            cancel: self.cancel_scope(caller, QueryType::Cypher),
+            replacement_scans: self.replacement_scans_enabled(),
+            read_only: true,
+            ..StatementRun::new(cypher, params.into())
+        }
+    }
+
+    /// Runs a started read under the session's default limits, through its
+    /// plan cache.
+    async fn run_cached(
+        &self,
+        cypher: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<QueryResult> {
+        let run = StatementRun {
+            plans: Some(CacheUse {
+                plans: &self.plan_cache,
+                metrics: Some(&self.plan_cache_metrics),
+            }),
+            ..self.statement_run(cypher, params, None, self.query_overrides(None, None))
+        };
+        // The plugin context covers planning as well as execution: the planner
+        // resolves procedures (their `YIELD` names, the replacement-scan gate)
+        // against the registries in scope.
+        self.plugin_context().scope(self.db.run_text(run)).await
     }
 
     /// Returns whether `ReplacementScanProvider` dispatch is enabled for
@@ -779,30 +786,10 @@ impl Session {
     /// changes.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn query(&self, cypher: &str) -> Result<QueryResult> {
-        self.authorize(cypher)?;
         let params = self.merge_params(HashMap::new());
-        self.run_before_query_hooks(cypher, QueryType::Cypher, &params)?;
-        let start = Instant::now();
-        let result = self.execute_cached(cypher, params.clone()).await;
-        self.metrics_inner
-            .queries_executed
-            .fetch_add(1, Ordering::Relaxed);
-        self.db.total_queries.fetch_add(1, Ordering::Relaxed);
-        self.metrics_inner
-            .total_query_time_us
-            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if let Ok(ref qr) = result {
-            self.metrics_inner
-                .total_rows_returned
-                .fetch_add(qr.len() as u64, Ordering::Relaxed);
-            // Previously never incremented anywhere in the workspace, so
-            // `SessionMetrics::total_rows_scanned` was permanently 0.
-            self.metrics_inner
-                .total_rows_scanned
-                .fetch_add(qr.metrics().rows_scanned as u64, Ordering::Relaxed);
-            self.run_after_query_hooks(cypher, QueryType::Cypher, &params, qr.metrics());
-        }
-        result
+        let observation = self.start_statement(cypher, &params)?;
+        let result = self.run_cached(cypher, params).await;
+        observation.finish(result)
     }
 
     /// Run any Cypher statement, auto-committing writes; the "run anything" entry.
@@ -836,8 +823,10 @@ impl Session {
         // Reuse the read-only oracle: `Ok` ⇒ pure read, `Err` ⇒ contains a
         // write/schema/dbms clause and must go through a transaction.
         let (is_read, is_admin) = uni_query::deep_stack::run(stack_for(&cypher), || {
-            let ast =
-                uni_cypher::parse(&cypher).map_err(crate::api::impl_query::into_parse_error)?;
+            let Ok(ast) = uni_cypher::parse(&cypher) else {
+                // `query` reports the error, as it does for its own callers.
+                return (true, false);
+            };
             let is_read =
                 uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
                     .is_ok();
@@ -845,8 +834,8 @@ impl Session {
                 && uni_query::is_admin_statement(&ast, &|name| {
                     self.registered_procedure_mode(name)
                 });
-            Ok::<_, UniError>((is_read, is_admin))
-        })?;
+            (is_read, is_admin)
+        });
 
         if is_read {
             return self.query(&cypher).await;
@@ -884,24 +873,7 @@ impl Session {
     /// Evaluate a Locy program with default configuration.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn locy(&self, program: &str) -> Result<LocyResult> {
-        self.run_before_query_hooks(program, QueryType::Locy, &HashMap::new())?;
-        let result = self.locy_with(program).run().await;
-        self.metrics_inner
-            .locy_evaluations
-            .fetch_add(1, Ordering::Relaxed);
-        // Locy evaluations count into the session rollup like Cypher queries
-        // do. They were absent from it, so a session that only ran rules
-        // reported `total_rows_scanned` of 0 — the same permanently-zero
-        // reading the Cypher arm above was fixed for.
-        if let Ok(ref lr) = result {
-            self.metrics_inner
-                .total_rows_scanned
-                .fetch_add(lr.metrics().rows_scanned as u64, Ordering::Relaxed);
-            self.metrics_inner
-                .total_rows_returned
-                .fetch_add(lr.metrics().rows_returned as u64, Ordering::Relaxed);
-        }
-        result
+        self.locy_with(program).run().await
     }
 
     /// Evaluate a Locy program with parameters using a builder.
@@ -1413,12 +1385,21 @@ impl Session {
     pub(crate) fn cancel_scope(
         &self,
         caller: Option<CancellationToken>,
-    ) -> crate::api::impl_query::CancelScope {
-        crate::api::impl_query::CancelScope::new(Some(self.cancellation_token()), caller)
-            .with_execute_start(crate::api::impl_query::ExecuteStartHooks::new(
-                Arc::clone(&self.db.plugin_registry),
-                &self.id,
-            ))
+        kind: QueryType,
+    ) -> CancelScope {
+        CancelScope::new(Some(self.cancellation_token()), caller).with_execute_start(
+            ExecuteStartHooks::new(Arc::clone(&self.db.plugin_registry), &self.id, kind),
+        )
+    }
+
+    /// Shows this session's statements to its hooks and counts them.
+    pub(crate) fn observer(&self) -> StatementObserver {
+        StatementObserver::new(
+            Arc::clone(&self.db),
+            self.hooks.values().cloned().collect(),
+            self.id.clone(),
+            Arc::clone(&self.metrics_inner),
+        )
     }
 
     /// The limits a statement on this session runs under: the caller's
@@ -1433,14 +1414,8 @@ impl Session {
         &self,
         timeout: Option<Duration>,
         max_memory: Option<usize>,
-    ) -> crate::api::impl_query::QueryOverrides {
-        crate::api::impl_query::QueryOverrides::new(timeout.or(self.query_timeout), max_memory)
-    }
-
-    /// The database config with this session's default limits applied (see
-    /// [`Self::query_overrides`]).
-    pub(crate) fn statement_config(&self) -> uni_common::UniConfig {
-        self.query_overrides(None, None).apply(&self.db.config)
+    ) -> QueryOverrides {
+        QueryOverrides::new(timeout.or(self.query_timeout), max_memory)
     }
 
     // ── Prepared Statements ──────────────────────────────────────────
@@ -1451,16 +1426,11 @@ impl Session {
     /// phases. If the schema changes, the prepared query auto-replans.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn prepare(&self, cypher: &str) -> Result<crate::api::prepared::PreparedQuery> {
-        let guards = crate::api::prepared::PreparedGuards::new(
-            self.plugin_context(),
-            self.hooks.values().cloned().collect(),
-            self.id.clone(),
-        );
         crate::api::prepared::PreparedQuery::new(
             self.db.clone(),
             cypher,
-            guards,
-            self.cancel_scope(None),
+            (self.plugin_context(), self.observer()),
+            self.cancel_scope(None, QueryType::Cypher),
             self.query_timeout,
             self.replacement_scans_enabled(),
         )
@@ -1474,7 +1444,8 @@ impl Session {
             self.db.clone(),
             self.rule_registry.clone(),
             program,
-            self.plugin_context(),
+            (self.plugin_context(), self.observer()),
+            self.cancel_scope(None, QueryType::Locy),
             self.query_timeout,
         )
     }
@@ -1515,69 +1486,6 @@ impl Session {
     )]
     pub fn clear_hooks(&mut self) {
         self.hooks.clear();
-    }
-
-    /// Run before-query hooks. Returns `Err(HookRejected)` if any hook rejects.
-    ///
-    /// Iterates two dispatch tables: the legacy per-session
-    /// `HashMap<String, SessionHook>` (for backward compatibility with
-    /// `Session::add_hook`), and the phased
-    /// `uni_plugin::SessionHook` chain in the plugin registry (M5b — any
-    /// `BuiltinHookPlugin` registered via `Uni::add_plugin`). The two
-    /// dispatch paths are additive: registry hooks fire even if the
-    /// per-session map is empty.
-    pub(crate) fn run_before_query_hooks(
-        &self,
-        query_text: &str,
-        query_type: QueryType,
-        params: &HashMap<String, Value>,
-    ) -> Result<()> {
-        let hooks: Vec<Arc<dyn SessionHook>> = self.hooks.values().cloned().collect();
-        run_before_query_hooks_raw(&self.db, &hooks, &self.id, query_text, query_type, params)
-    }
-
-    /// Run after-query hooks. Panics in hooks are caught and logged.
-    pub(crate) fn run_after_query_hooks(
-        &self,
-        query_text: &str,
-        query_type: QueryType,
-        params: &HashMap<String, Value>,
-        metrics: &uni_query::QueryMetrics,
-    ) {
-        let legacy_ctx = HookContext {
-            session_id: self.id.clone(),
-            query_text: query_text.to_string(),
-            query_type,
-            params: params.clone(),
-        };
-        for hook in self.hooks.values() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                hook.after_query(&legacy_ctx, metrics);
-            }));
-            if let Err(e) = result {
-                tracing::error!("after_query hook panicked: {:?}", e);
-            }
-        }
-
-        // Phased registry hooks (M5b): translate metrics + fire
-        // `on_execute_end`. Panics in registry hooks are also caught.
-        let registry_hooks = self.db.plugin_registry.hooks();
-        if !registry_hooks.is_empty() {
-            let exec_ctx = uni_plugin::traits::hook::ExecuteContext::new(&self.id);
-            let plugin_metrics = uni_plugin::traits::hook::QueryMetrics {
-                elapsed: metrics.total_time,
-                rows_out: metrics.rows_returned as u64,
-                bytes_read: metrics.bytes_read as u64,
-            };
-            for hook in registry_hooks.iter() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    hook.on_execute_end(&exec_ctx, &plugin_metrics);
-                }));
-                if let Err(e) = result {
-                    tracing::error!("registry on_execute_end hook panicked: {:?}", e);
-                }
-            }
-        }
     }
 
     // ── Commit Notifications ─────────────────────────────────────────
@@ -1650,192 +1558,6 @@ impl Session {
     }
 
     // ── Internal Helpers ──────────────────────────────────────────────
-
-    /// Execute a query using the transparent plan cache.
-    ///
-    /// On cache hit: reuses the parsed AST and logical plan, skipping parse
-    /// and planning phases entirely. On cache miss: parses, plans, caches,
-    /// then executes normally. Cache entries are invalidated when the schema
-    /// version changes.
-    pub(crate) async fn execute_cached(
-        &self,
-        cypher: &str,
-        params: HashMap<String, Value>,
-    ) -> Result<QueryResult> {
-        // The session's plugin context covers planning as well as execution:
-        // the planner resolves procedures (their `YIELD` names, the
-        // replacement-scan gate) against the registries in scope.
-        self.plugin_context()
-            .scope(self.execute_cached_in_scope(cypher, params.into()))
-            .await
-    }
-
-    /// [`Self::execute_cached`], inside the session's plugin scope.
-    async fn execute_cached_in_scope(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-    ) -> Result<QueryResult> {
-        let limits = self
-            .query_overrides(None, None)
-            .limits(&self.db.config, &self.cancel_scope(None));
-        run_statement(
-            cypher,
-            &params.clone(),
-            limits,
-            self.execute_cached_in_scope_on_stack(cypher, params),
-        )
-        .await
-    }
-
-    /// [`Self::execute_cached_in_scope`], with the stack the statement needs.
-    async fn execute_cached_in_scope_on_stack(
-        &self,
-        cypher: &str,
-        params: uni_common::Params,
-    ) -> Result<QueryResult> {
-        let schema_version = self.db.schema.schema().schema_version;
-        let text_key = plan_cache_key(cypher);
-
-        // Try cache lookup (brief lock, then release). The effective key folds
-        // in the values of any LIMIT/SKIP parameters baked into the plan so a
-        // `LIMIT $n` query is never served another value's plan.
-        let cached = self.plan_cache.lock().ok().and_then(|mut cache| {
-            let key = cache.effective_key(text_key, &params);
-            cache.get(key, cypher, schema_version).map(|entry| {
-                (
-                    entry.plan.clone(),
-                    Arc::clone(&entry.parameters),
-                    Arc::clone(&entry.procedures),
-                )
-            })
-        });
-
-        // The statement's planning environment: the session's replacement-scan
-        // setting and these parameters. A cache hit executes under it too, so
-        // the statement-level rewrites see the live fork state.
-        let env = Arc::new(self.db.planner_env(
-            uni_query::ParamBinding::bound(params.clone()),
-            self.replacement_scans_enabled(),
-        ));
-
-        if let Some((plan, parameters, procedures)) = cached {
-            // Cache hit — skip parse and plan, execute the cached plan directly.
-            //
-            // `parse_time`/`plan_time` stay zero on this path and that is
-            // *correct*: neither phase ran. Only the miss path below has real
-            // durations to report.
-            // The deep clone for the owned plan happens here, off the cache mutex.
-            self.plan_cache_metrics.hits.fetch_add(1, Ordering::Relaxed);
-            // The statement was read-only when it was cached; a procedure it
-            // calls may have been declared again since, with another mode.
-            if procedures.iter().any(|name| self.procedure_is_write(name)) {
-                return Err(read_only_violation(cypher));
-            }
-            crate::api::impl_query::check_parameters(&parameters, |name| {
-                params.contains_key(name)
-            })?;
-            let plan = Arc::unwrap_or_clone(plan);
-            return self
-                .db
-                .execute_plan_internal(
-                    plan,
-                    &env,
-                    cypher,
-                    params,
-                    self.statement_config(),
-                    self.cancel_scope(None),
-                )
-                .await;
-        }
-
-        // Cache miss — parse, plan, cache, execute via the normal path
-        self.plan_cache_metrics
-            .misses
-            .fetch_add(1, Ordering::Relaxed);
-
-        // Parse
-        let parse_start = std::time::Instant::now();
-        let (ast, parameters) = uni_cypher::parse_with_parameters(cypher)
-            .map_err(crate::api::impl_query::into_parse_error)?;
-        let parse_time = parse_start.elapsed();
-        self.db
-            .check_statement_parameters(&ast, &parameters, &params, cypher)?;
-
-        // Enforce read-only semantics for session queries — mutations require
-        // a transaction for isolation, WAL protection, and commit hooks. This
-        // rejects write clauses, writes nested in `CALL { … }` subqueries, and
-        // registered write/schema/dbms procedures.
-        uni_query::validate_read_only_with(&ast, &|name| self.procedure_is_write(name))
-            .map_err(|_| read_only_violation(cypher))?;
-
-        // Time-travel queries bypass the cache entirely
-        if matches!(ast, uni_cypher::ast::Query::TimeTravel { .. }) {
-            return self
-                .db
-                .execute_internal_with_config(
-                    cypher,
-                    params,
-                    self.statement_config(),
-                    self.cancel_scope(None),
-                    self.replacement_scans_enabled(),
-                )
-                .await;
-        }
-
-        // Plan
-        let procedures = uni_query::called_procedures(&ast).into();
-        let plan_start = std::time::Instant::now();
-        let planner = env.planner();
-        let plan = Arc::new(
-            planner
-                .plan(ast)
-                .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?,
-        );
-        let folded = planner.folded_limit_skip_params();
-        let plan_time = plan_start.elapsed();
-
-        // Cache the entry under the effective key (folding in any LIMIT/SKIP
-        // parameter values the planner baked into this plan). Not a deep plan:
-        // the cache drops an entry on whatever stack the statement that evicts
-        // it has.
-        if stack_for(cypher) == 0
-            && let Ok(mut cache) = self.plan_cache.lock()
-        {
-            cache.note_folded_params(text_key, folded);
-            let key = cache.effective_key(text_key, &params);
-            cache.insert(
-                key,
-                PlanCacheEntry {
-                    plan: Arc::clone(&plan),
-                    query: cypher.to_string(),
-                    parameters: parameters.into(),
-                    procedures,
-                    schema_version,
-                    hit_count: 0,
-                },
-            );
-        }
-
-        // Execute the freshly planned query.
-        //
-        // Parse and plan happened here, above `execute_plan_internal`, which has
-        // no way to observe either — so the durations are stamped onto the result
-        // afterwards rather than measured and discarded.
-        let mut result = self
-            .db
-            .execute_plan_internal(
-                Arc::unwrap_or_clone(plan),
-                &env,
-                cypher,
-                params,
-                self.statement_config(),
-                self.cancel_scope(None),
-            )
-            .await?;
-        result.set_frontend_timing(parse_time, plan_time);
-        Ok(result)
-    }
 
     /// Get the database inner reference (for Transaction, LocyEngine, etc.)
     pub(crate) fn db(&self) -> &Arc<UniInner> {
@@ -1974,36 +1696,23 @@ impl<'a> QueryBuilder<'a> {
     /// memory limit is set.
     pub async fn fetch_all(self) -> Result<QueryResult> {
         let params = self.session.merge_params(self.params);
-        // Authorize, run before-query hooks, and enforce read-only — guards the
-        // typed `Session::query` applies but the builder previously skipped,
-        // letting a parameterized query bypass an `AuthzPolicy` or write
-        // non-transactionally via `.profile()`/`.cursor()`.
-        self.session.run_query_guards(&self.cypher, &params)?;
-
+        let observation = self.session.start_statement(&self.cypher, &params)?;
         let has_overrides = self.timeout.is_some()
             || self.max_memory.is_some()
             || self.cancellation_token.is_some();
-        if has_overrides {
-            // Custom config — bypass cache and use the config-aware path
-            let db_config = self
-                .session
-                .query_overrides(self.timeout, self.max_memory)
-                .apply(&self.session.db.config);
-            self.session
-                .plugin_context()
-                .scope(self.session.db.execute_internal_with_config_and_token(
-                    &self.cypher,
-                    params.into(),
-                    db_config,
-                    self.session.cancel_scope(self.cancellation_token),
-                    self.session.replacement_scans_enabled(),
-                ))
-                .await
+        let result = if has_overrides {
+            let run = self.session.statement_run(
+                &self.cypher,
+                params,
+                self.cancellation_token,
+                self.session.query_overrides(self.timeout, self.max_memory),
+            );
+            let plugins = self.session.plugin_context();
+            plugins.scope(self.session.db.run_text(run)).await
         } else {
-            // Default config — use the plan cache, which runs under the
-            // session's plugin context itself.
-            self.session.execute_cached(&self.cypher, params).await
-        }
+            self.session.run_cached(&self.cypher, params).await
+        };
+        observation.finish(result)
     }
 
     /// Execute the query and return the first row, or `None` if empty.
@@ -2014,46 +1723,40 @@ impl<'a> QueryBuilder<'a> {
 
     /// Execute the query and return a cursor for streaming results.
     pub async fn cursor(self) -> Result<QueryCursor> {
-        let db_config = self
-            .session
-            .query_overrides(self.timeout, self.max_memory)
-            .apply(&self.session.db.config);
         let params = self.session.merge_params(self.params);
-        self.session.run_query_guards(&self.cypher, &params)?;
-        self.session
-            .plugin_context()
-            .scope(self.session.db.execute_cursor_internal_with_config(
-                &self.cypher,
-                params.into(),
-                db_config,
-                self.session.cancel_scope(self.cancellation_token),
-                self.session.replacement_scans_enabled(),
-            ))
-            .await
+        let observation = self.session.start_statement(&self.cypher, &params)?;
+        let run = self.session.statement_run(
+            &self.cypher,
+            params,
+            self.cancellation_token,
+            self.session.query_overrides(self.timeout, self.max_memory),
+        );
+        let plugins = self.session.plugin_context();
+        match plugins.scope(self.session.db.cursor_text(run)).await {
+            Ok(cursor) => Ok(observation.watch(cursor)),
+            Err(e) => Err(observation.fail(e)),
+        }
     }
 
     /// Explain the query plan without executing it.
     pub async fn explain(self) -> Result<ExplainOutput> {
-        // Authorize and fire before-query hooks — a parameterized `.explain()`
-        // must not leak plan/cost information past an `AuthzPolicy` (the bypass
-        // the other builder terminals had). The verbs are the statement's own,
-        // as for `EXPLAIN …` text. Read-only validation is intentionally
-        // NOT applied: EXPLAIN only plans, it never executes, so explaining a
-        // write plan (e.g. to inspect a CREATE) is a legitimate read-like
-        // introspection, unlike `.fetch_all()`/`.profile()` which would execute.
+        // A policy sees an `.explain()` under the verbs of the statement, as it
+        // does `EXPLAIN …` text. Explaining a write is a read, though: the plan
+        // is described and never runs.
         let params = self.session.merge_params(self.params);
-        self.session.authorize(&self.cypher)?;
-        self.session
-            .run_before_query_hooks(&self.cypher, QueryType::Cypher, &params)?;
-        // Planned under the session's plugin context, as `fetch_all` plans.
-        self.session
-            .plugin_context()
-            .scope(self.session.db.explain_internal(
+        let observation = self.session.start_statement(&self.cypher, &params)?;
+        let run = StatementRun {
+            read_only: false,
+            ..self.session.statement_run(
                 &self.cypher,
-                params.into(),
-                self.session.replacement_scans_enabled(),
-            ))
-            .await
+                params,
+                self.cancellation_token,
+                self.session.query_overrides(self.timeout, self.max_memory),
+            )
+        };
+        let plugins = self.session.plugin_context();
+        let result = plugins.scope(self.session.db.explain_text(run)).await;
+        observation.finish(result)
     }
 
     /// Profile the query execution, returning results with profiling output.
@@ -2063,17 +1766,16 @@ impl<'a> QueryBuilder<'a> {
     /// cancellation scope all apply.
     pub async fn profile(self) -> Result<(QueryResult, ProfileOutput)> {
         let params = self.session.merge_params(self.params);
-        self.session.run_query_guards(&self.cypher, &params)?;
-        self.session
-            .plugin_context()
-            .scope(self.session.db.profile_internal(
-                &self.cypher,
-                params.into(),
-                self.session.cancel_scope(self.cancellation_token),
-                self.session.query_overrides(self.timeout, self.max_memory),
-                self.session.replacement_scans_enabled(),
-            ))
-            .await
+        let observation = self.session.start_statement(&self.cypher, &params)?;
+        let run = self.session.statement_run(
+            &self.cypher,
+            params,
+            self.cancellation_token,
+            self.session.query_overrides(self.timeout, self.max_memory),
+        );
+        let plugins = self.session.plugin_context();
+        let result = plugins.scope(self.session.db.profile_text(run)).await;
+        observation.finish(result)
     }
 }
 
@@ -2233,8 +1935,8 @@ pub(crate) struct PlanCacheEntry {
 /// Caches parsed ASTs and logical plans to skip parsing and planning for
 /// repeated queries. Entries are evicted LFU-style when the cache is full.
 ///
-/// Shared by the read path ([`Session::execute_cached`]) and the transaction
-/// write path ([`crate::api::UniInner::execute_internal_with_tx_l0`]).
+/// Shared by the read path ([`Session::query`]) and the transaction
+/// write path (both through [`crate::api::statement`]).
 pub(crate) struct PlanCache {
     entries: HashMap<u64, PlanCacheEntry>,
     /// Per-query-text record of parameter names the planner folded into a
@@ -2353,18 +2055,6 @@ impl PlanCache {
     }
 }
 
-/// Translate the legacy host [`QueryType`] enum to the plugin-framework
-/// [`uni_plugin::traits::hook::QueryType`] used by phased
-/// `SessionHook`s. Mirrors the inverse helper in `api::hooks`.
-fn query_type_to_plugin(t: QueryType) -> uni_plugin::traits::hook::QueryType {
-    use uni_plugin::traits::hook::QueryType as P;
-    match t {
-        QueryType::Cypher => P::Cypher,
-        QueryType::Locy => P::Locy,
-        QueryType::Execute => P::Execute,
-    }
-}
-
 /// Consults the registered [`AuthzPolicy`] chain for `cypher`, one request per
 /// verb the statement needs ([`uni_query::authz::statement_access`]).
 ///
@@ -2438,71 +2128,6 @@ fn visible_commits(
         }
         Some(commit)
     })
-}
-
-/// Fire before-query hooks (legacy session hooks + registry `on_parse`) for a
-/// statement.
-///
-/// Shared by `Session::run_before_query_hooks` and the prepared-statement
-/// guards so a prepared execution runs the same hook chain as the live path.
-///
-/// # Errors
-/// Returns an error if a legacy hook fails or a registry hook rejects the query.
-pub(crate) fn run_before_query_hooks_raw(
-    db: &UniInner,
-    hooks: &[Arc<dyn SessionHook>],
-    session_id: &str,
-    query_text: &str,
-    query_type: QueryType,
-    params: &HashMap<String, Value>,
-) -> Result<()> {
-    // A hook walks the parameters, so their depth is checked before it runs.
-    uni_common::params::check_param_depth(params)?;
-    // The context owns a copy of the parameters; make it for a hook only.
-    if !hooks.is_empty() {
-        let legacy_ctx = HookContext {
-            session_id: session_id.to_string(),
-            query_text: query_text.to_string(),
-            query_type,
-            params: params.clone(),
-        };
-        for hook in hooks {
-            hook.before_query(&legacy_ctx)?;
-        }
-    }
-
-    let registry_hooks = db.plugin_registry.hooks();
-    if !registry_hooks.is_empty() {
-        // Encoding a large parameter costs, so only for a hook that reads it.
-        let shown: Vec<(smol_str::SmolStr, datafusion::scalar::ScalarValue)> =
-            if registry_hooks.iter().any(|hook| hook.reads_params()) {
-                params
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            smol_str::SmolStr::new(name),
-                            uni_plugin::convert::dynamic_scalar(value),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let parse_ctx = uni_plugin::traits::hook::ParseContext::new(query_text, session_id)
-            .with_query_type(query_type_to_plugin(query_type))
-            .with_params(&shown);
-        for hook in registry_hooks.iter() {
-            use uni_plugin::errors::HookOutcome;
-            match hook.on_parse(&parse_ctx) {
-                HookOutcome::Continue => {}
-                HookOutcome::Reject { reason } => {
-                    return Err(UniError::HookRejected { message: reason });
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Compute a hash key from a query string.

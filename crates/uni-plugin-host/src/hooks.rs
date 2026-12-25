@@ -192,8 +192,8 @@ impl PluginSessionHook for LegacyHookAdapter {
         // instance so the legacy hook still observes timing data.
         let legacy_ctx = HookContext {
             session_id: ctx.session_id.to_owned(),
-            query_text: String::new(),
-            query_type: QueryType::Cypher,
+            query_text: ctx.source.to_owned(),
+            query_type: plugin_query_type_to_legacy(ctx.query_type),
             params: HashMap::new(),
         };
         let legacy_metrics = uni_query::QueryMetrics {

@@ -68,6 +68,8 @@ pub mod retry;
 pub mod rule_registry;
 pub mod schema;
 pub mod session;
+pub(crate) mod statement;
+pub(crate) mod statement_hooks;
 pub(crate) mod statement_stack;
 pub mod sync;
 pub mod template;
