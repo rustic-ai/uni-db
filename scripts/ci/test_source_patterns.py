@@ -125,12 +125,20 @@ MUST_REPORT = [
     "temporal-arith: `timestamp_nanos_opt().unwrap_or(` at crates/demo/src/temporal.rs:7",
     "temporal-arith: `parse_from_str(` at crates/demo/src/temporal.rs:11 ",
     "temporal-arith: `Duration::hours(` at crates/demo/src/temporal.rs:15",
+    # file-name.
+    "file-name: `Path::from` at crates/demo/src/paths.rs:4 in `marker`",
+    "file-name: `.join` at crates/demo/src/paths.rs:8 in `below`",
+    "file-name: `format!` at crates/demo/src/paths.rs:12 in `dataset`",
     # raw-seconds.
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/builders.rs:15",
     "raw-seconds: `try_from_secs_f64(` at bindings/uni-db/src/builders.rs:19",
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/convert.rs:8",
 ]
 MUST_NOT_REPORT = [
+    # A constant path, one in prose, a list of text and one in a unit test.
+    "crates/demo/src/paths.rs:16",
+    "crates/demo/src/paths.rs:17",
+    "crates/demo/src/paths.rs:23",
     # A spawn in prose, another type's `spawn` and one in a unit-test module.
     "crates/uni-query/src/threads.rs:9",
     "crates/uni-query/src/threads.rs:11",

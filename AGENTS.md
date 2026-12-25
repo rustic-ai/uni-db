@@ -128,6 +128,11 @@
   (through `LanceDirectory` or `ReadCut::stored_names`), and read it back with
   its `table_of` / `label_of`. A path built from a name puts `Paper` and `paper`
   in one directory where the file system ignores case.
+- **Any other file that belongs to a user's name is called
+  `table_names::record_file(name)`** and holds the name itself. A path that a store
+  listed is taken with `Path::parse`; `Path::from` percent-encodes it and finds
+  nothing of a label `Café`. `check_source_patterns.py` (rule `file-name`) lists
+  every function that builds a path from more than constants, with what makes it safe.
 - **A file or ref never needs the whole name.** Long ones are cut behind a hash
   (`table_names::cut`), so `table_of` knows only names asked for before: call
   `StorageManager::learn_file_names` with the names you compare a listing with.

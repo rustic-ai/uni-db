@@ -246,6 +246,20 @@ allowlist entry carrying its reason. The rules:
                       so one name meant different things by route, and a policy
                       asked about `secret` guarded a read of `Secret`.
 
+  file-name           a path in a store or a file system is built from anything
+                      but a constant (`Path::from(..)`, `Path::parse(..)`,
+                      `PathBuf::from(..)`, `PathPart`, `.join(..)`, `uri_path(..)`,
+                      `with_file_name(..)`, a `format!` that ends in the
+                      extension of a file) only in the functions of
+                      FILE_NAME_ALLOWLIST, each with what makes its parts safe.
+                      A name of the user (a label, a property, a fork) needs
+                      `backend/table_names.rs`: `StoredNames` for tables and
+                      indexes, `record_file` for the rest. The marker of a
+                      label's backfill took the whole label in hex, so a label
+                      of 128 bytes could not be declared. `Path::from` also
+                      percent-encodes, so it finds nothing of a stored path
+                      with an `\u00e9` or a `|`: such a path takes `Path::parse`.
+
   raw-seconds         no `from_secs_f64(` / `from_secs_f32(` in
                       bindings/uni-db/src, and `try_from_secs_f64(` only in
                       convert.rs (`duration_from_seconds`). The plain
@@ -523,6 +537,168 @@ TEMPORAL_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
 
 RAW_SECONDS = re.compile(r"\b((?:try_)?from_secs_f(?:32|64))\s*\(")
 RAW_SECONDS_FILE = f"{BINDING_SRC}/convert.rs"
+
+
+# A string or a constant as the only argument, up to the closing parenthesis.
+CONSTANT_ARG = r'(?:"(?:[^"\\]|\\.)*"|(?:\w+::)*[A-Z][A-Z0-9_]*)\s*\)'
+FILE_NAME = re.compile(
+    r"(\b\w*Path(?:Buf|Part)?::(?:from|parse|from_iter|from_url_path|from_absolute_path)"
+    rf"(?=\s*\(\s*(?!{CONSTANT_ARG}))"
+    r"|\bwith_file_name(?=\s*\()|\buri_path(?=\s*\()"
+    r"|\bfs::\w+(?=\s*\(\s*&?format!)"
+    r'|\bformat!(?=\s*\(\s*"[^"]*\{[^"]*(?:\.(?:lance|json|tmp|wal|parquet)"|/tree/)))'
+)
+# A part joined to a path. Lists of text are joined too, so only in a file that
+# handles paths, and not by a separator in quotes.
+JOINED_PATH = re.compile(rf"(\.(?:join|child))(?=\s*\(\s*(?!\)|'|{CONSTANT_ARG}))")
+HANDLES_PATHS = re.compile(r"\bobject_store\b|\bPathBuf\b|\bstd::(?:fs|path)\b|\btokio::fs\b")
+FILE_NAME_SKIP = ("crates/uni-tck/", "crates/uni-locy-tck/")
+
+ID = "the id of a fork, snapshot, load or WAL, which the engine makes"
+CALLER = "a location that the caller gives in full"
+STORED = "from `StoredNames`"
+# (path, function) -> (allowed occurrences, what makes the path safe).
+FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("bindings/uni-db/build.rs", "clang_runtime_archive"): (1, "a directory of the compiler"),
+    ("crates/uni-bulk/src/endpoint_check.rs", "fork_record_path"): (2, ID),
+    ("crates/uni-bulk/src/flush_intent.rs", "intent_path"): (2, ID),
+    ("crates/uni-bulk/src/flush_intent.rs", "marker_paths"): (1, ID),
+    ("crates/uni-bulk/src/flush_intent.rs", "receipt_path"): (2, ID),
+    ("crates/uni-common/src/config.rs", "validate_path"): (1, CALLER),
+    ("crates/uni-common/src/confined.rs", "resolve"): (1, CALLER),
+    ("crates/uni-common/src/core/schema.rs", "load"): (1, CALLER),
+    ("crates/uni-plugin/src/capability.rs", "attenuate_host_query"): (2, "joins scopes, not paths"),
+    ("crates/uni-plugin/src/capability.rs", "host_query_scopes"): (1, "joins scopes, not paths"),
+    ("crates/uni-store/src/backend/lance.rs", "discard_staged"): (
+        1,
+        "a data file that Lance named",
+    ),
+    ("crates/uni-store/src/backend/lance.rs", "publish_staged_record"): (
+        1,
+        "a data file that Lance named",
+    ),
+    ("crates/uni-store/src/backend/lance_branch.rs", "dataset_uri"): (3, STORED),
+    ("crates/uni-store/src/backend/lance_branch.rs", "delete_branch"): (
+        1,
+        "a branch, whose name `fork::branch_name` makes",
+    ),
+    ("crates/uni-store/src/backend/lance_branch.rs", "discard_on_branch"): (
+        1,
+        "a data file that Lance named",
+    ),
+    ("crates/uni-store/src/backend/lance_branch.rs", "publish_recorded_on_branch"): (
+        1,
+        "a data file that Lance named",
+    ),
+    ("crates/uni-store/src/backend/lance_directory.rs", "dataset_uri"): (1, STORED),
+    ("crates/uni-store/src/backend/lance_directory.rs", "index_paths"): (
+        1,
+        "a path the store listed, taken as it is",
+    ),
+    ("crates/uni-store/src/backend/lance_directory.rs", "table_path"): (2, STORED),
+    ("crates/uni-store/src/backend/table_names.rs", "uid_index"): (1, "`StoredNames` itself"),
+    ("crates/uni-store/src/cloud.rs", "copy_store_prefix"): (
+        1,
+        "a path the store listed, taken as it is",
+    ),
+    ("crates/uni-store/src/fork/id_alloc.rs", "id_allocator_path"): (2, ID),
+    ("crates/uni-store/src/fork/mod.rs", "delete_fork_artifacts"): (1, ID),
+    ("crates/uni-store/src/fork/registry.rs", "schema_overlay_path"): (2, ID),
+    ("crates/uni-store/src/fork/registry.rs", "tombstone_path"): (2, ID),
+    ("crates/uni-store/src/fork/wal.rs", "wal_prefix"): (1, ID),
+    ("crates/uni-store/src/location.rs", "apply_aws_profile"): (2, CALLER),
+    ("crates/uni-store/src/location.rs", "get_optional"): (1, "called with constants"),
+    ("crates/uni-store/src/location.rs", "holds_database"): (1, "called with constants"),
+    ("crates/uni-store/src/location.rs", "object_handle"): (1, CALLER),
+    ("crates/uni-store/src/location.rs", "parse_uri"): (2, CALLER),
+    ("crates/uni-store/src/location.rs", "resolve"): (3, CALLER),
+    ("crates/uni-store/src/runtime/wal.rs", "check_log_directory"): (
+        1,
+        "the prefix of the WAL, a constant or of a fork",
+    ),
+    ("crates/uni-store/src/runtime/wal.rs", "flush_inner"): (
+        3,
+        "a sequence number and a random id",
+    ),
+    ("crates/uni-store/src/runtime/wal_lineage.rs", "set_aside"): (2, ID),
+    ("crates/uni-store/src/runtime/writer.rs", "create_snapshot"): (1, ID),
+    ("crates/uni-store/src/runtime/writer.rs", "restore_snapshot"): (1, ID),
+    ("crates/uni-store/src/snapshot/backup.rs", "backup_store"): (1, "constants"),
+    ("crates/uni-store/src/snapshot/backup.rs", "copy_if_present"): (2, "called with constants"),
+    ("crates/uni-store/src/snapshot/manager.rs", "compaction_horizon_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "fsync_catalog_files"): (1, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "fsync_snapshot_pointer"): (3, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "latest_ptr_path"): (1, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "list_snapshots"): (1, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "load_snapshot"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "manifest_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "named_snapshots_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "restore_intent_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "restore_point_path"): (2, ID),
+    ("crates/uni-store/src/snapshot/restore.rs", "uri"): (
+        1,
+        "a path the store listed, from `index_datasets::list`",
+    ),
+    ("crates/uni-store/src/storage/index.rs", "uri"): (1, STORED),
+    ("crates/uni-store/src/storage/index_datasets.rs", "delete"): (
+        1,
+        "a path the store listed, taken as it is",
+    ),
+    ("crates/uni-store/src/storage/index_datasets.rs", "list"): (1, "constants"),
+    ("crates/uni-store/src/storage/index_datasets.rs", "uri"): (
+        1,
+        "a path the store listed, from `list`",
+    ),
+    ("crates/uni-store/src/storage/inverted_index.rs", "postings_path"): (1, STORED),
+    ("crates/uni-store/src/storage/json_index.rs", "uri"): (1, STORED),
+    ("crates/uni-store/src/storage/manager.rs", "label_backfill_marker_path"): (
+        1,
+        "`table_names::record_file`",
+    ),
+    ("crates/uni-store/src/storage/manager.rs", "old_label_backfill_marker_path"): (
+        1,
+        "only looked for, and only where it fits",
+    ),
+    ("crates/uni-store/src/storage/sparse_index.rs", "postings_path"): (1, STORED),
+    ("crates/uni/src/api/mod.rs", "build_holding"): (3, CALLER),
+}
+
+
+def check_file_names(root: Path) -> list[str]:
+    problems = []
+    seen: set[tuple[str, str]] = set()
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(FILE_NAME_SKIP) or path.name == "tests.rs":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits = production_matches(text, FILE_NAME)
+        if HANDLES_PATHS.search(text):
+            hits += production_matches(text, JOINED_PATH)
+        starts = [
+            (text.count("\n", 0, m.start()) + 1, m.group(1))
+            for m in re.finditer(r"\bfn\s+(\w+)", text)
+        ]
+        by_fn: dict[str, list[tuple[str, int]]] = {}
+        for spelling, line in sorted(hits, key=lambda hit: hit[1]):
+            owner = next((name for at, name in reversed(starts) if at <= line), "?")
+            by_fn.setdefault(owner, []).append((spelling, line))
+        for owner, found in by_fn.items():
+            seen.add((rel, owner))
+            allowed, _reason = FILE_NAME_ALLOWLIST.get((rel, owner), (0, ""))
+            if len(found) == allowed:
+                continue
+            where = ", ".join(f"`{spelling}` at {rel}:{line}" for spelling, line in found)
+            problems.append(
+                f"file-name: {where} in `{owner}` builds a path from what is no constant"
+                + (f" (the allowlist has {allowed})" if allowed else "")
+            )
+    if root == ROOT:
+        problems += [
+            f"file-name: the allowlist entry for `{owner}` in {rel} matches nothing; remove it"
+            for rel, owner in sorted(set(FILE_NAME_ALLOWLIST) - seen)
+        ]
+    return problems
 
 
 def source_files(root: Path):
@@ -2055,6 +2231,7 @@ def main() -> int:
     notify_problems = check_notify_order(root)
     raw_seconds_problems = check_raw_seconds(root)
     temporal_problems = check_temporal_arith(root)
+    file_name_problems = check_file_names(root)
     swallow_problems = check_swallowed_lookups(root)
     default_problems = check_silent_defaults(root)
     query_text_problems = check_query_text(root)
@@ -2079,6 +2256,7 @@ def main() -> int:
         + notify_problems
         + raw_seconds_problems
         + temporal_problems
+        + file_name_problems
         + swallow_problems
         + default_problems
     )
@@ -2212,6 +2390,13 @@ def main() -> int:
             )
         if raw_seconds_problems:
             print("\nfix: convert the caller's seconds with `convert::duration_from_seconds`")
+        if file_name_problems:
+            print(
+                "\nfix: name the file of a table or index with `table_names::StoredNames` and "
+                "any other file that belongs to a user's name with `table_names::record_file`; "
+                "take a path that a store listed with `Path::parse`; then list the function in "
+                "FILE_NAME_ALLOWLIST with what makes its path safe"
+            )
         return 1
     kinds = [entry[0] for entry in read_consumed(consumed)]
     print(
