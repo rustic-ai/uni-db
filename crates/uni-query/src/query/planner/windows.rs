@@ -47,7 +47,7 @@ pub(super) fn contains_window(expr: &Expr) -> bool {
 /// Adds each window function in `expr` to `windows`, once.
 fn collect(expr: &Expr, windows: &mut Vec<Expr>) {
     if is_window(expr) {
-        if !windows.contains(expr) {
+        if !windows.iter().any(|window| window.is_same(expr)) {
             windows.push(expr.clone());
         }
         return;
@@ -86,7 +86,7 @@ fn holds_subquery(expr: &Expr) -> bool {
 /// A part that `rewrite` answers is replaced and not looked into. Unlike
 /// [`Expr::map_children_in_scope`] this enters the body of a comprehension, a
 /// quantifier and a `reduce`, where the outer names it reads are.
-fn rewrite_with_bound(
+pub(super) fn rewrite_with_bound(
     expr: Expr,
     bound: &[&str],
     rewrite: &dyn Fn(&Expr, &[&str]) -> Option<Expr>,
@@ -142,7 +142,7 @@ fn rewrite_with_bound(
 }
 
 /// Whether `expr` reads one of `names`.
-fn reads_any(expr: &Expr, names: &[&str]) -> bool {
+pub(super) fn reads_any(expr: &Expr, names: &[&str]) -> bool {
     !names.is_empty()
         && expr
             .free_variables()
@@ -201,11 +201,7 @@ impl ClauseWindows {
             operands: Vec::new(),
             grouping: grouping.map(|(keys, aggregates)| {
                 let mut columns: Vec<String> = Vec::new();
-                for column in keys
-                    .iter()
-                    .map(Expr::to_string_repr)
-                    .chain(aggregates.iter().map(aggregate_column_name))
-                {
+                for column in keys.iter().chain(aggregates).map(Expr::column_name) {
                     if !columns.contains(&column) {
                         columns.push(column);
                     }
@@ -223,20 +219,6 @@ impl ClauseWindows {
                 resolve_aliases(&window, projections, scope)?
             };
             let call = planned.call(source)?;
-            // Only the constants of `takes_constant` are still spelled out, and
-            // the text a column is named by has no parentheses.
-            let column = call.to_string_repr();
-            if planned
-                .windows
-                .iter()
-                .any(|(_, other)| *other != call && other.to_string_repr() == column)
-            {
-                return Err(anyhow!(
-                    "SyntaxError: InvalidWindowFunction - `{}` and another window function \
-                     differ only in how a constant argument is computed; write its value",
-                    window.to_string_repr()
-                ));
-            }
             planned.windows.push((window, call));
         }
         Ok(planned)
@@ -306,7 +288,11 @@ impl ClauseWindows {
         ) {
             return Ok(expr);
         }
-        if let Some((_, column)) = self.operands.iter().find(|(operand, _)| *operand == expr) {
+        if let Some((_, column)) = self
+            .operands
+            .iter()
+            .find(|(operand, _)| operand.is_same(&expr))
+        {
             return Ok(Expr::Variable(column.clone()));
         }
         let column = format!("__window_operand_{}", self.operands.len());
@@ -334,8 +320,8 @@ impl ClauseWindows {
             replace_aggregates_with_columns(&expr),
             &[],
             &|part, bound| {
-                (grouping.keys.contains(part) && !reads_any(part, bound))
-                    .then(|| Expr::Variable(part.to_string_repr()))
+                (grouping.keys.iter().any(|key| key.is_same(part)) && !reads_any(part, bound))
+                    .then(|| Expr::Variable(part.column_name()))
             },
         );
         let computed: Vec<String> = self.columns(0).collect();
@@ -358,7 +344,7 @@ impl ClauseWindows {
         self.windows
             .iter()
             .skip(skip)
-            .map(|(_, call)| call.to_string_repr())
+            .map(|(_, call)| call.column_name())
     }
 
     /// The columns of the windows that only `ORDER BY` has.
@@ -369,8 +355,12 @@ impl ClauseWindows {
     /// `expr` with each window replaced by the column it is computed into.
     pub(super) fn replace(&self, expr: &Expr) -> Expr {
         if is_window(expr) {
-            if let Some((_, call)) = self.windows.iter().find(|(written, _)| written == expr) {
-                return Expr::Variable(call.to_string_repr());
+            if let Some((_, call)) = self
+                .windows
+                .iter()
+                .find(|(written, _)| written.is_same(expr))
+            {
+                return Expr::Variable(call.column_name());
             }
             return expr.clone();
         }
@@ -433,9 +423,16 @@ impl ClauseWindows {
                     .collect(),
             }
         };
+        // `ORDER BY max(a)` is the projected `max(n.i)` where `a` names `n.i`.
+        let mut window_exprs: Vec<Expr> = Vec::new();
+        for call in calls() {
+            if !window_exprs.iter().any(|other| other.is_same(call)) {
+                window_exprs.push(call.clone());
+            }
+        }
         LogicalPlan::Window {
             input: Box::new(input),
-            window_exprs: calls().cloned().collect(),
+            window_exprs,
         }
     }
 }
@@ -466,7 +463,7 @@ fn resolve_aliases(
     let renamed = || {
         projections.iter().filter_map(|(source, alias)| {
             let alias = alias.as_deref()?;
-            (source.to_string_repr() != alias).then_some((alias, source))
+            (source.column_name() != alias).then_some((alias, source))
         })
     };
     if holds_subquery(window) {

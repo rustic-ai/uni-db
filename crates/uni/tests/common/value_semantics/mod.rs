@@ -21,6 +21,7 @@
 
 mod check;
 mod equality;
+mod expression_identity;
 mod functions;
 mod kernels;
 mod one_evaluator;

@@ -249,9 +249,10 @@ fn collect_expr_parameters(expr: &Expr, names: &mut Vec<String>) {
 ///
 /// Example: `RETURN r AS rel ORDER BY rel.id` becomes `ORDER BY r.id` so Sort can run
 /// before the final RETURN projection without losing alias semantics.
+///
+/// `aliases` is keyed by [`Expr::column_name`], which for an alias is the alias.
 fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Expr>) -> Expr {
-    let repr = expr.to_string_repr();
-    if let Some(rewritten) = aliases.get(&repr) {
+    if let Some(rewritten) = aliases.get(&expr.column_name()) {
         return rewritten.clone();
     }
 
@@ -351,7 +352,7 @@ fn order_by_columns(
     let mut columns = HashMap::new();
     for (i, ((expr, _), out)) in projected.iter().zip(output_names).enumerate() {
         if !rebound_by_another(i, expr) {
-            columns.insert(expr.to_string_repr(), Expr::Variable(out.clone()));
+            columns.insert(expr.column_name(), Expr::Variable(out.clone()));
         }
     }
     // An alias names its column even where it spells another projection's
@@ -610,7 +611,7 @@ fn extract_inner_aggregates_rec(expr: &Expr, out: &mut Vec<Expr>) {
 }
 
 /// Return a copy of `expr` with every inner aggregate FunctionCall replaced by
-/// `Expr::Variable(aggregate_column_name(agg))`.
+/// `Expr::Variable(agg.column_name())`.
 ///
 /// For `ListComprehension`/`Quantifier`/`Reduce`, only the `list` field is
 /// rewritten (the body references the loop variable, not outer-scope columns).
@@ -621,13 +622,11 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
         Expr::FunctionCall {
             name, window_spec, ..
         } if window_spec.is_none() && is_aggregate_function_name(name) => {
-            Expr::Variable(aggregate_column_name(expr))
+            Expr::Variable(expr.column_name())
         }
         // Subquery aggregates likewise. `map_children` never descends into
         // them, so they must be rewritten here or not at all.
-        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => {
-            Expr::Variable(aggregate_column_name(expr))
-        }
+        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => Expr::Variable(expr.column_name()),
         // Everything else rewrites its in-scope children. The scoped map leaves
         // comprehension bodies alone — they reference the loop variable, not a
         // column the aggregation stage emits.
@@ -635,6 +634,28 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
             .clone()
             .map_children_in_scope(&mut |child| replace_aggregates_with_columns(&child)),
     }
+}
+
+/// `expr` over the output of an `Aggregate` grouped by `keys`.
+///
+/// Its grouping keys and its aggregates are read from their columns. A variable
+/// and its property are left, as they have the name their column has, and so is
+/// a constant.
+fn over_groups(expr: &Expr, keys: &[Expr]) -> Expr {
+    let over_keys = windows::rewrite_with_bound(expr.clone(), &[], &|part, bound| {
+        let is_constant = matches!(part, Expr::Literal(_) | Expr::Parameter(_));
+        // The arguments of an aggregate are read below the grouping.
+        let is_aggregate = matches!(
+            part,
+            Expr::FunctionCall { name, window_spec: None, .. } if is_aggregate_function_name(name)
+        );
+        if part.is_named_column() || is_constant || is_aggregate {
+            return Some(part.clone());
+        }
+        let is_key = keys.iter().any(|key| key.is_same(part));
+        (is_key && !windows::reads_any(part, bound)).then(|| Expr::Variable(part.column_name()))
+    });
+    replace_aggregates_with_columns(&over_keys)
 }
 
 /// Check if an expression contains any aggregate function (recursively).
@@ -698,7 +719,7 @@ fn collect_aggregate_reprs(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
         // An aggregate contributes its own repr; its arguments are grouped over.
         Expr::FunctionCall { name, .. } if is_aggregate_function_name(name) => {
-            out.insert(expr.to_string_repr());
+            out.insert(expr.column_name());
         }
         other => other.for_each_child_in_scope(&mut |child| {
             collect_aggregate_reprs(child, out);
@@ -727,7 +748,7 @@ fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
                 _ => None,
             };
             out.push(NonAggregateRef::Property {
-                repr: expr.to_string_repr(),
+                repr: expr.column_name(),
                 base_var,
             });
         }
@@ -745,7 +766,7 @@ fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
 /// Validate compound aggregate expressions: non-aggregate refs must be
 /// individually present in the group_by as simple variables or properties.
 fn validate_compound_aggregates(compound_agg_exprs: &[Expr], group_by: &[Expr]) -> Result<()> {
-    let group_by_reprs: HashSet<String> = group_by.iter().map(|e| e.to_string_repr()).collect();
+    let group_by_reprs: HashSet<String> = group_by.iter().map(Expr::column_name).collect();
     for expr in compound_agg_exprs {
         let mut refs = Vec::new();
         collect_non_aggregate_refs(expr, &mut refs);
@@ -3959,7 +3980,7 @@ impl QueryPlanner {
                         // (a variable's name, without the backticks it may be written in)
                         let effective_alias = alias.clone().or_else(|| match expr {
                             Expr::Variable(name) => Some(name.clone()),
-                            _ => source_text.clone(),
+                            _ => source_text.clone().or_else(|| Some(expr.to_string_repr())),
                         });
                         projections.push((expr.clone(), effective_alias));
                         if contains_window(expr) {
@@ -3967,8 +3988,7 @@ impl QueryPlanner {
                             // aggregates it reads are computed by the grouping.
                             for inner in grouped_aggregates(expr) {
                                 has_agg = true;
-                                let repr = inner.to_string_repr();
-                                if projected_aggregate_reprs.insert(repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
                                 }
                             }
@@ -3977,8 +3997,9 @@ impl QueryPlanner {
                         {
                             // Bare aggregate — push directly
                             has_agg = true;
-                            aggregates.push(expr.clone());
-                            projected_aggregate_reprs.insert(expr.to_string_repr());
+                            if projected_aggregate_reprs.insert(expr.column_name()) {
+                                aggregates.push(expr.clone());
+                            }
                         } else if expr.is_aggregate(&is_plugin_aggregate)
                             || contains_aggregate_recursive(expr)
                         {
@@ -3987,16 +4008,14 @@ impl QueryPlanner {
                             has_agg = true;
                             compound_agg_exprs.push(expr.clone());
                             for inner in extract_inner_aggregates(expr) {
-                                let repr = inner.to_string_repr();
-                                if !projected_aggregate_reprs.contains(&repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
-                                    projected_aggregate_reprs.insert(repr);
                                 }
                             }
-                        } else if !group_by.contains(expr) {
+                        } else if !group_by.iter().any(|key| key.is_same(expr)) {
                             group_by.push(expr.clone());
                             if matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
-                                projected_simple_reprs.insert(expr.to_string_repr());
+                                projected_simple_reprs.insert(expr.column_name());
                             }
                         }
 
@@ -4045,6 +4064,7 @@ impl QueryPlanner {
             has_agg.then_some((group_by.as_slice(), aggregates.as_slice())),
             vars_in_scope,
         )?;
+        let keys = group_by.clone();
         if has_agg {
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
@@ -4056,10 +4076,9 @@ impl QueryPlanner {
         let written = projections.clone();
         // Which projections read a window, whose column is then in its place.
         let mut reads_window = Vec::with_capacity(projections.len());
-        for (expr, alias) in &mut projections {
+        for (expr, _) in &mut projections {
             let reads = contains_window(expr);
             if reads {
-                alias.get_or_insert_with(|| expr.to_string_repr());
                 *expr = windows.output(expr)?;
             }
             reads_window.push(reads);
@@ -4086,18 +4105,7 @@ impl QueryPlanner {
                         // In aggregate contexts, aliases must resolve to the
                         // post-aggregate output columns, not raw aggregate calls.
                         let rewritten = if has_agg && !reads_window {
-                            if expr.is_aggregate(&is_plugin_aggregate)
-                                && !is_compound_aggregate(expr)
-                            {
-                                Expr::Variable(aggregate_column_name(expr))
-                            } else if is_compound_aggregate(expr)
-                                || (!expr.is_aggregate(&is_plugin_aggregate)
-                                    && contains_aggregate_recursive(expr))
-                            {
-                                replace_aggregates_with_columns(expr)
-                            } else {
-                                Expr::Variable(expr.to_string_repr())
-                            }
+                            over_groups(expr, &keys)
                         } else {
                             expr.clone()
                         };
@@ -4145,9 +4153,7 @@ impl QueryPlanner {
                 // DISTINCT allows ORDER BY on the same projected expression
                 // even when underlying variables are not otherwise visible.
                 let matches_projected_expr = return_clause.distinct
-                    && written
-                        .iter()
-                        .any(|(expr, _)| expr.to_string_repr() == item.expr.to_string_repr());
+                    && written.iter().any(|(expr, _)| expr.is_same(&item.expr));
                 if !matches_projected_expr {
                     validate_expression_variables(&item.expr, &order_by_scope)?;
                     validate_expression(&item.expr, &order_by_scope)?;
@@ -4179,7 +4185,7 @@ impl QueryPlanner {
                             expr = windows.output(&expr)?;
                         }
                         if has_agg {
-                            expr = replace_aggregates_with_columns(&expr);
+                            expr = over_groups(&expr, &keys);
                         }
                         Ok(SortItem {
                             expr,
@@ -4224,24 +4230,8 @@ impl QueryPlanner {
                 .into_iter()
                 .zip(reads_window)
                 .map(|((expr, alias), reads_window)| {
-                    if !has_agg || reads_window {
-                        (expr, alias)
-                    } else if expr.is_aggregate(&is_plugin_aggregate)
-                        && !is_compound_aggregate(&expr)
-                    {
-                        // Bare aggregate — replace with column reference
-                        (Expr::Variable(aggregate_column_name(&expr)), alias)
-                    } else if is_compound_aggregate(&expr)
-                        || (!expr.is_aggregate(&is_plugin_aggregate)
-                            && contains_aggregate_recursive(&expr))
-                    {
-                        // Compound aggregate — replace inner aggregates with
-                        // column references, keep outer expression for Project
-                        (replace_aggregates_with_columns(&expr), alias)
-                    } else if !matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
-                        // A grouping key: the aggregate schema no longer has
-                        // the variables its expression reads.
-                        (Expr::Variable(expr.to_string_repr()), alias)
+                    if has_agg && !reads_window {
+                        (over_groups(&expr, &keys), alias)
                     } else {
                         (expr, alias)
                     }
@@ -4251,7 +4241,7 @@ impl QueryPlanner {
             // Each column is named as `plan_project_from_input` names it.
             output_names = final_projections
                 .iter()
-                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.to_string_repr()))
+                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.column_name()))
                 .collect();
 
             plan = LogicalPlan::Project {
@@ -9337,8 +9327,7 @@ impl QueryPlanner {
                             // OVER ()`) are computed by the grouping.
                             for inner in grouped_aggregates(expr) {
                                 has_agg = true;
-                                let repr = inner.to_string_repr();
-                                if projected_aggregate_reprs.insert(repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
                                 }
                             }
@@ -9347,8 +9336,9 @@ impl QueryPlanner {
                         {
                             // Bare aggregate — push directly
                             has_agg = true;
-                            aggregates.push(expr.clone());
-                            projected_aggregate_reprs.insert(expr.to_string_repr());
+                            if projected_aggregate_reprs.insert(expr.column_name()) {
+                                aggregates.push(expr.clone());
+                            }
                         } else if expr.is_aggregate(&is_plugin_aggregate)
                             || contains_aggregate_recursive(expr)
                         {
@@ -9356,16 +9346,14 @@ impl QueryPlanner {
                             has_agg = true;
                             compound_agg_exprs.push(expr.clone());
                             for inner in extract_inner_aggregates(expr) {
-                                let repr = inner.to_string_repr();
-                                if !projected_aggregate_reprs.contains(&repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
-                                    projected_aggregate_reprs.insert(repr);
                                 }
                             }
-                        } else if !group_by.contains(expr) {
+                        } else if !group_by.iter().any(|key| key.is_same(expr)) {
                             group_by.push(expr.clone());
                             if matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
-                                projected_simple_reprs.insert(expr.to_string_repr());
+                                projected_simple_reprs.insert(expr.column_name());
                             }
                         }
 
@@ -9465,6 +9453,7 @@ impl QueryPlanner {
         }
 
         if has_agg {
+            let keys = group_by.clone();
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
                 group_by,
@@ -9481,21 +9470,7 @@ impl QueryPlanner {
                     if contains_window(expr) {
                         return Ok((windows.output(expr)?, alias.clone()));
                     }
-                    Ok(
-                        if expr.is_aggregate(&is_plugin_aggregate) && !is_compound_aggregate(expr) {
-                            // Bare aggregate — reference by column name
-                            (Expr::Variable(aggregate_column_name(expr)), alias.clone())
-                        } else if is_compound_aggregate(expr)
-                            || (!expr.is_aggregate(&is_plugin_aggregate)
-                                && contains_aggregate_recursive(expr))
-                        {
-                            // Compound aggregate — replace inner aggregates with
-                            // column references, keep outer expression
-                            (replace_aggregates_with_columns(expr), alias.clone())
-                        } else {
-                            (Expr::Variable(expr.to_string_repr()), alias.clone())
-                        },
-                    )
+                    Ok((over_groups(expr, &keys), alias.clone()))
                 })
                 .collect::<Result<_>>()?;
             plan = LogicalPlan::Project {
@@ -9569,12 +9544,7 @@ impl QueryPlanner {
                 .iter()
                 .map(|(expr, alias)| match alias {
                     Some(a) => a.clone(),
-                    None if expr.is_aggregate(&is_plugin_aggregate)
-                        && !is_compound_aggregate(expr) =>
-                    {
-                        aggregate_column_name(expr)
-                    }
-                    None => expr.to_string_repr(),
+                    None => expr.column_name(),
                 })
                 .collect();
             let with_order_aliases = order_by_columns(&projections, &output_names);
@@ -10278,7 +10248,7 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         LogicalPlan::Project { projections, .. } => Some(
             projections
                 .iter()
-                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.to_string_repr()))
+                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.column_name()))
                 .collect(),
         ),
         LogicalPlan::Aggregate {
@@ -10286,8 +10256,8 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
             aggregates,
             ..
         } => {
-            let mut names: Vec<String> = group_by.iter().map(|e| e.to_string_repr()).collect();
-            names.extend(aggregates.iter().map(|e| e.to_string_repr()));
+            let mut names: Vec<String> = group_by.iter().map(Expr::column_name).collect();
+            names.extend(aggregates.iter().map(Expr::column_name));
             Some(names)
         }
         // Row-preserving wrappers: the columns are whatever the input projects.
@@ -10371,16 +10341,6 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         | LogicalPlan::LocyModelInvoke { .. }
         | LogicalPlan::LocyGenerate { .. } => None,
     }
-}
-
-/// Get the expected column name for an aggregate expression.
-///
-/// This is the single source of truth for aggregate column naming, used by:
-/// - Logical planner (to create column references)
-/// - Physical planner (to rename DataFusion's auto-generated column names)
-/// - Fallback executor (to name result columns)
-pub fn aggregate_column_name(expr: &Expr) -> String {
-    expr.to_string_repr()
 }
 
 /// Output produced by `EXPLAIN` — a human-readable plan with index and cost info.
@@ -13697,8 +13657,8 @@ impl TraversalEndpoints {
 ///
 /// `bindings` is the relationship -> endpoints map. `renames` exists because
 /// this pass runs *after* planning: an `Aggregate`'s output columns were already
-/// named by `Expr::to_string_repr()`, and the projection above refers to them by
-/// that rendered string. Rewriting `collect(startNode(e).name)` into
+/// named by [`Expr::column_name`], and the projection above refers to them by
+/// that name. Rewriting `collect(startNode(e).name)` into
 /// `collect(x.name)` therefore changes the column's name out from under its own
 /// consumer, which surfaces as `No field named "collect(startNode(e).name)"`.
 /// Recording old-repr -> new-repr here and applying it to every expression above
@@ -13714,6 +13674,19 @@ struct EndpointScope {
 fn rewrite_scoped(expr: Expr, scope: &EndpointScope) -> Expr {
     let expr = rewrite_endpoint_calls(expr, &scope.bindings);
     apply_renames(expr, &scope.renames)
+}
+
+/// [`rewrite_scoped`] for an expression whose column is named by it.
+///
+/// The new name is kept for the nodes above, which read the column.
+fn rewrite_and_rename(expr: Expr, scope: &mut EndpointScope) -> Expr {
+    let before = expr.column_name();
+    let after = rewrite_scoped(expr, scope);
+    let name = after.column_name();
+    if before != name {
+        scope.renames.insert(before, name);
+    }
+    after
 }
 
 /// Apply [`rewrite_scoped`] through an `Option<Expr>`.
@@ -14103,10 +14076,27 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
         }
         LogicalPlan::Project { input, projections } => {
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
+            // Above, only what this node puts out has a name: an alias keeps the
+            // one it gives, even where it repeats that of a renamed column.
+            let mut renames = HashMap::new();
             let projections: Vec<(Expr, Option<String>)> = projections
                 .into_iter()
-                .map(|(expr, alias)| (rewrite_scoped(expr, endpoints), alias))
+                .map(|(expr, alias)| {
+                    let before = alias.is_none().then(|| expr.column_name());
+                    let expr = rewrite_scoped(expr, endpoints);
+                    if let Some(before) = before {
+                        let name = expr.column_name();
+                        if before != name {
+                            renames.insert(before, name);
+                        }
+                    }
+                    (expr, alias)
+                })
                 .collect();
+            let forwards_all = projections.iter().any(|(e, _)| matches!(e, Expr::Wildcard));
+            if !forwards_all {
+                endpoints.renames = renames;
+            }
             narrow_endpoints_through_projection(endpoints, &projections);
             LogicalPlan::Project { input, projections }
         }
@@ -14131,22 +14121,13 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
             // the projection above refers to them by that name, so a rewrite here
             // has to be published upward or it renames a column its own consumer
             // is still looking for.
-            let rewrite_and_record = |expr: Expr, scope: &mut EndpointScope| -> Expr {
-                let before = expr.to_string_repr();
-                let after = rewrite_scoped(expr, scope);
-                let after_repr = after.to_string_repr();
-                if before != after_repr {
-                    scope.renames.insert(before, after_repr);
-                }
-                after
-            };
             let group_by: Vec<Expr> = group_by
                 .into_iter()
-                .map(|expr| rewrite_and_record(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             let aggregates = aggregates
                 .into_iter()
-                .map(|expr| rewrite_and_record(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             // Only the grouping keys survive an aggregation, so a binding
             // outlives it on exactly the terms a projection would give it.
@@ -14166,7 +14147,7 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
             let window_exprs = window_exprs
                 .into_iter()
-                .map(|expr| rewrite_scoped(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             LogicalPlan::Window {
                 input,

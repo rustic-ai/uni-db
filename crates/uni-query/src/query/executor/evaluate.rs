@@ -285,7 +285,7 @@ impl Executor {
         Box::pin(async move {
             // First check if the expression itself is already pre-computed in the row
             if !matches!(expr, Expr::Literal(_) | Expr::Parameter(_))
-                && let Some(val) = scope.get(&expr.to_string_repr())
+                && let Some(val) = scope.get(&expr.column_name())
             {
                 return Ok(Cow::Borrowed(val));
             }

@@ -34,7 +34,7 @@ use crate::functions::Compiled;
 use anyhow::{Result, anyhow};
 use datafusion::common::{Column, ScalarValue};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, col, expr::InList, lit,
+    ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, expr::InList, lit,
 };
 use datafusion::prelude::ExprFunctionExt;
 use std::hash::{Hash, Hasher};
@@ -511,9 +511,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             // If this function has a window spec, it should have been computed by a Window node
             // below in the plan. Treat it as a column reference to that computed result.
             if window_spec.is_some() {
-                // The column name is the string representation of the window function
-                let col_name = expr.to_string_repr();
-                Ok(col(&col_name))
+                Ok(DfExpr::Column(Column::from_name(expr.column_name())))
             } else {
                 translate_function_call(name, args, *distinct, context)
             }

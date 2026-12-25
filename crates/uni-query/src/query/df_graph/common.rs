@@ -2095,7 +2095,7 @@ pub fn infer_logical_plan_schema(
         let fields: Vec<Field> = projections
             .iter()
             .map(|(expr, alias)| {
-                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
                 let dt = infer_expr_type(expr, schema_info, &scopes);
                 Field::new(name, dt, true)
             })

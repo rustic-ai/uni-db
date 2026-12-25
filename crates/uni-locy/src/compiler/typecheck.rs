@@ -594,7 +594,7 @@ fn fold_signature(def: &RuleDefinition) -> Vec<(String, String, bool, bool)> {
                 *distinct,
                 !args.is_empty(),
             ),
-            other => (fold.name.clone(), other.to_string_repr(), false, false),
+            other => (fold.name.clone(), other.identity(), false, false),
         })
         .collect();
     signature.sort();

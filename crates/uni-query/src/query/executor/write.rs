@@ -1631,8 +1631,16 @@ impl Executor {
             AstConstraintType::Check => {
                 let expression =
                     expression.ok_or_else(|| anyhow!("CHECK constraint requires an expression"))?;
+                // The constraint is kept as the text its evaluator reads. That
+                // text tells no name from a literal, so a second name, which
+                // the evaluator refuses, is quoted: `` n.a = `5` `` is not 5.
+                let names = expression.free_variables().names;
                 ConstraintType::Check {
-                    expression: expression.to_string_repr(),
+                    expression: if names.len() > 1 {
+                        expression.identity()
+                    } else {
+                        expression.to_string_repr()
+                    },
                 }
             }
         };

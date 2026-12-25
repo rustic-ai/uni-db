@@ -2402,7 +2402,7 @@ impl Executor {
                         &rows,
                         params,
                     )?;
-                    let column = window_expr.to_string_repr();
+                    let column = window_expr.column_name();
                     for (&row_idx, value) in row_indices.iter().zip(folded) {
                         rows[row_idx].insert(column.clone(), value);
                     }
@@ -2583,8 +2583,7 @@ impl Executor {
                     };
 
                     // Add window function result to row
-                    // Use the window expression's string representation as the column name
-                    let col_name = window_expr.to_string_repr();
+                    let col_name = window_expr.column_name();
                     rows[row_idx].insert(col_name, window_value);
                 }
             }
@@ -2864,7 +2863,7 @@ impl Executor {
             let mut keys = Vec::new();
             for item in order_by {
                 let val = row
-                    .get(&item.expr.to_string_repr())
+                    .get(&item.expr.column_name())
                     .cloned()
                     .unwrap_or(Value::Null);
                 let val = if val.is_null() {
@@ -2911,12 +2910,10 @@ impl Executor {
     ) -> HashMap<String, Value> {
         let mut res_row = HashMap::new();
         for (i, expr) in group_by.iter().enumerate() {
-            res_row.insert(expr.to_string_repr(), key_vals[i].clone());
+            res_row.insert(expr.column_name(), key_vals[i].clone());
         }
         for (i, expr) in aggregates.iter().enumerate() {
-            // Use aggregate_column_name to ensure consistency with planner
-            let col_name = crate::query::planner::aggregate_column_name(expr);
-            res_row.insert(col_name, accs[i].finish());
+            res_row.insert(expr.column_name(), accs[i].finish());
         }
         res_row
     }
@@ -3048,7 +3045,7 @@ impl Executor {
                 let val = self
                     .evaluate_expr(expr, &m, prop_manager, params, ctx)
                     .await?;
-                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
                 row.insert(name, val);
             }
             results.push(row);

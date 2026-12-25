@@ -57,8 +57,7 @@ use crate::query::df_graph::{
 };
 use crate::query::planner::{
     COL_FWD, ImportKind, LogicalPlan, STRUCT_ONLY_SENTINEL, WITH_PASSTHROUGH_SENTINEL,
-    aggregate_column_name, collect_properties_from_plan, projection_columns,
-    reconcile_passthrough_properties,
+    collect_properties_from_plan, projection_columns, reconcile_passthrough_properties,
 };
 use anyhow::{Result, anyhow};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -7252,7 +7251,7 @@ impl HybridPhysicalPlanner {
                 );
             }
 
-            let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+            let name = alias.clone().unwrap_or_else(|| expr.column_name());
             exprs.push((physical_expr, name));
         }
 
@@ -7408,7 +7407,7 @@ impl HybridPhysicalPlanner {
                 physical_expr
             };
 
-            let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+            let name = alias.clone().unwrap_or_else(|| expr.column_name());
             exprs.push((physical_expr, name));
         }
 
@@ -7543,7 +7542,7 @@ impl HybridPhysicalPlanner {
         use crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler;
         let mut groups = EquivalenceGroups::default();
         for expr in group_by {
-            let name = expr.to_string_repr();
+            let name = expr.column_name();
             let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &schema);
             let expr = expr.as_ref();
 
@@ -7650,7 +7649,7 @@ impl HybridPhysicalPlanner {
 
         // DataFusion's AggregateExec auto-generates column names from physical
         // expressions (e.g. `count(Int32(1))`), but the logical plan's projection
-        // expects names like `COUNT(n)`. Add a renaming projection to bridge this.
+        // expects `Expr::column_name`. Add a renaming projection to bridge this.
         let agg_schema = agg_exec.schema();
         let mut proj_exprs = groups.outputs(&agg_schema, num_group_by + num_aggregates);
         for (aggregate, i) in aggregates.iter().zip(num_group_by..) {
@@ -7661,8 +7660,7 @@ impl HybridPhysicalPlanner {
             if is_sum_aggregate(aggregate) {
                 col_expr = sum_of_nothing_is_zero(col_expr, field.data_type())?;
             }
-            // Rename aggregate column to expected Cypher name
-            proj_exprs.push((col_expr, aggregate_column_name(aggregate)));
+            proj_exprs.push((col_expr, aggregate.column_name()));
         }
 
         Ok(Arc::new(ProjectionExec::try_new(proj_exprs, agg_exec)?))
@@ -8758,7 +8756,7 @@ impl HybridPhysicalPlanner {
             };
 
             // Get the output name
-            let alias = expr.to_string_repr();
+            let alias = expr.column_name();
 
             // Create the window expression using DataFusion's create_window_expr
             let window_expr = create_window_expr(
@@ -10947,7 +10945,7 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         LogicalPlan::Project { input, projections } => {
             let below = collect_plan_variables(input);
             for (expr, alias) in projections {
-                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
                 if matches!(expr, Expr::Variable(v) if below.contains(&format!("{v}._vid"))) {
                     insert_node_var(&name, out);
                 } else {

@@ -192,7 +192,7 @@ pub(super) fn read_renamed_parameters(plan: &mut LogicalPlan) {
                 if matches!(expr, Expr::Variable(_)) {
                     continue;
                 }
-                let name = expr.to_string_repr();
+                let name = expr.column_name();
                 if in_expr(expr, input, &[]) {
                     alias.get_or_insert(name);
                 }
@@ -244,7 +244,7 @@ pub(super) fn read_renamed_parameters(plan: &mut LogicalPlan) {
 
 /// Rewrites the arguments of an aggregation's functions.
 ///
-/// The nodes above know each result by the text of its call, so a projection
+/// The nodes above know each result by the name of its call, so a projection
 /// gives `count($l[i])` its old name `count(l[i])` back. Only with grouping keys
 /// that are plain names, which a projection passes on unchanged.
 fn in_aggregate(plan: &mut LogicalPlan) {
@@ -259,14 +259,14 @@ fn in_aggregate(plan: &mut LogicalPlan) {
     if !group_by.iter().all(|key| matches!(key, Expr::Variable(_))) {
         return;
     }
-    let names: Vec<String> = aggregates.iter().map(Expr::to_string_repr).collect();
+    let names: Vec<String> = aggregates.iter().map(Expr::column_name).collect();
     let mut rewritten = aggregates.clone();
     let mut changed = false;
     for aggregate in &mut rewritten {
         changed |= in_expr(aggregate, input, &[]);
     }
     // `count(l[i])` beside `count($l[i])` would become two columns of one name.
-    let distinct: HashSet<String> = rewritten.iter().map(Expr::to_string_repr).collect();
+    let distinct: HashSet<String> = rewritten.iter().map(Expr::column_name).collect();
     if !changed || distinct.len() < rewritten.len() {
         return;
     }
@@ -275,7 +275,7 @@ fn in_aggregate(plan: &mut LogicalPlan) {
     let results = aggregates
         .iter()
         .zip(names)
-        .map(|(aggregate, name)| (Expr::Variable(aggregate.to_string_repr()), Some(name)));
+        .map(|(aggregate, name)| (Expr::Variable(aggregate.column_name()), Some(name)));
     let projections = keys.chain(results).collect();
     let input = Box::new(std::mem::replace(plan, LogicalPlan::Empty));
     *plan = LogicalPlan::Project { input, projections };
