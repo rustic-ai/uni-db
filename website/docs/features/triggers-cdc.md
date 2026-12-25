@@ -34,9 +34,9 @@ one fixed schema:
 | `event_kind` | `UInt8` | `1` node create, `2` node update, `3` node delete, `4` edge create, `5` edge update, `6` edge delete, `8` label added, `9` label removed |
 | `vid_or_eid` | `Int64` | Vertex id for node events, edge id for edge events |
 | `label` | `Utf8` | The label for node events, the edge type for edge events |
-| `property` | `Utf8` | Always the empty string |
-| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, as a CypherValue-encoded map. Null for a create |
-| `new_value` | `LargeBinary`, nullable | Always null |
+| `changed_properties` | `List<Utf8>`, nullable | The names of the properties whose value differs between `old_value` and `new_value`, sorted. See [What changed](#what-changed) |
+| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, as a CypherValue-encoded map. Null for a create and a label change |
+| `new_value` | `LargeBinary`, nullable | The entity's user properties after the transaction, encoded the same way. Null for a delete and a label change |
 | `properties_new` | `LargeBinary`, nullable | Post-mutation values of the properties that some trigger predicate references (`n.x`), as a CypherValue-encoded map. Otherwise null |
 | `properties_old` | `LargeBinary`, nullable | Pre-image values of the properties that some trigger predicate references (`old.x`). Otherwise null |
 
@@ -60,6 +60,27 @@ A write to an entity that already existed before the transaction is an
 and carries none. A delete carries the pre-image of what it deleted. This
 holds whether the entity's committed state is still in memory (L0) or has
 already been flushed to storage (L1). See [Pre-images](#pre-images).
+
+### What changed
+
+`changed_properties` compares `old_value` with `new_value`; a property that is
+null and one that is absent are the same.
+
+- For an update it lists what the whole transaction changed. Setting a
+  property to the value it has, or changing it and changing it back, is no
+  change, so the list of an update can be empty.
+- For a create it lists every property the entity has, for a delete every
+  property it had. For a label change it is empty: what else the transaction
+  changed is in the vertex's update row.
+- It is null only in an event that an earlier release deferred to disk
+  (`TriggerOutcome::Defer`), which did not record it.
+
+`new_value` is the state the commit leaves. For a CRDT property that is the
+merge with the committed state, not the value the statement wrote.
+
+The rows are built only for the events that some trigger selects by kind,
+label or edge type, and property list. With a CDC output they are built for
+every write.
 
 ### Pre-images
 
@@ -352,8 +373,8 @@ Each commit becomes one `CdcBatch`:
 
 - `mutations`: the event rows described in [Mutation events](#mutation-events).
   With CDC alone, no trigger predicate references properties, so
-  `properties_new` and `properties_old` are null. The pre-image in
-  `old_value` is still populated.
+  `properties_new` and `properties_old` are null. `old_value`, `new_value` and
+  `changed_properties` are still populated.
 - `lsn_start`: the database version the transaction started from.
 - `lsn_end`: the database version after the commit.
 - `commit_timestamp`.
@@ -434,7 +455,8 @@ not through a transaction, and commits on its own. Once it is visible it emits:
   `"bulk-load"`;
 - a `NODE_CREATE` row per vertex and label and an `EDGE_CREATE` row per edge,
   read back from storage in chunks of at most 4096 rows. A load's events are
-  never held in memory at once. `old_value` and `properties_old` are null;
+  never held in memory at once. `old_value` and `properties_old` are null,
+  `new_value` and `changed_properties` as for any create;
   `properties_new` follows the same predicate-referenced rule as a commit.
 - After-phase triggers fire once per chunk, so a large load reaches a trigger
   as several batches.

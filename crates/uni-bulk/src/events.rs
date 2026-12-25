@@ -30,7 +30,7 @@ use arrow_array::{
 use futures::StreamExt;
 use uni_common::Properties;
 use uni_common::core::id::{Eid, Vid};
-use uni_plugin_host::triggers::{CreatedEdge, CreatedVertex, MutationEvents};
+use uni_plugin_host::triggers::{CreatedEdge, CreatedVertex, MutationEvents, TriggerRouter};
 use uni_store::backend::table_names;
 use uni_store::backend::types::{CmpOp, FilterExpr, Scalar, ScanRequest};
 use uni_store::storage::manager::StorageManager;
@@ -247,8 +247,9 @@ impl LoadEventReader {
 
     /// The next chunk of events, `None` once every row was read.
     ///
-    /// Properties are decoded only when `properties_referenced` (the keys some
-    /// trigger predicate reads) is non-empty, and only those keys are kept.
+    /// `properties_referenced` are the keys some trigger predicate reads. With
+    /// `only_for`, rows that no after-phase trigger of that router selects are
+    /// left out, and their properties not decoded.
     ///
     /// # Errors
     ///
@@ -257,6 +258,7 @@ impl LoadEventReader {
     pub async fn next_chunk(
         &mut self,
         properties_referenced: &HashSet<String>,
+        only_for: Option<&TriggerRouter>,
     ) -> Result<Option<MutationEvents>> {
         loop {
             if let Some((batch, offset)) = self.pending.take() {
@@ -266,8 +268,8 @@ impl LoadEventReader {
                     self.pending = Some((batch, offset + len));
                 }
                 let events = match self.phase {
-                    Phase::Vertices => vertex_events(&chunk, properties_referenced)?,
-                    Phase::Edges => edge_events(&chunk, properties_referenced)?,
+                    Phase::Vertices => vertex_events(&chunk, properties_referenced, only_for)?,
+                    Phase::Edges => edge_events(&chunk, properties_referenced, only_for)?,
                     Phase::Done => unreachable!("no batch is pending once done"),
                 };
                 if events.is_empty() {
@@ -333,20 +335,15 @@ impl LoadEventReader {
     }
 }
 
-/// Decode row `i` of a `props_json` column, or `None` when properties are
-/// not wanted or the cell is null.
-fn props_at(
-    col: &LargeBinaryArray,
-    i: usize,
-    properties_referenced: &HashSet<String>,
-) -> Result<Option<Properties>> {
-    if properties_referenced.is_empty() || col.is_null(i) {
-        return Ok(None);
+/// Decode row `i` of a `props_json` column; a null cell holds no properties.
+fn props_at(col: &LargeBinaryArray, i: usize) -> Result<Properties> {
+    if col.is_null(i) {
+        return Ok(Properties::new());
     }
     match uni_common::cypher_value_codec::decode(col.value(i))
         .map_err(|e| anyhow!("bulk load events: props_json does not decode: {e}"))?
     {
-        uni_common::Value::Map(map) => Ok(Some(map)),
+        uni_common::Value::Map(map) => Ok(map),
         other => Err(anyhow!(
             "bulk load events: props_json is not a map: {other:?}"
         )),
@@ -363,6 +360,7 @@ fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
 fn vertex_events(
     batch: &RecordBatch,
     properties_referenced: &HashSet<String>,
+    only_for: Option<&TriggerRouter>,
 ) -> Result<MutationEvents> {
     let vids = column::<UInt64Array>(batch, "_vid")?;
     let labels = column::<ListArray>(batch, "labels")?;
@@ -373,7 +371,7 @@ fn vertex_events(
         if deleted.value(i) {
             continue;
         }
-        let row_labels = if labels.is_null(i) {
+        let row_labels: Vec<String> = if labels.is_null(i) {
             Vec::new()
         } else {
             let values = labels.value(i);
@@ -383,10 +381,13 @@ fn vertex_events(
                 .ok_or_else(|| anyhow!("bulk load events: labels are not strings"))?;
             strings.iter().flatten().map(str::to_owned).collect()
         };
+        if only_for.is_some_and(|router| !router.wants_created_vertex(&row_labels)) {
+            continue;
+        }
         vertices.push(CreatedVertex {
             vid: Vid::new(vids.value(i)),
             labels: row_labels,
-            properties: props_at(props, i, properties_referenced)?,
+            properties: props_at(props, i)?,
         });
     }
     Ok(MutationEvents::creates(vertices, [], properties_referenced))
@@ -395,6 +396,7 @@ fn vertex_events(
 fn edge_events(
     batch: &RecordBatch,
     properties_referenced: &HashSet<String>,
+    only_for: Option<&TriggerRouter>,
 ) -> Result<MutationEvents> {
     let eids = column::<UInt64Array>(batch, "_eid")?;
     let types = column::<StringArray>(batch, "type")?;
@@ -405,10 +407,13 @@ fn edge_events(
         if deleted.value(i) {
             continue;
         }
+        if only_for.is_some_and(|router| !router.wants_created_edge(types.value(i))) {
+            continue;
+        }
         edges.push(CreatedEdge {
             eid: Eid::new(eids.value(i)),
             edge_type: types.value(i).to_owned(),
-            properties: props_at(props, i, properties_referenced)?,
+            properties: props_at(props, i)?,
         });
     }
     Ok(MutationEvents::creates([], edges, properties_referenced))

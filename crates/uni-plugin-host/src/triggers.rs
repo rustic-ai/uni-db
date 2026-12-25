@@ -26,7 +26,7 @@
 //!   `cypher_expr_to_df` → DataFusion `PhysicalExpr`, and evaluated
 //!   against the per-row event batch in `filter_for`. Predicates may
 //!   reference the event-row columns (`event_kind`, `vid_or_eid`,
-//!   `label`, `property`, `old_value`, `new_value`) as well as
+//!   `label`, `changed_properties`, `old_value`, `new_value`) as well as
 //!   per-entity properties: `n.foo` reads the new (post-mutation)
 //!   property value, `old.foo` reads the pre-image. Referenced
 //!   property keys are tracked in `RouteEntry::properties_referenced`
@@ -63,6 +63,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
 use crate::shutdown::ShutdownHandle;
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{BooleanArray, Int64Array, LargeBinaryArray, RecordBatch, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::PhysicalExpr;
@@ -91,12 +92,21 @@ const PHASE_COUNT: usize = 4;
 ///
 /// Also used by the CDC delivery path (M11 FU-4) so subscribers
 /// receive events in the same shape triggers do.
+///
+/// There is one row per entity and label. `old_value` and `new_value` are the
+/// entity's properties before and after the transaction, as CypherValue maps;
+/// `changed_properties` names those that differ, sorted. It is null where the
+/// state before is unknown: in a deferral that an earlier release stored.
 pub fn event_row_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("event_kind", DataType::UInt8, false),
         Field::new("vid_or_eid", DataType::Int64, false),
         Field::new("label", DataType::Utf8, false),
-        Field::new("property", DataType::Utf8, false),
+        Field::new(
+            "changed_properties",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
         Field::new("old_value", DataType::LargeBinary, true),
         Field::new("new_value", DataType::LargeBinary, true),
         // Per-row property bags carrying a CypherValue-encoded
@@ -453,15 +463,25 @@ impl RouteEntry {
         true
     }
 
-    /// True when `row` is one this route's subscription selects.
+    /// True when this route's subscription selects a `kind` event under
+    /// `label_or_type` that changed the properties `changed`.
     ///
     /// A route with a property list takes an update only when one of the
     /// listed properties changed. The list says nothing about creates, deletes
-    /// and relabels, which it lets through.
-    fn selects(&self, row: &MutationRow) -> bool {
-        self.matches(row.event_kind, &row.label_or_type)
-            && match (&self.property_filter, &row.changed) {
-                (Some(listed), Some(changed)) => listed.iter().any(|p| changed.contains(p)),
+    /// and relabels, nor about an update whose changes are unknown (`None`):
+    /// it lets them through.
+    fn selects(
+        &self,
+        kind: TriggerEventMask,
+        label_or_type: &str,
+        changed: Option<&[String]>,
+    ) -> bool {
+        let updates = TriggerEventMask::NODE_UPDATE.union(TriggerEventMask::EDGE_UPDATE);
+        self.matches(kind, label_or_type)
+            && match (&self.property_filter, changed) {
+                (Some(listed), Some(changed)) if updates.contains(kind) => {
+                    listed.iter().any(|p| changed.contains(p))
+                }
                 _ => true,
             }
     }
@@ -669,7 +689,7 @@ impl TriggerRouter {
                             reason: format!(
                                 "predicate_source compile failed: {e}. \
                                  Supported references: event-row columns \
-                                 (event_kind, vid_or_eid, label, property, \
+                                 (event_kind, vid_or_eid, label, changed_properties, \
                                  old_value, new_value) and entity property \
                                  references `n.<prop>` (post-mutation) / \
                                  `old.<prop>` (pre-image)."
@@ -757,12 +777,7 @@ impl TriggerRouter {
             TriggerEventMask::NODE_UPDATE,
             TriggerEventMask::NODE_DELETE,
         ];
-        let unlabelled = [String::new()];
-        let labels = if labels.is_empty() {
-            &unlabelled[..]
-        } else {
-            labels
-        };
+        let labels = row_labels(labels);
         self.by_phase.iter().flatten().any(|route| {
             kinds
                 .iter()
@@ -784,19 +799,20 @@ impl TriggerRouter {
             .collect()
     }
 
-    /// The properties some trigger's property list names, across all phases.
+    /// True if some trigger's subscription, in any phase, selects a `kind`
+    /// event under `label_or_type` that changed the properties `changed`.
     ///
-    /// [`MutationEvents::from_l0_with_probe`] compares these with the
-    /// pre-image of each update, for the property lists to select by.
-    #[must_use]
-    pub fn properties_watched(&self) -> HashSet<String> {
+    /// Selection only: a predicate needs the row to be evaluated on.
+    fn selects(
+        &self,
+        kind: TriggerEventMask,
+        label_or_type: &str,
+        changed: Option<&[String]>,
+    ) -> bool {
         self.by_phase
             .iter()
             .flatten()
-            .filter_map(|entry| entry.property_filter.as_ref())
-            .flatten()
-            .cloned()
-            .collect()
+            .any(|route| route.selects(kind, label_or_type, changed))
     }
 
     /// The name of a synchronous `BeforeMutation` / `BeforeCommit` trigger
@@ -837,6 +853,22 @@ impl TriggerRouter {
             .iter()
             .flat_map(|&phase| &self.by_phase[phase_index(phase)])
             .any(|entry| entry.matches(kind, label_or_type))
+    }
+
+    /// True if some after-phase trigger would receive a create row of a vertex
+    /// with `labels`; see [`Self::wants_after_event`].
+    #[must_use]
+    pub fn wants_created_vertex(&self, labels: &[String]) -> bool {
+        row_labels(labels)
+            .iter()
+            .any(|label| self.wants_after_event(TriggerEventMask::NODE_CREATE, label))
+    }
+
+    /// True if some after-phase trigger would receive the create row of an
+    /// edge of type `edge_type`; see [`Self::wants_after_event`].
+    #[must_use]
+    pub fn wants_created_edge(&self, edge_type: &str) -> bool {
+        self.wants_after_event(TriggerEventMask::EDGE_CREATE, edge_type)
     }
 
     /// True if some trigger is registered in an after phase
@@ -1199,9 +1231,8 @@ pub struct CreatedVertex {
     pub vid: uni_common::Vid,
     /// Its labels; one event row is emitted per label.
     pub labels: Vec<String>,
-    /// Its properties, when they were read (only needed when some trigger
-    /// predicate references a property).
-    pub properties: Option<Properties>,
+    /// Its properties.
+    pub properties: Properties,
 }
 
 /// An edge for [`MutationEvents::creates`].
@@ -1211,21 +1242,24 @@ pub struct CreatedEdge {
     pub eid: uni_common::Eid,
     /// Its edge type name.
     pub edge_type: String,
-    /// Its properties, when they were read; see [`CreatedVertex::properties`].
-    pub properties: Option<Properties>,
+    /// Its properties.
+    pub properties: Properties,
 }
 
+#[derive(Clone)]
 struct MutationRow {
     event_kind: TriggerEventMask,
     vid_or_eid: i64,
     /// For NODE_* events: the affected label (one row per label).
     /// For EDGE_* events: the edge type.
     label_or_type: String,
-    /// Pre-image properties when known (probe was supplied and the
-    /// vertex/edge existed before this tx); `None` otherwise. The
-    /// `BeforeCommit` dispatch path serializes this into the
-    /// `old_value` Arrow column.
-    old_value: Option<Vec<u8>>,
+    /// The encoded properties before the transaction, for the `old_value`
+    /// column. `None` for a create, for a label change, and when no probe
+    /// was supplied.
+    old_value: Option<Arc<[u8]>>,
+    /// The encoded properties the transaction leaves, for the `new_value`
+    /// column. `None` for a delete and for a label change.
+    new_value: Option<Arc<[u8]>>,
     /// Post-mutation property map filtered to the predicate-referenced
     /// keys; serialized into the `properties_new` LargeBinary column.
     /// `None` when no trigger references any property.
@@ -1235,36 +1269,41 @@ struct MutationRow {
     /// `None` when no trigger references any property or the entity
     /// did not pre-exist.
     old_properties: Option<Properties>,
-    /// For an update whose pre-image is known: which of the properties some
-    /// trigger's list names have another value than before. `None` for every
-    /// other row.
-    changed: Option<Arc<HashSet<String>>>,
+    /// The properties whose value differs between the two states, sorted.
+    /// `None` when no probe was supplied, so the state before is unknown.
+    changed: Option<Arc<[String]>>,
 }
 
-/// Which of `watched` differ between the pre-image `old` and the row `new`.
+/// The properties that differ between the rows `old` and `new`, sorted.
 ///
 /// A null and an absent property are the same. Every write stores the whole
 /// row, so `new` also holds the properties the statement did not touch: the
 /// values are compared, not the keys, and setting a property to the value it
 /// has is no change.
-fn changed_properties(
-    watched: &HashSet<String>,
-    old: Option<&Properties>,
-    new: Option<&Properties>,
-) -> Arc<HashSet<String>> {
-    let value = |props: Option<&Properties>, key: &str| {
-        props
-            .and_then(|p| p.get(key))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    Arc::new(
-        watched
-            .iter()
-            .filter(|key| !same_value(&value(old, key), &value(new, key)))
-            .cloned()
-            .collect(),
-    )
+fn changed_properties(old: Option<&Properties>, new: Option<&Properties>) -> Arc<[String]> {
+    fn value<'a>(props: Option<&'a Properties>, key: &str) -> &'a Value {
+        props.and_then(|p| p.get(key)).unwrap_or(&Value::Null)
+    }
+    let mut names: Vec<String> = old
+        .into_iter()
+        .chain(new)
+        .flat_map(|props| props.keys())
+        .filter(|key| !same_value(value(old, key), value(new, key)))
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.into()
+}
+
+/// The labels a vertex has event rows under: its own, or the empty one.
+fn row_labels(labels: &[String]) -> &[String] {
+    static UNLABELLED: [String; 1] = [String::new()];
+    if labels.is_empty() {
+        &UNLABELLED
+    } else {
+        labels
+    }
 }
 
 /// True when `a` and `b` are the same property value.
@@ -1669,14 +1708,6 @@ impl PreExistingProbe {
         self.edges.contains_key(&eid)
     }
 
-    fn edge_old_bytes(&self, eid: uni_common::Eid) -> Option<Vec<u8>> {
-        self.edges.get(&eid).map(serialize_properties)
-    }
-
-    fn vertex_old_bytes(&self, vid: uni_common::Vid) -> Option<Vec<u8>> {
-        self.vertices.get(&vid).map(serialize_properties)
-    }
-
     /// Borrow the captured pre-image properties for `vid`, when the
     /// vertex pre-existed in committed state. Used by
     /// [`MutationEvents::from_l0_with_probe`] to populate the
@@ -1695,12 +1726,12 @@ impl PreExistingProbe {
     }
 }
 
-/// The pre-image of an element, as the trigger event's `old_value` holds it.
+/// The properties of an element, as `old_value` and `new_value` hold them.
 ///
 /// A map in the encoding of [`uni_common::cypher_value_codec`], which holds
 /// every property exactly.
-fn serialize_properties(props: &Properties) -> Vec<u8> {
-    uni_common::cypher_value_codec::encode(&uni_common::Value::Map(props.clone()))
+fn serialize_properties(props: Properties) -> Arc<[u8]> {
+    cypher_value_codec::encode(&Value::Map(props)).into()
 }
 
 impl MutationEvents {
@@ -1710,7 +1741,7 @@ impl MutationEvents {
     /// [`Self::from_l0_with_probe`] with `probe = None`.
     #[must_use]
     pub fn from_l0(l0: &L0Buffer) -> Self {
-        Self::from_l0_with_probe(l0, None, &HashSet::new(), &HashSet::new(), &|_| None)
+        Self::from_l0_with_probe(l0, None, &HashSet::new(), None, &|_| None)
     }
 
     /// Drain the tx-private L0 buffer into a typed event log.
@@ -1730,24 +1761,34 @@ impl MutationEvents {
     /// Rows come in a fixed order: vertex writes, vertex deletes, label
     /// changes, edge writes, edge deletes, each by id.
     ///
-    /// `properties_watched` are the properties triggers list
-    /// ([`TriggerRouter::properties_watched`]); each update is compared with
-    /// its pre-image on them.
+    /// With `only_for`, only the rows that router's triggers select are built:
+    /// a write no trigger watches costs no copy, comparison or encoding of its
+    /// properties. CDC, which delivers every row, passes `None`.
     #[must_use]
     pub fn from_l0_with_probe(
         l0: &L0Buffer,
         probe: Option<&PreExistingProbe>,
         properties_referenced: &HashSet<String>,
-        properties_watched: &HashSet<String>,
+        only_for: Option<&TriggerRouter>,
         resolve_edge_type: &dyn Fn(u32) -> Option<String>,
     ) -> Self {
-        /// The entries of `map`, by id.
-        fn by_id<K: Ord + Copy, V>(map: &HashMap<K, V>) -> Vec<(&K, &V)> {
-            let mut entries: Vec<_> = map.iter().collect();
+        /// `entries` in the order of their ids.
+        fn by_id<'a, K: Ord + Copy, V>(
+            entries: impl Iterator<Item = (&'a K, &'a V)>,
+        ) -> Vec<(&'a K, &'a V)> {
+            let mut entries: Vec<_> = entries.collect();
             entries.sort_unstable_by_key(|(id, _)| **id);
             entries
         }
-        let mut rows: Vec<MutationRow> = Vec::with_capacity(l0.mutation_count);
+        let wanted = |kind: TriggerEventMask, label_or_type: &str, changed: Option<&[String]>| {
+            only_for.is_none_or(|router| router.selects(kind, label_or_type, changed))
+        };
+        let wants_edges = only_for.is_none_or(TriggerRouter::wants_edge_events);
+        /// The labels `vid` has event rows under.
+        fn labels_of<'a>(l0: &'a L0Buffer, vid: &uni_common::Vid) -> &'a [String] {
+            row_labels(l0.vertex_labels.get(vid).map_or(&[][..], Vec::as_slice))
+        }
+        let mut rows: Vec<MutationRow> = Vec::new();
         let track_props = !properties_referenced.is_empty();
 
         // Extract the subset of `props` whose keys appear in
@@ -1774,90 +1815,72 @@ impl MutationEvents {
         // Vertex writes — CREATE if the probe says the vid didn't
         // pre-exist, UPDATE otherwise. Legacy callers with no probe
         // get UPDATE for every write.
-        for (vid, props) in by_id(&l0.vertex_properties) {
-            if l0.vertex_tombstones.contains(vid) {
+        let kind_of = |existed: bool| match (probe, existed) {
+            (Some(_), false) => TriggerEventMask::NODE_CREATE,
+            _ => TriggerEventMask::NODE_UPDATE,
+        };
+        let writes = l0.vertex_properties.iter().filter(|&(vid, _)| {
+            let kind = kind_of(probe.is_some_and(|p| p.vertex_pre_existed(*vid)));
+            !l0.vertex_tombstones.contains(vid)
+                && labels_of(l0, vid)
+                    .iter()
+                    .any(|label| wanted(kind, label, None))
+        });
+        for (vid, _) in by_id(writes) {
+            let stored = probe.and_then(|p| p.vertex_properties(*vid));
+            let kind = kind_of(stored.is_some());
+            let new = l0.vertex_row_over(*vid, stored);
+            let changed = probe.map(|_| changed_properties(stored, Some(&new)));
+            let labels: Vec<&String> = labels_of(l0, vid)
+                .iter()
+                .filter(|label| wanted(kind, label, changed.as_deref()))
+                .collect();
+            if labels.is_empty() {
                 continue;
             }
-            let id = vid_to_i64(*vid);
-            let labels = l0.vertex_labels.get(vid);
-            let (kind, old, old_props_map) = match probe {
-                Some(p) if p.vertex_pre_existed(*vid) => (
-                    TriggerEventMask::NODE_UPDATE,
-                    p.vertex_old_bytes(*vid),
-                    p.vertex_properties(*vid).and_then(filtered),
-                ),
-                Some(_) => (TriggerEventMask::NODE_CREATE, None, None),
-                None => (TriggerEventMask::NODE_UPDATE, None, None),
+            let row = MutationRow {
+                event_kind: kind,
+                vid_or_eid: vid_to_i64(*vid),
+                label_or_type: String::new(),
+                old_value: stored.cloned().map(serialize_properties),
+                new_properties: filtered(&new),
+                old_properties: stored.and_then(filtered),
+                new_value: Some(serialize_properties(new)),
+                changed,
             };
-            let new_props_map = filtered(props);
-            let changed = probe.filter(|p| p.vertex_pre_existed(*vid)).map(|p| {
-                changed_properties(properties_watched, p.vertex_properties(*vid), Some(props))
-            });
-            match labels {
-                Some(ls) if !ls.is_empty() => {
-                    for l in ls {
-                        rows.push(MutationRow {
-                            event_kind: kind,
-                            vid_or_eid: id,
-                            label_or_type: l.clone(),
-                            old_value: old.clone(),
-                            new_properties: new_props_map.clone(),
-                            old_properties: old_props_map.clone(),
-                            changed: changed.clone(),
-                        });
-                    }
-                }
-                _ => {
-                    rows.push(MutationRow {
-                        event_kind: kind,
-                        vid_or_eid: id,
-                        label_or_type: String::new(),
-                        old_value: old,
-                        new_properties: new_props_map,
-                        old_properties: old_props_map,
-                        changed,
-                    });
-                }
-            }
+            rows.extend(labels.into_iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
 
-        // Vertex deletes. `old_value` is the pre-tx property image when
-        // the probe captured it (the row is about to disappear).
+        // Vertex deletes: the pre-image alone, the row is about to disappear.
         let mut deleted: Vec<_> = l0.vertex_tombstones.iter().collect();
         deleted.sort_unstable();
         for vid in deleted {
-            let id = vid_to_i64(*vid);
-            let labels = l0.vertex_labels.get(vid);
-            let old = probe.and_then(|p| p.vertex_old_bytes(*vid));
-            let old_props_map = probe
-                .and_then(|p| p.vertex_properties(*vid))
-                .and_then(filtered);
-            match labels {
-                Some(ls) if !ls.is_empty() => {
-                    for l in ls {
-                        rows.push(MutationRow {
-                            event_kind: TriggerEventMask::NODE_DELETE,
-                            vid_or_eid: id,
-                            label_or_type: l.clone(),
-                            old_value: old.clone(),
-                            new_properties: None,
-                            old_properties: old_props_map.clone(),
-                            changed: None,
-                        });
-                    }
-                }
-                _ => {
-                    rows.push(MutationRow {
-                        event_kind: TriggerEventMask::NODE_DELETE,
-                        vid_or_eid: id,
-                        label_or_type: String::new(),
-                        old_value: old,
-                        new_properties: None,
-                        old_properties: old_props_map,
-                        changed: None,
-                    });
-                }
+            let kind = TriggerEventMask::NODE_DELETE;
+            let labels: Vec<&String> = labels_of(l0, vid)
+                .iter()
+                .filter(|label| wanted(kind, label, None))
+                .collect();
+            if labels.is_empty() {
+                continue;
             }
+            let stored = probe.and_then(|p| p.vertex_properties(*vid));
+            let row = MutationRow {
+                event_kind: kind,
+                vid_or_eid: vid_to_i64(*vid),
+                label_or_type: String::new(),
+                old_value: stored.cloned().map(serialize_properties),
+                new_value: None,
+                new_properties: None,
+                old_properties: stored.and_then(filtered),
+                changed: probe.map(|_| changed_properties(stored, None)),
+            };
+            rows.extend(labels.into_iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
 
         // Label changes (`SET n:L` / `REMOVE n:L`): one LABEL_ADDED or
@@ -1893,14 +1916,19 @@ impl MutationEvents {
                         .map(|l| (TriggerEventMask::LABEL_REMOVED, l)),
                 );
             for (kind, label) in changes {
+                if !wanted(kind, label, None) {
+                    continue;
+                }
                 rows.push(MutationRow {
                     event_kind: kind,
                     vid_or_eid: id,
                     label_or_type: label.clone(),
                     old_value: None,
+                    new_value: None,
                     new_properties: None,
                     old_properties: None,
-                    changed: None,
+                    // What else changed is in the vertex's update row.
+                    changed: Some(Vec::new().into()),
                 });
             }
         }
@@ -1908,7 +1936,7 @@ impl MutationEvents {
         // Edge writes — CREATE if not pre-existing, else UPDATE.
         // `old_value` carries the pre-image edge properties for UPDATE
         // and is `None` for CREATE.
-        for (eid, (_, _, type_id)) in by_id(&l0.edge_endpoints) {
+        for (eid, (_, _, type_id)) in by_id(l0.edge_endpoints.iter().filter(|_| wants_edges)) {
             if l0.tombstones.contains_key(eid) {
                 continue;
             }
@@ -1933,36 +1961,34 @@ impl MutationEvents {
             let Some(etype) = etype else {
                 continue;
             };
-            let (kind, old, old_props_map) = match probe {
-                Some(p) if p.edge_pre_existed(*eid) => (
-                    TriggerEventMask::EDGE_UPDATE,
-                    p.edge_old_bytes(*eid),
-                    p.edge_properties(*eid).and_then(filtered),
-                ),
-                Some(_) => (TriggerEventMask::EDGE_CREATE, None, None),
-                None => (TriggerEventMask::EDGE_UPDATE, None, None),
+            let stored = probe.and_then(|p| p.edge_properties(*eid));
+            let kind = match (probe, stored) {
+                (Some(_), None) => TriggerEventMask::EDGE_CREATE,
+                _ => TriggerEventMask::EDGE_UPDATE,
             };
-            let new_props_map = l0.edge_properties.get(eid).and_then(filtered);
+            if !wanted(kind, &etype, None) {
+                continue;
+            }
+            let new = l0.edge_row_over(*eid, stored);
+            let changed = probe.map(|_| changed_properties(stored, Some(&new)));
+            if !wanted(kind, &etype, changed.as_deref()) {
+                continue;
+            }
             rows.push(MutationRow {
                 event_kind: kind,
                 vid_or_eid: eid_to_i64(*eid),
                 label_or_type: etype,
-                old_value: old,
-                new_properties: new_props_map,
-                old_properties: old_props_map,
-                changed: probe.filter(|p| p.edge_pre_existed(*eid)).map(|p| {
-                    changed_properties(
-                        properties_watched,
-                        p.edge_properties(*eid),
-                        l0.edge_properties.get(eid),
-                    )
-                }),
+                old_value: stored.cloned().map(serialize_properties),
+                new_properties: filtered(&new),
+                old_properties: stored.and_then(filtered),
+                new_value: Some(serialize_properties(new)),
+                changed,
             });
         }
 
         // Edge deletes. `old_value` is the pre-tx property image when
         // the probe captured it.
-        for (eid, ts) in by_id(&l0.tombstones) {
+        for (eid, ts) in by_id(l0.tombstones.iter().filter(|_| wants_edges)) {
             // Same recovery as the write loop above: a delete records the type
             // id but often not the name, and a `type:<id>` placeholder never
             // matches a trigger's declared edge type, so `ON -[:R]` delete
@@ -1980,18 +2006,19 @@ impl MutationEvents {
                     );
                     format!("type:{}", ts.edge_type)
                 });
-            let old = probe.and_then(|p| p.edge_old_bytes(*eid));
-            let old_props_map = probe
-                .and_then(|p| p.edge_properties(*eid))
-                .and_then(filtered);
+            if !wanted(TriggerEventMask::EDGE_DELETE, &etype, None) {
+                continue;
+            }
+            let stored = probe.and_then(|p| p.edge_properties(*eid));
             rows.push(MutationRow {
                 event_kind: TriggerEventMask::EDGE_DELETE,
                 vid_or_eid: eid_to_i64(*eid),
                 label_or_type: etype,
-                old_value: old,
+                old_value: stored.cloned().map(serialize_properties),
+                new_value: None,
                 new_properties: None,
-                old_properties: old_props_map,
-                changed: None,
+                old_properties: stored.and_then(filtered),
+                changed: probe.map(|_| changed_properties(stored, None)),
             });
         }
 
@@ -2006,58 +2033,51 @@ impl MutationEvents {
     /// A create has no pre-image, so `old_value` and `properties_old` are
     /// null. `properties_new` carries the values of `properties_referenced`
     /// (the keys some trigger predicate reads) and is null when that set is
-    /// empty; an entity whose properties were not read (`None`) gets an empty
-    /// map then.
+    /// empty.
     #[must_use]
     pub fn creates(
         vertices: impl IntoIterator<Item = CreatedVertex>,
         edges: impl IntoIterator<Item = CreatedEdge>,
         properties_referenced: &HashSet<String>,
     ) -> Self {
-        let filtered = |props: Option<&Properties>| -> Option<Properties> {
-            if properties_referenced.is_empty() {
-                return None;
+        let created = |event_kind, vid_or_eid, properties: &Properties| {
+            let new = without_nulls(properties);
+            MutationRow {
+                event_kind,
+                vid_or_eid,
+                label_or_type: String::new(),
+                old_value: None,
+                new_properties: (!properties_referenced.is_empty()).then(|| {
+                    properties_referenced
+                        .iter()
+                        .filter_map(|k| Some((k.clone(), new.get(k)?.clone())))
+                        .collect()
+                }),
+                old_properties: None,
+                changed: Some(changed_properties(None, Some(&new))),
+                new_value: Some(serialize_properties(new)),
             }
-            let mut out = Properties::new();
-            if let Some(props) = props {
-                for k in properties_referenced {
-                    if let Some(v) = props.get(k) {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Some(out)
         };
         let mut rows = Vec::new();
         for v in vertices {
-            let new_properties = filtered(v.properties.as_ref());
-            let id = vid_to_i64(v.vid);
-            let labels = if v.labels.is_empty() {
-                vec![String::new()]
-            } else {
-                v.labels
-            };
-            for label in labels {
-                rows.push(MutationRow {
-                    event_kind: TriggerEventMask::NODE_CREATE,
-                    vid_or_eid: id,
-                    label_or_type: label,
-                    old_value: None,
-                    new_properties: new_properties.clone(),
-                    old_properties: None,
-                    changed: None,
-                });
-            }
+            let row = created(
+                TriggerEventMask::NODE_CREATE,
+                vid_to_i64(v.vid),
+                &v.properties,
+            );
+            rows.extend(row_labels(&v.labels).iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
         for e in edges {
             rows.push(MutationRow {
-                event_kind: TriggerEventMask::EDGE_CREATE,
-                vid_or_eid: eid_to_i64(e.eid),
-                new_properties: filtered(e.properties.as_ref()),
                 label_or_type: e.edge_type,
-                old_value: None,
-                old_properties: None,
-                changed: None,
+                ..created(
+                    TriggerEventMask::EDGE_CREATE,
+                    eid_to_i64(e.eid),
+                    &e.properties,
+                )
             });
         }
         Self { rows }
@@ -2115,7 +2135,7 @@ impl MutationEvents {
     fn filter_for(&self, entry: &RouteEntry) -> anyhow::Result<Option<RecordBatch>> {
         let mut cols = EventRowColumns::default();
         for row in &self.rows {
-            if entry.selects(row) {
+            if entry.selects(row.event_kind, &row.label_or_type, row.changed.as_deref()) {
                 cols.push_row(row);
             }
         }
@@ -2150,9 +2170,9 @@ struct EventRowColumns {
     kinds: Vec<u8>,
     ids: Vec<i64>,
     labels: Vec<String>,
-    properties: Vec<String>,
-    olds: Vec<Option<Vec<u8>>>,
-    news: Vec<Option<Vec<u8>>>,
+    changed: Vec<Option<Arc<[String]>>>,
+    olds: Vec<Option<Arc<[u8]>>>,
+    news: Vec<Option<Arc<[u8]>>>,
     props_new: Vec<Option<Vec<u8>>>,
     props_old: Vec<Option<Vec<u8>>>,
 }
@@ -2163,7 +2183,7 @@ impl EventRowColumns {
             kinds: Vec::with_capacity(cap),
             ids: Vec::with_capacity(cap),
             labels: Vec::with_capacity(cap),
-            properties: Vec::with_capacity(cap),
+            changed: Vec::with_capacity(cap),
             olds: Vec::with_capacity(cap),
             news: Vec::with_capacity(cap),
             props_new: Vec::with_capacity(cap),
@@ -2175,9 +2195,9 @@ impl EventRowColumns {
         self.kinds.push(mask_to_discriminant(row.event_kind));
         self.ids.push(row.vid_or_eid);
         self.labels.push(row.label_or_type.clone());
-        self.properties.push(String::new());
+        self.changed.push(row.changed.clone());
         self.olds.push(row.old_value.clone());
-        self.news.push(None);
+        self.news.push(row.new_value.clone());
         self.props_new.push(
             row.new_properties
                 .as_ref()
@@ -2206,17 +2226,26 @@ impl EventRowColumns {
         if self.kinds.is_empty() {
             return Ok(None);
         }
-        // Build a nullable `LargeBinary` column from a `Vec<Option<Vec<u8>>>`.
-        let large_binary = |col: &[Option<Vec<u8>>]| -> Arc<dyn arrow_array::Array> {
-            let refs: Vec<Option<&[u8]>> = col.iter().map(|o| o.as_deref()).collect();
+        /// A nullable `LargeBinary` column of `cells`.
+        fn large_binary<B: std::ops::Deref<Target = [u8]>>(
+            cells: &[Option<B>],
+        ) -> Arc<dyn arrow_array::Array> {
+            let refs: Vec<Option<&[u8]>> = cells.iter().map(Option::as_deref).collect();
             Arc::new(LargeBinaryArray::from(refs))
-        };
+        }
+        let mut changed = ListBuilder::new(StringBuilder::new());
+        for names in &self.changed {
+            for name in names.iter().flat_map(|names| names.iter()) {
+                changed.values().append_value(name);
+            }
+            changed.append(names.is_some());
+        }
 
         let columns: Vec<Arc<dyn arrow_array::Array>> = vec![
             Arc::new(UInt8Array::from(self.kinds)),
             Arc::new(Int64Array::from(self.ids)),
             Arc::new(arrow_array::StringArray::from(self.labels)),
-            Arc::new(arrow_array::StringArray::from(self.properties)),
+            Arc::new(changed.finish()),
             large_binary(&self.olds),
             large_binary(&self.news),
             large_binary(&self.props_new),
@@ -2686,7 +2715,7 @@ impl DeferralQueue {
                 continue;
             };
             // Re-decode the persisted MutationBatch from Arrow IPC.
-            let batch = match arrow_ipc_decode(&row.batch_ipc) {
+            let batch = match arrow_ipc_decode(&row.batch_ipc).and_then(in_current_schema) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(error = %e, "DeferralQueue: drop persisted item; IPC decode failed");
@@ -3009,6 +3038,22 @@ fn arrow_ipc_decode(bytes: &[u8]) -> Result<arrow_array::RecordBatch, String> {
 
 // ── Tests ──────────────────────────────────────────────────────────
 
+/// `batch` with the columns of [`event_row_schema`].
+///
+/// A deferral stored by a release before 7.0.0 has an empty `property` in
+/// place of `changed_properties`. What changed was not recorded, so the new
+/// column is null.
+fn in_current_schema(batch: RecordBatch) -> Result<RecordBatch, String> {
+    let Ok(at) = batch.schema().index_of("property") else {
+        return Ok(batch);
+    };
+    let schema = event_row_schema();
+    let mut columns = batch.columns().to_vec();
+    columns[at] = arrow_array::new_null_array(schema.field(at).data_type(), batch.num_rows());
+    RecordBatch::try_new(schema, columns)
+        .map_err(|e| format!("event row of an earlier release: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3256,18 +3301,18 @@ mod tests {
                 CreatedVertex {
                     vid: uni_common::Vid::new(1),
                     labels: vec!["A".into(), "B".into()],
-                    properties: Some(props.clone()),
+                    properties: props.clone(),
                 },
                 CreatedVertex {
                     vid: uni_common::Vid::new(2),
                     labels: Vec::new(),
-                    properties: None,
+                    properties: Properties::new(),
                 },
             ],
             [CreatedEdge {
                 eid: uni_common::Eid::new(9),
                 edge_type: "R".into(),
-                properties: Some(props),
+                properties: props.clone(),
             }],
             &HashSet::from(["x".to_owned()]),
         );
@@ -3303,12 +3348,29 @@ mod tests {
             decoded,
             Value::Map([("x".to_owned(), Value::Int(1))].into_iter().collect())
         );
-        assert!(news.is_valid(2), "an unread vertex gets an empty bag");
+        assert!(
+            news.is_valid(2),
+            "a vertex without properties gets an empty bag"
+        );
+        assert_eq!(new_values(&batch)[0], Some(Value::Map(props)));
+        assert_eq!(new_values(&batch)[2], Some(Value::Map(Properties::new())));
+        let names = |names: &[&str]| -> Option<Vec<String>> {
+            Some(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        assert_eq!(
+            changed_names(&batch),
+            [
+                names(&["x", "y"]),
+                names(&["x", "y"]),
+                names(&[]),
+                names(&["x", "y"])
+            ]
+        );
         let none = MutationEvents::creates(
             [CreatedVertex {
                 vid: uni_common::Vid::new(1),
                 labels: vec!["A".into()],
-                properties: None,
+                properties: Properties::new(),
             }],
             [],
             &HashSet::new(),
@@ -3389,15 +3451,8 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect()
         };
-        let watched = HashSet::from(["x".to_owned(), "c".to_owned()]);
-        let changed = |old: &Properties, new: &Properties| {
-            let mut names: Vec<_> = changed_properties(&watched, Some(old), Some(new))
-                .iter()
-                .cloned()
-                .collect();
-            names.sort_unstable();
-            names
-        };
+        let changed =
+            |old: &Properties, new: &Properties| changed_properties(Some(old), Some(new)).to_vec();
         let state = |json: &str| {
             let json: serde_json::Value = serde_json::from_str(json).unwrap();
             Value::from(json)
@@ -3414,12 +3469,108 @@ mod tests {
         let text = props(&[("x", Value::Int(1)), ("c", Value::String(ab.to_owned()))]);
         assert!(changed(&old, &text).is_empty(), "one state as text");
         let other = props(&[("x", Value::Null), ("c", state(ab)), ("y", Value::Int(3))]);
-        assert_eq!(changed(&old, &other), ["x"], "`y` is not watched");
-        assert!(
-            changed(&other, &props(&[("c", state(ab))])).is_empty(),
+        assert_eq!(changed(&old, &other), ["x", "y"]);
+        assert_eq!(
+            changed(&other, &props(&[("c", state(ab))])),
+            ["y"],
             "a null and an absent property are the same"
         );
         assert_eq!(changed(&old, &Properties::new()), ["c", "x"]);
+    }
+
+    /// The decoded `new_value` of every row.
+    fn new_values(batch: &RecordBatch) -> Vec<Option<Value>> {
+        batch
+            .column_by_name("new_value")
+            .and_then(|c| c.as_any().downcast_ref::<LargeBinaryArray>())
+            .expect("new_value is LargeBinary")
+            .iter()
+            .map(|cell| cell.map(|bytes| cypher_value_codec::decode(bytes).unwrap()))
+            .collect()
+    }
+
+    /// The `changed_properties` of every row.
+    fn changed_names(batch: &RecordBatch) -> Vec<Option<Vec<String>>> {
+        batch
+            .column_by_name("changed_properties")
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::ListArray>())
+            .expect("changed_properties is a list")
+            .iter()
+            .map(|cell| {
+                cell.map(|names| {
+                    names
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .expect("of strings")
+                        .iter()
+                        .map(|n| n.unwrap().to_owned())
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// A write no trigger selects builds no row; one that is selected carries
+    /// both states and what differs.
+    #[test]
+    fn rows_are_built_for_the_triggers_that_take_them() {
+        let vid = uni_common::Vid::new(3);
+        let props = |x: i64| Properties::from([("x".to_owned(), Value::Int(x))]);
+        let mut tx = L0Buffer::new(0, None);
+        tx.update_vertex_with_labels(vid, props(2), &["V".to_owned(), "W".to_owned()]);
+        let probe = PreExistingProbe {
+            vertices: HashMap::from([(vid, props(1))]),
+            ..PreExistingProbe::default()
+        };
+        let none = HashSet::new();
+        let rows = |router: Option<&TriggerRouter>| {
+            MutationEvents::from_l0_with_probe(&tx, Some(&probe), &none, router, &|_| None)
+        };
+        assert_eq!(rows(None).len(), 2, "CDC takes every row");
+        let on_other = router_with(TriggerEventMask::NODE_UPDATE, Some(&["Other"]));
+        assert!(rows(Some(&on_other)).is_empty());
+        let on_create = router_with(TriggerEventMask::NODE_CREATE, Some(&["V"]));
+        assert!(rows(Some(&on_create)).is_empty());
+        let mut on_y = router_with(TriggerEventMask::NODE_UPDATE, Some(&["V"]));
+        on_y.by_phase[0][0].property_filter = Some(vec!["y".to_owned()]);
+        assert!(rows(Some(&on_y)).is_empty(), "only `x` changed");
+
+        let on_v = router_with(TriggerEventMask::NODE_UPDATE, Some(&["V"]));
+        let batch = rows(Some(&on_v)).materialize_all().unwrap().unwrap();
+        assert_eq!(new_values(&batch), [Some(Value::Map(props(2)))]);
+        assert_eq!(changed_names(&batch), [Some(vec!["x".to_owned()])]);
+    }
+
+    /// A deferral an earlier release stored is delivered, its changes unknown.
+    #[test]
+    fn an_earlier_event_row_gets_the_current_columns() {
+        let events = MutationEvents::creates(
+            [CreatedVertex {
+                vid: uni_common::Vid::new(1),
+                labels: vec!["A".into()],
+                properties: Properties::new(),
+            }],
+            [],
+            &HashSet::new(),
+        );
+        let current = events.materialize_all().unwrap().unwrap();
+        let at = current.schema().index_of("changed_properties").unwrap();
+        let mut fields: Vec<Field> = current
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields[at] = Field::new("property", DataType::Utf8, false);
+        let mut columns = current.columns().to_vec();
+        columns[at] = Arc::new(arrow_array::StringArray::from(vec![""]));
+        let earlier = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+        let read = in_current_schema(earlier).unwrap();
+        assert_eq!(read.schema(), event_row_schema());
+        assert_eq!(changed_names(&read), [None]);
+        assert_eq!(read.column(0), current.column(0));
+        assert_eq!(in_current_schema(current.clone()).unwrap(), current);
     }
 
     /// A vertex the transaction created has no committed state to read.

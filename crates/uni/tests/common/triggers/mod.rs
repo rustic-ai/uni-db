@@ -13,5 +13,6 @@ pub mod trigger_predicate;
 pub mod trigger_predicate_properties;
 pub mod trigger_properties;
 pub mod trigger_selector_colon;
+pub mod trigger_states;
 pub mod trigger_vertex_probe_cost;
 pub mod wal_recovery_announce_resilience;

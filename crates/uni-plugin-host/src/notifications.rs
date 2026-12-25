@@ -36,7 +36,7 @@ pub struct CommitNotification {
     pub causal_version: u64,
     /// Per-row mutation events for this commit, in the canonical
     /// `event_row_schema` shape (`event_kind`,
-    /// `vid_or_eid`, `label`, `property`, `old_value`, `new_value`,
+    /// `vid_or_eid`, `label`, `changed_properties`, `old_value`, `new_value`,
     /// `properties_new`, `properties_old`).
     ///
     /// `Some` only when at least one [`CdcOutputProvider`] is

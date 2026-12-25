@@ -726,6 +726,59 @@ impl L0Buffer {
         props.max(labels)
     }
 
+    /// The properties vertex `vid` has once this buffer commits over `stored`.
+    ///
+    /// `stored` is its committed row, `None` for a new vertex. A CRDT merges
+    /// with the stored state, as the commit merges it, unless this buffer
+    /// removed the property first. Removed properties are left out.
+    #[must_use]
+    pub fn vertex_row_over(&self, vid: Vid, stored: Option<&Properties>) -> Properties {
+        self.row_over(self.vertex_properties.get(&vid), stored, |key| {
+            self.vertex_removals.contains(vid, key)
+        })
+    }
+
+    /// Edge form of [`Self::vertex_row_over`].
+    #[must_use]
+    pub fn edge_row_over(&self, eid: Eid, stored: Option<&Properties>) -> Properties {
+        self.row_over(self.edge_properties.get(&eid), stored, |key| {
+            self.edge_removals.contains(eid, key)
+        })
+    }
+
+    fn row_over(
+        &self,
+        written: Option<&Properties>,
+        stored: Option<&Properties>,
+        removed: impl Fn(&str) -> bool,
+    ) -> Properties {
+        let mut row = Properties::new();
+        for (key, value) in written.into_iter().flatten() {
+            if value.is_null() {
+                continue;
+            }
+            // Anything but a map answers without decoding.
+            let older = stored.and_then(|s| s.get(key)).filter(|older| {
+                *older != value
+                    && !removed(key)
+                    && try_as_crdt(value).is_some()
+                    && try_as_crdt(older).is_some()
+            });
+            let Some(older) = older else {
+                row.insert(key.clone(), value.clone());
+                continue;
+            };
+            let mut merged = Properties::from([(key.clone(), older.clone())]);
+            Self::merge_crdt_properties(
+                &mut merged,
+                Properties::from([(key.clone(), value.clone())]),
+                self.plugin_registry.as_ref(),
+            );
+            row.extend(merged);
+        }
+        row
+    }
+
     /// Merge CRDT properties into an existing property map.
     /// Attempts CRDT merge if both values are valid CRDTs, falls back to overwrite.
     ///

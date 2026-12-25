@@ -352,10 +352,15 @@ impl AnnouncedLoad {
             if shutdown.is_signalled() {
                 return interrupted();
             }
+            // CDC takes every row; triggers, only those they select.
+            let only_for = match (&cdc_stream, &triggers) {
+                (None, Some((router, _))) => Some(router),
+                _ => None,
+            };
             let next = tokio::select! {
                 biased;
                 _ = shutdown_rx.recv() => return interrupted(),
-                next = load.reader.next_chunk(&props_referenced) => next,
+                next = load.reader.next_chunk(&props_referenced, only_for) => next,
             };
             let events = match next {
                 Ok(Some(events)) => events,

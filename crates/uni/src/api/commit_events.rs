@@ -135,11 +135,12 @@ pub(crate) async fn extract(
     }
 
     // Includes the CDC path: when triggers aren't registered but CDC
-    // subscribers are, we still extract events (with no property bag — the
-    // trigger predicate gate is the only consumer of `properties_referenced`).
+    // subscribers are, we still extract events (with no predicate bag: a
+    // trigger predicate is the only reader of `properties_referenced`).
     let l0 = tx_l0.read();
     let props_referenced = router.properties_referenced();
-    let props_watched = router.properties_watched();
+    // CDC takes every row; triggers, only those they select.
+    let only_for = (!cdc_active).then_some(router);
     // #233: the edge type NAME may be missing from `edge_types`, but
     // the type id is always carried in `edge_endpoints`. Give the
     // event builder a schema-backed resolver so it never falls back to
@@ -152,7 +153,7 @@ pub(crate) async fn extract(
         &l0,
         probe_opt.as_ref(),
         &props_referenced,
-        &props_watched,
+        only_for,
         &resolve_edge_type,
     ))
 }

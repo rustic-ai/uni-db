@@ -232,7 +232,7 @@ async fn cdc_runtime_delivers_mutation_rows() -> Result<()> {
             "event_kind",
             "vid_or_eid",
             "label",
-            "property",
+            "changed_properties",
             "old_value",
             "new_value",
             "properties_new",

@@ -310,9 +310,14 @@ impl<'a> TriggerContext<'a> {
 /// Batch of mutation events delivered to a trigger.
 ///
 /// The batch's `RecordBatch` schema is host-defined and stable:
-/// `event_kind | vid_or_eid | label | property | old_value | new_value | …`.
-/// `old_value` holds the entity's committed properties as a map in the
-/// CypherValue codec (`uni_common::cypher_value_codec::decode`).
+/// `event_kind | vid_or_eid | label | changed_properties | old_value | new_value | …`,
+/// one row per entity and label.
+///
+/// `old_value` and `new_value` hold the entity's properties before and after
+/// the transaction, each as a map in the CypherValue codec
+/// (`uni_common::cypher_value_codec::decode`). `old_value` is null for a
+/// create, `new_value` for a delete, both for a label change.
+/// `changed_properties` lists the names of the properties that differ.
 #[derive(Clone, Debug)]
 pub struct MutationBatch {
     /// The events as a typed columnar batch.
