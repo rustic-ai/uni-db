@@ -121,6 +121,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 
 - **Equal values are equal everywhere**, as openCypher defines it, whether they are stored, computed, flushed or in a statement that writes. What answers differently:
   - A `datetime` or `time` with an offset is equal to the same instant with another, also inside a list or a map. `DISTINCT`, grouping, `UNION`, `PARTITION BY` and `count(DISTINCT x)` return one row for the two, with the first one seen, where they returned one for each.
+  - A node or a relationship is one value whatever its row read of it, and a path is its nodes and relationships in order. `UNWIND [1, 2] AS i MATCH (n {id: 7}) SET n.v = i WITH DISTINCT n` returned the node twice, as it was after each update. Of the rows that are now one, the first is kept.
   - `null` in a list or a map makes `=` null instead of true or false: `[null] = [null]`. `[null, 1] < [null, 2]` is null.
   - A `CASE x WHEN y` and `IN` compare lists and maps by their values: `CASE [1, 2] WHEN [1.0, 2]` matches.
   - Maps compare with `<`, and two equal durations satisfy `<=` and `>=`. Both gave null.

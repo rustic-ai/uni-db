@@ -346,6 +346,9 @@ The same rules hold inside lists and maps, on stored and computed values alike:
 - Two `datetime` or `time` values with an offset are equal when they are the same
   instant. `DISTINCT`, grouping, `UNION`, joins and `MERGE` treat them as one
   value and show the first one seen, with its offset.
+- A node or a relationship is the same value as long as it is the same element,
+  whatever its properties were when a row read it. Two nodes with equal
+  properties are two values. A path is its nodes and relationships in order.
 - `null` inside a list or a map makes `=` unknown: `[1, null] = [1, 2]` and
   `[null] = [null]` are null, `[1, null] = [2, null]` is false. `DISTINCT` and
   grouping do treat `[null]` and `[null]` as one value.

@@ -1739,7 +1739,8 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Distinct { input } => {
                 let input_plan = self.plan_internal(input, all_properties)?;
                 // Group by all columns with no aggregates = deduplication
-                plan_equivalence_distinct(input_plan)
+                let projected = projection_columns(input).unwrap_or_default();
+                plan_equivalence_distinct(input_plan, &projected)
             }
 
             LogicalPlan::Sort { input, order_by } => {
@@ -7504,11 +7505,7 @@ impl HybridPhysicalPlanner {
 
         // Translate group by expressions
         use crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler;
-        let mut group_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
-            Vec::new();
-        // `(group position, aggregate)` for each key emitted through
-        // `_cypher_first_seen` rather than as its canonical key.
-        let mut first_seen_keys: Vec<(usize, Arc<AggregateFunctionExpr>)> = Vec::new();
+        let mut groups = EquivalenceGroups::default();
         for expr in group_by {
             let name = expr.to_string_repr();
             let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &schema);
@@ -7547,22 +7544,15 @@ impl HybridPhysicalPlanner {
                 // Convert logical expression to physical
                 create_physical_expr(&df_expr, &df_schema_ref, state.execution_props())?
             };
-            let (key, first_seen) = equivalence_group_key(
-                physical_expr,
-                &format!("__cypher_first_seen_{}", group_exprs.len()),
-                &schema,
-            )?;
-            if let Some(first_seen) = first_seen {
-                first_seen_keys.push((group_exprs.len(), first_seen));
-            }
-            group_exprs.push((key, name));
+            groups.push(physical_expr, name, &schema)?;
         }
 
-        // For entity variables (Node/Edge) in group_by, also include their
-        // property columns. Properties are functionally dependent on the entity,
-        // so grouping by them is semantically correct and ensures they survive
-        // the aggregation for downstream property access (e.g. RETURN a.name
-        // after WITH a, min(...) AS m).
+        // For entity variables (Node/Edge) in group_by, also carry their
+        // property columns, so that they survive the aggregation for downstream
+        // property access (e.g. RETURN a.name after WITH a, min(...) AS m). An
+        // entity is its id: the other columns are read from the group's first
+        // row. As keys they split an entity whose rows were read with different
+        // properties, or before and after an update.
         for expr in group_by {
             if let Expr::Variable(var_name) = expr
                 && matches!(
@@ -7572,6 +7562,8 @@ impl HybridPhysicalPlanner {
             {
                 let prefix = format!("{}.", var_name);
                 let walked = format!("{prefix}{COL_FWD}");
+                let ids = [format!("{prefix}_vid"), format!("{prefix}_eid")];
+                let has_id = ids.iter().any(|id| schema.index_of(id).is_ok());
                 for (idx, field) in schema.fields().iter().enumerate() {
                     // Which way the row walked an undirected relationship is
                     // not the relationship's: `MATCH ()-[r]-() WITH r,
@@ -7580,13 +7572,18 @@ impl HybridPhysicalPlanner {
                         let prop_col: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
                             datafusion::physical_expr::expressions::Column::new(field.name(), idx),
                         );
-                        group_exprs.push((prop_col, field.name().clone()));
+                        let name = field.name().clone();
+                        if has_id && !ids.contains(&name) {
+                            groups.push_dependent(prop_col, name, &schema)?;
+                        } else {
+                            groups.push(prop_col, name, &schema)?;
+                        }
                     }
                 }
             }
         }
 
-        let physical_group_by = PhysicalGroupBy::new_single(group_exprs);
+        let physical_group_by = PhysicalGroupBy::new_single(std::mem::take(&mut groups.keys));
 
         // Pre-compute pattern comprehensions in aggregate arguments
         let (input_plan, schema, rewritten_aggregates) =
@@ -7599,16 +7596,13 @@ impl HybridPhysicalPlanner {
             .into_iter()
             .unzip();
         let num_aggregates = aggr_exprs.len();
-        // First-seen values of CypherValue keys go after the user's
-        // aggregates; the projection below puts each in its key's place.
-        let num_first_seen = first_seen_keys.len();
-        let mut first_seen_slot: HashMap<usize, usize> = HashMap::new();
-        for (j, (group_pos, agg)) in first_seen_keys.into_iter().enumerate() {
-            first_seen_slot.insert(group_pos, num_aggregates + j);
-            aggr_exprs.push(agg);
-            filter_exprs.push(None);
-        }
+        // First-seen values go after the user's aggregates; the projection
+        // below puts each in its column's place.
+        filter_exprs.resize(num_aggregates + groups.first_seen.len(), None);
+        aggr_exprs.append(&mut groups.first_seen);
 
+        // Counted after the entity columns were added, not by `group_by`.
+        let num_group_by = physical_group_by.expr().len();
         let agg_exec = Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             physical_group_by,
@@ -7622,37 +7616,17 @@ impl HybridPhysicalPlanner {
         // expressions (e.g. `count(Int32(1))`), but the logical plan's projection
         // expects names like `COUNT(n)`. Add a renaming projection to bridge this.
         let agg_schema = agg_exec.schema();
-        // Use actual expanded group-by count (includes entity property columns)
-        // rather than logical group_by.len() which doesn't account for expansion.
-        let num_group_by = agg_schema.fields().len() - num_aggregates - num_first_seen;
-        let mut proj_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
-            Vec::new();
-
-        for (i, field) in agg_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .take(num_group_by + num_aggregates)
-        {
-            // A CypherValue key reads its group's first-seen value.
-            let src = first_seen_slot
-                .get(&i)
-                .map_or(i, |&slot| num_group_by + slot);
-            let mut col_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::Column::new(
-                    agg_schema.field(src).name(),
-                    src,
-                ));
-            if i >= num_group_by && is_sum_aggregate(&aggregates[i - num_group_by]) {
+        let mut proj_exprs = groups.outputs(&agg_schema, num_group_by + num_aggregates);
+        for (aggregate, i) in aggregates.iter().zip(num_group_by..) {
+            let field = agg_schema.field(i);
+            let mut col_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
+                datafusion::physical_expr::expressions::Column::new(field.name(), i),
+            );
+            if is_sum_aggregate(aggregate) {
                 col_expr = sum_of_nothing_is_zero(col_expr, field.data_type())?;
             }
-            let name = if i >= num_group_by {
-                // Rename aggregate column to expected Cypher name
-                aggregate_column_name(&aggregates[i - num_group_by])
-            } else {
-                field.name().clone()
-            };
-            proj_exprs.push((col_expr, name));
+            // Rename aggregate column to expected Cypher name
+            proj_exprs.push((col_expr, aggregate_column_name(aggregate)));
         }
 
         Ok(Arc::new(ProjectionExec::try_new(proj_exprs, agg_exec)?))
@@ -8394,17 +8368,17 @@ impl HybridPhysicalPlanner {
         // Narrowing here rather than teaching the union to reconcile widths
         // also stops the helpers escaping above the union, which is the leak
         // that let a result's columns be named `b._labels` (#190).
-        let (left_plan, right_plan) =
-            match projection_columns(left).or_else(|| projection_columns(right)) {
-                Some(cols) => (
-                    Self::narrow_to_columns(left_plan, &cols)?,
-                    Self::narrow_to_columns(right_plan, &cols)?,
-                ),
-                // No projection to narrow to. Leave both branches alone; the
-                // width/type check below still guards DataFusion's panicking
-                // `union_schema`.
-                None => (left_plan, right_plan),
-            };
+        let projected = projection_columns(left).or_else(|| projection_columns(right));
+        let (left_plan, right_plan) = match &projected {
+            Some(cols) => (
+                Self::narrow_to_columns(left_plan, cols)?,
+                Self::narrow_to_columns(right_plan, cols)?,
+            ),
+            // No projection to narrow to. Leave both branches alone; the
+            // width/type check below still guards DataFusion's panicking
+            // `union_schema`.
+            None => (left_plan, right_plan),
+        };
 
         // Two branches can return the same Cypher type as different Arrow
         // types — most obviously two different labels, whose node structs
@@ -8467,7 +8441,7 @@ impl HybridPhysicalPlanner {
             )));
 
             // Group by all columns to deduplicate
-            plan_equivalence_distinct(coalesced)
+            plan_equivalence_distinct(coalesced, &projected.unwrap_or_default())
         } else {
             // UNION ALL - just return the union
             Ok(union_plan)
@@ -12168,9 +12142,11 @@ fn compile_with_encoded_bytes(
 /// group of zeros. A `CypherValue` column has the same defect through its
 /// encoded bytes, among which a long `collect()` is a reference that differs
 /// between equal lists (#372), and is keyed by `_cypher_value_key`; so is a
-/// native list or map that holds floats or CypherValues, and a zoned datetime
-/// or time, which is grouped by its instant (`nested_value_needs_key`). Those keys are a `LargeBinary` that is not the
-/// value: emit the value itself, never the key ([`equivalence_group_key`]).
+/// native list or map that holds floats or CypherValues, a zoned datetime or
+/// time, which is grouped by its instant, and a node, a relationship or a path,
+/// which is grouped by its ids (`nested_value_needs_key`). Those keys are a
+/// `LargeBinary` that is not the value: emit the value itself, never the key
+/// ([`EquivalenceGroups`]).
 /// Other expressions are returned as they are.
 ///
 /// # Errors
@@ -12202,50 +12178,141 @@ fn float_equivalence_key(
     }
 }
 
-/// A group key and, when the key is not the value, the aggregate that emits
-/// the group's value ([`equivalence_group_key`]).
-type EquivalenceGroupKey = (
-    Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    Option<Arc<AggregateFunctionExpr>>,
-);
-
-/// The group key for `expr` under Cypher equivalence, and the aggregate that
-/// emits the group's value when the key is not that value.
+/// The groups of an aggregation under Cypher equivalence, and where each output
+/// column comes from.
 ///
 /// A float key is its canonical float ([`float_equivalence_key`]), which is
-/// the value up to the sign of a zero. A `CypherValue` key is that of its
-/// equivalence class, in which `1.0` is `1`: grouping on it makes `1` and `1.0` one
-/// group, as openCypher equality requires, but emitting it would replace the
-/// value the query produced. Such a key is returned with a
-/// `_cypher_first_seen` aggregate over `expr`, named `name`, which emits the
-/// first value of the group.
-///
-/// # Errors
-///
-/// Returns an error if the expression's type cannot be determined or the
-/// aggregate cannot be built.
-fn equivalence_group_key(
-    expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    name: &str,
-    schema: &Schema,
-) -> Result<EquivalenceGroupKey> {
-    let field = expr.return_field(schema)?;
-    let key = float_equivalence_key(Arc::clone(&expr), schema)?;
-    let value_is_its_key = match field.data_type() {
-        DataType::LargeBinary => field.metadata().contains_key("uni_raw_bytes"),
-        nested => !crate::query::df_udfs::nested_value_needs_key(nested),
-    };
-    if value_is_its_key {
-        return Ok((key, None));
+/// the value up to the sign of a zero, and is emitted as it is. The key of a
+/// `CypherValue` is that of its equivalence class, in which `1.0` is `1`:
+/// grouping on it makes `1` and `1.0` one group, as openCypher equality
+/// requires, but emitting it would replace the value the query produced. Such a
+/// column is emitted through `_cypher_first_seen`, the first value of the group.
+#[derive(Default)]
+struct EquivalenceGroups {
+    /// The group keys, each under the name of its column of the aggregation.
+    keys: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)>,
+    /// The `_cypher_first_seen` aggregates.
+    first_seen: Vec<Arc<AggregateFunctionExpr>>,
+    /// The output columns in order, by name.
+    columns: Vec<(String, GroupColumn)>,
+}
+
+/// Where an output column of [`EquivalenceGroups`] is read from.
+#[derive(Clone, Copy)]
+enum GroupColumn {
+    /// The group key at this position.
+    Key(usize),
+    /// The first-seen aggregate at this position.
+    FirstSeen(usize),
+}
+
+impl EquivalenceGroups {
+    /// Groups on `expr` and emits its value as column `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the expression's type cannot be determined or the
+    /// aggregate cannot be built.
+    fn push(
+        &mut self,
+        expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        name: String,
+        schema: &Schema,
+    ) -> Result<()> {
+        let field = expr.return_field(schema)?;
+        let value_is_its_key = match field.data_type() {
+            DataType::LargeBinary => field.metadata().contains_key("uni_raw_bytes"),
+            nested => !crate::query::df_udfs::nested_value_needs_key(nested),
+        };
+        let key = float_equivalence_key(Arc::clone(&expr), schema)?;
+        let position = self.keys.len();
+        if value_is_its_key {
+            self.keys.push((key, name.clone()));
+            self.columns.push((name, GroupColumn::Key(position)));
+            return Ok(());
+        }
+        self.keys
+            .push((key, format!("__cypher_group_key_{position}")));
+        self.push_dependent(expr, name, schema)
     }
-    let first_seen = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
-        Arc::new(crate::query::df_udfs::create_cypher_first_seen_udaf()),
-        vec![expr],
-    )
-    .schema(Arc::new(schema.clone()))
-    .alias(name)
-    .build()?;
-    Ok((key, Some(Arc::new(first_seen))))
+
+    /// Emits `expr` of the group's first row as column `name`, without grouping
+    /// on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the aggregate cannot be built.
+    fn push_dependent(
+        &mut self,
+        expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        name: String,
+        schema: &Schema,
+    ) -> Result<()> {
+        let position = self.first_seen.len();
+        let first_seen = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+            Arc::new(crate::query::df_udfs::create_cypher_first_seen_udaf()),
+            vec![expr],
+        )
+        .schema(Arc::new(schema.clone()))
+        .alias(format!("__cypher_first_seen_{position}"))
+        .build()?;
+        self.first_seen.push(Arc::new(first_seen));
+        self.columns.push((name, GroupColumn::FirstSeen(position)));
+        Ok(())
+    }
+
+    /// The output columns over `aggregated`, the schema of the aggregation,
+    /// whose first-seen aggregates start at `first_seen_at`.
+    fn outputs(
+        &self,
+        aggregated: &Schema,
+        first_seen_at: usize,
+    ) -> Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> {
+        self.columns
+            .iter()
+            .map(|(name, column)| {
+                let i = match *column {
+                    GroupColumn::Key(i) => i,
+                    GroupColumn::FirstSeen(i) => first_seen_at + i,
+                };
+                let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                        aggregated.field(i).name(),
+                        i,
+                    ));
+                (column, name.clone())
+            })
+            .collect()
+    }
+}
+
+/// The columns of `schema` that only accompany an entity: `n.age` beside the id
+/// `n._vid`.
+///
+/// Such a column is a property read along with the entity, not a value of the
+/// row, unless the statement asked for it by name (`projected`).
+fn entity_companions(schema: &Schema, projected: &[String]) -> HashSet<usize> {
+    let is_id = |name: &str| {
+        name.rsplit_once('.')
+            .is_some_and(|(_, id)| id == "_vid" || id == "_eid")
+    };
+    let prefixes: Vec<&str> = schema
+        .fields()
+        .iter()
+        .filter(|f| is_id(f.name()))
+        .filter_map(|f| f.name().rfind('.').map(|dot| &f.name()[..=dot]))
+        .collect();
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            !is_id(f.name())
+                && !projected.contains(f.name())
+                && prefixes.iter().any(|p| f.name().starts_with(p))
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Deduplicate the rows of `input` under Cypher equivalence: one row per
@@ -12253,17 +12320,25 @@ fn equivalence_group_key(
 ///
 /// Float columns group on their canonical float and are emitted as it.
 /// CypherValue columns group on their equivalence class and are emitted as
-/// the group's first-seen value ([`equivalence_group_key`]), so
+/// the group's first-seen value ([`EquivalenceGroups`]), so
 /// `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is one row, `1.0`.
 ///
-/// # Errors
-///
-/// Returns an error if a key or the aggregate cannot be planned.
+/// A node or a relationship is its id. The columns that carry its properties
+/// beside it ([`entity_companions`]) decide nothing, or two rows that read one
+/// node with different properties would both stay; `projected` names the columns
+/// the statement returns, which all count.
 ///
 /// Which way a row walked an undirected relationship ([`COL_FWD`]) is not part
 /// of its value: the relationship's struct already reads the stored direction.
 /// The column is dropped, or `MATCH ()-[r]-() WITH DISTINCT r` kept both walks.
-fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+///
+/// # Errors
+///
+/// Returns an error if a key or the aggregate cannot be planned.
+fn plan_equivalence_distinct(
+    input: Arc<dyn ExecutionPlan>,
+    projected: &[String],
+) -> Result<Arc<dyn ExecutionPlan>> {
     let walked = format!(".{COL_FWD}");
     let input: Arc<dyn ExecutionPlan> = if input
         .schema()
@@ -12289,35 +12364,26 @@ fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
         input
     };
     let schema = input.schema();
-    let mut groups: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> = Vec::new();
-    let mut aggs: Vec<Arc<AggregateFunctionExpr>> = Vec::new();
-    // Per input column: `Ok(group index)` or `Err(aggregate index)`.
-    let mut slots: Vec<std::result::Result<usize, usize>> = Vec::new();
+    let companions = entity_companions(&schema, projected);
+    let mut groups = EquivalenceGroups::default();
     for (i, f) in schema.fields().iter().enumerate() {
         let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
             datafusion::physical_expr::expressions::Column::new(f.name(), i),
         );
-        let (key, first_seen) = equivalence_group_key(column, f.name(), &schema)?;
-        match first_seen {
-            Some(agg) => {
-                // The key is internal; the aggregate carries the column name.
-                groups.push((key, format!("__cypher_group_key_{i}")));
-                slots.push(Err(aggs.len()));
-                aggs.push(agg);
-            }
-            None => {
-                slots.push(Ok(groups.len()));
-                groups.push((key, f.name().clone()));
-            }
+        if companions.contains(&i) {
+            groups.push_dependent(column, f.name().clone(), &schema)?;
+        } else {
+            groups.push(column, f.name().clone(), &schema)?;
         }
     }
-    let num_groups = groups.len();
-    let has_first_seen = !aggs.is_empty();
-    let filters = vec![None; aggs.len()];
+    let num_groups = groups.keys.len();
+    let first_seen = std::mem::take(&mut groups.first_seen);
+    let filters = vec![None; first_seen.len()];
+    let has_first_seen = !first_seen.is_empty();
     let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
         AggregateMode::Single,
-        PhysicalGroupBy::new_single(groups),
-        aggs,
+        PhysicalGroupBy::new_single(std::mem::take(&mut groups.keys)),
+        first_seen,
         filters,
         input,
         Arc::clone(&schema),
@@ -12325,22 +12391,8 @@ fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
     if !has_first_seen {
         return Ok(agg);
     }
-    let out = agg.schema();
-    let exprs = slots
-        .iter()
-        .zip(schema.fields().iter())
-        .map(|(slot, f)| {
-            let idx = match *slot {
-                Ok(g) => g,
-                Err(a) => num_groups + a,
-            };
-            let col: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
-                datafusion::physical_expr::expressions::Column::new(out.field(idx).name(), idx),
-            );
-            (col, f.name().clone())
-        })
-        .collect::<Vec<_>>();
-    Ok(Arc::new(ProjectionExec::try_new(exprs, agg)?))
+    let outputs = groups.outputs(&agg.schema(), num_groups);
+    Ok(Arc::new(ProjectionExec::try_new(outputs, agg)?))
 }
 
 /// One equi-pair lowered to hash-join keys.

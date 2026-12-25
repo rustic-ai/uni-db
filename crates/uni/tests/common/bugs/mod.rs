@@ -325,3 +325,6 @@ pub mod long_names_crash_recovery;
 
 // A null is one group, however it was stored or computed.
 pub mod nulls_are_one_group;
+
+// Rows are grouped by which node, relationship or path they hold.
+pub mod elements_group_by_identity;

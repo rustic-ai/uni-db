@@ -27,7 +27,6 @@ crates/uni-query/src/query/df_graph/subquery_join.rs | RowConverter::new | 2 | s
 crates/uni-query/src/query/df_graph/traverse.rs | fn compute_optional_group_key | 1 | stays | names the source row of an OPTIONAL MATCH, not a value
 crates/uni-query/src/query/df_graph/traverse.rs | fn source_group_key_columns | 1 | stays | names the source row of an OPTIONAL MATCH, not a value
 crates/uni-query/src/query/df_graph/vid_lookup_join.rs | fn values_equal | 1 | stays | the planner sends keys of one exact type only
-crates/uni-query/src/query/df_planner.rs | fn equivalence_group_key | 1 | stays | picks the UDF that keys a column by its type
 crates/uni-query/src/query/df_planner.rs | fn float_equivalence_key | 1 | stays | picks the UDF that keys a column by its type
 crates/uni-query/src/query/df_planner.rs | fn identity_join_key | 1 | stays | rewrites a join of two entities to their ids
 crates/uni-query/src/query/df_planner.rs | fn unify_join_key_types | 1 | stays | casts join columns that share a `key_domain`

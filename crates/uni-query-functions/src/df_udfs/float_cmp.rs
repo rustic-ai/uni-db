@@ -26,10 +26,15 @@
 //! which rounds above 2^53.
 
 use super::*;
+use arrow::array::AsArray;
 use arrow::compute::kernels::cast::cast;
+use arrow::datatypes::Fields;
 use std::borrow::Cow;
+use std::collections::HashMap;
+use uni_common::core::id::{Eid, Vid};
 use uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
 use uni_common::cypher_value_codec::is_handle;
+use uni_common::value::{Edge, Node, Path};
 
 /// One of the six comparison operators, applied to two floats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -526,9 +531,9 @@ pub const CYPHER_VALUE_KEY_UDF: &str = "_cypher_value_key";
 /// type-preserving key.
 ///
 /// An encoded value goes through [`canonical_cypher_value_key`]. A native list,
-/// vector, map or zoned datetime ([`nested_value_needs_key`]) is keyed as the
-/// value it holds, whose native form differs between equivalent values. A null
-/// has a null key.
+/// vector, map, zoned datetime, node, relationship or path
+/// ([`nested_value_needs_key`]) is keyed as the value it holds, whose native
+/// form differs between equivalent values. A null has a null key.
 pub fn create_cypher_value_key_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherValueKeyUdf {
         signature: Signature::any(1, Volatility::Immutable),
@@ -539,11 +544,11 @@ pub fn create_cypher_value_key_udf() -> ScalarUDF {
 /// `_cypher_value_key`.
 ///
 /// It is when two different cells may hold equivalent values: a datetime or a
-/// time with an offset, and a list, vector or map with a float, an encoded value
-/// or one of those inside. The cells of one column that hold one entity are the
-/// same, so an entity and a path are grouped on as they are, and so is any type
-/// that [`uni_common::semantics::key_domain`] names. A float itself has
-/// `_cypher_float_key`.
+/// time with an offset; a node or a relationship, which is its id whatever
+/// properties were read with it, and so a path; and a list, vector or map with a
+/// float, an encoded value or one of those inside. Any type that
+/// [`uni_common::semantics::key_domain`] names is grouped on as it is. A float
+/// itself has `_cypher_float_key`.
 #[must_use]
 pub fn nested_value_needs_key(t: &DataType) -> bool {
     use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
@@ -558,11 +563,8 @@ pub fn nested_value_needs_key(t: &DataType) -> bool {
             varies(f.data_type())
         }
         DataType::Struct(fields) => {
-            let has = |name| fields.find(name).is_some();
-            if has("_vid") || has("_eid") || uni_common::arrow_value::is_path_layout(fields) {
-                return false;
-            }
-            is_datetime_struct(t)
+            is_element_struct(fields)
+                || is_datetime_struct(t)
                 || is_time_struct(t)
                 || is_sparse_vector_struct(t)
                 || fields.iter().any(|f| varies(f.data_type()))
@@ -571,12 +573,125 @@ pub fn nested_value_needs_key(t: &DataType) -> bool {
     }
 }
 
+/// Whether these are the fields of a node or a relationship.
+///
+/// The query layer builds no other struct with an id field; a user's map that
+/// spells one is an encoded value.
+fn is_element_struct(fields: &Fields) -> bool {
+    ELEMENT_IDS.iter().any(|id| fields.find(id).is_some())
+}
+
+/// The id fields of a relationship and of a node.
+const ELEMENT_IDS: [&str; 2] = ["_eid", "_vid"];
+
+/// Whether a column of type `t` holds nodes or relationships, at any depth.
+fn holds_elements(t: &DataType) -> bool {
+    match t {
+        DataType::List(f) => holds_elements(f.data_type()),
+        DataType::Struct(fields) => {
+            is_element_struct(fields) || fields.iter().any(|f| holds_elements(f.data_type()))
+        }
+        _ => false,
+    }
+}
+
+/// The value of a cell as far as a key reads it: a node or a relationship is
+/// its id alone, so none of its properties is decoded.
+///
+/// A column of any other type is read in full.
+fn keyed_value(
+    array: &ArrayRef,
+    row: usize,
+    field: Option<&arrow::datatypes::Field>,
+) -> DFResult<Value> {
+    if array.is_null(row) {
+        return Ok(Value::Null);
+    }
+    if !holds_elements(array.data_type()) {
+        return get_value_from_array(array, row, field);
+    }
+    if let Some(lists) = array.as_list_opt::<i32>() {
+        let items = lists.value(row);
+        let item = match lists.data_type() {
+            DataType::List(item) => Some(item.as_ref()),
+            _ => None,
+        };
+        return (0..items.len())
+            .map(|i| keyed_value(&items, i, item))
+            .collect::<DFResult<_>>()
+            .map(Value::List);
+    }
+    let Some(cells) = array.as_struct_opt() else {
+        return get_value_from_array(array, row, field);
+    };
+    if let Some((name, ids)) = ELEMENT_IDS
+        .iter()
+        .find_map(|name| Some((*name, cells.column_by_name(name)?)))
+    {
+        let id = get_value_from_array(ids, row, None)?.as_id_bits();
+        // An element that an `OPTIONAL MATCH` did not bind has no id.
+        return Ok(id.map_or(Value::Null, |id| {
+            if name == "_eid" {
+                Value::Edge(bare_edge(id))
+            } else {
+                Value::Node(bare_node(id))
+            }
+        }));
+    }
+    let parts = cells
+        .fields()
+        .iter()
+        .zip(cells.columns())
+        .map(|(part, column)| {
+            let value = keyed_value(column, row, Some(part.as_ref()))?;
+            Ok((part.name().clone(), value))
+        })
+        .collect::<DFResult<HashMap<_, _>>>()?;
+    if !uni_common::arrow_value::is_path_layout(cells.fields()) {
+        return Ok(Value::Map(parts));
+    }
+    let mut path = Path {
+        nodes: Vec::new(),
+        edges: Vec::new(),
+    };
+    for value in parts.into_values() {
+        let Value::List(elements) = value else {
+            continue;
+        };
+        for element in elements {
+            match element {
+                Value::Node(node) => path.nodes.push(node),
+                Value::Edge(edge) => path.edges.push(edge),
+                _ => {}
+            }
+        }
+    }
+    Ok(Value::Path(path))
+}
+
+/// The node with this id, of which nothing else is known.
+fn bare_node(id: u64) -> Node {
+    Node {
+        vid: Vid::from(id),
+        labels: Vec::new(),
+        properties: HashMap::new(),
+    }
+}
+
+/// The relationship with this id, of which nothing else is known.
+fn bare_edge(id: u64) -> Edge {
+    Edge {
+        eid: Eid::from(id),
+        edge_type: String::new(),
+        src: Vid::INVALID,
+        dst: Vid::INVALID,
+        properties: HashMap::new(),
+    }
+}
+
 /// The key of row `row` of a column that is not encoded.
 fn typed_cell_key(array: &ArrayRef, row: usize) -> DFResult<Option<Vec<u8>>> {
-    if array.is_null(row) {
-        return Ok(None);
-    }
-    Ok(built_key(&get_value_from_array(array, row, None)?))
+    Ok(built_key(&keyed_value(array, row, None)?))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -644,8 +759,9 @@ pub const CYPHER_FIRST_SEEN_UDAF: &str = "_cypher_first_seen";
 /// of the equal values; uni keeps the first one seen, so
 /// `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is `1.0`. A `CypherValue` group key
 /// is grouped on its canonical key and emitted through this aggregate over the
-/// original column. The output field is the input field, metadata included. A
-/// null comes out as a null cell, however it was encoded.
+/// original column, and so is what depends on a key: the properties of a node
+/// that is grouped on by its id. The output field is the input field, metadata
+/// included. A null comes out as a null cell, however it was encoded.
 pub fn create_cypher_first_seen_udaf() -> datafusion::logical_expr::AggregateUDF {
     datafusion::logical_expr::AggregateUDF::from(CypherFirstSeenUdaf {
         signature: Signature::any(1, Volatility::Immutable),
@@ -689,6 +805,25 @@ impl datafusion::logical_expr::AggregateUDFImpl for CypherFirstSeenUdaf {
             first: None,
             absent: ScalarValue::try_from(acc_args.return_field.data_type())?,
             encoded: !is_raw_bytes(&acc_args.return_field),
+        }))
+    }
+
+    fn groups_accumulator_supported(
+        &self,
+        _args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> bool {
+        true
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> DFResult<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        Ok(Box::new(FirstSeenGroups {
+            data_type: args.return_field.data_type().clone(),
+            encoded: !is_raw_bytes(&args.return_field),
+            chunks: Vec::new(),
+            at: Vec::new(),
         }))
     }
 
@@ -785,6 +920,154 @@ impl datafusion::logical_expr::Accumulator for FirstSeenAccumulator {
     }
 }
 
+/// The first value of every group, copied out of the batches a column at a time.
+#[derive(Debug)]
+struct FirstSeenGroups {
+    data_type: DataType,
+    /// Whether a `LargeBinary` cell is an encoded value rather than raw bytes.
+    encoded: bool,
+    /// The first values that each batch brought.
+    chunks: Vec<ArrayRef>,
+    /// For each group, the chunk and the row of its value; `None` until a row
+    /// arrives.
+    at: Vec<Option<(usize, usize)>>,
+}
+
+impl FirstSeenGroups {
+    /// Keeps the value of every group that has none yet, from its first row that
+    /// `counts`.
+    fn see(
+        &mut self,
+        values: &ArrayRef,
+        group_indices: &[usize],
+        total_num_groups: usize,
+        counts: impl Fn(usize) -> bool,
+    ) -> DFResult<()> {
+        self.at.resize(total_num_groups, None);
+        let chunk = self.chunks.len();
+        let mut rows: Vec<u64> = Vec::new();
+        for (row, &group) in group_indices.iter().enumerate() {
+            if self.at[group].is_none() && counts(row) {
+                self.at[group] = Some((chunk, rows.len()));
+                rows.push(row as u64);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let taken = arrow::compute::take(values.as_ref(), &UInt64Array::from(rows), None)?;
+        self.chunks.push(self.with_null_cells(taken));
+        Ok(())
+    }
+
+    /// `values` with every encoded null as a null cell.
+    fn with_null_cells(&self, values: ArrayRef) -> ArrayRef {
+        match values.as_any().downcast_ref::<LargeBinaryArray>() {
+            Some(blobs) if self.encoded && blobs.iter().flatten().any(holds_null) => Arc::new(
+                LargeBinaryArray::from_iter(blobs.iter().map(|b| b.filter(|b| !holds_null(b)))),
+            ),
+            _ => values,
+        }
+    }
+
+    /// The values at these places, null where there is none.
+    fn gather(&self, at: &[Option<(usize, usize)>]) -> DFResult<ArrayRef> {
+        if at.is_empty() {
+            return Ok(arrow_array::new_empty_array(&self.data_type));
+        }
+        let absent;
+        let mut sources: Vec<&dyn Array> = self.chunks.iter().map(|c| c.as_ref()).collect();
+        if at.iter().any(Option::is_none) {
+            // Of the type the values came in, which `interleave` requires.
+            let data_type = self
+                .chunks
+                .first()
+                .map_or(&self.data_type, |c| c.data_type());
+            absent = arrow_array::new_null_array(data_type, 1);
+            sources.push(absent.as_ref());
+        }
+        let places: Vec<(usize, usize)> = at
+            .iter()
+            .map(|place| place.unwrap_or((self.chunks.len(), 0)))
+            .collect();
+        Ok(arrow::compute::interleave(&sources, &places)?)
+    }
+
+    /// Takes the groups to emit: their values, and whether each has one.
+    fn emit(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> DFResult<(ArrayRef, BooleanArray)> {
+        let emitted = emit_to.take_needed(&mut self.at);
+        let values = self.gather(&emitted)?;
+        // What the groups that stay need is copied, so the rest is freed.
+        let kept = if self.at.iter().any(Option::is_some) {
+            vec![self.gather(&self.at)?]
+        } else {
+            Vec::new()
+        };
+        self.chunks = kept;
+        for (row, place) in self.at.iter_mut().enumerate() {
+            if place.is_some() {
+                *place = Some((0, row));
+            }
+        }
+        let seen = emitted.iter().map(|place| Some(place.is_some())).collect();
+        Ok((values, seen))
+    }
+}
+
+impl datafusion::logical_expr::GroupsAccumulator for FirstSeenGroups {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> DFResult<()> {
+        self.see(&values[0], group_indices, total_num_groups, |row| {
+            passes_filter(opt_filter, row)
+        })
+    }
+
+    fn evaluate(&mut self, emit_to: datafusion::logical_expr::EmitTo) -> DFResult<ArrayRef> {
+        Ok(self.emit(emit_to)?.0)
+    }
+
+    fn state(&mut self, emit_to: datafusion::logical_expr::EmitTo) -> DFResult<Vec<ArrayRef>> {
+        let (values, seen) = self.emit(emit_to)?;
+        Ok(vec![values, Arc::new(seen)])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> DFResult<()> {
+        let [values, seen] = values else {
+            return Err(datafusion::error::DataFusionError::Execution(format!(
+                "{CYPHER_FIRST_SEEN_UDAF}(): expected 2 state columns"
+            )));
+        };
+        let seen = seen.as_boolean();
+        self.see(values, group_indices, total_num_groups, |row| {
+            seen.is_valid(row) && seen.value(row) && passes_filter(opt_filter, row)
+        })
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.at.capacity() * std::mem::size_of::<Option<(usize, usize)>>()
+            + self
+                .chunks
+                .iter()
+                .map(|c| c.get_array_memory_size())
+                .sum::<usize>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,10 +1141,11 @@ mod tests {
         }
     }
 
-    /// Entities, and lists and maps of plain cells, group on their own cells.
+    /// Lists and maps of plain cells group on their own cells; anything that
+    /// two cells can spell differently, a node among them, is keyed.
     #[test]
-    fn entities_and_plain_lists_group_as_they_are() {
-        use arrow::datatypes::{Field, Fields};
+    fn only_plain_lists_and_maps_group_as_they_are() {
+        use arrow::datatypes::Field;
         let list = |t| DataType::List(Arc::new(Field::new("item", t, true)));
         let row = |names: &[(&str, DataType)]| {
             DataType::Struct(
@@ -872,15 +1156,14 @@ mod tests {
             )
         };
         let entity = row(&[("_vid", DataType::UInt64), ("p", DataType::LargeBinary)]);
-        for plain in [
-            entity.clone(),
-            list(entity),
-            list(DataType::Int64),
-            row(&[("a", DataType::Utf8)]),
-        ] {
+        for plain in [list(DataType::Int64), row(&[("a", DataType::Utf8)])] {
             assert!(!nested_value_needs_key(&plain), "{plain}");
         }
         for keyed in [
+            entity.clone(),
+            list(entity.clone()),
+            row(&[("n", entity)]),
+            row(&[("_eid", DataType::UInt64)]),
             list(DataType::LargeBinary),
             list(DataType::Float64),
             row(&[("l", list(DataType::LargeBinary))]),
@@ -914,6 +1197,90 @@ mod tests {
         ]));
         let keys = key_of(plain);
         assert_eq!(keys, [Some(encode(&Value::Int(1))), None]);
+    }
+
+    /// A node is its id, whatever was read with it, alone and in a list, and has
+    /// the key it has when it is encoded.
+    #[test]
+    fn an_element_is_keyed_by_its_id() {
+        use arrow::datatypes::Field;
+        let nodes = |id: &str, ids: [Option<u64>; 4]| -> ArrayRef {
+            Arc::new(arrow::array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new(id, DataType::UInt64, true)),
+                    Arc::new(UInt64Array::from(ids.to_vec())) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("p", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![1, 2, 1, 1])) as ArrayRef,
+                ),
+            ]))
+        };
+        let single = nodes("_vid", [Some(7), Some(7), Some(8), None]);
+        let lists: ArrayRef = Arc::new(arrow::array::ListArray::new(
+            Arc::new(Field::new("item", single.data_type().clone(), true)),
+            arrow::buffer::OffsetBuffer::from_lengths([1; 4]),
+            Arc::clone(&single),
+            None,
+        ));
+        for column in [Arc::clone(&single), lists] {
+            let keys = key_of(column);
+            assert_eq!(keys[0], keys[1]);
+            assert_ne!(keys[0], keys[2]);
+            assert_ne!(keys[0], keys[3]);
+        }
+        let keys = key_of(Arc::clone(&single));
+        assert_eq!(keys[3], None, "a node that was not bound");
+        let encoded = uni_common::cypher_value_codec::encode(&Value::Node(bare_node(7)));
+        assert_eq!(
+            keys[0].as_deref(),
+            canonical_cypher_value_key(&encoded).unwrap().as_deref()
+        );
+        let relationships = nodes("_eid", [Some(7), Some(7), Some(8), None]);
+        assert_ne!(key_of(relationships)[0], keys[0], "ids of two kinds");
+    }
+
+    /// Every group keeps its first value over several batches, also when some
+    /// groups are emitted before the others, and a null comes out as one.
+    #[test]
+    fn groups_keep_their_first_value() {
+        use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+        use uni_common::cypher_value_codec::encode;
+        let int = |i| encode(&Value::Int(i));
+        let batch = |cells: Vec<Vec<u8>>| -> ArrayRef {
+            Arc::new(LargeBinaryArray::from_iter_values(cells))
+        };
+        let mut groups = FirstSeenGroups {
+            data_type: DataType::LargeBinary,
+            encoded: true,
+            chunks: Vec::new(),
+            at: Vec::new(),
+        };
+        let null = encode(&Value::Null);
+        groups
+            .update_batch(&[batch(vec![int(1), int(2), null])], &[0, 0, 1], None, 2)
+            .unwrap();
+        groups
+            .update_batch(&[batch(vec![int(3), int(4)])], &[1, 2], None, 3)
+            .unwrap();
+        let cells = |array: &ArrayRef| -> Vec<Option<Vec<u8>>> {
+            let blobs = array.as_binary::<i64>();
+            blobs.iter().map(|b| b.map(<[u8]>::to_vec)).collect()
+        };
+        let first = groups.evaluate(EmitTo::First(1)).unwrap();
+        assert_eq!(cells(&first), [Some(int(1))]);
+        let state = groups.state(EmitTo::All).unwrap();
+        assert_eq!(cells(&state[0]), [None, Some(int(4))]);
+        // The groups of a merge: one that is seen only as null, one not at all.
+        let mut merged = FirstSeenGroups {
+            data_type: DataType::LargeBinary,
+            encoded: true,
+            chunks: Vec::new(),
+            at: Vec::new(),
+        };
+        merged.merge_batch(&state, &[0, 1], None, 3).unwrap();
+        let all = merged.evaluate(EmitTo::All).unwrap();
+        assert_eq!(cells(&all), [None, Some(int(4)), None]);
     }
 
     const SAMPLES: [f64; 8] = [
