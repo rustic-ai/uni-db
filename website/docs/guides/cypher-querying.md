@@ -605,7 +605,10 @@ RETURN 2 ^ 3   // 8.0
 // Temporal arithmetic takes durations; subtracting two values of one
 // temporal type gives a duration, and a number is not a duration
 RETURN date('2020-01-02') - date('2020-01-01')   // P1D
-RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is the duration from b to a)
+RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is duration.between(b, a))
+RETURN date('2021-01-04') - date('2020-01-01')   // P1Y3D: months, then days
+RETURN datetime('2021-01-04T00:00Z') - datetime('2020-01-01T00:00Z')
+                                                  // P1YT72H: months, then time
 RETURN duration('P1D') * 2                        // P2D
 // date('2020-01-02') + 1 is a type error
 

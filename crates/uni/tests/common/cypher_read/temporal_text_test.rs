@@ -291,8 +291,8 @@ async fn every_operator_takes_a_datetime_out_of_range() -> Result<()> {
         (format!("{OLD} < {LOCAL_NOW}"), Value::Null),
         (format!("{LAST} > {LOCAL}"), Value::Null),
         (format!("{OLD} < 1"), Value::Null),
-        (format!("toString({NEXT} - {LAST})"), text("PT8760H")),
-        (format!("toString({LAST} - {NEXT})"), text("PT-8760H")),
+        (format!("toString({NEXT} - {LAST})"), text("P1Y")),
+        (format!("toString({LAST} - {NEXT})"), text("P-1Y")),
         (format!("toString({OLD_WEST} - {OLD})"), text("PT5H")),
         (
             format!("toString({NEXT} + duration('P1D'))"),
@@ -330,19 +330,64 @@ async fn every_operator_takes_a_datetime_out_of_range() -> Result<()> {
     Ok(())
 }
 
+/// `a - b` is `duration.between(b, a)`, in range or not and on every route:
+/// months, days and time for dates; months and time for datetimes, as in the
+/// examples of TCK Temporal10.
+#[tokio::test]
+async fn subtraction_has_one_meaning_for_every_instant() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    for (from, to) in [
+        ("2019-01-01T00:00", "2020-03-04T04:00"),
+        // Into the range of a value, out of it, and outside on either side.
+        ("1677-01-01T00:00", "1678-03-04T04:00"),
+        ("2261-06-01T00:00", "2262-08-04T04:00"),
+        ("1500-01-01T00:00", "1501-03-04T04:00"),
+        ("3000-01-01T00:00", "3001-03-04T04:00"),
+    ] {
+        let date = |at: &str| format!("date('{}')", &at[..10]);
+        for (from, to, forward, back) in [
+            (
+                format!("datetime('{from}Z')"),
+                format!("datetime('{to}Z')"),
+                "P1Y2MT76H",
+                "P-1Y-2MT-76H",
+            ),
+            (
+                format!("localdatetime('{from}')"),
+                format!("localdatetime('{to}')"),
+                "P1Y2MT76H",
+                "P-1Y-2MT-76H",
+            ),
+            (date(from), date(to), "P1Y2M3D", "P-1Y-2M-3D"),
+        ] {
+            for (expression, want) in [
+                (format!("toString({to} - {from})"), forward),
+                (format!("toString(duration.between({from}, {to}))"), forward),
+                (format!("toString({from} - {to})"), back),
+                (format!("toString(duration.between({to}, {from}))"), back),
+            ] {
+                for q in in_every_place(&expression) {
+                    assert_eq!(one(&db, &q).await?, text(want), "{q}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `expression` over constants, over columns, and over values whose type is
 /// known only when the statement runs.
 fn in_every_place(expression: &str) -> [String; 3] {
-    // Each constructor's text becomes a column of texts, which it then reads.
+    // `date('` or `datetime('`. Each constructor's text becomes a column of texts, which it then reads.
     let mut body = String::new();
     let mut texts = Vec::new();
-    for (i, part) in expression.split("datetime('").enumerate() {
+    for (i, part) in expression.split("e('").enumerate() {
         if i == 0 {
             body.push_str(part);
             continue;
         }
         let (literal, rest) = part.split_once('\'').expect("a closing quote");
-        body.push_str(&format!("datetime(t[{}]", texts.len()));
+        body.push_str(&format!("e(t[{}]", texts.len()));
         body.push_str(rest);
         texts.push(format!("'{literal}'"));
     }
