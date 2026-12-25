@@ -17,7 +17,7 @@ use tracing::instrument;
 use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::plan_as_written;
-use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType};
+use uni_common::core::schema::{ConstraintTarget, ConstraintType};
 use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{ConstraintTarget as AstConstraintTarget, Expr, ShowConstraints};
 use uni_query_functions::row_eval::{self, RowEnv};

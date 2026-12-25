@@ -4355,6 +4355,7 @@ mod tests {
     }
 
     use super::*;
+    use datafusion::logical_expr::col;
 
     /// `type_of` answers from the table, also for a call already resolved.
     #[test]
