@@ -3402,13 +3402,13 @@ stateDiagram-v2
     end note
 ```
 
-**Index Status Gating**: The query planner only uses indexes with `Online` status. A rebuild sets the label's index definitions to `Building` (then `Stale` on a retryable failure, `Failed` once retries are exhausted), so while it runs, queries that would use the index fall back to a scan; results stay correct, only slower. The index is used again once the rebuild succeeds and marks it `Online`.
+**Index Status Gating**: A rebuild sets the label's index definitions to `Building` (then `Stale` on a retryable failure, `Failed` once retries are exhausted). Until it is `Online` again, a vector, full-text, sparse, inverted, JSON full-text or keyed scalar index is not used, and queries fall back to a scan. A scalar index on the property's own column is different (`ScalarIndexConfig::narrows_lookups`): `=`, `IN`, ranges, prefixes and null tests go to the Lance scan while it is `Building` or `Stale` too, because the filter names the column and Lance reads the rows an index does not cover. Until 7.0.0 such a lookup read the whole label. EXPLAIN reports the index as not used in those states, and `IndexUnavailable` is still raised.
 
 | Status | Query Visible | Writes Trigger Rebuild | Description |
 |---|---|---|---|
 | `Online` | Yes | No | Up-to-date and serving queries |
-| `Building` | No (scan fallback) | Queued | Rebuild in progress |
-| `Stale` | No (scan fallback) | Queued | Scheduled for rebuild after transient failure |
+| `Building` | Scalar: the comparison is applied in the scan. Others: no | Queued | Rebuild in progress |
+| `Stale` | As `Building` | Queued | Scheduled for rebuild after transient failure |
 | `Failed` | No (scan fallback) | Retry if under max_retries | Exhausted retry attempts |
 
 **An index declared before the label has data is built at its first flush.**

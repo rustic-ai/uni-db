@@ -800,6 +800,28 @@ impl ScalarIndexConfig {
             None => vec![self.name.clone()],
         }
     }
+
+    /// Whether a comparison on the indexed property goes to the storage scan.
+    ///
+    /// An index on the property's own column does so while it is rebuilt or
+    /// waits for a rebuild (`Building`, `Stale`) as well as when `Online`: the
+    /// scan's filter names the column, not the index, and the storage engine
+    /// reads the rows an index does not cover, so the answer is the same and
+    /// only the matching rows come back. Keeping the filter out of the scan
+    /// until the index was `Online` read the whole label for every lookup made
+    /// meanwhile.
+    ///
+    /// A keyed index bounds derived columns that a rebuild fills, so it
+    /// narrows only when `Online`. `Failed` never does: a column the index
+    /// cannot be built on may be one the scan cannot compare either.
+    #[must_use]
+    pub fn narrows_lookups(&self) -> bool {
+        match self.metadata.status {
+            IndexStatus::Online => true,
+            IndexStatus::Building | IndexStatus::Stale => self.key.is_none(),
+            IndexStatus::Failed => false,
+        }
+    }
 }
 
 /// Name prefix of a keyed scalar index's key columns.

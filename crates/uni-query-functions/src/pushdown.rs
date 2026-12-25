@@ -443,7 +443,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
 
             // 4. Check if pushable to Lance
             if lance_analyzer.is_pushable(&conj, variable) {
-                // 4a. Indexed point lookup: equality / IN against an Online
+                // 4a. Indexed point lookup: equality / IN against a
                 // scalar-indexed property, Hash or BTree. Record the column and
                 // its index type so the planner can push this predicate into the
                 // scan filter — where Lance can serve it from the index — and so
@@ -468,7 +468,8 @@ impl<'a> IndexAwareAnalyzer<'a> {
 
     /// If `expr` is an equality or IN predicate of the form
     /// `variable.prop = ...` / `variable.prop IN ...` where `(label, prop)`
-    /// has an Online `ScalarIndexType::Hash` index, return the column name.
+    /// has a Hash or BTree index that narrows lookups (`narrows_lookups`: one
+    /// being rebuilt does too), return the column name.
     fn indexed_equality_column(
         &self,
         expr: &Expr,
@@ -507,7 +508,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                     cfg.index_type,
                     ScalarIndexType::Hash | ScalarIndexType::BTree
                 )
-                && cfg.metadata.status == IndexStatus::Online
+                && cfg.narrows_lookups()
             {
                 return Some((prop, cfg.index_type.clone()));
             }
@@ -518,11 +519,11 @@ impl<'a> IndexAwareAnalyzer<'a> {
     /// The indexed column a range, prefix or null-test conjunct targets.
     ///
     /// Recognizes `variable.prop OP operand` for `<`, `<=`, `>`, `>=` and
-    /// `STARTS WITH` (operand a literal or a parameter) against an Online
-    /// `BTree` index, and `variable.prop IS [NOT] NULL` against an Online
-    /// `BTree` or `Hash` index. The operand is not inspected here; whether it
-    /// can be rendered exactly is decided after parameter substitution, by
-    /// [`indexed_range_filter`].
+    /// `STARTS WITH` (operand a literal or a parameter) against a `BTree`
+    /// index, and `variable.prop IS [NOT] NULL` against a `BTree` or `Hash`
+    /// index, each of which narrows lookups (`narrows_lookups`). The operand is
+    /// not inspected here; whether it can be rendered exactly is decided after
+    /// parameter substitution, by [`indexed_range_filter`].
     fn indexed_range_column(
         &self,
         expr: &Expr,
@@ -553,7 +554,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                 if cfg.label == *label_name
                     && cfg.properties.contains(prop)
                     && cfg.key.is_none()
-                    && cfg.metadata.status == IndexStatus::Online
+                    && cfg.narrows_lookups()
                     && match cfg.index_type {
                         ScalarIndexType::BTree => true,
                         ScalarIndexType::Hash => !ordered,

@@ -757,11 +757,11 @@ Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This 
 | Status | Description | Used by Query Planner? |
 |--------|-------------|------------------------|
 | **Online** | Index is up-to-date and queryable | Yes |
-| **Building** | Rebuild is in progress | No (falls back to scan) |
-| **Stale** | Outdated, scheduled for rebuild | No (falls back to scan) |
+| **Building** | Rebuild is in progress | No (see below) |
+| **Stale** | Outdated, scheduled for rebuild | No (see below) |
 | **Failed** | Rebuild failed after retries exhausted | No (falls back to scan) |
 
-**Status gating:** The query planner only uses `Online` indexes. When an index is in any other state, queries transparently fall back to a full scan — no errors, no user intervention required.
+**Status gating:** The query planner only relies on `Online` indexes. When an index is in any other state, queries fall back to a scan: the answers are the same, and no action is needed. While a scalar index is `Building` or `Stale`, a comparison on its property is still applied inside the storage scan, so a lookup returns only the matching rows instead of reading the whole label. (`DATETIME` and other properties indexed through a derived key read the label until the index is `Online`.)
 
 ### State Transitions
 

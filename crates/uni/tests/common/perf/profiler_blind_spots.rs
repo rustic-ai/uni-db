@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
+use uni_common::core::schema::IndexStatus;
 use uni_db::locy::LocyConfig;
 use uni_db::{Uni, UniConfig, Value};
 
@@ -182,6 +183,48 @@ async fn vlp_property_map_reads_only_the_reachable_region() -> Result<()> {
              vertices (plus the anchor and the {target_matches} matched endpoints) \
              and report them in rows_scanned"
         );
+    }
+    Ok(())
+}
+
+/// A lookup reads only its rows whatever state the property's index is in.
+///
+/// The planner handed `n.uid = 'u0'` to the storage scan only while the
+/// catalog called the index `Online`. From the moment a rebuild, or a build
+/// that failed, took it out of that state, every lookup read the whole label:
+/// `vlp_property_map_reads_only_the_reachable_region` saw it now and then on a
+/// slow machine, as an anchor read of `n` rows. The filter names the column,
+/// not the index, so it holds in every state; a row the index does not cover
+/// is found too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_reads_its_rows_while_the_index_is_rebuilt() -> Result<()> {
+    const N: usize = 200;
+    let db = flushed_graph(N).await?;
+    // Stored by a later flush, so the index as built does not cover it.
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:N {uid: 'later', x: 1000})").await?;
+    tx.commit().await?;
+    db.flush().await?;
+
+    for status in [
+        IndexStatus::Online,
+        IndexStatus::Stale,
+        IndexStatus::Building,
+    ] {
+        db.schema_manager()
+            .update_index_metadata("idx_n_uid", |m| m.status = status.clone())?;
+        for (predicate, matches) in [
+            ("n.uid = 'u0'", 1),
+            ("n.uid = 'later'", 1),
+            ("n.uid = 'nobody'", 0),
+            ("n.uid IN ['u1', 'later', 'nobody']", 2),
+            ("n.uid STARTS WITH 'late'", 1),
+        ] {
+            let q = format!("MATCH (n:N) WHERE {predicate} RETURN count(*) AS c");
+            let (count, rows, _) = profiled(&db, &q).await?;
+            assert_eq!(count, matches, "{status:?}: {predicate}");
+            assert_eq!(rows as i64, matches, "{status:?}: {predicate} read {rows}");
+        }
     }
     Ok(())
 }

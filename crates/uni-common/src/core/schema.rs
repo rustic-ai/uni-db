@@ -2085,6 +2085,9 @@ impl Schema {
     /// [`Self::fulltext_index_for_property`] does would over-claim. `BTree`
     /// could serve a prefix, but the distinction is not worth a per-kind rule
     /// for a caller that only needs "is a seek plausible here".
+    ///
+    /// An index that is being rebuilt still answers
+    /// ([`ScalarIndexConfig::narrows_lookups`]).
     pub fn scalar_index_for_property(
         &self,
         label: &str,
@@ -2094,7 +2097,7 @@ impl Schema {
             if let IndexDefinition::Scalar(config) = idx
                 && config.label == label
                 && config.properties.first().is_some_and(|p| p == property)
-                && config.metadata.status == IndexStatus::Online
+                && config.narrows_lookups()
             {
                 return Some(config);
             }

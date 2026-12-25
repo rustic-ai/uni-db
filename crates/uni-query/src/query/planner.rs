@@ -10601,6 +10601,38 @@ impl QueryPlanner {
         Ok(usage)
     }
 
+    /// The usage of a scalar index whose comparison the scan applies.
+    ///
+    /// `reason` holds for an `Online` index. One being rebuilt is not reported
+    /// as used: the scan applies the comparison all the same, over the rows no
+    /// index covers too.
+    fn scalar_usage(
+        &self,
+        label: &str,
+        property: String,
+        index_type: String,
+        reason: String,
+    ) -> IndexUsage {
+        let used = self.env.schema.indexes.iter().any(|idx| {
+            matches!(idx, IndexDefinition::Scalar(cfg)
+                if cfg.label == label
+                    && cfg.properties.contains(&property)
+                    && cfg.metadata.status == IndexStatus::Online)
+        });
+        let reason = if used {
+            reason
+        } else {
+            "the index is being rebuilt; the Lance scan applies the comparison".to_string()
+        };
+        IndexUsage {
+            label_or_type: label.to_string(),
+            property,
+            index_type,
+            used,
+            reason: Some(reason),
+        }
+    }
+
     fn collect_index_usage(&self, plan: &LogicalPlan, usage: &mut Vec<IndexUsage>) {
         match plan {
             LogicalPlan::Scan {
@@ -10626,32 +10658,10 @@ impl QueryPlanner {
                         usage,
                     );
                     for (prop, kind) in strategy.indexed_equality_columns {
-                        let kind_name = match kind {
-                            ScalarIndexType::Hash => "HASH",
-                            ScalarIndexType::BTree => "BTREE",
-                            ref other => {
-                                usage.push(IndexUsage {
-                                    label_or_type: label_name.to_string(),
-                                    property: prop,
-                                    index_type: format!("{other:?}").to_uppercase(),
-                                    used: true,
-                                    reason: Some(
-                                        "Scalar index point lookup pushed into Lance scan"
-                                            .to_string(),
-                                    ),
-                                });
-                                continue;
-                            }
-                        };
-                        usage.push(IndexUsage {
-                            label_or_type: label_name.to_string(),
-                            property: prop,
-                            index_type: kind_name.to_string(),
-                            used: true,
-                            reason: Some(format!(
-                                "{kind_name} index point lookup pushed into Lance scan"
-                            )),
-                        });
+                        let kind_name = format!("{kind:?}").to_uppercase();
+                        let reason =
+                            format!("{kind_name} index point lookup pushed into Lance scan");
+                        usage.push(self.scalar_usage(label_name, prop, kind_name, reason));
                     }
                     // Range, prefix and null-test candidates (perf audit F1).
                     for (prop, kind) in strategy.indexed_range_columns {
@@ -10662,15 +10672,10 @@ impl QueryPlanner {
                             continue;
                         }
                         let kind_name = format!("{kind:?}").to_uppercase();
-                        usage.push(IndexUsage {
-                            label_or_type: label_name.to_string(),
-                            property: prop,
-                            reason: Some(format!(
-                                "{kind_name} index range / prefix / null scan pushed into Lance scan"
-                            )),
-                            index_type: kind_name,
-                            used: true,
-                        });
+                        let reason = format!(
+                            "{kind_name} index range / prefix / null scan pushed into Lance scan"
+                        );
+                        usage.push(self.scalar_usage(label_name, prop, kind_name, reason));
                     }
                 }
             }
