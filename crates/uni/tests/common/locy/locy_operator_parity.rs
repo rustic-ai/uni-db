@@ -398,6 +398,12 @@ fn spec(l: (&'static str, Kind), op: &str, r: (&'static str, Kind)) -> Option<Sp
     if op == "IN" {
         return None;
     }
+    if awaits_cypher(l, op, r) {
+        return Some(SpecAnswer::Canon(match op {
+            "<=" | ">=" => "Bool(true)",
+            _ => "Bool(false)",
+        }));
+    }
     if l.1 == Kind::Null || r.1 == Kind::Null {
         return Some(SpecAnswer::Canon("Null"));
     }
@@ -411,6 +417,19 @@ fn spec(l: (&'static str, Kind), op: &str, r: (&'static str, Kind)) -> Option<Sp
         }
     }
     None
+}
+
+/// Whether Cypher's answer is still null for want of an order, although the
+/// operands are equal.
+///
+/// Every operand of these kinds equals itself in the matrix, and `a = b` means
+/// `a <= b AND a >= b` (Temporal7 \[6\] for durations). Locy compares with
+/// `uni_common::semantics`; Cypher's cells are the `R1 durations` ones, among
+/// others, of `value_semantics/known_failures.txt`. The entry goes when they do.
+fn awaits_cypher(l: (&str, Kind), op: &str, r: (&str, Kind)) -> bool {
+    let duration = |s: &str| matches!(s, "duration('P1D')" | "n.dur");
+    matches!(op, "<" | "<=" | ">" | ">=")
+        && (l.1 == Kind::Map && r.1 == Kind::Map || duration(l.0) && duration(r.0))
 }
 
 /// A resolved [`spec`] answer.
@@ -498,7 +517,7 @@ async fn check_pairing(
     if forms.iter().any(|f| f.2.is_some()) {
         // A rule decides every form of the pairing (the rules depend on
         // kinds only, except for the operand text a concatenation renders).
-        for (expr, answer, rule) in forms {
+        for (shape, (expr, answer, rule)) in shapes.into_iter().zip(forms) {
             let Some(rule) = rule else {
                 tally
                     .failures
@@ -506,7 +525,12 @@ async fn check_pairing(
                 continue;
             };
             let want = resolve(db, rule).await;
-            tally.note_oracle(&[(expr.clone(), answer)], &want);
+            if awaits_cypher(shape.0, op, shape.1) {
+                let null = Ok("Null".to_string());
+                tally.note_oracle(&[(expr.clone(), answer)], &null);
+            } else {
+                tally.note_oracle(&[(expr.clone(), answer)], &want);
+            }
             tally.check(db, &expr, &want).await;
         }
         return;

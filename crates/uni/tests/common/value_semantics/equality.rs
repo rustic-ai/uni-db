@@ -296,7 +296,15 @@ impl Carrier {
 /// A database with one label `P{i}` for each pair: a node `k: 'pair'` with both
 /// values as `a` and `b`, and a node for each value as `v`, `k: 'a'` and `'b'`.
 async fn store(carrier: Carrier, values: &[(Value, Value)]) -> Result<Uni> {
-    let db = Uni::in_memory().build().await?;
+    // A timed flush would turn the unflushed carriers into flushed ones on a
+    // slow machine, and a flushed null is answered differently.
+    let db = Uni::in_memory()
+        .config(uni_db::UniConfig {
+            auto_flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
     if matches!(
         carrier,
         Carrier::DeclaredFlushed | Carrier::DeclaredUnflushed

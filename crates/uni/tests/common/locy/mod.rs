@@ -160,3 +160,5 @@ pub mod locy_lazy_derived_resilience;
 pub mod locy_calibration_inputs;
 // `max_derived_bytes` under BEST BY, and a plugin aggregate, in recursion.
 pub mod locy_recursion_limits;
+// Equivalent values are one fact: `1` and `1.0`, on every path, in one spelling.
+pub mod locy_fact_identity;

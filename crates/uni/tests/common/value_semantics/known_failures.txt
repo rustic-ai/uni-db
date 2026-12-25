@@ -706,292 +706,6 @@ B2 | R2 order | order | {a: 'map'} before [] | row plan min | literal reversed
 B2 | R2 order | order | {a: 'map'} before [] | window | declared
 B2 | R2 order | order | {a: 'map'} before [] | window | literal
 B2 | R2 order | order | {a: 'map'} before [] | window | literal reversed
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | declared flushed
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | declared unflushed
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | literal
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | parameter
-B3 | R1 NaN and null | equality | [0.0 / 0.0] ~ [0.0 / 0.0] | Locy <= and >= | schemaless
-B3 | R1 a node against a string id | functions | node IN strings | Locy QUERY | node
-B3 | R1 an integer against a node | functions | VALIDATE integer key | Locy VALIDATE | node
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | declared flushed
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | declared unflushed
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | literal
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | parameter
-B3 | R1 date-like text | equality | '2020-01-01T10:00Z' ~ '2020-01-01T10:00:00Z' | Locy <= and >= | schemaless
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | declared flushed
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | declared unflushed
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | literal
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | parameter
-B3 | R1 date-like text | equality | date('2020-01-01') ~ '2020-01-01' | Locy <= and >= | schemaless
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | declared flushed
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | declared unflushed
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | literal
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | parameter
-B3 | R1 durations | equality | duration('PT70S') ~ duration('PT1M10S') | Locy <= and >= | schemaless
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy FOLD | declared flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy FOLD | declared unflushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy FOLD | schemaless
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy IS NOT | declared flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy IS NOT | declared unflushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy IS NOT | schemaless
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy KEY | declared flushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy KEY | declared unflushed
-B3 | R1 nested values | equality | [1, 2] ~ [1.0, 2] | Locy KEY | schemaless
-B3 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | Locy <= and >= | declared flushed
-B3 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | Locy <= and >= | declared unflushed
-B3 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | Locy <= and >= | literal
-B3 | R1 nested values | equality | {k: 1, l: 2} ~ {l: 2, k: 1} | Locy <= and >= | parameter
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy <= and >= | declared flushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy <= and >= | declared unflushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy <= and >= | literal
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy <= and >= | parameter
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy FOLD | declared flushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy FOLD | declared unflushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy IS NOT | declared flushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy IS NOT | declared unflushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy KEY | declared flushed
-B3 | R1 nested values | equality | {k: 1} ~ {k: 1.0} | Locy KEY | declared unflushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy <= and >= | declared flushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy <= and >= | declared unflushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy <= and >= | literal
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy <= and >= | parameter
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy FOLD | declared flushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy FOLD | declared unflushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy IS NOT | declared flushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy IS NOT | declared unflushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy KEY | declared flushed
-B3 | R1 nested values | equality | {k: [1, {l: 2}]} ~ {k: [1.0, {l: 2.0}]} | Locy KEY | declared unflushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy FOLD | declared flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy FOLD | declared unflushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy FOLD | schemaless
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy IS NOT | declared flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy IS NOT | declared unflushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy IS NOT | schemaless
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy KEY | declared flushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy KEY | declared unflushed
-B3 | R1 numbers | equality | 0 ~ -0.0 | Locy KEY | schemaless
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy FOLD | declared flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy FOLD | declared unflushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy FOLD | schemaless
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy IS NOT | declared flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy IS NOT | declared unflushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy IS NOT | schemaless
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy KEY | declared flushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy KEY | declared unflushed
-B3 | R1 numbers | equality | 0.0 ~ -0.0 | Locy KEY | schemaless
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy FOLD | declared flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy FOLD | declared unflushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy FOLD | schemaless
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy IS NOT | declared flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy IS NOT | declared unflushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy IS NOT | schemaless
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy KEY | declared flushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy KEY | declared unflushed
-B3 | R1 numbers | equality | 1 ~ 1.0 | Locy KEY | schemaless
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <= and >= | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <= and >= | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <= and >= | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <= and >= | parameter
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <> | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <> | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <> | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy <> | parameter
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy = | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy = | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy = | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy = | parameter
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy IN | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy IN | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy IN | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy IN | parameter
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy list = | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy list = | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy list = | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy list = | parameter
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy map = | declared flushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy map = | declared unflushed
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy map = | literal
-B3 | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy map = | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | literal
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy <> | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | literal
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy = | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy FOLD | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy FOLD | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy FOLD | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | literal
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IN | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IS NOT | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IS NOT | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy IS NOT | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy KEY | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy KEY | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy KEY | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy QUERY DISTINCT | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy QUERY DISTINCT | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy QUERY DISTINCT | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | literal
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy list = | schemaless
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | declared flushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | declared unflushed
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | literal
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | parameter
-B3 | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy map = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy <> | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy FOLD | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy FOLD | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy FOLD | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IN | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IS NOT | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IS NOT | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy IS NOT | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy KEY | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy KEY | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy KEY | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy QUERY DISTINCT | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy QUERY DISTINCT | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy QUERY DISTINCT | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy list = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy map = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy <> | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy FOLD | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy FOLD | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy FOLD | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IN | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IS NOT | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IS NOT | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy IS NOT | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy KEY | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy KEY | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy KEY | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy QUERY DISTINCT | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy QUERY DISTINCT | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy QUERY DISTINCT | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy list = | schemaless
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | declared flushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | declared unflushed
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | literal
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | parameter
-B3 | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy map = | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | literal
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | parameter
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy <> | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | literal
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | parameter
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy = | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy FOLD | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy FOLD | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy FOLD | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | literal
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | parameter
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IN | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IS NOT | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IS NOT | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy IS NOT | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy KEY | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy KEY | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy KEY | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy QUERY DISTINCT | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy QUERY DISTINCT | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy QUERY DISTINCT | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | literal
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | parameter
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy list = | schemaless
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | declared flushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | declared unflushed
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | literal
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | parameter
-B3 | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy map = | schemaless
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <= and >= | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <= and >= | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <= and >= | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <= and >= | parameter
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <> | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <> | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <> | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy <> | parameter
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy = | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy = | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy = | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy = | parameter
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy FOLD | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy FOLD | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IN | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IN | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IN | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IN | parameter
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IS NOT | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy IS NOT | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy KEY | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy KEY | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy QUERY DISTINCT | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy QUERY DISTINCT | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy list = | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy list = | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy list = | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy list = | parameter
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy map = | declared flushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy map = | declared unflushed
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy map = | literal
-B3 | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy map = | parameter
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared flushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | declared unflushed
 B4b | R1 NaN and null | equality | 0.0 / 0.0 ~ 0.0 / 0.0 | SET CASE | literal
@@ -1038,54 +752,26 @@ B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | declared unflushed
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | literal
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | parameter
 B4b | R1 numbers | equality | 1 ~ 1.0 | SET CASE | schemaless
-B4b | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy CASE | declared flushed
-B4b | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy CASE | declared unflushed
-B4b | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy CASE | literal
-B4b | R1 points | equality | point({x: 1, y: 2}) ~ point({x: 1, y: 2}) | Locy CASE | parameter
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | declared flushed
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | declared unflushed
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | literal
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | parameter
-B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | Locy CASE | schemaless
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | literal
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | parameter
 B4b | R1 zoned instants | equality | [datetime('2020-01-01T10:00Z')] ~ [datetime('2020-01-01T11:00+01:00')] | SET CASE | schemaless
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | declared flushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | declared unflushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | literal
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | parameter
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | Locy CASE | schemaless
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00+01:00') | SET CASE | schemaless
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | declared flushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | declared unflushed
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | literal
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | parameter
-B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | Locy CASE | schemaless
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | literal
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | parameter
 B4b | R1 zoned instants | equality | datetime('2020-01-01T10:00Z') ~ datetime('2020-01-01T11:00[Europe/Berlin]') | SET CASE | schemaless
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | declared flushed
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | declared unflushed
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | literal
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | parameter
-B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | Locy CASE | schemaless
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | literal
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | parameter
 B4b | R1 zoned instants | equality | time('10:00Z') ~ time('11:00+01:00') | SET CASE | schemaless
-B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy CASE | declared flushed
-B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy CASE | declared unflushed
-B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy CASE | literal
-B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | Locy CASE | parameter
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | declared flushed
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | declared unflushed
 B4b | R1 zoned instants | equality | {t: time('10:00Z')} ~ {t: time('11:00+01:00')} | SET CASE | literal
@@ -1550,9 +1236,6 @@ B4b | R4 statement clock | functions | one instant | CREATE | literal
 B4b | R4 window arguments | functions | sum over arithmetic | window | property
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | declared
 issue 378 | R2 text shaped like a date | order | '10' before '9' | window | schemaless
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MAX | declared
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy MIN | declared
-issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | Locy ORDER BY | declared
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | ORDER BY DESC | literal reversed
@@ -1575,9 +1258,6 @@ issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | row plan ORDER BY | schemaless
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | declared
 issue 378 | R2 text shaped like a date | order | '2020-01-01T09:00-05:00' before '2020-01-01T10:00Z' | window | schemaless
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MAX | declared
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy MIN | declared
-issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | Locy ORDER BY | declared
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | ORDER BY DESC | literal reversed
@@ -1598,9 +1278,6 @@ issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan 
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | literal
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | literal reversed
 issue 378 | R2 text shaped like a date | order | 'P1M' before 'P30D' | row plan ORDER BY | schemaless
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MAX | declared
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy MIN | declared
-issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | Locy ORDER BY | declared
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | declared
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | literal
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | ORDER BY DESC | literal reversed
@@ -1623,14 +1300,6 @@ issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan 
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | row plan ORDER BY | schemaless
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | declared
 issue 378 | R2 text shaped like a date | order | 'P30D' before 'P4D' | window | schemaless
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | literal
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | parameter
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy < | schemaless against literal
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | literal
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | parameter
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless
-issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | Locy > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN < | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | RETURN > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET < | literal
@@ -1643,14 +1312,6 @@ issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:0
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | SET > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE < | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("10:00Z") < String("11:00+05:00") | WHERE > | schemaless against literal
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | literal
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | parameter
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy < | schemaless against literal
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | literal
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | parameter
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless
-issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | Locy > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN < | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | RETURN > | schemaless against literal
 issue 378 | R2 text shaped like a date | order | String("P30D") < String("P4D") | SET < | literal
