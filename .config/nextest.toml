@@ -88,6 +88,13 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'test(/value_transport::(schemaless|undeclared|declared|a_large_list_is)_|string_storage_matrix::(string|schemaless)_/)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# 48 random Locy programs, each evaluated on two databases by one thread: about
+# 720 billion instructions in a debug build whatever the seed, 90-112 s on the
+# fast cores of a laptop and 203 s on its slow ones.
+[[profile.default.overrides]]
+filter = 'test(assume_matches_a_fresh_evaluation)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # CI profile: keep running after failures so one broken test surfaces the
 # full failure set in a single pipeline run. Select with `--profile ci`.
 [profile.ci]
@@ -105,6 +112,11 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 # three-minute ceiling killed it. 6 minutes leaves room without cutting cases.
 [[profile.ci.overrides]]
 filter = 'test(locy_operator_parity_matches_cypher)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+# Mirrored from the default profile; see the rationale there.
+[[profile.ci.overrides]]
+filter = 'test(assume_matches_a_fresh_evaluation)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 # Mirrored explicitly rather than relying on override inheritance from
