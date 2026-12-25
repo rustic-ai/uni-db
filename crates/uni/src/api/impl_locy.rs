@@ -19,9 +19,9 @@ use uni_locy::{
 };
 use uni_query::QueryMetrics;
 
-use crate::api::impl_query::QueryOverrides;
+use crate::api::impl_query::{QueryOverrides, query_timed_out_error};
 use crate::api::locy_result::LocyResult;
-use crate::api::statement::{StatementRun, TxView};
+use crate::api::statement::{StatementRun, TxView, whole};
 use crate::api::statement_hooks::ProgramObservation;
 use crate::api::statement_stack::{program_limits, run_program, stack_for_locy};
 use uni_query::query::df_graph::locy_ast_builder::build_match_return_query;
@@ -33,6 +33,7 @@ use uni_query::query::df_graph::locy_sequence::{
     CommandFacts, CommandSequence, SequencePrograms, SequenceScope, reads_facts,
 };
 use uni_query::query::df_graph::{DerivedFactSource, LocyExecutionContext};
+use uni_store::storage::store_state::SeenState;
 
 /// Session-level registry for pre-compiled Locy rules.
 ///
@@ -985,16 +986,43 @@ impl<'a> LocyEngine<'a> {
         // A read-only handle picks up newer flushes, as a Cypher query does.
         self.db.storage.refresh_read_cut().await;
         self.cancel.begin_execution(program)?;
+        // One state of the store for the whole program, which reads it stratum
+        // by stratum: the transaction's, or the one that is served now.
+        let seen = self.state_seen();
+        let seen = if self.tx_l0_override.is_some() || seen.check().is_ok() {
+            seen.check()?;
+            seen
+        } else {
+            let timeout = config.effective_timeout();
+            let settled = self.db.storage.store_states().settled();
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(UniError::Cancelled),
+                settled = tokio::time::timeout(timeout, settled) => {
+                    settled.map_err(|_| query_timed_out_error(timeout))??
+                }
+            }
+        };
         // A caller's node is the caller's claim about one: a map from here on.
         let config = &LocyConfig {
             params: crate::api::session::detached_params(config.params.clone()),
             ..config.clone()
         };
-        tokio::select! {
+        let done = tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(UniError::Cancelled),
             res = self.evaluate_compiled_capturing_inner(compiled, config, profile_capture) => res,
-        }
+        };
+        whole(&seen, done)
+    }
+
+    /// The state of the store this evaluation reads: that of its buffer, or the
+    /// one that is served now.
+    fn state_seen(&self) -> SeenState {
+        let of_buffer = self.tx_l0_override.as_ref();
+        of_buffer
+            .and_then(|l0| l0.read().state_seen.clone())
+            .unwrap_or_else(|| self.db.storage.store_states().seen())
     }
 
     async fn evaluate_compiled_capturing_inner(
@@ -1890,6 +1918,7 @@ impl<'a> LocyEngine<'a> {
                         ..config.clone()
                     },
                     read_snapshot: read_snapshot.clone(),
+                    state_seen: self.state_seen(),
                     cancel: self.cancel.caller_only(),
                     max_memory: self.max_memory,
                     plugins: self.plugins.clone(),
@@ -4053,6 +4082,9 @@ struct SnapshotMaterializer {
     program: CompiledProgram,
     config: LocyConfig,
     read_snapshot: Option<uni_store::runtime::SnapshotView>,
+    /// The state the snapshot was taken of. An open snapshot keeps a restore
+    /// out, unless it was taken when one had looked for open ones already.
+    state_seen: SeenState,
     cancel: crate::api::impl_query::CancelScope,
     max_memory: Option<usize>,
     /// The plugin context the evaluation ran under, re-installed for the
@@ -4101,7 +4133,8 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
                 ) => res,
             }
         };
-        let result = self.plugins.scope(run).await?;
+        self.state_seen.check()?;
+        let result = whole(&self.state_seen, self.plugins.scope(run).await)?;
         let mut inner = result.into_inner();
         let warnings = std::mem::take(&mut inner.warnings);
         Ok(uni_locy::Materialized {

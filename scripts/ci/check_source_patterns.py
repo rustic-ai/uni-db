@@ -656,7 +656,7 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ),
     ("crates/uni-store/src/runtime/wal_lineage.rs", "set_aside"): (2, ID),
     ("crates/uni-store/src/runtime/writer.rs", "create_snapshot"): (1, ID),
-    ("crates/uni-store/src/runtime/writer.rs", "restore_snapshot"): (1, ID),
+    ("crates/uni-store/src/runtime/writer.rs", "replace_state"): (1, ID),
     ("crates/uni-store/src/snapshot/backup.rs", "backup_store"): (1, "constants"),
     ("crates/uni-store/src/snapshot/backup.rs", "copy_if_present"): (2, "called with constants"),
     ("crates/uni-store/src/snapshot/manager.rs", "compaction_horizon_path"): (2, ID),

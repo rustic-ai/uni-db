@@ -36,6 +36,7 @@ pub mod schema_evolution;
 pub mod shadow_csr;
 #[cfg(feature = "lance-backend")]
 pub mod sparse_index;
+pub mod store_state;
 pub mod value_codec;
 pub mod vertex;
 pub mod vid_labels;

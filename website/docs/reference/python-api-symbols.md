@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**228 classes, 6 module functions.**
+**230 classes, 6 module functions.**
 
 ---
 
@@ -3127,6 +3127,18 @@ A `=~` match needed more backtracking steps than allowed.
 
 ---
 
+## `UniRestoreBlockedError` — extends `UniError`
+
+`restore_snapshot` refused because of what runs beside it.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
 ## `UniRuleConflictError` — extends `UniError`
 
 Locy rule conflict during promotion.
@@ -3187,6 +3199,12 @@ Another handle holds the store open for writing; ``holder`` names it.
 |---|---|
 | `store` | `str` |
 | `holder` | `str` |
+
+---
+
+## `UniStoreRestoredError` — extends `UniError`
+
+A snapshot was restored since the work began.
 
 ---
 

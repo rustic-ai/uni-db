@@ -395,6 +395,12 @@ async fn create_fork_2pc(
     // The captured per-dataset versions are passed into
     // `build_datasets_for_fork` so branches are cut at the fork-point
     // version rather than a re-read live tip.
+    // Asked for before the catalog is read, and compared once the Pending entry
+    // below is persisted: a restore in between may bring back a dataset the
+    // list lacks. `Writer::restore_epoch` covers one that has not begun to
+    // replace the state by then.
+    let state = parent.db.storage.store_states().settled().await?;
+    let restore_epoch = parent.db.writer.as_ref().map(|w| w.restore_epoch());
     let candidate_datasets = fork_candidate_dataset_names(&parent.db.schema.schema());
     // For a nested fork, resolve the parent's branch name per dataset so the
     // writer can capture each parent-branch tip under `flush_lock` (the child
@@ -407,9 +413,6 @@ async fn create_fork_2pc(
             .collect(),
         None => BTreeMap::new(),
     };
-    // Read before the capture; compared once the Pending entry below is
-    // persisted (see `Writer::restore_epoch`).
-    let restore_epoch = parent.db.writer.as_ref().map(|w| w.restore_epoch());
     // A bulk load publishes table by table, hidden from the parent's readers
     // by its bulk visibility gate until the last table lands. A fork point
     // captured part way through would cut the branches with only some of the
@@ -503,7 +506,7 @@ async fn create_fork_2pc(
     // fork point just taken, and could not see this fork to refuse. Any
     // restore starting from here on sees the Pending entry and refuses.
     if let Some(writer) = parent.db.writer.as_ref()
-        && restore_epoch != Some(writer.restore_epoch())
+        && (restore_epoch != Some(writer.restore_epoch()) || state.check().is_err())
     {
         if let Err(rb) = registry.rollback_create(&name).await {
             tracing::warn!("rollback after a racing snapshot restore failed: {rb}");

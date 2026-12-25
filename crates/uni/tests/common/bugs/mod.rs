@@ -327,6 +327,10 @@ pub mod long_names_crash_recovery;
 #[cfg(all(unix, feature = "failpoints"))]
 pub mod labels_follow_the_rows_read;
 
+// Rows, labels, edges and catalog are of one state across a snapshot restore.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod restore_is_one_step;
+
 // A null is one group, however it was stored or computed.
 pub mod nulls_are_one_group;
 

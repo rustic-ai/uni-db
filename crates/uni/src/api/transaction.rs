@@ -342,6 +342,11 @@ impl Transaction {
             }
         })?;
 
+        // Waits while a snapshot restore replaces what it would read; the
+        // private buffer is stamped with the state, which its statements and
+        // its commit compare.
+        db.storage.store_states().settled().await?;
+
         // READ lock only — create a private L0 buffer without blocking other writers.
         // This is the key commit-time serialization change: no writer WRITE lock
         // is taken at transaction begin; it's deferred to commit().

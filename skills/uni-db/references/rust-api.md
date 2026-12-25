@@ -809,7 +809,7 @@ pub enum UniError {
     Transaction { message }, TransactionConflict { message }, TransactionAlreadyCompleted,
     TransactionExpired { tx_id, hint }, CommitTimeout { tx_id, hint },
     SerializationConflict { message }, ConstraintConflict { message }, TransactionRollbackOnly,
-    LockTimeout { timeout_ms },
+    LockTimeout { timeout_ms }, StoreRestored,
     // Access control
     ReadOnly { operation }, PermissionDenied { action }, DatabaseLocked /* never raised */,
     // Single writer and hybrid lineage

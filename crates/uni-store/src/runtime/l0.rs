@@ -459,6 +459,10 @@ pub struct L0Buffer {
     /// The bulk loads that became visible since a transaction began, whose keys
     /// its own checks could not see, and when it began. `None` for the main L0.
     pub loads_seen: Option<Arc<crate::runtime::load_keys::LoadsSeen>>,
+    /// The state of the store a transaction began in, stamped on its private L0
+    /// at creation: its statements and its commit fail once a restore replaced
+    /// it. `None` for the main L0.
+    pub state_seen: Option<crate::storage::store_state::SeenState>,
     /// The schema version a transaction's writes were validated under.
     /// Stamped on a transaction's private L0 at creation; `None` for the main
     /// L0. A commit that finds the schema moved since re-validates the
@@ -612,6 +616,7 @@ impl Clone for L0Buffer {
             pending_embeddings: self.pending_embeddings.clone(),
             occ_read_seq: self.occ_read_seq,
             loads_seen: self.loads_seen.clone(),
+            state_seen: self.state_seen.clone(),
             validated_schema_version: self.validated_schema_version,
             // Forked L0s (ASSUME/ABDUCE) do not participate in OCC tracking.
             occ_read_set: None,
@@ -1016,6 +1021,7 @@ impl L0Buffer {
             pending_embeddings: HashMap::new(),
             occ_read_seq: 0,
             loads_seen: None,
+            state_seen: None,
             validated_schema_version: None,
             occ_read_set: None,
             plugin_registry: None,

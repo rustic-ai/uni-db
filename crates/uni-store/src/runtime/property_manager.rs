@@ -133,13 +133,30 @@ impl PropertyManager {
     }
 
     async fn cache_get(&self, key: &PropKey) -> Option<Value> {
-        let cache = self.cache.as_ref()?;
-        cache.lock().await.get(key).cloned()
+        let mut cache = self.cache.as_ref()?.lock().await;
+        cache.read_from(self.cache_source());
+        cache.get(key).cloned()
     }
 
-    async fn cache_put(&self, entries: impl IntoIterator<Item = (PropKey, Value)>) {
+    /// What a value read now is read from: another one after a restore, and on
+    /// a read-only handle with each manifest it moves to.
+    fn cache_source(&self) -> (u64, u64) {
+        self.storage.store_states().cache_name()
+    }
+
+    /// Caches values that were read from `source`, asked for before reading
+    /// them; dropped if something else is read by now.
+    async fn cache_put(
+        &self,
+        source: (u64, u64),
+        entries: impl IntoIterator<Item = (PropKey, Value)>,
+    ) {
         if let Some(cache) = self.cache.as_ref() {
             let mut cache = cache.lock().await;
+            if source != self.cache_source() {
+                return;
+            }
+            cache.read_from(source);
             for (key, value) in entries {
                 cache.put(key, value);
             }
@@ -252,6 +269,7 @@ impl PropertyManager {
         }
 
         // 4. Fetch from Storage
+        let source = self.cache_source();
         let all = self.get_all_edge_props_with_ctx(eid, ctx).await?;
         let val = all
             .as_ref()
@@ -262,15 +280,18 @@ impl PropertyManager {
         if Self::cache_usable(ctx) && self.cache.is_some() {
             match all {
                 Some(ref props) => {
-                    self.cache_put(props.iter().map(|(prop_name, prop_val)| {
+                    let entries = props.iter().map(|(prop_name, prop_val)| {
                         (PropKey::Edge(eid, prop_name.clone()), prop_val.clone())
-                    }))
-                    .await;
+                    });
+                    self.cache_put(source, entries).await;
                 }
                 // No properties found, cache the null result for this property
                 None => {
-                    self.cache_put([(PropKey::Edge(eid, prop.to_string()), Value::Null)])
-                        .await;
+                    self.cache_put(
+                        source,
+                        [(PropKey::Edge(eid, prop.to_string()), Value::Null)],
+                    )
+                    .await;
                 }
             }
         }
@@ -2238,12 +2259,16 @@ impl PropertyManager {
         }
 
         // 6. Fetch from Storage
+        let source = self.cache_source();
         let storage_val = self.fetch_prop_from_storage(vid, prop, ctx).await?;
 
         // 7. Update Cache (if enabled)
         if Self::cache_usable(ctx) {
-            self.cache_put([(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())])
-                .await;
+            self.cache_put(
+                source,
+                [(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())],
+            )
+            .await;
         }
 
         Ok(storage_val)
@@ -2375,12 +2400,16 @@ impl PropertyManager {
         }
 
         // Fetch from Storage
+        let source = self.cache_source();
         let storage_val = self.fetch_prop_from_storage(vid, prop, ctx).await?;
 
         // Update Cache (if enabled)
         if Self::cache_usable(ctx) {
-            self.cache_put([(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())])
-                .await;
+            self.cache_put(
+                source,
+                [(PropKey::Vertex(vid, prop.to_string()), storage_val.clone())],
+            )
+            .await;
         }
 
         // Merge L0 + Storage

@@ -694,6 +694,7 @@ UniError (base)
   +-- UniTransactionConflictError / UniTransactionAlreadyCompletedError / UniTransactionExpiredError
   +-- UniCommitTimeoutError
   +-- UniLockTimeoutError                 (FOR UPDATE row lock wait; retriable)
+  +-- UniStoreRestoredError               (a snapshot was restored since it began; retriable)
   +-- UniWriteStalledError                (write throttle hard limit with compaction disabled)
   +-- UniMemoryLimitExceededError
   +-- UniTimeoutError
@@ -709,6 +710,7 @@ UniError (base)
   +-- UniInternalError
   +-- UniSnapshotNotFoundError
   +-- UniRestoreBlockedByForksError       (restore_snapshot refused while forks exist)
+  +-- UniRestoreBlockedError              (open transaction, publishing load, failed flush; .reason)
   +-- UniInvalidArgumentError
   |     +-- UniForkNameInvalidError       (empty / too long / control characters; .reason)
   +-- UniStaleDerivedFactsError

@@ -627,6 +627,24 @@ pub enum UniError {
     )]
     RestoreBlockedByForks { forks: Vec<String> },
 
+    /// `restore_snapshot` refused because of what runs beside it: an open
+    /// transaction, a bulk load that is publishing, or an earlier flush that
+    /// failed. Nothing was restored; `reason` says what to end first.
+    #[error("{RESTORE_BLOCKED_TAG}restore_snapshot refused: {reason}")]
+    RestoreBlocked { reason: String },
+
+    /// A snapshot was restored since the statement, transaction or bulk load
+    /// began.
+    ///
+    /// A restore replaces the state it was reading, or writing to, so it ends
+    /// with this error rather than mix two states. Nothing of it was applied.
+    /// Begin it again, on the restored state, if it still applies there.
+    #[error(
+        "{STORE_RESTORED_TAG}a snapshot was restored since this statement, transaction or bulk \
+         load began, and the state it began in is gone; nothing of it was applied, begin it again"
+    )]
+    StoreRestored,
+
     /// A property declaration refused because values the entity already holds
     /// cannot be stored in the declared type.
     ///
@@ -691,6 +709,12 @@ pub const DECLARED_TYPE_CONFLICT_TAG: &str = "DeclaredTypeConflict: ";
 
 /// Display prefix of [`UniError::RestoreBlockedByForks`].
 pub const RESTORE_BLOCKED_BY_FORKS_TAG: &str = "RestoreBlockedByForks: ";
+
+/// Display prefix of [`UniError::RestoreBlocked`].
+pub const RESTORE_BLOCKED_TAG: &str = "RestoreBlocked: ";
+
+/// Display prefix of [`UniError::StoreRestored`].
+pub const STORE_RESTORED_TAG: &str = "StoreRestored: ";
 
 /// Display prefix of [`UniError::SnapshotNotFound`].
 pub const SNAPSHOT_NOT_FOUND_TAG: &str = "SnapshotNotFound: ";
@@ -828,7 +852,8 @@ impl UniError {
     /// likewise *not* retriable — re-running the same slow operation would just
     /// time out again; only `CommitTimeout` (lock contention at the commit point)
     /// and `LockTimeout` (a contended `FOR UPDATE` row lock / deadlock) signal
-    /// retriable contention.
+    /// retriable contention. `StoreRestored` is retriable because a fresh
+    /// transaction begins in the restored state.
     ///
     /// # Examples
     /// ```
@@ -846,6 +871,7 @@ impl UniError {
                 | UniError::TransactionConflict { .. }
                 | UniError::CommitTimeout { .. }
                 | UniError::LockTimeout { .. }
+                | UniError::StoreRestored
         )
     }
 }
@@ -1647,6 +1673,10 @@ impl UniError {
             Self::RestoreBlockedByForks { forks } => Self::RestoreBlockedByForks {
                 forks: forks.clone(),
             },
+            Self::RestoreBlocked { reason } => Self::RestoreBlocked {
+                reason: reason.clone(),
+            },
+            Self::StoreRestored => Self::StoreRestored,
             Self::DeclaredTypeConflict { detail } => Self::DeclaredTypeConflict {
                 detail: detail.clone(),
             },
@@ -1819,6 +1849,8 @@ mod tests {
             // A contended FOR UPDATE row lock / deadlock clears when the holder
             // releases; a fresh transaction can retry and win it.
             UniError::LockTimeout { timeout_ms: 10_000 },
+            // The restored state is there for a fresh transaction.
+            UniError::StoreRestored,
         ];
         for e in &retriable {
             assert!(e.is_retriable(), "{e:?} should be retriable");

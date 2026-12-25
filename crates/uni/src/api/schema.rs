@@ -175,6 +175,15 @@ impl<'a> SchemaBuilder<'a> {
     }
 
     async fn apply_pending(self) -> Result<()> {
+        // From the first look at the catalog to the last index: a snapshot
+        // restore replaces both.
+        let _change = self
+            .db
+            .inner
+            .storage
+            .store_states()
+            .begin_change(None)
+            .await?;
         let manager = &self.db.inner.schema;
 
         // Changes apply one at a time to the live schema, so a property name
@@ -1649,6 +1658,8 @@ impl Uni {
         &self,
         schema: uni_common::core::schema::Schema,
     ) -> Result<()> {
+        // As in `SchemaBuilder::apply`: no snapshot restore meanwhile.
+        let _change = self.inner.storage.store_states().begin_change(None).await?;
         // Labels the loaded schema adds may already hold schemaless vertices,
         // flushed into the main table only; they are backfilled into the new
         // labels' tables as `SchemaBuilder::apply` does (#304).

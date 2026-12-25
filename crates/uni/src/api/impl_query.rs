@@ -3,7 +3,7 @@
 
 use crate::api::PlanVersion;
 use crate::api::hooks::QueryType;
-use crate::api::statement::{StatementRun, TxView};
+use crate::api::statement::{StatementRun, TxView, whole};
 use crate::api::statement_hooks::hook_query_type;
 use crate::api::statement_stack::{limits, poll_limits, stack_for};
 use futures::StreamExt;
@@ -15,6 +15,7 @@ use uni_common::core::names::as_written;
 use uni_common::statement_limits::Limited;
 use uni_common::{Result, UniConfig, UniError};
 use uni_query::{LogicalPlan, QueryCursor, ResultNormalizer, Row, Value as ApiValue};
+use uni_store::storage::store_state::SeenState;
 
 /// Normalize backend/planner error text into canonical Cypher/TCK codes.
 ///
@@ -864,6 +865,7 @@ impl crate::api::UniInner {
         executor: uni_query::Executor,
         logical_plan: LogicalPlan,
         run: &StatementRun<'_>,
+        seen: SeenState,
     ) -> QueryCursor {
         let projection_order = extract_projection_order(&logical_plan);
         let projection_order_for_rows = projection_order.clone();
@@ -1017,6 +1019,7 @@ impl crate::api::UniInner {
         let guarded = futures::stream::unfold(Some(row_stream.boxed()), move |state| {
             let cancel = cancel.clone();
             let executed_micros = Arc::clone(&executed_micros);
+            let seen = seen.clone();
             async move {
                 let stream = state?;
                 let next = stream.into_future();
@@ -1037,8 +1040,13 @@ impl crate::api::UniInner {
                     // error forever.
                     None => Some((Err(query_cancelled_error()), None)),
                     Some(Err(_elapsed)) => Some((Err(query_timed_out_error(query_timeout)), None)),
-                    Some(Ok((Some(item), rest))) => Some((item, Some(rest))),
-                    Some(Ok((None, _exhausted))) => None,
+                    // A restore since the statement began: neither the rows
+                    // nor their end are those of the state it began in.
+                    Some(Ok((item, rest))) => match whole(&seen, item.transpose()) {
+                        Ok(Some(rows)) => Some((Ok(rows), Some(rest))),
+                        Ok(None) => None,
+                        Err(e) => Some((Err(e), None)),
+                    },
                 }
             }
         });

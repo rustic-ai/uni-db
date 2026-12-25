@@ -393,6 +393,21 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniRestoreBlockedError,
+    UniError,
+    "restore_snapshot refused because of what runs beside it: an open \
+     transaction, a publishing bulk load or a failed flush. Nothing was \
+     restored. Carries `reason: str`."
+);
+create_exception!(
+    _uni_db,
+    UniStoreRestoredError,
+    UniError,
+    "A snapshot was restored since this statement, transaction or bulk load \
+     began. Nothing of it was applied. Retriable."
+);
+create_exception!(
+    _uni_db,
     UniForkHasChildrenError,
     UniError,
     "drop_fork refused because nested children exist. Use drop_fork_cascade. \
@@ -573,6 +588,7 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         SerializationConflict { .. } => UniTransactionConflictError::new_err(msg),
         ConstraintConflict { .. } => UniConstraintConflictError::new_err(msg),
         LockTimeout { .. } => UniLockTimeoutError::new_err(msg),
+        StoreRestored => UniStoreRestoredError::new_err(msg),
         TransactionAlreadyCompleted => UniTransactionAlreadyCompletedError::new_err(msg),
         TransactionRollbackOnly => UniTransactionRollbackOnlyError::new_err(msg),
         ReadOnly { .. } => UniReadOnlyError::new_err(msg),
@@ -735,6 +751,12 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         RestoreBlockedByForks { forks } => {
             fork_err_with(UniRestoreBlockedByForksError::new_err(msg), |py, val| {
                 val.setattr("forks", pyo3::types::PyList::new(py, &forks)?)?;
+                Ok(())
+            })
+        }
+        RestoreBlocked { reason } => {
+            fork_err_with(UniRestoreBlockedError::new_err(msg), |_py, val| {
+                val.setattr("reason", reason)?;
                 Ok(())
             })
         }
@@ -1052,6 +1074,8 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniForkTaggedError,
         UniForkSubtreeInUseError,
         UniRestoreBlockedByForksError,
+        UniRestoreBlockedError,
+        UniStoreRestoredError,
         UniForkBudgetExceededError,
         UniForkCorruptRegistryError,
         UniForkLifecycleError,

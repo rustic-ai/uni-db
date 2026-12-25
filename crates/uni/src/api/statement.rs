@@ -10,6 +10,9 @@
 //! [`UniInner::run_plan`] for a statement already parsed or planned. They
 //! differ in what they return only. Shared by all of them:
 //!
+//! - `in_one_state`: the state of the store the statement reads, which a
+//!   snapshot restore may replace while it runs
+//!   ([`uni_store::storage::store_state`]);
 //! - `front_end`: parsing, the read-only and parameter checks, time travel,
 //!   the plan cache and planning;
 //! - `begin`: the executor with the statement's limits, the transaction it
@@ -40,6 +43,7 @@ use uni_query::{
 };
 use uni_store::runtime::l0::{L0Buffer, StatementScope};
 use uni_store::runtime::{SnapshotView, TxIdReservoir};
+use uni_store::storage::store_state::SeenState;
 
 use crate::api::impl_query::{
     CancelScope, QueryOverrides, check_parameters, columns_for_results, enforce_memory_limit,
@@ -81,6 +85,11 @@ impl TxView {
     /// once, and its side-effect counts see what it created.
     pub(crate) fn statement_scope(&self) -> StatementScope {
         StatementScope::begin(Arc::clone(&self.l0))
+    }
+
+    /// The state of the store the transaction began in.
+    pub(crate) fn state_seen(&self) -> Option<SeenState> {
+        self.l0.read().state_seen.clone()
     }
 }
 
@@ -161,6 +170,29 @@ struct Planned {
     front: FrontEnd,
 }
 
+/// Runs `work`, a statement from its planning on, which must read the state
+/// `seen` and no other; see [`whole`].
+async fn in_one_state<T>(seen: &SeenState, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let done = work.await;
+    whole(seen, done)
+}
+
+/// What a statement begun in the state `seen` answers, having `done` its work.
+///
+/// Rows read from two states are not an answer, nor is what reading them failed
+/// with, such as a table that is gone. Stopping it was not the restore's doing.
+///
+/// # Errors
+///
+/// `done`'s, and [`UniError::StoreRestored`] if the state was replaced since.
+pub(crate) fn whole<T>(seen: &SeenState, done: Result<T>) -> Result<T> {
+    if let Err(UniError::Cancelled | UniError::Timeout { .. }) = done {
+        return done;
+    }
+    seen.check()?;
+    done
+}
+
 /// The error of a session read that would write.
 fn read_only_violation(cypher: &str) -> UniError {
     UniError::Query {
@@ -185,8 +217,12 @@ impl UniInner {
     pub(crate) async fn run_text(&self, run: StatementRun<'_>) -> Result<QueryResult> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let planned = self.front_end(&run).await?;
-            self.rows(planned, &run).await
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let planned = self.front_end(&run).await?;
+                self.rows(planned, &run, &seen).await
+            })
+            .await
         })
         .await
     }
@@ -199,8 +235,12 @@ impl UniInner {
     pub(crate) async fn run_ast(&self, ast: Query, run: StatementRun<'_>) -> Result<QueryResult> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let planned = self.plan_ast(ast, &run, Duration::ZERO, None).await?;
-            self.rows(planned, &run).await
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let planned = self.plan_ast(ast, &run, Duration::ZERO, None).await?;
+                self.rows(planned, &run, &seen).await
+            })
+            .await
         })
         .await
     }
@@ -219,13 +259,17 @@ impl UniInner {
     ) -> Result<QueryResult> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let planned = Planned {
-                plan: env.finish(plan),
-                env: Arc::new(env),
-                pinned: None,
-                front: FrontEnd::default(),
-            };
-            self.rows(planned, &run).await
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let planned = Planned {
+                    plan: env.finish(plan),
+                    env: Arc::new(env),
+                    pinned: None,
+                    front: FrontEnd::default(),
+                };
+                self.rows(planned, &run, &seen).await
+            })
+            .await
         })
         .await
     }
@@ -241,19 +285,24 @@ impl UniInner {
     ) -> Result<(QueryResult, ProfileOutput)> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let planned = self.front_end(&run).await?;
-            let db = planned.pinned.as_deref().unwrap_or(self);
-            let executor = db.begin(&run, &planned.env).await?;
-            let _statement = run.tx.as_ref().map(TxView::statement_scope);
-            let order = extract_projection_order(&planned.plan);
-            let began = Instant::now();
-            let (rows, mut profile) = db
-                .bounded(&run, executor.profile(planned.plan, &run.params))
-                .await?;
-            // The one planning time an operator tree cannot show.
-            profile.logical_planning_ms = planned.front.plan.as_secs_f64() * 1000.0;
-            let result = db.result(&run, &executor, rows, order, planned.front, began.elapsed())?;
-            Ok((result, profile))
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let planned = self.front_end(&run).await?;
+                let db = planned.pinned.as_deref().unwrap_or(self);
+                let executor = db.begin(&run, &planned.env, &seen)?;
+                let _statement = run.tx.as_ref().map(TxView::statement_scope);
+                let order = extract_projection_order(&planned.plan);
+                let began = Instant::now();
+                let (rows, mut profile) = db
+                    .bounded(&run, executor.profile(planned.plan, &run.params))
+                    .await?;
+                // The one planning time an operator tree cannot show.
+                profile.logical_planning_ms = planned.front.plan.as_secs_f64() * 1000.0;
+                let exec_time = began.elapsed();
+                let result = db.result(&run, &executor, rows, order, planned.front, exec_time)?;
+                Ok((result, profile))
+            })
+            .await
         })
         .await
     }
@@ -267,10 +316,14 @@ impl UniInner {
     pub(crate) async fn cursor_text(&self, run: StatementRun<'_>) -> Result<QueryCursor> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let planned = self.front_end(&run).await?;
-            let db = planned.pinned.as_deref().unwrap_or(self);
-            let executor = db.begin(&run, &planned.env).await?;
-            Ok(db.build_guarded_cursor(executor, planned.plan, &run))
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let planned = self.front_end(&run).await?;
+                let db = planned.pinned.as_deref().unwrap_or(self);
+                let executor = db.begin(&run, &planned.env, &seen)?;
+                Ok(db.build_guarded_cursor(executor, planned.plan, &run, seen.clone()))
+            })
+            .await
         })
         .await
     }
@@ -286,20 +339,52 @@ impl UniInner {
     pub(crate) async fn explain_text(&self, run: StatementRun<'_>) -> Result<ExplainOutput> {
         let limits = run.limits(&self.config);
         run_statement(run.cypher, &run.params, limits, async {
-            let (ast, names) =
-                uni_cypher::parse_with_parameters(run.cypher).map_err(into_parse_error)?;
-            let (ast, spec) = split_time_travel(ast);
-            let pinned = match &spec {
-                Some(spec) => Some(Box::new(self.pinned_at(spec).await?)),
-                None => None,
-            };
-            pinned
-                .as_deref()
-                .unwrap_or(self)
-                .explain_ast(ast, &names, &run)
-                .await
+            let seen = self.state_for(&run).await?;
+            in_one_state(&seen, async {
+                let (ast, names) =
+                    uni_cypher::parse_with_parameters(run.cypher).map_err(into_parse_error)?;
+                let (ast, spec) = split_time_travel(ast);
+                let pinned = match &spec {
+                    Some(spec) => Some(Box::new(self.pinned_at(spec).await?)),
+                    None => None,
+                };
+                pinned
+                    .as_deref()
+                    .unwrap_or(self)
+                    .explain_ast(ast, &names, &run)
+                    .await
+            })
+            .await
         })
         .await
+    }
+
+    // ── The state it reads ────────────────────────────────────────────
+
+    /// The state of the store `run` reads, asked for before it is planned.
+    ///
+    /// Waits while a snapshot restore replaces the state, within the
+    /// statement's deadline. A statement of a transaction is in the state the
+    /// transaction began in, and does not wait for another.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::StoreRestored`] if the state of the transaction was
+    /// replaced, and [`UniError::WriterFenced`] after a restore that did not
+    /// finish.
+    async fn state_for(&self, run: &StatementRun<'_>) -> Result<SeenState> {
+        // A read-only handle picks up newer flushes.
+        self.storage.refresh_read_cut().await;
+        if let Some(seen) = run.tx.as_ref().and_then(TxView::state_seen) {
+            seen.check()?;
+            return Ok(seen);
+        }
+        let states = self.storage.store_states();
+        let seen = states.seen();
+        if seen.check().is_ok() {
+            return Ok(seen);
+        }
+        self.bounded(run, states.settled()).await
     }
 
     // ── Planning ──────────────────────────────────────────────────────
@@ -546,19 +631,19 @@ impl UniInner {
     ///
     /// [`UniError::HookRejected`] when an `on_execute_start` hook refuses the
     /// statement.
-    async fn begin(
+    fn begin(
         &self,
         run: &StatementRun<'_>,
         env: &Arc<PlannerEnv>,
+        seen: &SeenState,
     ) -> Result<uni_query::Executor> {
-        // A read-only handle picks up newer flushes.
-        self.storage.refresh_read_cut().await;
         // The limits go in before planning the operators: the memory pool and
         // every operator's deadline are built from the configuration.
         let mut executor = self.statement_executor(run.overrides.apply(&self.config), env);
         if let Some(tx) = &run.tx {
             tx.install(&mut executor);
         }
+        executor.set_state_seen(seen.clone());
         run.cancel.begin_execution(run.cypher)?;
         run.cancel.install(&mut executor);
         Ok(executor)
@@ -597,7 +682,12 @@ impl UniInner {
     }
 
     /// Executes `planned` and collects its rows.
-    async fn rows(&self, planned: Planned, run: &StatementRun<'_>) -> Result<QueryResult> {
+    async fn rows(
+        &self,
+        planned: Planned,
+        run: &StatementRun<'_>,
+        seen: &SeenState,
+    ) -> Result<QueryResult> {
         let Planned {
             plan,
             env,
@@ -605,7 +695,7 @@ impl UniInner {
             front,
         } = planned;
         let db = pinned.as_deref().unwrap_or(self);
-        let executor = db.begin(run, &env).await?;
+        let executor = db.begin(run, &env, seen)?;
         let _statement = run.tx.as_ref().map(TxView::statement_scope);
         let order = extract_projection_order(&plan);
         let began = Instant::now();

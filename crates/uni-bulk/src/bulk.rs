@@ -49,6 +49,7 @@ use uni_store::storage::delta::{L1Entry, Op};
 use uni_store::storage::main_edge::MainEdgeDataset;
 use uni_store::storage::main_vertex::MainVertexDataset;
 use uni_store::storage::manager::StorageManager;
+use uni_store::storage::store_state::{Announced, SeenState};
 use uni_store::storage::{IndexKinds, IndexManager, IndexRebuildManager};
 use uuid::Uuid;
 
@@ -421,6 +422,7 @@ impl BulkWriterBuilder {
             .into());
         }
 
+        let state_seen = self.backend.storage.store_states().seen();
         let load_id = Uuid::new_v4().to_string();
         Ok(BulkWriter {
             backend: self.backend,
@@ -452,6 +454,8 @@ impl BulkWriterBuilder {
             unit: None,
             staged_holds: HashMap::new(),
             external_endpoints: std::collections::BTreeMap::new(),
+            state_seen,
+            publishing: None,
         })
     }
 }
@@ -692,6 +696,12 @@ pub struct BulkWriter {
     /// the load, as checked when the edges were inserted; checked again once
     /// the load is published (see `crate::endpoint_check`).
     external_endpoints: std::collections::BTreeMap<String, crate::endpoint_check::TypeEndpoints>,
+    /// The state of the store the load began in: its rows were checked, and
+    /// its edges joined, against that one.
+    state_seen: SeenState,
+    /// Keeps a snapshot restore out from before the commit point until the load
+    /// is finalized, by `commit` or by the re-drive that takes it over.
+    publishing: Option<Announced>,
 }
 
 /// The order a commit publishes its tables in, and the commit record.
@@ -2732,7 +2742,9 @@ impl BulkWriter {
     /// `UniError::ConstraintConflict` when a transaction or another load
     /// committed a key or `ext_id` of this one after its rows were checked,
     /// `UniError::SerializationConflict` when a transaction deleted a vertex
-    /// that one of its edges joins, and
+    /// that one of its edges joins, `UniError::StoreRestored` when a snapshot
+    /// was restored since the load began (a restore running now is waited
+    /// for, and one that starts later is refused until the load is done), and
     /// `UniError::BulkLoadFailed` when an earlier call ended the load: nothing
     /// of it is stored.
     pub async fn commit(mut self) -> Result<BulkStats> {
@@ -2749,6 +2761,14 @@ impl BulkWriter {
         if let Err(e) = self.check_before_triggers_for_load() {
             self.discard_after_failure().await;
             return Err(e);
+        }
+        let states = Arc::clone(self.backend.storage.store_states());
+        match states.begin_load(&self.state_seen).await {
+            Ok(publishing) => self.publishing = Some(publishing),
+            Err(e) => {
+                self.discard_after_failure().await;
+                return Err(e.into());
+            }
         }
         let plan = match self.prepare_commit().await {
             Ok(plan) => plan,
@@ -3005,6 +3025,7 @@ impl BulkWriter {
             // The re-drive's publish continues the load's unit, so what both
             // commit is named together, by a manifest published after them.
             unit: self.unit.take(),
+            _publishing: self.publishing.take(),
             manifest_id: self.manifest_id.clone(),
             version: self.write_version,
             storage: Arc::clone(&self.backend.storage),
@@ -3196,6 +3217,8 @@ pub(crate) fn show_load(
 pub(crate) struct Redrive {
     /// The load's read-cut unit, kept open until its publish completes.
     unit: Option<uni_store::storage::read_cut::UnitGuard>,
+    /// Keeps a snapshot restore out; see [`BulkWriter::publishing`].
+    _publishing: Option<Announced>,
     manifest_id: String,
     /// The load's `_version`, which the snapshot ceiling is raised to.
     version: Option<u64>,

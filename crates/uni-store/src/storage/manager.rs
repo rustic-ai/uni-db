@@ -171,6 +171,10 @@ pub struct StorageManager {
     /// snapshot restore or capture; see [`Self::pause_index_builds`]. Shared
     /// with pinned views of the same store.
     index_build_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Which state of the store is served. Shared by every manager derived from
+    /// this one, forks included: a restore, which refuses while one exists,
+    /// replaces what they all read.
+    store_states: Arc<crate::storage::store_state::StoreStates>,
     /// Cancels compaction on this manager at its next safe point. Cancelled
     /// once, at shutdown; it is never reset. See [`Self::cancel_compaction`].
     compaction_cancel: tokio_util::sync::CancellationToken,
@@ -1109,6 +1113,7 @@ impl StorageManager {
             cardinality: Arc::new(crate::storage::cardinality::CardinalityCache::new()),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
+            store_states: crate::storage::store_state::StoreStates::new(),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -1250,6 +1255,12 @@ impl StorageManager {
             local: None,
         });
         Ok(sm)
+    }
+
+    /// Which state of the store is served; see
+    /// [`store_state`](crate::storage::store_state).
+    pub fn store_states(&self) -> &Arc<crate::storage::store_state::StoreStates> {
+        &self.store_states
     }
 
     /// Whether this handle may still write.
@@ -1499,6 +1510,11 @@ impl StorageManager {
     /// The manifest or a table version could not be read.
     pub async fn begin_read_cut(&self, writable: bool) -> Result<()> {
         let latest = self.snapshot_manager.load_latest_snapshot().await?;
+        if !writable {
+            // What the first refresh compares with.
+            let restores = latest.as_ref().map_or(0, |manifest| manifest.restores);
+            self.store_states.follow(restores);
+        }
         self.learn_file_names(latest.iter().flat_map(|manifest| manifest.tables.keys()));
         match latest {
             Some(manifest) if !manifest.tables.is_empty() => {
@@ -1760,7 +1776,9 @@ impl StorageManager {
     ///
     /// The labels of the vertices go with it: a traversal drops the targets
     /// whose labels the index does not hold, so one left at an earlier version
-    /// hid the relationships of an undeclared type written since.
+    /// hid the relationships of an undeclared type written since. A manifest on
+    /// the other side of a restore is another state of the store: the
+    /// statements running then fail with `UniError::StoreRestored`.
     ///
     /// # Errors
     /// The labels could not be read; the handle then reads as before.
@@ -1774,11 +1792,15 @@ impl StorageManager {
             Some(&version) => Some(self.vid_labels_of_manifest(manifest, version).await?),
         };
         let id = &manifest.snapshot_id;
-        if let Some(labels) = labels {
-            let index = Arc::clone(&self.vid_labels_index);
-            self.read_cut
-                .at_publish(id, move || *index.write() = labels);
-        }
+        let index = Arc::clone(&self.vid_labels_index);
+        let states = Arc::clone(&self.store_states);
+        let restores = manifest.restores;
+        self.read_cut.at_publish(id, move || {
+            if let Some(labels) = labels {
+                *index.write() = labels;
+            }
+            states.follow(restores);
+        });
         self.read_cut.publish(id, tables.clone());
         Ok(())
     }
@@ -1973,6 +1995,7 @@ impl StorageManager {
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
+            store_states: Arc::clone(&self.store_states),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -2090,6 +2113,7 @@ impl StorageManager {
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
+            store_states: Arc::clone(&self.store_states),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -2194,6 +2218,7 @@ impl StorageManager {
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
+            store_states: Arc::clone(&self.store_states),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
@@ -5139,6 +5164,9 @@ impl StorageManager {
             return Ok(None);
         }
         let backend = self.backend();
+        // A count from before a restore must not land in the cache after it.
+        let seen = self.store_states.seen();
+        let still = || seen.check().is_ok();
         let (table_name, filter) = match key {
             CardinalityKey::Vertex(label) => (table_names::vertex_table_name(label), None),
             CardinalityKey::EdgeType(etype) => (
@@ -5152,12 +5180,12 @@ impl StorageManager {
             return Ok(scope.branch_for(&table_name).is_none().then_some(0));
         }
         if !backend.table_exists(&table_name).await? {
-            self.cardinality.put(key.clone(), 0);
+            self.cardinality.put_if(key.clone(), 0, still);
             return Ok(Some(0));
         }
 
         let rows = backend.count_rows(&table_name, filter.as_ref()).await? as u64;
-        self.cardinality.put(key.clone(), rows);
+        self.cardinality.put_if(key.clone(), rows, still);
         Ok(Some(rows))
     }
 

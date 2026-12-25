@@ -185,6 +185,28 @@ pub(super) fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
     }
 }
 
+/// Whether `plan` itself, not one below it, changes the schema or an index.
+fn changes_schema(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::CreateLabel(_)
+            | LogicalPlan::CreateEdgeType(_)
+            | LogicalPlan::AlterLabel(_)
+            | LogicalPlan::AlterEdgeType(_)
+            | LogicalPlan::DropLabel(_)
+            | LogicalPlan::DropEdgeType(_)
+            | LogicalPlan::CreateConstraint(_)
+            | LogicalPlan::DropConstraint(_)
+            | LogicalPlan::CreateVectorIndex { .. }
+            | LogicalPlan::CreateSparseIndex { .. }
+            | LogicalPlan::CreateInvertedIndex { .. }
+            | LogicalPlan::CreateFullTextIndex { .. }
+            | LogicalPlan::CreateScalarIndex { .. }
+            | LogicalPlan::CreateJsonFtsIndex { .. }
+            | LogicalPlan::DropIndex { .. }
+    )
+}
+
 /// The type error of a value standing where a node or relationship belongs.
 pub(crate) fn not_an_entity(name: &str, expected: &str, val: &Value) -> anyhow::Error {
     anyhow::Error::from(uni_common::UniError::Type {
@@ -1497,6 +1519,11 @@ impl Executor {
                      Session::build_fork_local_index"
                 ));
             }
+            let _change = if changes_schema(&plan) {
+                Some(self.begin_schema_change().await?)
+            } else {
+                None
+            };
             match plan {
                 LogicalPlan::Union { left, right, all } => {
                     self.execute_union(left, right, all, prop_manager, params, ctx)

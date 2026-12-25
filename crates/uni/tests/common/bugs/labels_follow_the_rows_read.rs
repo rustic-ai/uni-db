@@ -25,9 +25,9 @@ use crate::crash_harness;
 const CHILD: &str = "bugs::labels_follow_the_rows_read::labels_abort_child";
 
 /// How long a test waits for another task before it fails.
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
-fn quiet() -> UniConfig {
+pub(super) fn quiet() -> UniConfig {
     UniConfig {
         auto_flush_interval: None,
         auto_flush_threshold: 1_000_000,
@@ -36,24 +36,24 @@ fn quiet() -> UniConfig {
     }
 }
 
-async fn open(path: &Path) -> Result<Uni> {
+pub(super) async fn open(path: &Path) -> Result<Uni> {
     let uri = path.to_str().unwrap();
     Ok(Uni::open(uri).config(quiet()).build().await?)
 }
 
-async fn open_reader(path: &Path) -> Result<Uni> {
+pub(super) async fn open_reader(path: &Path) -> Result<Uni> {
     let uri = path.to_str().unwrap();
     let builder = Uni::open(uri).config(quiet()).read_only();
     Ok(builder.build().await?)
 }
 
-async fn count(session: &Session, pattern: &str) -> Result<i64> {
+pub(super) async fn count(session: &Session, pattern: &str) -> Result<i64> {
     let statement = format!("MATCH {pattern} RETURN count(r) AS c");
     Ok(session.query(&statement).await?.rows()[0].get::<i64>("c")?)
 }
 
 /// The vertices `pattern`, of a vertex `n`, finds.
-async fn vids(session: &Session, pattern: &str) -> Result<Vec<Vid>> {
+pub(super) async fn vids(session: &Session, pattern: &str) -> Result<Vec<Vid>> {
     let statement = format!("MATCH {pattern} RETURN id(n) AS i ORDER BY i");
     let result = session.query(&statement).await?;
     result
@@ -64,19 +64,19 @@ async fn vids(session: &Session, pattern: &str) -> Result<Vec<Vid>> {
 }
 
 /// The labels `db` holds in memory for `vid`, sorted.
-fn labels(db: &Uni, vid: Vid) -> Option<Vec<String>> {
+pub(super) fn labels(db: &Uni, vid: Vid) -> Option<Vec<String>> {
     let mut labels = db.storage().get_labels_from_index(vid)?;
     labels.sort();
     Some(labels)
 }
 
-fn only(label: &str) -> Option<Vec<String>> {
+pub(super) fn only(label: &str) -> Option<Vec<String>> {
     Some(vec![label.to_string()])
 }
 
 /// Stops whoever passes `seam` until the sender returned is dropped; the
 /// receiver tells of each.
-fn stop_at(seam: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(super) fn stop_at(seam: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (reached, seen) = mpsc::channel();
     let (go, wait) = mpsc::channel::<()>();
     let (reached, wait) = (Mutex::new(reached), Mutex::new(wait));
@@ -89,7 +89,7 @@ fn stop_at(seam: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
 }
 
 /// Waits for `seen` without holding up the runtime.
-async fn reached(seen: mpsc::Receiver<()>) -> Result<()> {
+pub(super) async fn reached(seen: mpsc::Receiver<()>) -> Result<()> {
     tokio::task::spawn_blocking(move || seen.recv_timeout(PATIENCE)).await??;
     Ok(())
 }
@@ -251,9 +251,12 @@ async fn a_restore_is_never_seen_without_its_labels() -> Result<()> {
             assert_eq!(labels(&db, old), only("Old"));
             assert_eq!(labels(&db, gone), only("Gone"));
             assert_eq!(labels(&db, late), None);
-            let found = vids(&session, "(n:Old)").await?;
-            assert_eq!(found, [old], "premise: the restored rows are read");
+            // The rows are read with their edges, once the restore is done.
+            let read = tokio::spawn(async move { vids(&session, "(n:Old)").await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!read.is_finished(), "it must wait for the restore");
             drop(go);
+            assert_eq!(read.await??, [old], "the restored rows are read");
             anyhow::Ok(())
         })
     };

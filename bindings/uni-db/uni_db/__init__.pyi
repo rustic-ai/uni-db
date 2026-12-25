@@ -4124,6 +4124,23 @@ class UniRestoreBlockedByForksError(UniError):
 
     forks: list[str]
 
+class UniRestoreBlockedError(UniError):
+    """`restore_snapshot` refused because of what runs beside it.
+
+    An open transaction, a bulk load that is publishing, or an earlier flush
+    that failed; ``reason`` says which. Nothing was restored.
+    """
+
+    reason: str
+
+class UniStoreRestoredError(UniError):
+    """A snapshot was restored since the work began.
+
+    Raised by a statement, transaction or bulk load that began before a
+    ``restore_snapshot``: the state it was reading is gone. Nothing of it was
+    applied. Begin it again on the restored state; retriable.
+    """
+
 class UniForkTaggedError(UniError):
     """`drop_fork` / `drop_fork_cascade` refused because a fork has tags.
 

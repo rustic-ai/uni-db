@@ -676,6 +676,11 @@ impl Executor {
                 .await;
         }
         check_builtin_procedure_count(name, args.len())?;
+        let _change = if builtin_procedure_mode(name) == Some(ProcedureMode::Schema) {
+            Some(self.begin_schema_change().await?)
+        } else {
+            None
+        };
         match name {
             "uni.admin.compact" => {
                 let stats = self.storage.compact().await?;
@@ -838,6 +843,9 @@ impl Executor {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
                 writer.restore_snapshot(&id).await?;
+                if let Some(seen) = &self.state_seen {
+                    seen.catch_up();
+                }
                 Ok(vec![HashMap::from([(
                     "status".to_string(),
                     Value::String("Restored".to_string()),

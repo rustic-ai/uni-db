@@ -13,6 +13,7 @@ use uni_store::QueryContext;
 use uni_store::runtime::l0_manager::L0Manager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
+use uni_store::storage::store_state::{Announced, SeenState};
 use uni_xervo::runtime::ModelRuntime;
 
 use crate::types::QueryWarning;
@@ -347,6 +348,10 @@ pub struct Executor {
     /// from it. The API installs the environment it planned the statement
     /// with ([`Self::set_planner_env`]).
     pub(crate) planner_env: Arc<crate::query::planner::PlannerEnv>,
+    /// The state of the store the statement began in, if one runs. A schema
+    /// change is refused on another; a restore the statement itself makes is
+    /// the one it goes on in.
+    pub(crate) state_seen: Option<SeenState>,
 }
 
 impl std::fmt::Debug for Executor {
@@ -433,6 +438,7 @@ impl Clone for Executor {
             df_session_template: self.df_session_template.clone(),
             read_snapshot: self.read_snapshot.clone(),
             planner_env: Arc::clone(&self.planner_env),
+            state_seen: self.state_seen.clone(),
         }
     }
 }
@@ -475,6 +481,7 @@ impl Executor {
         });
         Self {
             planner_env,
+            state_seen: None,
             storage,
             writer: None,
             l0_manager: None,
@@ -565,6 +572,7 @@ impl Executor {
             df_session_template: self.df_session_template.clone(),
             read_snapshot: self.read_snapshot.clone(),
             planner_env: Arc::clone(&self.planner_env),
+            state_seen: self.state_seen.clone(),
         }
     }
 
@@ -576,6 +584,22 @@ impl Executor {
     /// parameters, statistics and session settings.
     pub fn set_planner_env(&mut self, env: Arc<crate::query::planner::PlannerEnv>) {
         self.planner_env = env;
+    }
+
+    /// Installs the state of the store that the statement reads.
+    pub fn set_state_seen(&mut self, seen: SeenState) {
+        self.state_seen = Some(seen);
+    }
+
+    /// Announces a schema change this executor makes: it waits for a running
+    /// snapshot restore, and one that begins waits for it.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::StoreRestored` if a restore ran since the statement began.
+    pub(crate) async fn begin_schema_change(&self) -> Result<Announced> {
+        let states = self.storage.store_states();
+        Ok(states.begin_change(self.state_seen.as_ref()).await?)
     }
 
     /// The planning environment of the statement this executor runs.

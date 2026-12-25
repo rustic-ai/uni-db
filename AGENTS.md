@@ -344,6 +344,17 @@
 - **What makes rows visible makes their labels visible first or at once.** A bulk
   load registers them in `show_load` before it releases its hold; a restore swaps
   them in with the publish of its manifest (`ReadCut::at_publish`).
+- **A statement reads one state of the store.** A restore replaces tables, labels,
+  edges, caches and the catalog one by one while `StoreStates`
+  (`uni_store::storage::store_state`) is odd. A new way to run a statement takes
+  its state with `settled()` before planning and checks it at the end (`whole` in
+  `api/statement.rs`; a cursor per batch); a cache filled from storage compares
+  the state it read under before it inserts.
+- **A schema or index DDL path holds `begin_change()`, a bulk publish
+  `begin_load()`**, from before its first read of the catalog or before its commit
+  point until it is done. A restore waits for the first and is refused by the
+  second. Never take either under `flush_lock`: the restore holds its turn while it
+  waits for that lock.
 - **Whatever takes rows out of a published table counts up
   `SnapshotManifest::restores`** (only a restore does). A read-only handle reads
   only the rows above the last manifest's ceiling while the count stands.

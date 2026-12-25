@@ -89,6 +89,16 @@ impl CardinalityCache {
         self.flushed.write().insert(key, rows);
     }
 
+    /// [`Self::put`] if `current` holds, asked under the lock that
+    /// [`Self::invalidate_all`] takes: a count read before an invalidation is
+    /// then either forgotten by it or not recorded.
+    pub fn put_if(&self, key: CardinalityKey, rows: u64, current: impl FnOnce() -> bool) {
+        let mut flushed = self.flushed.write();
+        if current() {
+            flushed.insert(key, rows);
+        }
+    }
+
     /// Forget one table's count.
     pub fn invalidate(&self, key: &CardinalityKey) {
         self.flushed.write().remove(key);

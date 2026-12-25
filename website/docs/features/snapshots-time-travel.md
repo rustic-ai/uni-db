@@ -79,13 +79,24 @@ build on the restored state.
   be restored. They keep the storage versions they need for as long as they
   exist. Other entries in `uni.admin.snapshot.list` (written by ordinary
   flushes), and snapshots taken by earlier releases, are refused.
-- A restore is refused while a transaction is open, inside a transaction, while
-  a bulk load is publishing, and on a fork. It cannot be undone except by
+- A restore is refused while a transaction is open or a bulk load is publishing
+  (`UniError::RestoreBlocked`, in Python `UniRestoreBlockedError`), inside a
+  transaction, and on a fork. It cannot be undone except by
   restoring another snapshot, so take one first if you may want to go back.
 - The schema is restored with the data. Labels, relationship types,
   properties, indexes and constraints declared after the snapshot are gone;
   ones dropped since are back; a property renamed or redeclared with another
   type since has its old name and type again.
+- Reads see the database from before the restore or from after it, never a mix.
+  Whatever begins while the restore replaces the data -- a statement, a
+  transaction, a schema change, a fork -- waits for it and then uses the restored
+  data. A statement, a cursor, a transaction or a bulk load that began before
+  ends with `UniError::StoreRestored` (Python `UniStoreRestoredError`): nothing
+  of it was applied, and it can be begun again. A schema change already running
+  finishes first.
+- If a restore fails after it began to replace the data, or the statement that
+  called it times out, the open database refuses reads and writes with
+  `WriterFenced`. Reopen it to complete the restore.
 - Background index builds wait while a restore runs, and a build already under
   way finishes before the restore starts rewinding. Builds queued meanwhile run
   afterwards, against the restored data.

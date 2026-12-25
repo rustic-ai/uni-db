@@ -22,6 +22,7 @@ from ._uni_db import (  # type: ignore[attr-defined]
     UniCommitTimeoutError,
     UniConstraintConflictError,
     UniLockTimeoutError,
+    UniStoreRestoredError,
     UniTransactionConflictError,
 )
 
@@ -34,6 +35,7 @@ RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (
     UniConstraintConflictError,
     UniLockTimeoutError,
     UniCommitTimeoutError,
+    UniStoreRestoredError,
 )
 
 #: Defaults mirroring Rust's ``RetryOptions::default()``.

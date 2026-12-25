@@ -822,6 +822,11 @@ pub struct Writer {
     restore_in_progress: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// The refusal of a restore because of what runs beside it.
+fn restore_blocked(reason: String) -> anyhow::Error {
+    uni_common::UniError::RestoreBlocked { reason }.into()
+}
+
 /// Raises [`Writer`]'s `restore_in_progress` flag for its lifetime.
 struct RestoreInProgress(Arc<std::sync::atomic::AtomicBool>);
 
@@ -2200,6 +2205,8 @@ impl Writer {
         let current_version = self.l0_manager.get_current().read().current_version;
         // Transaction mutations are logged to WAL at COMMIT time, not during the transaction.
         let mut buf = L0Buffer::new(current_version, None);
+        // First, so that it is no newer than anything read or stamped below.
+        buf.state_seen = Some(self.storage.store_states().seen());
         // The schema its statements validate against; see
         // `revalidate_declared_properties`.
         buf.validated_schema_version = Some(self.schema_manager.schema().schema_version);
@@ -2503,6 +2510,15 @@ impl Writer {
         // the commit serialization point but before any durable work. No-op
         // unless built with `--features failpoints`. (See ssi_resilience tests.)
         fail::fail_point!("commit::after-flush-lock");
+
+        // The flush lock keeps a restore out from here on. One since this
+        // transaction began took away what it read and what it writes to:
+        // with SSI off, or for a transaction begun while the restore waited,
+        // nothing else would notice.
+        let seen = tx_l0_arc.read().state_seen.clone();
+        if let Some(seen) = seen {
+            seen.check()?;
+        }
 
         // The keys and edges of a bulk load that is being published, or became
         // visible since this transaction began, are in no buffer; and an edge
@@ -6358,10 +6374,13 @@ impl Writer {
     ///
     /// `UniError::SnapshotNotFound` for an unknown id. Refused on a fork,
     /// while the database has forks (`UniError::RestoreBlockedByForks`),
-    /// while a transaction is open, while a bulk load is publishing, for a
+    /// while a transaction is open or a bulk load is publishing
+    /// (`UniError::RestoreBlocked`), for a
     /// snapshot without a restore point (one written by an ordinary flush),
     /// and for one whose restore point predates catalog recording. Otherwise
-    /// any failing step; from step 3 on, reopening completes the restore.
+    /// any failing step; from the intent of step 3 on, reopening completes the
+    /// restore, and this handle serves nothing any more. The same holds when
+    /// this future is dropped from there on.
     ///
     /// [`StorageManager::pause_index_builds`]: crate::storage::manager::StorageManager::pause_index_builds
     ///
@@ -6400,6 +6419,11 @@ impl Writer {
             );
         };
 
+        // Waits for a running schema change and is refused by a publishing bulk
+        // load; both wait for this restore from here on. Before any lock that
+        // they take.
+        let states = Arc::clone(self.storage.store_states());
+        let turn = states.begin_restore().await?;
         let _in_progress = RestoreInProgress::set(&self.restore_in_progress);
         self.drain_async_flushes().await?;
         // Same order as `create_snapshot`. Pausing index builds waits for a
@@ -6411,13 +6435,15 @@ impl Writer {
 
         let open = self.adjacency_manager.pinned_versions().distinct_pinned();
         if open > 0 {
-            anyhow::bail!(
-                "restore_snapshot refused: transactions are open (pinned at {open} version(s)); \
-                 commit or roll them back first"
-            );
+            return Err(restore_blocked(format!(
+                "transactions are open (pinned at {open} version(s)); commit or roll them back \
+                 first"
+            )));
         }
         if !self.storage.bulk_gate().hidden().is_empty() {
-            anyhow::bail!("restore_snapshot refused: a bulk load is publishing");
+            // Dropped part way through its publish, or handed to the
+            // background: it has no turn to wait for.
+            return Err(restore_blocked("a bulk load is publishing".to_string()));
         }
         // A fork being created captured its fork point under `flush_lock`
         // and registers itself only afterwards. Bumping the epoch before
@@ -6431,7 +6457,9 @@ impl Writer {
         self.flush_inline_under_lock(None).await?;
         self.ensure_no_failed_flush()?;
         if !self.l0_manager.get_pending_flush().is_empty() {
-            anyhow::bail!("restore_snapshot refused: an earlier flush left L0 unflushed");
+            return Err(restore_blocked(
+                "an earlier flush left L0 unflushed".to_string(),
+            ));
         }
         // A CSR compaction folding overlay segments (the flush may just have
         // started one) must not finish after the reset below and reinstall
@@ -6474,7 +6502,34 @@ impl Writer {
             manifest_id: manifest.snapshot_id.clone(),
             rebuild_indexes_for: restore::indexes_needing_rebuild(&catalog.indexes, &point),
         };
-        sm.save_restore_intent(&intent).await?;
+        // From the intent on, the next open rewinds whatever else happens here:
+        // what this handle served until then is gone, and nothing is served
+        // until the new state is whole.
+        let fence = self.storage.write_fence();
+        let replacing = turn.replace(fence, snapshot_id);
+        let replace = self.replace_state(&point, &target, manifest, &intent);
+        if let Err(e) = replace.await {
+            replacing.fail(&e);
+            return Err(e);
+        }
+        replacing.finish();
+        info!(snapshot_id, "restored snapshot");
+        Ok(())
+    }
+
+    /// Steps 3 (from the intent) to 7 of [`Self::restore_snapshot`], which holds
+    /// the locks they need.
+    async fn replace_state(
+        &self,
+        point: &crate::snapshot::manager::RestorePoint,
+        target: &SnapshotManifest,
+        manifest: SnapshotManifest,
+        intent: &crate::snapshot::manager::RestoreIntent,
+    ) -> Result<()> {
+        use crate::snapshot::restore;
+
+        let sm = self.storage.snapshot_manager();
+        sm.save_restore_intent(intent).await?;
         // Durable before any table moves: a crash after the first rollback is
         // completed only if reopening finds the intent and its manifest.
         self.fsync_catalog(vec![
@@ -6490,7 +6545,7 @@ impl Writer {
         let unit = self.storage.read_cut().open_unit(&manifest.snapshot_id);
         let rewind: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
             Box::pin(async {
-                restore::rewind_storage(&self.storage, &point, &target).await?;
+                restore::rewind_storage(&self.storage, point, target).await?;
                 // Saved again: the manifest names the rewound tables'
                 // versions (the read cut), known only now.
                 sm.save_snapshot(&manifest).await?;
@@ -6502,18 +6557,7 @@ impl Writer {
                 fail::fail_point!("restore::after-publish");
                 Ok(())
             });
-        if let Err(e) =
-            crate::storage::read_cut::in_unit(manifest.snapshot_id.clone(), rewind).await
-        {
-            // Some tables may be rewound and others not, and only the next
-            // open (which finds the intent) completes the restore: this handle
-            // must write nothing more over the half-rewound store.
-            self.storage.write_fence().trip(format!(
-                "restore of snapshot {snapshot_id} failed part way ({e}); reopen the database to \
-                 complete it"
-            ));
-            return Err(e);
-        }
+        crate::storage::read_cut::in_unit(manifest.snapshot_id.clone(), rewind).await?;
         drop(unit);
         let local_root = self.storage.local_fs_root();
         let barrier_id = manifest.snapshot_id.clone();
@@ -6528,8 +6572,11 @@ impl Writer {
         .map_err(|e| anyhow!("fsync restored snapshot pointer: task failed: {e}"))??;
         *self.cached_manifest.lock() = Some(manifest);
 
-        // 6.
-        self.adjacency_manager.reset();
+        // 6. A statement that began before may still be reading a CSR, and
+        // would install the old edges after the reset.
+        self.storage
+            .bulk_gate()
+            .supersede(|| self.adjacency_manager.reset());
         self.storage.settle_vid_labels().await?;
         if let Some(pm) = self.property_manager.as_ref() {
             pm.clear_cache().await;
@@ -6540,9 +6587,7 @@ impl Writer {
         self.committed_writes.lock().fence(&self.commit_sequence);
 
         // 7.
-        restore::finish(&self.storage, &intent).await?;
-        info!(snapshot_id, "restored snapshot");
-        Ok(())
+        restore::finish(&self.storage, intent).await
     }
 
     /// Delete a snapshot: its restore point, the tags pinning its versions,

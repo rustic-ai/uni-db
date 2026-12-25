@@ -1762,12 +1762,20 @@ impl Uni {
     /// [`UniError::SnapshotNotFound`] for an unknown id;
     /// [`UniError::RestoreBlockedByForks`] while the database has forks (a
     /// restore does not rewind fork branches, so drop them first);
+    /// [`UniError::RestoreBlocked`] while a transaction is open or a bulk load
+    /// is publishing;
     /// [`UniError::Internal`] when the snapshot was not taken by
     /// `create_snapshot` (a manifest written by an ordinary flush has no
     /// restore point) or was taken before restore points recorded the
-    /// catalog, while a transaction is open or a bulk load is publishing, or
-    /// when a step fails. A failure after the rewind started is completed by
-    /// the next open.
+    /// catalog, or when a step fails. A failure after the rewind started is
+    /// completed by the next open; until then this handle refuses reads and
+    /// writes with [`UniError::WriterFenced`], as it does when this future is
+    /// dropped part way.
+    ///
+    /// What runs meanwhile sees one state or the other: a statement, a
+    /// transaction or a schema change that begins while the state is replaced
+    /// waits, and a statement, transaction or bulk load that began before ends
+    /// with [`UniError::StoreRestored`].
     pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()> {
         let writer = self
             .inner

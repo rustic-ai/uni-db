@@ -8442,7 +8442,8 @@ mutating the pinned view.
 
 Conflicting commits fail fast. Wrap contended read-modify-write logic in a
 retry helper — `is_retriable()` classifies `SerializationConflict`,
-`ConstraintConflict`, and `CommitTimeout` as transient:
+`ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, `LockTimeout` and
+`StoreRestored` as transient:
 
 ```rust
 // Re-runs the whole transaction body on a retriable conflict
@@ -9170,8 +9171,8 @@ whereas the opposite order would leak the tags forever.
 **`Writer::restore_snapshot`.** Refused on a fork, while the fork registry
 holds any entry (`UniError::RestoreBlockedByForks`, any status: Active, Pending
 or Tombstoned), while any transaction holds a version pin
-(`PinnedVersions::distinct_pinned`), while a bulk load is publishing, and (in
-the procedure) inside a transaction. Forks block it because the rewind covers
+(`PinnedVersions::distinct_pinned`) or a bulk load is publishing (both
+`UniError::RestoreBlocked`), and (in the procedure) inside a transaction. Forks block it because the rewind covers
 primary's tables and the shared `UidIndex` but not fork branches, so a fork
 would keep rows cut from the pre-restore primary and lose UID entries it
 registered after the snapshot. Fork creation captures its fork point under
@@ -9214,10 +9215,12 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
 5. Publish the new manifest as `latest` (fsynced) and cache it. The labels of the
    rewound vertices replace the `VidLabelsIndex` in the same step; a stale entry
    made a traversal's target-label check reject a relabelled vertex.
-6. Drop in-memory state: `AdjacencyManager::reset` (Main CSRs, overlay, frozen
-   segments and shadow CSR -- flushed edges stay in the overlay until a
-   compaction, so dropping the Main CSR alone kept serving removed edges),
-   the property,
+6. Drop in-memory state: `AdjacencyManager::reset`, under the lock of the bulk
+   gate and with a new gate epoch (`BulkVisibilityGate::supersede`), so that a
+   warm which read the old tables cannot install its CSR afterwards (Main CSRs,
+   overlay, frozen segments and shadow CSR -- flushed edges stay in the overlay
+   until a compaction, so dropping the Main CSR alone kept serving removed
+   edges), the property,
    backend and cardinality caches. `CommitRegistry::fence` clears the OCC log,
    advances the sequence by two and keeps one empty entry, so any transaction
    whose read sequence predates the restore fails its commit check with
@@ -9227,8 +9230,33 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
    `last_built_at` (`indexes_needing_rebuild`; empty when catalog and index
    list were captured together, as they now are). Clear the intent.
 
-Schema DDL takes none of the restore's locks, so a DDL can run across a
-restore. What keeps the catalog file consistent with the handle is that
+**One state at a time** (`storage/store_state.rs`). Tables, labels, edges, caches
+and the catalog are replaced one after another, and a statement reads them one
+after another too. `StoreStates`, shared by every manager of the database, numbers
+the states; the number is odd from the storing of the intent (step 3) to the end
+of step 7.
+
+| What | Against a restore |
+|---|---|
+| Statement, cursor, Locy program | waits (`settled`) while the number is odd, within its deadline; one that began before fails its end check, a cursor that of the next batch, with `UniError::StoreRestored`. Two atomic loads, no lock |
+| Transaction | stamped at begin (`L0Buffer::state_seen`); each statement, and the commit under `flush_lock`, compares the stamp |
+| Flush, commit, `create_snapshot`, `delete_snapshot` | `flush_lock` |
+| Background and `rebuild` index builds | `index_build_gate` |
+| Compaction | `pause_compaction` |
+| Schema and index DDL (builders, `load_schema`, Cypher, `uni.schema.*`) | `begin_change`: waits for the restore, which waits for it |
+| Bulk load | `begin_load`, before its commit point: refused with `StoreRestored` if it began before the restore. Held until it is finalized, by the commit or by the re-drive; a restore then fails with `RestoreBlocked` |
+| Fork creation | waits, then compares the number and `restore_epoch` after `begin_create` |
+| Read-only handle | the number moves with the read cut when `SnapshotManifest::restores` changed |
+
+A snapshot is not offered to a statement that began before: an autocommit
+statement holds none, and keeping the old cut, labels and CSRs for it would need
+a pin per statement. A cache is filled only if the number is still the one the
+value was read under (`PropertyManager::cache_put`, `CardinalityCache::put_if`).
+A restore that fails, or whose future is dropped, once the number is odd leaves
+it odd: every read and write of the handle then fails with `WriterFenced`, since
+the next open finds the intent and rewinds again.
+
+What keeps the catalog file consistent with the handle is that
 `SchemaManager::save` is ordered: it holds `save_order` (a
 `tokio::sync::Mutex<()>` on the manager) from reading the in-memory catalog
 until its object-store write returns, so writes land in the order their

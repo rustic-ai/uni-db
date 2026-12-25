@@ -89,6 +89,8 @@ pub(crate) struct PropertyCache {
     entries: LruCache<PropKey, (Value, usize)>,
     bytes: usize,
     max_bytes: usize,
+    /// What the entries were read from (`StoreStates::cache_name`).
+    source: (u64, u64),
 }
 
 impl PropertyCache {
@@ -98,6 +100,15 @@ impl PropertyCache {
             entries: LruCache::unbounded(),
             bytes: 0,
             max_bytes,
+            source: (0, 0),
+        }
+    }
+
+    /// Goes on with values read from `source`, forgetting those of another.
+    pub(crate) fn read_from(&mut self, source: (u64, u64)) {
+        if self.source != source {
+            self.clear();
+            self.source = source;
         }
     }
 
@@ -156,6 +167,19 @@ mod tests {
         // About 4 KiB per vector: the budget holds tens of them, not 1000.
         assert!(cache.entries.len() < 70, "{}", cache.entries.len());
         assert!(cache.entries.len() > 40, "{}", cache.entries.len());
+    }
+
+    #[test]
+    fn values_of_another_source_are_forgotten() {
+        let mut cache = PropertyCache::new(1024);
+        let key = PropKey::Vertex(Vid::new(1), "p".to_string());
+        cache.read_from((2, 1));
+        cache.put(key.clone(), Value::Int(1));
+        cache.read_from((2, 1));
+        assert_eq!(cache.get(&key), Some(&Value::Int(1)));
+        cache.read_from((4, 1));
+        assert_eq!(cache.get(&key), None);
+        assert_eq!(cache.bytes(), 0);
     }
 
     #[test]

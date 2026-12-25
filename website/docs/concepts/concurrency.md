@@ -110,7 +110,7 @@ Transactions within one database handle are validated as above. Across handles, 
 
 ### Handling Conflicts: Abort and Retry
 
-With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, and `LockTimeout`):
+With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, `LockTimeout`, and `StoreRestored`):
 
 ```rust
 // Retries the whole transaction body on a retriable conflict.
