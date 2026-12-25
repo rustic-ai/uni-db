@@ -430,10 +430,10 @@ fn split_date_and_time(text: &str) -> Option<(NaiveDate, &str)> {
 /// Reads a time and its offset; `None` if it is no time.
 fn read_clock(text: &str) -> Result<Option<(NaiveTime, Option<FixedOffset>)>> {
     // A minus belongs to the offset once two digits of the hour are there.
-    let sign = text.rfind(['+', '-']).filter(|at| *at >= 2);
+    let sign = || text.rfind(['+', '-']).filter(|at| *at >= 2);
     let (time, offset) = if let Some(time) = text.strip_suffix(['Z', 'z']) {
         (time, Some("Z"))
-    } else if let Some((time, offset)) = sign.and_then(|at| text.split_at_checked(at)) {
+    } else if let Some((time, offset)) = sign().and_then(|at| text.split_at_checked(at)) {
         (time, Some(offset))
     } else {
         (text, None)
@@ -446,6 +446,49 @@ fn read_clock(text: &str) -> Result<Option<(NaiveTime, Option<FixedOffset>)>> {
 
 /// Reads a time of day without an offset.
 pub(super) fn read_time(text: &str) -> Option<NaiveTime> {
+    read_plain_time(text).or_else(|| read_any_time(text))
+}
+
+/// [`read_time`] for `HH:MM` and `HH:MM:SS`, with up to nine decimals.
+///
+/// Nearly every time has one of these forms, and [`read_any_time`] interprets
+/// a format string for each it reads. `None` leaves the answer to that.
+fn read_plain_time(text: &str) -> Option<NaiveTime> {
+    /// The nanoseconds in the first decimal of a second.
+    const FIRST_DECIMAL: u32 = 100_000_000;
+
+    let (hour, minute, rest) = match text.as_bytes() {
+        [h1, h2, b':', m1, m2, rest @ ..] => (number([*h1, *h2])?, number([*m1, *m2])?, rest),
+        _ => return None,
+    };
+    let (second, decimals) = match rest {
+        [] => (0, &[][..]),
+        [b':', s1, s2] => (number([*s1, *s2])?, &[][..]),
+        [b':', s1, s2, b'.', decimals @ ..] if (1..=9).contains(&decimals.len()) => {
+            (number([*s1, *s2])?, decimals)
+        }
+        _ => return None,
+    };
+    let mut nanos = 0;
+    let mut worth = FIRST_DECIMAL;
+    for decimal in decimals {
+        nanos += number([*decimal])? * worth;
+        worth /= 10;
+    }
+    NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)
+}
+
+/// The number `digits` spell; `None` if one is no digit.
+fn number<const N: usize>(digits: [u8; N]) -> Option<u32> {
+    digits.iter().try_fold(0, |read, digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| read * 10 + u32::from(digit - b'0'))
+    })
+}
+
+/// [`read_time`] for every form.
+fn read_any_time(text: &str) -> Option<NaiveTime> {
     ["%H:%M:%S%.f", "%H:%M"]
         .iter()
         .find_map(|format| NaiveTime::parse_from_str(text, format).ok())
@@ -456,6 +499,24 @@ pub(super) fn read_time(text: &str) -> Option<NaiveTime> {
 
 /// Reads a date.
 fn read_date(text: &str) -> Option<NaiveDate> {
+    read_plain_date(text).or_else(|| read_any_date(text))
+}
+
+/// [`read_date`] for `YYYY-MM-DD`, as [`read_plain_time`] is for times.
+fn read_plain_date(text: &str) -> Option<NaiveDate> {
+    let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2] = text.as_bytes() else {
+        return None;
+    };
+    let year = number([*y1, *y2, *y3, *y4])?;
+    NaiveDate::from_ymd_opt(
+        year.try_into().ok()?,
+        number([*m1, *m2])?,
+        number([*d1, *d2])?,
+    )
+}
+
+/// [`read_date`] for every form.
+fn read_any_date(text: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .ok()
         .or_else(|| try_parse_compact_date(text))
@@ -778,6 +839,91 @@ mod tests {
     use super::super::arith::NANOS_PER_DAY;
     use super::super::{MAX_DATETIME, MIN_DATETIME};
     use super::*;
+
+    /// Every text one change away from one of `forms`: cut short, or with a
+    /// character replaced or added at any place.
+    fn near(forms: &[&str]) -> Vec<String> {
+        let mut texts: Vec<String> = Vec::new();
+        for form in forms {
+            for at in 0..=form.len() {
+                let (Some(before), Some(after)) = (form.get(..at), form.get(at..)) else {
+                    continue;
+                };
+                texts.push(before.to_string());
+                for c in "0123456789:-+., TtWZz/é".chars() {
+                    texts.push(format!("{before}{c}{after}"));
+                    let mut rest = after.chars();
+                    rest.next();
+                    texts.push(format!("{before}{c}{}", rest.as_str()));
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn the_plain_forms_read_as_every_form_does() {
+        let dates = [
+            "2020-01-01",
+            "2020-02-29",
+            "2019-02-29",
+            "2020-12-31",
+            "0000-01-01",
+            "9999-12-31",
+            "-0001-01-01",
+            "+12000-01-01",
+            "2020-1-1",
+            "2020-001",
+            "2020-01",
+            "2020",
+            "20200101",
+            "2020-W30-2",
+            "2020W302",
+            "",
+        ];
+        let mut plain = 0;
+        for text in near(&dates) {
+            if let Some(date) = read_plain_date(&text) {
+                assert_eq!(Some(date), read_any_date(&text), "{text:?}");
+                plain += 1;
+            }
+            assert_eq!(read_date(&text), read_any_date(&text), "{text:?}");
+        }
+        assert!(plain > 0);
+
+        let times = [
+            "00:00",
+            "21:40",
+            "23:59:59",
+            "23:59:60",
+            "24:00",
+            "21:40:32.1",
+            "21:40:32.142",
+            "21:40:32.000000001",
+            "21:40:32.999999999",
+            "21:40:32.1234567891",
+            "21:40:32.",
+            "2140",
+            "214032.142",
+            "9:05",
+            "",
+        ];
+        let mut plain = 0;
+        for text in near(&times) {
+            if let Some(time) = read_plain_time(&text) {
+                assert_eq!(Some(time), read_any_time(&text), "{text:?}");
+                plain += 1;
+            }
+            assert_eq!(read_time(&text), read_any_time(&text), "{text:?}");
+        }
+        assert!(plain > 0);
+
+        // The forms a statement writes most are plain ones.
+        assert!(read_plain_date("2024-01-01").is_some());
+        for text in ["00:00", "00:00:07", "00:00:07.123456789"] {
+            assert!(read_plain_time(text).is_some(), "{text}");
+        }
+    }
 
     #[test]
     fn the_range_ends_where_nanoseconds_do() {
