@@ -1025,33 +1025,13 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
         }
         // Function calls: infer return type from function name.
         Expr::FunctionCall { name, .. } => {
-            match name.to_uppercase().as_str() {
-                // Numeric functions → Float64
-                "SIMILAR_TO" | "SQRT" | "LOG" | "LN" | "LOG10" | "EXP" | "CEIL" | "FLOOR"
-                | "CEILING" | "ROUND" | "RAND" | "TOFLOAT" | "TODOUBLE" | "COS" | "SIN" | "TAN"
-                | "ACOS" | "ASIN" | "ATAN" | "ATAN2" | "DEGREES" | "RADIANS" | "PI" | "E"
-                | "HAVERSIN" | "DISTANCE" => DataType::Float64,
-                // Integer-returning functions
-                "TOINTEGER" | "LENGTH" | "SIZE" | "ID" | "SIGN" => DataType::Int64,
-                // String-returning functions
-                "TOSTRING" | "TOLOWER" | "TOUPPER" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
-                | "SUBSTRING" | "LEFT" | "RIGHT" | "UPPER" | "LOWER" | "TYPE" => DataType::Utf8,
-                // Boolean-returning functions
-                "EXISTS" | "STARTSWITH" | "ENDSWITH" | "CONTAINS" | "TOBOOLEAN" => {
-                    DataType::Boolean
-                }
-                // No aggregate arm: this types YIELD items, and an aggregate
-                // there is a compile error (`check_no_aggregate_outside_fold`
-                // in uni-locy's typecheck); a FOLD output is typed by
-                // `infer_yield_type_rec`. The arm typed `sum` Float64, which
-                // an integer sum is not.
-                //
-                // Any other function (`labels`, `keys`, `properties`,
-                // `elementId`, `head`, `coalesce`, a temporal constructor, a
-                // plugin function) returns what it returns; its first
-                // argument does not say what that is.
-                _ => DataType::LargeBinary,
-            }
+            // No aggregate: this types YIELD items, and an aggregate there is
+            // a compile error (`check_no_aggregate_outside_fold` in uni-locy's
+            // typecheck); a FOLD output is typed by `infer_yield_type_rec`.
+            //
+            // A plugin function returns what it returns; its first argument
+            // does not say what that is.
+            uni_query_functions::functions::result_type(name).unwrap_or(DataType::LargeBinary)
         }
         // Lists and maps and the expressions that build or read them, a
         // parameter, a variable no caller typed: a Cypher value.

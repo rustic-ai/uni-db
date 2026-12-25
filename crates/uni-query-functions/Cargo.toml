@@ -16,6 +16,8 @@ uni-sparse-vector = { workspace = true }
 uni-store = { workspace = true }
 uni-crdt = { workspace = true }
 uni-cypher = { workspace = true }
+# Only the call contract (`uni_plugin::call`), which built-in functions share.
+uni-plugin = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

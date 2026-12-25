@@ -15,7 +15,6 @@ use uni_common::{TemporalValue, UniError, Value, semantics, statement_limits};
 
 use crate::datetime::{TemporalType, classify_temporal, eval_datetime_function};
 use crate::df_udfs::checked_int_op;
-use crate::spatial::eval_spatial_function;
 use uni_cypher::ast::{BinaryOp, UnaryOp};
 
 /// Evaluate a binary operation on two already-evaluated values.
@@ -113,7 +112,7 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
 
 /// A logical operand as a Kleene truth value: `Some(bool)` or `None` for
 /// NULL; any other value is a type error.
-fn logical_operand(value: &Value, op_name: &str) -> Result<Option<bool>> {
+pub(crate) fn logical_operand(value: &Value, op_name: &str) -> Result<Option<bool>> {
     semantics::truth(value).map_err(|e| {
         anyhow!(
             "InvalidArgumentType: {op_name} requires boolean arguments, got {}",
@@ -346,10 +345,13 @@ pub fn is_list_item(element: &Value, item: &Value) -> Option<bool> {
 ///
 /// # Errors
 ///
-/// When `right` is not a list.
+/// When `right` is neither a list nor null.
 pub fn eval_in_op(left: &Value, right: &Value) -> Result<Value> {
-    let Value::List(items) = right else {
-        return Err(anyhow!("Right side of IN must be a list"));
+    let items = match right {
+        Value::List(items) => items,
+        // Null is a list nothing is known of.
+        Value::Null => return Ok(Value::Null),
+        _ => return Err(anyhow!("Right side of IN must be a list")),
     };
     let mut unknown = false;
     for item in items {
@@ -822,13 +824,7 @@ pub(crate) fn eval_size(arg: &Value) -> Result<Value> {
 /// A value that is not the right kind of entity is NULL. `type()` of an edge
 /// carried by its numeric type id is an error: naming it needs the schema,
 /// which only the executor's own `type()` has.
-fn eval_entity_function(name: &str, args: &[&Value]) -> Result<Value> {
-    let [arg] = args else {
-        return Err(anyhow!(
-            "{}() requires exactly 1 argument",
-            name.to_lowercase()
-        ));
-    };
+pub(crate) fn eval_entity_function(name: &str, arg: &Value) -> Result<Value> {
     Ok(match name {
         "ID" => match (arg.entity_vid(), arg.entity_eid()) {
             (Some(vid), _) => Value::Int(vid.as_u64() as i64),
@@ -867,7 +863,7 @@ fn eval_entity_function(name: &str, args: &[&Value]) -> Result<Value> {
     })
 }
 
-fn eval_keys(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_keys(arg: &Value) -> Result<Value> {
     match arg {
         // One definition with the `keys` UDF: `Value::property_names` drops
         // an entity's null-valued properties and keeps a plain map's.
@@ -883,7 +879,7 @@ fn eval_keys(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_head(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_head(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.first().cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
@@ -891,7 +887,7 @@ fn eval_head(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_tail(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_tail(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::List(arr.get(1..).unwrap_or_default().to_vec())),
         Value::Null => Ok(Value::Null),
@@ -899,7 +895,7 @@ fn eval_tail(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_last(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_last(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.last().cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
@@ -952,23 +948,6 @@ pub(crate) fn eval_relationships(arg: &Value) -> Result<Value> {
         )),
         Value::Null => Ok(Value::Null),
         other => Err(path_type_error("relationships", other)),
-    }
-}
-
-/// Evaluate list/collection functions: SIZE, KEYS, HEAD, TAIL, LAST, NODES, RELATIONSHIPS
-fn eval_list_function(name: &str, args: &[&Value]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{}() requires 1 argument", name));
-    }
-    match name {
-        "SIZE" => eval_size(args[0]),
-        "KEYS" => eval_keys(args[0]),
-        "HEAD" => eval_head(args[0]),
-        "TAIL" => eval_tail(args[0]),
-        "LAST" => eval_last(args[0]),
-        "NODES" => eval_nodes(args[0]),
-        "RELATIONSHIPS" => eval_relationships(args[0]),
-        _ => Err(anyhow!("Unknown list function: {}", name)),
     }
 }
 
@@ -1033,7 +1012,7 @@ pub(crate) fn eval_tointeger(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_tofloat(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_tofloat(arg: &Value) -> Result<Value> {
     match arg {
         Value::Int(i) => Ok(Value::Float(*i as f64)),
         Value::Float(f) => Ok(Value::Float(*f)),
@@ -1094,20 +1073,6 @@ pub(crate) fn eval_toboolean(arg: &Value) -> Result<Value> {
     }
 }
 
-/// Evaluate type conversion functions: TOINTEGER, TOFLOAT, TOSTRING, TOBOOLEAN
-fn eval_type_function(name: &str, args: &[&Value]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{}() requires 1 argument", name));
-    }
-    match name {
-        "TOINTEGER" | "TOINT" => eval_tointeger(args[0]),
-        "TOFLOAT" => eval_tofloat(args[0]),
-        "TOSTRING" => eval_tostring(args[0]),
-        "TOBOOLEAN" | "TOBOOL" => eval_toboolean(args[0]),
-        _ => Err(anyhow!("Unknown type function: {}", name)),
-    }
-}
-
 // ============================================================================
 // Math function helpers
 // ============================================================================
@@ -1146,10 +1111,7 @@ pub(crate) fn eval_sign(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_power(args: &[&Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("power() requires 2 arguments"));
-    }
+pub(crate) fn eval_power(args: &[&Value]) -> Result<Value> {
     match (&args[0], &args[1]) {
         (a, b) if a.is_number() && b.is_number() => {
             let base = a.as_f64().unwrap();
@@ -1161,10 +1123,7 @@ fn eval_power(args: &[&Value]) -> Result<Value> {
     }
 }
 
-fn eval_atan2(args: &[&Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("atan2() requires 2 arguments"));
-    }
+pub(crate) fn eval_atan2(args: &[&Value]) -> Result<Value> {
     match (&args[0], &args[1]) {
         (a, b) if a.is_number() && b.is_number() => {
             let y_val = a.as_f64().unwrap();
@@ -1173,38 +1132,6 @@ fn eval_atan2(args: &[&Value]) -> Result<Value> {
         }
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         _ => Err(anyhow!("atan2() expects numeric arguments")),
-    }
-}
-
-/// Evaluates the math functions [`crate::functions`] does not hold: POWER,
-/// ATAN2, PI, E and RAND.
-fn eval_math_function(name: &str, args: &[&Value]) -> Result<Value> {
-    match name {
-        // Two-argument functions
-        "POWER" | "POW" => eval_power(args),
-        "ATAN2" => eval_atan2(args),
-        // Zero-argument constants
-        "PI" => {
-            if !args.is_empty() {
-                return Err(anyhow!("PI takes no arguments"));
-            }
-            Ok(Value::Float(std::f64::consts::PI))
-        }
-        "E" => {
-            if !args.is_empty() {
-                return Err(anyhow!("E takes no arguments"));
-            }
-            Ok(Value::Float(std::f64::consts::E))
-        }
-        "RAND" => {
-            if !args.is_empty() {
-                return Err(anyhow!("RAND takes no arguments"));
-            }
-            use rand::RngExt;
-            let mut rng = rand::rng();
-            Ok(Value::Float(rng.random_range(0.0..1.0)))
-        }
-        _ => Err(anyhow!("Unknown math function: {}", name)),
     }
 }
 
@@ -1289,110 +1216,19 @@ pub(crate) fn eval_substring<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     }
 }
 
-/// Shared implementation for lpad/rpad. `pad_left` controls direction.
-fn eval_pad(func_name: &str, args: &[&Value], pad_left: bool) -> Result<Value> {
-    if args.len() < 2 || args.len() > 3 {
-        return Err(anyhow!("{}() requires 2 or 3 arguments", func_name));
-    }
-    let s = match &args[0] {
-        Value::String(s) => s,
-        Value::Null => return Ok(Value::Null),
-        _ => {
-            return Err(anyhow!(
-                "{}() expects a string as first argument",
-                func_name
-            ));
-        }
-    };
-    let len = match &args[1] {
-        Value::Int(n) => *n as usize,
-        Value::Float(f) => *f as i64 as usize,
-        Value::Null => return Ok(Value::Null),
-        _ => {
-            return Err(anyhow!(
-                "{}() expects an integer as second argument",
-                func_name
-            ));
-        }
-    };
-    if len > 1_000_000 {
-        return Err(anyhow!(
-            "{}() length exceeds maximum limit of 1,000,000",
-            func_name
-        ));
-    }
-    let pad_str = if args.len() == 3 {
-        match &args[2] {
-            Value::String(p) => p.as_str(),
-            Value::Null => return Ok(Value::Null),
-            _ => {
-                return Err(anyhow!(
-                    "{}() expects a string as third argument",
-                    func_name
-                ));
-            }
-        }
-    } else {
-        " "
-    };
-
-    let s_chars: Vec<char> = s.chars().collect();
-    if s_chars.len() >= len {
-        return Ok(Value::String(s_chars.into_iter().take(len).collect()));
-    }
-
-    let pad_chars: Vec<char> = pad_str.chars().collect();
-    if pad_chars.is_empty() {
-        return Ok(Value::String(s.clone()));
-    }
-
-    let needed = len - s_chars.len();
-    let full_pads = needed / pad_chars.len();
-    let partial_pad = needed % pad_chars.len();
-
-    let mut padding = String::with_capacity(needed);
-    for _ in 0..full_pads {
-        padding.push_str(pad_str);
-    }
-    padding.extend(pad_chars.into_iter().take(partial_pad));
-
-    let result = if pad_left {
-        format!("{}{}", padding, s)
-    } else {
-        format!("{}{}", s, padding)
-    };
-    Ok(Value::String(result))
-}
-
-fn eval_lpad(args: &[&Value]) -> Result<Value> {
-    eval_pad("lpad", args, true)
-}
-
-fn eval_rpad(args: &[&Value]) -> Result<Value> {
-    eval_pad("rpad", args, false)
-}
-
-/// Evaluates the string functions [`crate::functions`] does not hold: SPLIT,
-/// SUBSTRING, LPAD and RPAD.
-fn eval_string_function(name: &str, args: &[&Value]) -> Result<Value> {
-    match name {
-        "SPLIT" => eval_split(args),
-        "SUBSTRING" => eval_substring(args),
-        "LPAD" => eval_lpad(args),
-        "RPAD" => eval_rpad(args),
-        _ => Err(anyhow!("Unknown string function: {}", name)),
-    }
-}
-
-/// Evaluate the RANGE function
-fn eval_range_function(args: &[&Value]) -> Result<Value> {
-    if args.len() < 2 || args.len() > 3 {
-        return Err(anyhow!("range() requires 2 or 3 arguments"));
-    }
+/// The span of `range(start, end, step)`, not yet made nor accounted for;
+/// `None` if an argument is null.
+///
+/// # Errors
+///
+/// For an argument that is no integer, a zero step, and a number of arguments
+/// `range()` does not take.
+pub fn range_span(args: &[&Value]) -> Result<Option<crate::sized::RangeSpan>> {
+    crate::functions::check_arity("range", args.len())?;
     // Null in, null out: an absent bound or step is not a wrong type, and it
     // wins over every other check, including a zero step.
     if args.iter().any(|arg| arg.is_null()) {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let int_arg = |v: &Value, name: &str| {
         v.as_i64().ok_or_else(|| {
@@ -1401,17 +1237,17 @@ fn eval_range_function(args: &[&Value]) -> Result<Value> {
     };
     let start = int_arg(args[0], "start")?;
     let end = int_arg(args[1], "end")?;
-    let step = if args.len() == 3 {
-        int_arg(args[2], "step")?
-    } else {
-        1
+    let step = args.get(2).map_or(Ok(1), |step| int_arg(step, "step"))?;
+    Ok(Some(crate::sized::RangeSpan::counted(start, end, step)?))
+}
+
+/// `range()` as a list, once the statement has room for it.
+pub(crate) fn eval_range_function(args: &[&Value]) -> Result<Value> {
+    let Some(span) = range_span(args)? else {
+        return Ok(Value::Null);
     };
-    if step == 0 {
-        return Err(anyhow!(
-            "ArgumentError: NumberOutOfRange - range() step cannot be zero"
-        ));
-    }
-    Ok(crate::sized::RangeSpan::new(start, end, step)?.to_value())
+    statement_limits::reserve_elements(span.len(), size_of::<Value>())?;
+    Ok(span.to_value())
 }
 
 /// Evaluate a built-in scalar function.
@@ -1443,163 +1279,23 @@ pub fn eval_scalar_function_with(
     custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
     fallback: &ScalarFallback<'_>,
 ) -> Result<Value> {
-    let name_upper = name.to_uppercase();
-    let owned = || args.iter().map(|&arg| arg.clone()).collect::<Vec<_>>();
     if let Some(function) = crate::functions::find(name) {
         return function.eval(args);
     }
-    crate::functions::check_arity(name, args.len())?;
-
-    match name_upper.as_str() {
-        // Null-handling functions
-        "COALESCE" => {
-            for arg in args {
-                if !arg.is_null() {
-                    return Ok((*arg).clone());
-                }
-            }
-            Ok(Value::Null)
-        }
-        "NULLIF" => {
-            // Null if the arguments are equal as `=` has it: `1 = 1.0`.
-            Ok(match eval_binary_op(args[0], &BinaryOp::Eq, args[1])? {
-                Value::Bool(true) => Value::Null,
-                _ => args[0].clone(),
-            })
-        }
-
-        // Entity functions. Each caller with entities in its rows used to keep
-        // its own copy, and Locy's row evaluator had none: `type(e)` in a
-        // `QUERY ... RETURN` failed with "not implemented".
-        "ID" | "ELEMENTID" | "TYPE" | "LABELS" | "PROPERTIES" => {
-            eval_entity_function(&name_upper, args)
-        }
-
-        // List/Collection functions
-        "SIZE" | "KEYS" | "HEAD" | "TAIL" | "LAST" | "NODES" | "RELATIONSHIPS" => {
-            eval_list_function(&name_upper, args)
-        }
-
-        // Type conversion functions
-        "TOINTEGER" | "TOINT" | "TOFLOAT" | "TOSTRING" | "TOBOOLEAN" | "TOBOOL" => {
-            eval_type_function(&name_upper, args)
-        }
-
-        // Math functions
-        "POWER" | "POW" | "ATAN2" | "PI" | "E" | "RAND" => eval_math_function(&name_upper, args),
-
-        // String functions
-        "SPLIT" | "SUBSTRING" | "LPAD" | "RPAD" => eval_string_function(&name_upper, args),
-
-        // Date/Time/BTIC functions
-        "DATE"
-        | "TIME"
-        | "DATETIME"
-        | "LOCALDATETIME"
-        | "LOCALTIME"
-        | "DURATION"
-        | "BTIC"
-        | "YEAR"
-        | "MONTH"
-        | "DAY"
-        | "HOUR"
-        | "MINUTE"
-        | "SECOND"
-        | "DATETIME.FROMEPOCH"
-        | "DATETIME.FROMEPOCHMILLIS"
-        | "DATE.TRUNCATE"
-        | "TIME.TRUNCATE"
-        | "DATETIME.TRUNCATE"
-        | "LOCALDATETIME.TRUNCATE"
-        | "LOCALTIME.TRUNCATE"
-        | "DATETIME.TRANSACTION"
-        | "DATETIME.STATEMENT"
-        | "DATETIME.REALTIME"
-        | "DATE.TRANSACTION"
-        | "DATE.STATEMENT"
-        | "DATE.REALTIME"
-        | "TIME.TRANSACTION"
-        | "TIME.STATEMENT"
-        | "TIME.REALTIME"
-        | "LOCALTIME.TRANSACTION"
-        | "LOCALTIME.STATEMENT"
-        | "LOCALTIME.REALTIME"
-        | "LOCALDATETIME.TRANSACTION"
-        | "LOCALDATETIME.STATEMENT"
-        | "LOCALDATETIME.REALTIME"
-        | "DURATION.BETWEEN"
-        | "DURATION.INMONTHS"
-        | "DURATION.INDAYS"
-        | "DURATION.INSECONDS" => eval_datetime_function(&name_upper, &owned()),
-
-        // Spatial functions
-        "POINT" | "DISTANCE" | "POINT.WITHINBBOX" => eval_spatial_function(&name_upper, &owned()),
-
-        "RANGE" => eval_range_function(args),
-
-        "UNI.TEMPORAL.VALIDAT" => eval_valid_at(args),
-
-        "VECTOR_DISTANCE" => {
-            if args.len() < 2 || args.len() > 3 {
-                return Err(anyhow!("vector_distance requires 2 or 3 arguments"));
-            }
-            let metric = if args.len() == 3 {
-                args[2].as_str().ok_or(anyhow!("metric must be string"))?
-            } else {
-                "cosine"
-            };
-            eval_vector_distance(args[0], args[1], metric)
-        }
-
-        // Bitwise functions
-        "UNI_BITWISE_OR"
-        | "UNI_BITWISE_AND"
-        | "UNI_BITWISE_XOR"
-        | "UNI_BITWISE_NOT"
-        | "UNI_BITWISE_SHIFTLEFT"
-        | "UNI_BITWISE_SHIFTRIGHT" => eval_bitwise_function(&name_upper, args),
-
-        // Similarity functions — pure vector-vector case only (no storage access).
-        // Storage-dependent cases (auto-embed, FTS) are handled in read.rs.
-        "SIMILAR_TO" => crate::similar_to::eval_similar_to_pure_args(args),
-
-        "VECTOR_SIMILARITY" => {
-            if args.len() != 2 {
-                return Err(anyhow!("vector_similarity takes 2 arguments"));
-            }
-            eval_vector_similarity(args[0], args[1])
-        }
-
-        "SPARSE_SIMILAR_TO" => {
-            if args.len() != 2 {
-                return Err(anyhow!("sparse_similar_to takes 2 arguments"));
-            }
-            crate::similar_to::eval_sparse_similar_to_pure(args[0], args[1])
-        }
-
-        // BTIC functions — dispatch via is_btic_function check
-        _ if is_btic_function(&name_upper) => eval_btic_function(&name_upper, &owned()),
-
-        "CRDT_VALUES" => eval_crdt_values(&owned()),
-
-        _ => {
-            // A registered plugin function, then the custom function
-            // registry, before reporting an error.
-            if let Some(result) = fallback(name, args) {
-                return result;
-            }
-            if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
-                return func(&owned()).map_err(|e| anyhow!("{}", e));
-            }
-            if uni_cypher::ast::is_builtin_aggregate_name(name) {
-                // An aggregate reaching the row evaluator; error normalization
-                // maps this text (for `count`) to `InvalidAggregation`.
-                Err(anyhow!("Function {} not implemented or is aggregate", name))
-            } else {
-                Err(anyhow::Error::new(crate::df_expr::unknown_function(name)))
-            }
-        }
+    if crate::functions::is_aggregate(name) {
+        // Error normalization maps this text (for `count`) to
+        // `InvalidAggregation`.
+        return Err(anyhow!("Function {} not implemented or is aggregate", name));
     }
+    // A registered plugin function, then a custom one.
+    if let Some(result) = fallback(name, args) {
+        return result;
+    }
+    if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
+        let owned: Vec<Value> = args.iter().map(|&arg| arg.clone()).collect();
+        return func(&owned).map_err(|e| anyhow!("{}", e));
+    }
+    Err(anyhow::Error::new(crate::df_expr::unknown_function(name)))
 }
 
 /// Evaluate uni.temporal.validAt(node, start_prop, end_prop, time)
@@ -1609,7 +1305,7 @@ pub fn eval_scalar_function_with(
 ///
 /// If `valid_to` is NULL or missing, the interval is open-ended (valid indefinitely).
 /// If `valid_from` is NULL or missing, the entity is considered invalid.
-fn eval_valid_at(args: &[&Value]) -> Result<Value> {
+pub(crate) fn eval_valid_at(args: &[&Value]) -> Result<Value> {
     if args.len() != 4 {
         return Err(anyhow!(
             "validAt requires 4 arguments: node, start_prop, end_prop, time"
@@ -1833,67 +1529,16 @@ pub fn eval_vector_distance(v1: &Value, v2: &Value, metric: &str) -> Result<Valu
     }
 }
 
-/// Check if a function name is a known scalar function (not aggregate).
+/// Whether `name`, in any case, is a built-in function that is no aggregate.
+///
+/// The quantifiers `any`, `all`, `none` and `single` are written as functions
+/// and count as such.
+#[must_use]
 pub fn is_scalar_function(name: &str) -> bool {
-    let name_upper = name.to_uppercase();
-    matches!(
-        name_upper.as_str(),
-        "COALESCE"
-            | "NULLIF"
-            | "SIZE"
-            | "KEYS"
-            | "HEAD"
-            | "TAIL"
-            | "LAST"
-            | "NODES"
-            | "RELATIONSHIPS"
-            | "TOINTEGER"
-            | "TOINT"
-            | "TOFLOAT"
-            | "TOSTRING"
-            | "TOBOOLEAN"
-            | "TOBOOL"
-            | "POWER"
-            | "POW"
-            | "ATAN2"
-            | "PI"
-            | "E"
-            | "RAND"
-            | "SPLIT"
-            | "SUBSTRING"
-            | "LPAD"
-            | "RPAD"
-            | "RANGE"
-            | "UNI.VALIDAT"
-            | "VALIDAT"
-            | "SIMILAR_TO"
-            | "VECTOR_SIMILARITY"
-            | "SPARSE_SIMILAR_TO"
-            | "VECTOR_DISTANCE"
-            | "DATE"
-            | "TIME"
-            | "DATETIME"
-            | "DURATION"
-            | "YEAR"
-            | "MONTH"
-            | "DAY"
-            | "HOUR"
-            | "MINUTE"
-            | "SECOND"
-            | "ID"
-            | "ELEMENTID"
-            | "TYPE"
-            | "LABELS"
-            | "PROPERTIES"
-            | "STARTNODE"
-            | "ENDNODE"
-            | "ANY"
-            | "ALL"
-            | "NONE"
-            | "SINGLE"
-    ) || crate::functions::find(name).is_some()
-        || is_btic_function(&name_upper)
-        || name_upper == "CRDT_VALUES"
+    crate::functions::is_function(name)
+        || ["any", "all", "none", "single"]
+            .iter()
+            .any(|quantifier| name.eq_ignore_ascii_case(quantifier))
 }
 
 /// `crdt_values(register)`: every concurrent value a register CRDT holds.
@@ -1939,40 +1584,6 @@ pub fn eval_crdt_values(args: &[Value]) -> Result<Value> {
         }
     };
     Ok(Value::List(values.into_iter().map(Value::from).collect()))
-}
-
-/// Check if an uppercase function name is a known BTIC scalar function.
-pub fn is_btic_function(name_upper: &str) -> bool {
-    matches!(
-        name_upper,
-        "BTIC_LO"
-            | "BTIC_HI"
-            | "BTIC_DURATION"
-            | "BTIC_CONTAINS_POINT"
-            | "BTIC_OVERLAPS"
-            | "BTIC_IS_INSTANT"
-            | "BTIC_IS_UNBOUNDED"
-            | "BTIC_IS_FINITE"
-            | "BTIC_GRANULARITY"
-            | "BTIC_LO_GRANULARITY"
-            | "BTIC_HI_GRANULARITY"
-            | "BTIC_CERTAINTY"
-            | "BTIC_LO_CERTAINTY"
-            | "BTIC_HI_CERTAINTY"
-            | "BTIC_CONTAINS"
-            | "BTIC_BEFORE"
-            | "BTIC_AFTER"
-            | "BTIC_MEETS"
-            | "BTIC_ADJACENT"
-            | "BTIC_DISJOINT"
-            | "BTIC_EQUALS"
-            | "BTIC_STARTS"
-            | "BTIC_DURING"
-            | "BTIC_FINISHES"
-            | "BTIC_INTERSECTION"
-            | "BTIC_SPAN"
-            | "BTIC_GAP"
-    )
 }
 
 /// Evaluate BTIC accessor and predicate functions.
@@ -2233,50 +1844,25 @@ fn extract_point_ms(val: &Value) -> Result<i64> {
     }
 }
 
-/// Evaluate bitwise functions (uni_bitwise_*)
-fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
-    let require_int = |v: &Value, fname: &str| -> Result<i64> {
-        v.as_i64()
-            .ok_or_else(|| anyhow!("{} requires integer arguments", fname))
+/// `uni.bitwise.*` of integers, under the names of [`crate::functions`].
+pub(crate) fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
+    let int = |i: usize| {
+        args[i]
+            .as_i64()
+            .ok_or_else(|| anyhow!("{name} requires integer arguments"))
     };
-
-    let bitwise_binary = |fname: &str, op: fn(i64, i64) -> i64| -> Result<Value> {
-        if args.len() != 2 {
-            return Err(anyhow!("{} requires exactly 2 arguments", fname));
-        }
-        let l = require_int(args[0], fname)?;
-        let r = require_int(args[1], fname)?;
-        Ok(Value::Int(op(l, r)))
+    let shift = |spelled: &str, left: bool| {
+        crate::df_udfs::checked_bit_shift(spelled, int(0)?, int(1)?, left).map_err(|e| anyhow!(e))
     };
-
-    match name {
-        "UNI_BITWISE_OR" => bitwise_binary("uni_bitwise_or", |l, r| l | r),
-        "UNI_BITWISE_AND" => bitwise_binary("uni_bitwise_and", |l, r| l & r),
-        "UNI_BITWISE_XOR" => bitwise_binary("uni_bitwise_xor", |l, r| l ^ r),
-        "UNI_BITWISE_SHIFTLEFT" | "UNI_BITWISE_SHIFTRIGHT" => {
-            let left = name == "UNI_BITWISE_SHIFTLEFT";
-            let fname = if left {
-                "uni.bitwise.shiftLeft"
-            } else {
-                "uni.bitwise.shiftRight"
-            };
-            if args.len() != 2 {
-                return Err(anyhow!("{} requires exactly 2 arguments", fname));
-            }
-            let l = require_int(args[0], fname)?;
-            let r = require_int(args[1], fname)?;
-            crate::df_udfs::checked_bit_shift(fname, l, r, left)
-                .map(Value::Int)
-                .map_err(|e| anyhow!(e))
-        }
-        "UNI_BITWISE_NOT" => {
-            if args.len() != 1 {
-                return Err(anyhow!("uni_bitwise_not requires exactly 1 argument"));
-            }
-            Ok(Value::Int(!require_int(args[0], "uni_bitwise_not")?))
-        }
-        _ => Err(anyhow!("Unknown bitwise function: {}", name)),
-    }
+    Ok(Value::Int(match name {
+        "uni.bitwise.or" => int(0)? | int(1)?,
+        "uni.bitwise.and" => int(0)? & int(1)?,
+        "uni.bitwise.xor" => int(0)? ^ int(1)?,
+        "uni.bitwise.not" => !int(0)?,
+        "uni.bitwise.shiftleft" => shift("uni.bitwise.shiftLeft", true)?,
+        "uni.bitwise.shiftright" => shift("uni.bitwise.shiftRight", false)?,
+        _ => return Err(anyhow!("Unknown bitwise function: {name}")),
+    }))
 }
 
 #[cfg(test)]

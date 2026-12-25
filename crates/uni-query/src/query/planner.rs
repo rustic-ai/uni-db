@@ -543,29 +543,9 @@ fn validate_expression_variables(expr: &Expr, vars_in_scope: &[VariableInfo]) ->
     Ok(())
 }
 
-/// Check if a function name (lowercase) is an aggregate function.
+/// Whether `name`, in any case, is an aggregate of the statement being planned.
 fn is_aggregate_function_name(name: &str) -> bool {
-    matches!(
-        name.to_lowercase().as_str(),
-        "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "collect"
-            | "stdev"
-            | "stddev"
-            | "stdevp"
-            | "stddevp"
-            | "variance"
-            | "variancep"
-            | "percentiledisc"
-            | "percentilecont"
-            | "btic_min"
-            | "btic_max"
-            | "btic_span_agg"
-            | "btic_count_at"
-    ) || is_plugin_aggregate(name)
+    super::functions::is_aggregate(name) || is_plugin_aggregate(name)
 }
 
 /// Whether a call to `name` is a plugin aggregate for the statement being

@@ -2343,16 +2343,13 @@ fn infer_expr_type(
                     DataType::LargeBinary
                 }
             }
-            "tostring" | "trim" | "ltrim" | "rtrim" | "tolower" | "toupper" | "left" | "right"
-            | "substring" | "replace" | "reverse" | "type" => DataType::Utf8,
-            "tointeger" | "toint" | "size" | "length" | "id" => DataType::Int64,
-            "tofloat" => DataType::Float64,
             // Numeric statistical aggregates always yield Float64.
             "stdev" | "stddev" | "stdevp" | "stddevp" | "variance" | "variancep" => {
                 DataType::Float64
             }
-            "toboolean" => DataType::Boolean,
-            _ => DataType::LargeBinary,
+            name => {
+                uni_query_functions::functions::result_type(name).unwrap_or(DataType::LargeBinary)
+            }
         },
         _ => DataType::LargeBinary,
     }

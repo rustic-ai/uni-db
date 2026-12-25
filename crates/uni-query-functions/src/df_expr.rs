@@ -30,6 +30,7 @@
 //! - Subqueries (EXISTS, scalar subqueries)
 //! - Approximate equality (~=) for vectors
 
+use crate::functions::Compiled;
 use anyhow::{Result, anyhow};
 use datafusion::common::{Column, ScalarValue};
 use datafusion::logical_expr::{
@@ -2008,11 +2009,7 @@ fn translate_aggregate_function(
 ) -> Option<Result<DfExpr>> {
     match name_upper {
         "COUNT" => {
-            let expr = if df_args.is_empty() {
-                datafusion::functions_aggregate::count::count(lit(1i64))
-            } else {
-                datafusion::functions_aggregate::count::count(first_arg(df_args))
-            };
+            let expr = datafusion::functions_aggregate::count::count(first_arg(df_args));
             Some(maybe_distinct(expr, distinct, "COUNT"))
         }
         "SUM" => {
@@ -2079,146 +2076,37 @@ fn translate_aggregate_function(
     }
 }
 
-/// Try to translate a string function.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_string_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "TOSTRING" => Some(Ok(dummy_udf_expr("tostring", df_args.to_vec()))),
-        "TOINTEGER" | "TOINT" => Some(Ok(dummy_udf_expr("toInteger", df_args.to_vec()))),
-        "TOFLOAT" => Some(Ok(dummy_udf_expr("toFloat", df_args.to_vec()))),
-        "TOBOOLEAN" | "TOBOOL" => Some(Ok(dummy_udf_expr("toBoolean", df_args.to_vec()))),
-        "SUBSTRING" => Some(Ok(dummy_udf_expr("_cypher_substring", df_args.to_vec()))),
-        "SPLIT" => Some(Ok(dummy_udf_expr("_cypher_split", df_args.to_vec()))),
-        "SIZE" => Some(Ok(dummy_udf_expr("_cypher_size", df_args.to_vec()))),
-        _ => None,
-    }
-}
-
-/// Try to translate a math function that [`crate::functions`] does not hold.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_math_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    use datafusion::functions::math::expr_fn;
-
-    match name_upper {
-        // The `^` operator's UDF: numbers of any kind (and cv-encoded
-        // ones) in, a float out, as the row evaluator answers.
-        "POW" | "POWER" => Some(Ok(dummy_udf_expr("_cypher_pow", df_args.to_vec()))),
-        // Cypher-aware Float64 coercion: a typed value carried as
-        // `LargeBinary` has no DataFusion cast to Float64, so a blind cast
-        // fails at PLAN time and, because Locy plans all rules together,
-        // poisons every co-registered rule (issue #111).
-        "ATAN2" => Some(Ok(expr_fn::atan2(
-            crate::df_udfs::cypher_number_expr(df_args[0].clone()),
-            crate::df_udfs::cypher_number_expr(df_args[1].clone()),
-        ))),
-        "RAND" | "RANDOM" => Some(Ok(expr_fn::random())),
-        "E" => Some(Ok(lit(std::f64::consts::E))),
-        "PI" => Some(Ok(lit(std::f64::consts::PI))),
-        _ => None,
-    }
-}
-
-/// Try to translate a temporal function.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
+/// Translates a call of the date and time function `name`, once while planning
+/// if its arguments are constants.
 fn translate_temporal_function(
-    name_upper: &str,
-    name: &str,
-    df_args: &[DfExpr],
+    name: &'static str,
+    df_args: Vec<DfExpr>,
     context: Option<&TranslationContext>,
-) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "DATE"
-        | "TIME"
-        | "LOCALTIME"
-        | "LOCALDATETIME"
-        | "DATETIME"
-        | "DURATION"
-        | "YEAR"
-        | "MONTH"
-        | "DAY"
-        | "HOUR"
-        | "MINUTE"
-        | "SECOND"
-        | "DURATION.BETWEEN"
-        | "DURATION.INMONTHS"
-        | "DURATION.INDAYS"
-        | "DURATION.INSECONDS"
-        | "DATETIME.FROMEPOCH"
-        | "DATETIME.FROMEPOCHMILLIS"
-        | "DATE.TRUNCATE"
-        | "TIME.TRUNCATE"
-        | "DATETIME.TRUNCATE"
-        | "LOCALDATETIME.TRUNCATE"
-        | "LOCALTIME.TRUNCATE"
-        | "DATETIME.TRANSACTION"
-        | "DATETIME.STATEMENT"
-        | "DATETIME.REALTIME"
-        | "DATE.TRANSACTION"
-        | "DATE.STATEMENT"
-        | "DATE.REALTIME"
-        | "TIME.TRANSACTION"
-        | "TIME.STATEMENT"
-        | "TIME.REALTIME"
-        | "LOCALTIME.TRANSACTION"
-        | "LOCALTIME.STATEMENT"
-        | "LOCALTIME.REALTIME"
-        | "LOCALDATETIME.TRANSACTION"
-        | "LOCALDATETIME.STATEMENT"
-        | "LOCALDATETIME.REALTIME" => {
-            // Try constant-folding first: if all args are literals, evaluate at planning time.
-            // For zero-arg temporal constructors (statement clock), use the frozen
-            // statement_time from the translation context.
-            // Without one the expression outlives the statement it is translated
-            // in (a trigger's predicate is compiled once), so the call stays and
-            // reads the clock of the statement that evaluates it.
-            let stmt_time = context.map(|c| c.statement_time);
-            if (stmt_time.is_some() || !df_args.is_empty())
-                && can_constant_fold(name_upper, df_args)
-                && let Ok(folded) = try_constant_fold_temporal(name_upper, df_args, stmt_time)
-            {
-                return Some(Ok(folded));
-            }
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        _ => None,
+) -> DfExpr {
+    // A zero-argument constructor reads the statement's clock, from the
+    // translation context. Without one the expression outlives the statement
+    // it is translated in (a trigger's predicate is compiled once), so the
+    // call stays and reads the clock of the statement that evaluates it.
+    let stmt_time = context.map(|c| c.statement_time);
+    if can_constant_fold(name, &df_args, stmt_time.is_some())
+        && let Ok(folded) = try_constant_fold_temporal(name, &df_args, stmt_time)
+    {
+        return folded;
     }
+    dummy_udf_expr(name, df_args)
 }
 
-/// Check if a temporal function call can be constant-folded (all args are literals).
-fn can_constant_fold(name: &str, args: &[DfExpr]) -> bool {
-    // `.realtime()` variants must always read the wall clock — never constant-fold.
-    if name.contains("REALTIME") {
-        return false;
-    }
-    // Zero-arg temporal constructors (time(), date(), datetime(), localtime(),
-    // localdatetime()) represent the OpenCypher *statement clock* — they return the
-    // same value within a single statement.  Constant-folding at planning time is
-    // correct because planning IS the start of the statement.
-    //
-    // `.statement()` and `.transaction()` variants are semantically identical for
-    // single-statement transactions (the common case) and can also be folded.
+/// Whether a call of the temporal function `name` has one value for the plan.
+fn can_constant_fold(name: &str, args: &[DfExpr], has_clock: bool) -> bool {
     if args.is_empty() {
-        return matches!(
-            name,
-            "DATE"
-                | "TIME"
-                | "LOCALTIME"
-                | "LOCALDATETIME"
-                | "DATETIME"
-                | "DATE.STATEMENT"
-                | "TIME.STATEMENT"
-                | "LOCALTIME.STATEMENT"
-                | "LOCALDATETIME.STATEMENT"
-                | "DATETIME.STATEMENT"
-                | "DATE.TRANSACTION"
-                | "TIME.TRANSACTION"
-                | "LOCALTIME.TRANSACTION"
-                | "LOCALDATETIME.TRANSACTION"
-                | "DATETIME.TRANSACTION"
-        );
+        has_clock && crate::functions::reads_statement_clock(name)
+    } else {
+        // `date.truncate('year')` truncates the current date.
+        let reads_a_clock = name.ends_with(".truncate") && args.len() == 1;
+        !reads_a_clock
+            && !crate::functions::reads_wall_clock(name)
+            && args.iter().all(is_constant_expr)
     }
-    // All args must be constant expressions (literals or named_struct with all-literal args)
-    args.iter().all(is_constant_expr)
 }
 
 /// Check if a DataFusion expression is a constant (evaluable at planning time).
@@ -2243,6 +2131,8 @@ fn try_constant_fold_temporal(
     args: &[DfExpr],
     stmt_time: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<DfExpr> {
+    let name = name.to_ascii_uppercase();
+    let name = name.as_str();
     // Extract DfExpr args → Value args
     let val_args: Vec<Value> = args
         .iter()
@@ -2297,67 +2187,66 @@ fn extract_constant_value(expr: &DfExpr) -> Result<Value> {
     }
 }
 
-/// Try to translate a BTIC function (btic_lo, btic_hi, btic_overlaps, etc.).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_btic_function(
-    name_upper: &str,
-    name: &str,
-    df_args: &[DfExpr],
-) -> Option<Result<DfExpr>> {
-    // Accept the dot-namespaced spelling `btic.<fn>` as an alias for the
-    // underscore-registered UDF `btic_<fn>` — mirroring `duration.<fn>` /
-    // `datetime()`. Without this, `btic.contains(...)` (as written in #113) is
-    // unrecognized, falls through translation, and the planner produces a
-    // Null-typed predicate ("Filter predicate must return BOOLEAN, got Null").
-    let canonical_upper = name_upper
-        .strip_prefix("BTIC.")
-        .map(|rest| format!("BTIC_{rest}"));
-    let lookup_upper = canonical_upper.as_deref().unwrap_or(name_upper);
-    if lookup_upper == "CRDT_VALUES" {
-        return Some(Ok(dummy_udf_expr("crdt_values", df_args.to_vec())));
-    }
-    if crate::expr_eval::is_btic_function(lookup_upper) {
-        // The registered UDF names are lowercase underscore (`btic_contains`).
-        let canonical_name = name
-            .strip_prefix("btic.")
-            .or_else(|| name.strip_prefix("BTIC."))
-            .map(|rest| format!("btic_{}", rest.to_lowercase()));
-        let udf_name = canonical_name.as_deref().unwrap_or(name);
-        Some(Ok(dummy_udf_expr(udf_name, df_args.to_vec())))
-    } else {
-        None
-    }
-}
-
-/// Try to translate a list function (HEAD, LAST, TAIL, RANGE).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_list_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "HEAD" => Some(Ok(dummy_udf_expr("head", df_args.to_vec()))),
-        "LAST" => Some(Ok(dummy_udf_expr("last", df_args.to_vec()))),
-        "TAIL" => Some(Ok(dummy_udf_expr("_cypher_tail", df_args.to_vec()))),
-        "RANGE" => Some(Ok(dummy_udf_expr("range", df_args.to_vec()))),
-        _ => None,
-    }
-}
-
-/// Try to translate a graph function (ID, LABELS, KEYS, TYPE, PROPERTIES, etc.).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_graph_function(
-    name_upper: &str,
+/// Translates a function whose expression depends on what is known of its
+/// arguments: the variables, their columns, the literals.
+///
+/// `name` is the function's first name in [`crate::functions`].
+fn translate_planned_function(
     name: &str,
     df_args: &[DfExpr],
     args: &[Expr],
     context: Option<&TranslationContext>,
 ) -> Option<Result<DfExpr>> {
-    match name_upper {
+    use datafusion::functions::math::expr_fn;
+
+    match name {
+        // DF 52+ rewrites coalesce → CASE WHEN during simplification, but
+        // our plans may bypass the optimizer. Build the CASE directly:
+        //   CASE WHEN a1 IS NOT NULL THEN a1
+        //        WHEN a2 IS NOT NULL THEN a2 ... ELSE last END
+        "coalesce" => {
+            let (last, init) = df_args.split_last()?;
+            if init.is_empty() {
+                return Some(Ok(last.clone()));
+            }
+            let when_then = init
+                .iter()
+                .map(|arg| (arg.clone().is_not_null(), arg.clone()))
+                .collect();
+            Some(Ok(case_expr(None, when_then, Some(last.clone()))))
+        }
+        // `nullIf(a, b)` is `a` unless `a = b`, under Cypher equality.
+        // DataFusion's `nullif` coerces both arguments to one type, so it
+        // refused a pair of different types at planning ("Binary and Int64
+        // is not comparable") or at run time (`Int64 == Utf8`), where
+        // Cypher equality is just false. As a CASE, the comparison and the
+        // result take the Cypher coercions every `=` and CASE get.
+        "nullif" => Some(Ok(case_expr(
+            None,
+            vec![(
+                df_args[0].clone().eq(df_args[1].clone()),
+                lit(ScalarValue::Null),
+            )],
+            Some(df_args[0].clone()),
+        ))),
+        // Cypher-aware Float64 coercion: a typed value carried as
+        // `LargeBinary` has no DataFusion cast to Float64, so a blind cast
+        // fails at PLAN time and, because Locy plans all rules together,
+        // poisons every co-registered rule (issue #111).
+        "atan2" => Some(Ok(expr_fn::atan2(
+            crate::df_udfs::cypher_number_expr(df_args[0].clone()),
+            crate::df_udfs::cypher_number_expr(df_args[1].clone()),
+        ))),
+        "rand" => Some(Ok(expr_fn::random())),
+        "e" => Some(Ok(lit(std::f64::consts::E))),
+        "pi" => Some(Ok(lit(std::f64::consts::PI))),
         // Use the same identity conversion for columns, structs and encoded
         // entities; there is no separate elementid UDF to fall back to.
-        "ELEMENTID" => Some(
-            translate_graph_function("ID", "id", df_args, args, context)?
+        "elementid" => Some(
+            translate_planned_function("id", df_args, args, context)?
                 .map(|id| cast_expr(id, datafusion::arrow::datatypes::DataType::Utf8)),
         ),
-        "ID" => {
+        "id" => {
             // When called with a bare variable (ID(n)), rewrite to the internal
             // identity column reference (_vid for nodes, _eid for edges).
             if let Some(Expr::Variable(var)) = args.first() {
@@ -2393,12 +2282,12 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr("id", df_args.to_vec())))
             }
         }
-        "CREATED_AT" | "UPDATED_AT" => {
+        "created_at" | "updated_at" => {
             // Rewrite `created_at(n)` / `updated_at(n)` to the underlying
             // `n._created_at` / `n._updated_at` column reference. Same column
             // name on vertex and edge tables, so no node/edge dispatch needed.
             if let Some(Expr::Variable(var)) = args.first() {
-                let suffix = if name_upper == "CREATED_AT" {
+                let suffix = if name == "created_at" {
                     "_created_at"
                 } else {
                     "_updated_at"
@@ -2411,14 +2300,7 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
             }
         }
-        "LABELS" | "KEYS" => {
-            // labels(n)/keys(n) expect the struct column representing the whole entity.
-            // The struct is built by add_structural_projection() and exposed as Column("n").
-            // df_args already has the correct resolution via the Variable case which
-            // returns Column("n") when variable_kinds context is present.
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        "TYPE" => {
+        "type" => {
             // type(r) returns the edge type name as a string.
             // When context provides the edge type via variable_labels, emit a string literal.
             // Wrap in CASE WHEN to handle null (OPTIONAL MATCH produces null relationships).
@@ -2452,12 +2334,7 @@ fn translate_graph_function(
             }
             Some(Ok(dummy_udf_expr("type", df_args.to_vec())))
         }
-        "PROPERTIES" => {
-            // properties(n) receives the struct column representing the entity,
-            // same as keys(n). The struct is built by add_structural_projection().
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        "UNI.TEMPORAL.VALIDAT" => {
+        "uni.temporal.validat" => {
             // Expand uni.temporal.validAt(entity, start_prop, end_prop, timestamp)
             // into: entity.start_prop <= timestamp AND (entity.end_prop IS NULL OR entity.end_prop > timestamp)
             if let (
@@ -2488,7 +2365,7 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
             }
         }
-        "STARTNODE" | "ENDNODE" => {
+        "startnode" | "endnode" => {
             // startNode(r)/endNode(r): pass edge + all known node variables
             // so the UDF can find the matching node by VID at runtime.
             let mut udf_args = df_args.to_vec();
@@ -2529,10 +2406,9 @@ fn translate_graph_function(
                     }
                 }
             }
-            Some(Ok(dummy_udf_expr(&name_upper.to_lowercase(), udf_args)))
+            Some(Ok(dummy_udf_expr(name, udf_args)))
         }
-        "NODES" | "RELATIONSHIPS" => Some(Ok(dummy_udf_expr(name, df_args.to_vec()))),
-        "HASLABEL" => {
+        "haslabel" => {
             // First arg should be a variable, second should be the label string
             if let Some(Expr::Variable(var)) = args.first() {
                 if let Some(Expr::Literal(CypherLiteral::String(label))) = args.get(1) {
@@ -2572,89 +2448,26 @@ fn translate_function_call(
         .map(|arg| cypher_expr_to_df(arg, context))
         .collect::<Result<Vec<_>>>()?;
 
-    let name_upper = name.to_uppercase();
     crate::functions::check_call(name, args)?;
-    if let Some(call) = crate::functions::call(name, &df_args) {
-        return Ok(call);
-    }
-
-    // Try each function category in order.
-    // All category functions borrow df_args to avoid unnecessary cloning;
-    // they only clone individual elements when they match a function name.
-    if let Some(result) = translate_aggregate_function(&name_upper, &df_args, distinct) {
-        return result;
-    }
-
-    if let Some(result) = translate_string_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_math_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_temporal_function(&name_upper, name, &df_args, context) {
-        return result;
-    }
-
-    if let Some(result) = translate_btic_function(&name_upper, name, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_list_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_graph_function(&name_upper, name, &df_args, args, context) {
-        return result;
-    }
-
-    // Null handling functions (standalone)
-    match name_upper.as_str() {
-        "COALESCE" => {
-            // DF 52+ rewrites coalesce → CASE WHEN during simplification, but
-            // our plans may bypass the optimizer. Build the CASE directly:
-            //   CASE WHEN a1 IS NOT NULL THEN a1
-            //        WHEN a2 IS NOT NULL THEN a2 ... ELSE last END
-            if df_args.len() == 1 {
-                return Ok(df_args.into_iter().next().unwrap());
-            }
-            let n = df_args.len();
-            let (init, last) = df_args.split_at(n - 1);
-            let when_then = init
-                .iter()
-                .map(|arg| (arg.clone().is_not_null(), arg.clone()))
-                .collect();
-            return Ok(case_expr(None, when_then, Some(last[0].clone())));
+    match crate::functions::compile(name, &df_args) {
+        Some(Compiled::Call(call)) => return Ok(call),
+        Some(Compiled::Udf(udf)) => return Ok(dummy_udf_expr(udf, df_args)),
+        Some(Compiled::Temporal(name)) => {
+            return Ok(translate_temporal_function(name, df_args, context));
         }
-        "NULLIF" => {
-            // `nullIf(a, b)` is `a` unless `a = b`, under Cypher equality.
-            // DataFusion's `nullif` coerces both arguments to one type, so it
-            // refused a pair of different types at planning ("Binary and Int64
-            // is not comparable") or at run time (`Int64 == Utf8`), where
-            // Cypher equality is just false. As a CASE, the comparison and the
-            // result take the Cypher coercions every `=` and CASE get.
-            return Ok(case_expr(
-                None,
-                vec![(
-                    df_args[0].clone().eq(df_args[1].clone()),
-                    lit(ScalarValue::Null),
-                )],
-                Some(df_args[0].clone()),
-            ));
+        Some(Compiled::Planner(name)) => {
+            return translate_planned_function(name, &df_args, args, context)
+                .unwrap_or_else(|| Err(anyhow!("{name}() has no translation")));
         }
-        _ => {}
+        None => {}
+    }
+    if let Some(result) =
+        translate_aggregate_function(&name.to_ascii_uppercase(), &df_args, distinct)
+    {
+        return result;
     }
 
-    // Similarity functions → registered UDFs
-    match name_upper.as_str() {
-        "SIMILAR_TO" | "VECTOR_SIMILARITY" | "SPARSE_SIMILAR_TO" => {
-            return Ok(dummy_udf_expr(&name_upper.to_lowercase(), df_args));
-        }
-        _ => {}
-    }
-
-    // Unknown function - try as a UDF
+    // A plugin's or a user's function, or an unknown one.
     Ok(dummy_udf_expr(name, df_args))
 }
 

@@ -11266,6 +11266,7 @@ dependencies = [
  "uni-common",
  "uni-crdt",
  "uni-cypher",
+ "uni-plugin",
  "uni-sparse-vector",
  "uni-store",
 ]

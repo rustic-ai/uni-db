@@ -194,45 +194,7 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_shift_right_udf());
 
     // Temporal UDFs: constructors, dotted functions, and clock functions
-    for name in &[
-        // Constructors
-        "date",
-        "time",
-        "localtime",
-        "localdatetime",
-        "datetime",
-        "duration",
-        "btic",
-        // Dotted functions
-        "duration.between",
-        "duration.inmonths",
-        "duration.indays",
-        "duration.inseconds",
-        "datetime.fromepoch",
-        "datetime.fromepochmillis",
-        // Truncation
-        "date.truncate",
-        "time.truncate",
-        "datetime.truncate",
-        "localdatetime.truncate",
-        "localtime.truncate",
-        // Clock functions
-        "datetime.transaction",
-        "datetime.statement",
-        "datetime.realtime",
-        "date.transaction",
-        "date.statement",
-        "date.realtime",
-        "time.transaction",
-        "time.statement",
-        "time.realtime",
-        "localtime.transaction",
-        "localtime.statement",
-        "localtime.realtime",
-        "localdatetime.transaction",
-        "localdatetime.statement",
-        "localdatetime.realtime",
-    ] {
+    for name in crate::functions::temporal_udf_names() {
         ctx.register_udf(create_temporal_udf(name));
     }
 
@@ -323,11 +285,6 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_cypher_list_to_cv_udf());
     ctx.register_udf(create_cypher_scalar_to_cv_udf());
 
-    // Temporal extraction UDFs (year, month, day, etc.)
-    for name in &["year", "month", "day", "hour", "minute", "second"] {
-        ctx.register_udf(create_temporal_udf(name));
-    }
-
     // CypherValue-to-Float64 conversion UDF (for SUM/AVG on LargeBinary columns)
     ctx.register_udf(cypher_number_udf());
 
@@ -348,7 +305,11 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udaf(create_cypher_percentile_cont_udaf());
 
     // BTIC scalar UDFs
-    register_btic_scalar_udfs(ctx)?;
+    for (name, args, returned) in crate::functions::interval_udfs() {
+        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
+            name, args, returned,
+        )));
+    }
     ctx.register_udf(ScalarUDF::new_from_impl(CrdtValuesUdf::new()));
 
     // BTIC aggregation UDAFs
@@ -1835,7 +1796,7 @@ impl TemporalUdf {
     fn new(name: String) -> Self {
         // One value within a statement, and another in the next one. The wall
         // clock has a new one for every row.
-        let volatility = if name.ends_with(".realtime") {
+        let volatility = if crate::functions::reads_wall_clock(&name) {
             Volatility::Volatile
         } else {
             Volatility::Stable
@@ -1867,50 +1828,9 @@ impl ScalarUDFImpl for TemporalUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
-        let name = self.name.to_lowercase();
-        match name.as_str() {
-            // Extraction functions return Int64
-            "year" | "month" | "day" | "hour" | "minute" | "second" => Ok(DataType::Int64),
-            // Temporal constructors use LargeBinary (CypherValue codec) to preserve
-            // timezone names, Duration components, and nanosecond precision through
-            // the DataFusion pipeline. Constant-folded calls bypass UDFs entirely.
-            // duration.inMonths/inDays/inSeconds compute durations between two temporal
-            // values and return Duration compound types, not plain integers.
-            "datetime"
-            | "localdatetime"
-            | "date"
-            | "time"
-            | "localtime"
-            | "duration"
-            | "date.truncate"
-            | "time.truncate"
-            | "datetime.truncate"
-            | "localdatetime.truncate"
-            | "localtime.truncate"
-            | "duration.between"
-            | "duration.inmonths"
-            | "duration.indays"
-            | "duration.inseconds"
-            | "datetime.fromepoch"
-            | "datetime.fromepochmillis"
-            | "datetime.transaction"
-            | "datetime.statement"
-            | "datetime.realtime"
-            | "date.transaction"
-            | "date.statement"
-            | "date.realtime"
-            | "time.transaction"
-            | "time.statement"
-            | "time.realtime"
-            | "localtime.transaction"
-            | "localtime.statement"
-            | "localtime.realtime"
-            | "localdatetime.transaction"
-            | "localdatetime.statement"
-            | "localdatetime.realtime"
-            | "btic" => Ok(DataType::LargeBinary),
-            _ => Ok(DataType::Utf8),
-        }
+        // Dates and times are encoded values, which keep a zone's name, a
+        // duration's components and nanoseconds.
+        Ok(crate::functions::result_type(&self.name).unwrap_or(DataType::LargeBinary))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
@@ -2817,77 +2737,6 @@ impl ScalarUDFImpl for CrdtValuesUdf {
             crate::expr_eval::eval_crdt_values(val_args).map_err(to_datafusion_err)
         })
     }
-}
-
-/// Register all BTIC scalar UDFs with the session context.
-fn register_btic_scalar_udfs(ctx: &SessionContext) -> DFResult<()> {
-    // 1-arg accessors returning LargeBinary (temporal values encoded as CypherValue)
-    for name in &["btic_lo", "btic_hi"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::LargeBinary,
-        )));
-    }
-    // 1-arg accessor returning Int64
-    ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-        "btic_duration",
-        1,
-        DataType::Int64,
-    )));
-    // 1-arg boolean accessors
-    for name in &["btic_is_instant", "btic_is_unbounded", "btic_is_finite"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::Boolean,
-        )));
-    }
-    // 1-arg string accessors (granularity/certainty names)
-    for name in &[
-        "btic_granularity",
-        "btic_lo_granularity",
-        "btic_hi_granularity",
-        "btic_certainty",
-        "btic_lo_certainty",
-        "btic_hi_certainty",
-    ] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::Utf8,
-        )));
-    }
-    // 2-arg boolean predicates
-    for name in &[
-        "btic_contains_point",
-        "btic_overlaps",
-        "btic_contains",
-        "btic_before",
-        "btic_after",
-        "btic_meets",
-        "btic_adjacent",
-        "btic_disjoint",
-        "btic_equals",
-        "btic_starts",
-        "btic_during",
-        "btic_finishes",
-    ] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            2,
-            DataType::Boolean,
-        )));
-    }
-    // 2-arg set operations returning LargeBinary (BTIC value as CypherValue)
-    for name in &["btic_intersection", "btic_span", "btic_gap"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            2,
-            DataType::LargeBinary,
-        )));
-    }
-    Ok(())
 }
 
 // ============================================================================

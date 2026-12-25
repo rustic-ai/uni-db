@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use datafusion::prelude::SessionContext;
-use uni_cypher::ast::{CypherLiteral, Expr, Pattern, PatternElement, SetClause, SetItem};
+use uni_cypher::ast::{Expr, Pattern, PatternElement, SetClause, SetItem};
+use uni_query_functions::functions;
 
 use super::core::Executor;
 use crate::query::planner::LogicalPlan;
@@ -107,9 +108,9 @@ impl Executor {
     /// patterns, the values of `SET` items (and of `MERGE`'s `ON CREATE` /
     /// `ON MATCH`), `FOREACH` lists, and `CALL` arguments, at any depth of the
     /// plan. Each call resolves as the same call in a `RETURN` would: the
-    /// expression translator's built-ins, then the statement's registered
-    /// UDFs ([`Self::register_statement_functions`]). A statement with no call
-    /// in those positions costs one walk of its plan.
+    /// built-in functions, whose number of arguments is checked too, then the
+    /// statement's registered UDFs ([`Self::register_statement_functions`]). A statement
+    /// with no call in those positions costs one walk of its plan.
     ///
     /// # Errors
     ///
@@ -118,7 +119,10 @@ impl Executor {
     pub(crate) fn check_row_evaluated_functions(&self, plan: &LogicalPlan) -> Result<()> {
         let mut calls: Vec<Call> = Vec::new();
         collect_plan_calls(plan, &mut calls);
-        calls.retain(|(name, _)| !uni_cypher::ast::is_builtin_aggregate_name(name));
+        for (name, count) in &calls {
+            functions::check_arity(name, *count)?;
+        }
+        calls.retain(|(name, _)| !functions::is_function(name) && !functions::is_aggregate(name));
         if calls.is_empty() {
             return Ok(());
         }
@@ -129,9 +133,8 @@ impl Executor {
             .procedure_registry
             .as_ref()
             .and_then(|pr| pr.plugin_registry());
-        // Cheap pass, without building a session: the translator's built-ins,
-        // the Cypher UDFs of the shared template, plugin scalars in scope and
-        // custom functions.
+        // Cheap pass, without building a session: the Cypher UDFs of the
+        // shared template, plugin scalars in scope and custom functions.
         let template_udfs = self
             .df_session_template
             .as_deref()
@@ -139,9 +142,7 @@ impl Executor {
         let mut unresolved: Vec<&Call> = Vec::new();
         for call in &calls {
             let (name, arity) = call;
-            let Some(udf) = placeholder_for(name, *arity) else {
-                continue;
-            };
+            let udf = name.to_lowercase();
             let in_template = template_udfs
                 .as_ref()
                 .is_some_and(|s| s.read().scalar_functions().contains_key(&udf));
@@ -172,10 +173,8 @@ impl Executor {
         let session_local = crate::query::df_udfs_plugin::current_session_plugin_registry();
         self.register_statement_functions(&session, host.as_ref(), session_local.as_ref())?;
         let state = session.state();
-        for (name, arity) in unresolved {
-            if placeholder_for(name, *arity)
-                .is_some_and(|udf| !state.scalar_functions().contains_key(&udf))
-            {
+        for (name, _) in unresolved {
+            if !state.scalar_functions().contains_key(&name.to_lowercase()) {
                 return Err(anyhow::Error::new(crate::query::df_expr::unknown_function(
                     name,
                 )));
@@ -185,8 +184,8 @@ impl Executor {
     }
 }
 
-/// Whether `name`, in any case, is a function of the engine: an aggregate,
-/// one the expression translator implements, or a built-in UDF.
+/// Whether `name`, in any case, is a function of the engine: one of the table
+/// ([`uni_query_functions::functions`]), or a UDF the compiler uses.
 #[must_use]
 pub(crate) fn is_builtin_function(name: &str) -> bool {
     static UDFS: std::sync::LazyLock<std::collections::HashSet<String>> =
@@ -203,42 +202,9 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
                 .map(|name| name.to_lowercase())
                 .collect()
         });
-    uni_cypher::ast::is_builtin_aggregate_name(name)
+    functions::is_function(name)
+        || functions::is_aggregate(name)
         || UDFS.contains(&name.to_lowercase())
-        // Only the translator refuses or replaces a call; an unknown name
-        // comes back as a placeholder whatever its arguments.
-        || (0..=3).any(|arity| placeholder_for(name, arity).is_none())
-}
-
-/// The UDF name a call to `name` with `arity` arguments leaves for the
-/// statement's registered functions to resolve, or `None` when the
-/// expression translator implements the call itself. A call the translator
-/// refuses for another reason (an argument it cannot take) is not an unknown
-/// name, and is left to evaluation (`None`).
-fn placeholder_for(name: &str, arity: usize) -> Option<String> {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::logical_expr::Expr as DfExpr;
-
-    let call = Expr::FunctionCall {
-        name: name.to_owned(),
-        args: vec![Expr::Literal(CypherLiteral::Null); arity],
-        distinct: false,
-        window_spec: None,
-    };
-    let translated = crate::query::df_expr::cypher_expr_to_df(&call, None).ok()?;
-    let mut found = None;
-    // The walk's closure is infallible; its `Result` carries no error.
-    let _ = translated.apply(|node| {
-        if let DfExpr::ScalarFunction(func) = node
-            && let Some(placeholder) = crate::query::df_expr::unregistered_function_name(&func.func)
-            && placeholder.eq_ignore_ascii_case(name)
-        {
-            found = Some(func.func.name().to_owned());
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
 }
 
 /// Collect the calls in every row-evaluated position of `plan` and of the

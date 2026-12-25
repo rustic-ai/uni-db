@@ -1509,20 +1509,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 op: BinaryOp::Add,
                 right,
             } => Self::is_list_producing(left) || Self::is_list_producing(right),
-            Expr::FunctionCall { name, .. } => {
-                // Functions known to return lists
-                matches!(
-                    name.as_str(),
-                    "range"
-                        | "tail"
-                        | "reverse"
-                        | "collect"
-                        | "keys"
-                        | "labels"
-                        | "nodes"
-                        | "relationships"
-                )
-            }
+            Expr::FunctionCall { name, .. } => crate::query::functions::may_return_list(name),
             _ => false,
         }
     }

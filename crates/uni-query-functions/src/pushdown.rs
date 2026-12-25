@@ -1799,23 +1799,12 @@ fn is_point_constructor(name: &str, args: &[Expr]) -> bool {
 }
 
 /// The canonical (upper-case) name of a temporal constructor whose value is
-/// fixed for a statement given constant arguments: `datetime`, `date`,
-/// `time`, `localtime`, `localdatetime` and their `.statement()` /
-/// `.transaction()` forms, and `btic`. Never a `.realtime()` form, which
-/// reads the wall clock at every call.
+/// fixed for a statement given constant arguments: one that reads the
+/// statement's clock, and `btic`, which reads none. Never a `.realtime()`
+/// form, which reads the wall clock at every call.
 fn foldable_temporal_function(name: &str) -> Option<String> {
-    let upper = name.to_uppercase();
-    let base = upper
-        .strip_suffix(".STATEMENT")
-        .or_else(|| upper.strip_suffix(".TRANSACTION"))
-        .unwrap_or(&upper);
-    matches!(
-        base,
-        "DATETIME" | "DATE" | "TIME" | "LOCALTIME" | "LOCALDATETIME"
-    )
-    .then_some(upper.clone())
-    // `btic(literal)` reads no clock; it has no `.statement()` form.
-    .or_else(|| (upper == "BTIC").then_some(upper))
+    (crate::functions::reads_statement_clock(name) || name.eq_ignore_ascii_case("btic"))
+        .then(|| name.to_ascii_uppercase())
 }
 
 /// The value of `expr` when it is constant for the statement: a literal, a
