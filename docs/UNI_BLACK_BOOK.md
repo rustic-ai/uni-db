@@ -220,9 +220,16 @@ text of it (`carried_instant` recognises it, and only it), is ordered and moved 
 the datetime it is, and is refused by a declared property. Any other text is text:
 `'P1D' * 2` is an error and `'10' < '9'` is true. The source rule `temporal-arith`
 (`scripts/ci/check_source_patterns.py`) refuses a second parser or unchecked chrono
-arithmetic elsewhere; `uni-btic` reads interval literals of its own. In Python,
-`bindings/uni-db/src/temporal.rs` returns Python's own type where it holds the
-value exactly and `Temporal` or `Duration` otherwise.
+arithmetic elsewhere; `uni-btic` reads interval literals of its own.
+In Python, `uni_plugin_pyo3::temporal` converts for the bindings and for Python
+plugins alike. A value Python's own type holds exactly is of that type; a finer one
+is of a subclass written in Python (`uni_db/_temporal.py`: `Duration`, `Time`,
+`DateTime`; the stable ABI cannot extend `datetime` natively), so the type a caller
+tests for never depends on the value. Only durations with months and dates outside
+years 1 to 9999 have types of their own (`CalendarDuration`, `WideDate`). A Python
+plugin's `date` .. `duration` argument is registered as `CypherValue`, and the
+adapter checks its type (`TemporalSlots`); in the JSON state of an aggregate such a
+value is an object with the key `__uni_temporal__`.
 
 **Value maps of the Cypher constructors.** `date({..})`, `localtime`, `time`, `localdatetime`, `datetime` and `duration` take a map of components, and the `*.truncate` functions a map of components to set; `point({..})` takes coordinates. These are values, not options, so they are not `OptionMap`s, but they follow the same rule: `check_temporal_map` / `truncate_adjustment` (`uni-query-functions/src/datetime.rs`) and `check_point_keys` (`spatial.rs`) refuse a key no component reads and a component of the wrong type (an integer is required except for `duration`, which cascades fractions; `timezone` is a string). The error is an `OptionError` (context `date()` and so on), so it reaches the caller as `UniError::InvalidArgument`. The accepted keys follow the openCypher temporal proposal, whose constructor sections list the components and say nothing of other keys; `duration`'s `quarters` (three months each), listed there and never read before, is honoured. An epoch (`epochMillis`, or `epochSeconds` with `nanosecond`) is a complete instant and takes no other key. `point()` reads `{latitude, longitude}` (WGS-84) or `{x, y[, z]}` (Cartesian); `crs` / `srid` are accepted only when they name that CRS (`wgs-84`/4326, `cartesian`/7203, `cartesian-3d`/9157), and `height` (3-D WGS-84) is refused. The openCypher TCK has no scenario for a constructor map with an unknown key; `crates/uni/tests/common/accepted_inputs/temporal_point_map_keys.rs` pins it.
 
@@ -9703,6 +9710,8 @@ class WeightedMean:
 def expand(...):
     ...
 
+# Type names: float, int, string, bool, and (not vectorized) date, localtime, time,
+# localdatetime, datetime, duration.
 # vectorized=True crosses the GIL once per Arrow RecordBatch (one batch in, one array out)
 # instead of once per row — prefer it for hot paths.
 

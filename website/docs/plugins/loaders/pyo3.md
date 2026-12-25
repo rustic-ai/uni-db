@@ -90,7 +90,8 @@ def haversine(lat1, lon1, lat2, lon2):
 The decorator metadata is the manifest:
 
 - `args` — argument type names, drawn from `"float"`, `"int"`, `"string"`,
-  `"bool"`.
+  `"bool"`, `"date"`, `"localtime"`, `"time"`, `"localdatetime"`, `"datetime"` and
+  `"duration"`.
 - `returns` — the result type name in the same naming.
 - `determinism` — `"pure"`, `"session"`, or `"nondeterministic"`; anything else is
   refused.
@@ -100,7 +101,7 @@ The decorator metadata is the manifest:
   `None`. A procedure with `"propagate"` yields no rows for a null argument.
 - `vectorized` — defaults to `False` (one call per row). Set `vectorized=True`
   to receive each argument as a **PyArrow array** and return a PyArrow array,
-  running once per batch.
+  running once per batch. It takes no dates, times or durations.
 
 The function above is row-by-row: it takes scalar floats. To see `None` it declares
 `null_handling="user_handled"`. A vectorized variant would instead accept and return
@@ -111,6 +112,24 @@ PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
 A dict that leaves a yield out returns `NULL` for it; one that leaves a yield out and
 carries a key no yield declares is an error, since that is a misspelled yield. See
 [Authoring](../authoring.md) for the cross-loader contract.
+
+### Dates, times and durations
+
+They arrive as the [types a query returns](../../reference/python-api.md#dates-times-and-durations):
+a `datetime.date`, a `timedelta`, or a subclass that adds the nanoseconds.
+A `"duration"` may have months, and is then a `uni_db.CalendarDuration`. Nothing is
+converted between types: a string where a `"date"` is declared, or a `datetime`
+without a zone returned for a `"datetime"`, is a type error (that one is a
+`"localdatetime"`).
+
+```python
+@db.scalar_fn("due", args=["datetime", "duration"], returns="datetime")
+def due(at, by):
+    return by + at   # in this order, nanoseconds are kept
+```
+
+The state of an aggregate may hold them too. A Rust host whose interpreter has no
+`uni_db` package gets an error for a value that needs one of its types.
 
 ## Loading
 

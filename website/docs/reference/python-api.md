@@ -1561,33 +1561,68 @@ A string is always a string, whatever it looks like: `"123"` and `"[1,2]"` are t
 
 ### Dates, times and durations
 
-A value comes back as Python's own type if that holds it exactly, and otherwise as
-a type of `uni_db`. Nothing is rounded.
+A value comes back as Python's own type if that holds it exactly. A finer one is of
+a subclass of that type, so code written for a `datetime` or a `timedelta` works
+with every value. Nothing is rounded.
 
-| Value | Python type |
-|-------|-------------|
-| Date, time or datetime of whole microseconds | `date`, `time`, `datetime` |
-| The same with nanoseconds, a date past the year 9999, or a zone this Python has no data for | `uni_db.Temporal` |
-| Duration of days and less than a day of whole microseconds, of one sign | `timedelta` |
-| Any other duration: with months, with nanoseconds, or `PT24H`, which is not `P1D` | `uni_db.Duration` |
+| Value | Python type | Is a |
+|-------|-------------|------|
+| Date, time or datetime of whole microseconds | `date`, `time`, `datetime` | |
+| Time or datetime with nanoseconds | `uni_db.Time`, `uni_db.DateTime` | `time`, `datetime` |
+| Duration of days and less than a day of whole microseconds, of one sign | `timedelta` | |
+| Any other duration without months: `PT24H`, `P1DT-1H`, nanoseconds | `uni_db.Duration` | `timedelta` |
+| Duration with months, or longer than a `timedelta` (2.7 million years) | `uni_db.CalendarDuration` | |
+| Date before year 1 or after 9999 | `uni_db.WideDate` | |
 
 ```python
-from uni_db import Duration, Temporal
+from datetime import datetime, timedelta
+from uni_db import CalendarDuration, DateTime, Duration
 
-every = session.query("RETURN duration('P1M') AS d")[0]["d"]
-every.months, every.days, every.nanoseconds   # (1, 0, 0)
+day = session.query("RETURN duration('PT24H') AS d")[0]["d"]
+isinstance(day, timedelta)       # True
+day == timedelta(days=1)         # True: Python goes by the length
+day.parts                        # (months=0, days=0, seconds=86400, nanoseconds=0)
 
-at = Temporal("2024-05-06T12:30:00.123456789Z")
-at.nanosecond               # 123456789
-at.to_python(lossy=True)    # datetime(2024, 5, 6, 12, 30, 0, 123456, tzinfo=utc)
+at = session.query("RETURN datetime('2024-05-06T12:30:00.123456789Z') AS t")[0]["t"]
+isinstance(at, datetime)         # True
+at.microsecond, at.nanosecond    # (123456, 789)
+at.isoformat()                   # '2024-05-06T12:30:00.123456789+00:00'
+
+month = CalendarDuration(months=1)
+session.query("RETURN date('2024-01-31') + $m AS d", {"m": month})   # 2024-02-29
 ```
 
-For code that must not depend on the value, `Duration(value)` and
-`Temporal(value)` take either kind. `Duration.to_timedelta()` gives the length of
-a duration without months, `PT25H` as 25 hours. All of these work as parameters.
+**Durations.** To the database 24 hours are not a day, and `parts` of a `Duration`
+has the counts as they were written; those are what goes back to the database.
+Everything Python does with it goes by the length, as with a `timedelta`:
+comparison, `hash`, `total_seconds()`, `days`, `seconds`. `nanoseconds` is what lies
+past `microseconds`, 0 to 999. A sum, a difference and a multiple by an integer keep
+the counts apart. A month has no fixed length, so a `CalendarDuration` has no order
+and no `total_seconds()`; add it to a date in a query.
+
+**Times and datetimes.** `nanosecond` is 0 to 999, past `microsecond`. A value with
+`nanosecond=0` equals the plain one and has its hash. Adding a `Duration` keeps the
+nanoseconds, and the difference of two is a `Duration`. Python itself does the sum
+when a *plain* `datetime` comes first, and rounds it down to the microsecond: write
+`duration + at`, or `DateTime.of(at) + duration`.
+
+**One type for every value.** `of` takes Python's own type, the finer one or ISO 8601
+text: `Duration.of(d)`, `DateTime.of(t)`, `Time.of(t)`, `CalendarDuration.of(d)`,
+`WideDate.of(d)`. `fromisoformat` and `isoformat` read and write text. All of them
+can be parameters, and can be copied and pickled. A constructor takes the arguments
+of Python's own type, and `nanosecond` or `nanoseconds`.
+
+A `CalendarDuration` never equals a `timedelta`, so one you pass without months
+comes back as a type it is not equal to: compare `CalendarDuration.of(result)`.
 
 A `datetime` in a `zoneinfo.ZoneInfo` keeps the zone's name both ways. One with a
-fixed offset (`datetime.timezone`) keeps the offset; its label is not stored.
+fixed offset (`datetime.timezone`) keeps the offset; its label is not stored. If this
+Python has no rules for a stored zone, or others than the database used, the `tzinfo`
+is a `uni_db.ZoneOffset`: the zone's name in `key`, and the offset of that value.
+
+A datetime outside 1677 to 2262 is text to the database
+([why](../guides/cypher-querying.md#datetimes-outside-the-supported-range)), and
+arrives as a `str`.
 
 ### DataType Class
 

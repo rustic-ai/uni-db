@@ -664,7 +664,11 @@ constructors accept an instant outside that range but return it as text:
   type does, so `WHERE` drops the row.
 
 It can still be moved by a duration, subtracted and sorted among the datetimes,
-since the text stands for one. Arithmetic on durations that leaves 64 bits, or a
+since the text stands for one. That holds for any text that spells a date *and* a
+time outside the range, also for text you wrote yourself: no other text is taken
+for a date. `'1600-01-01T00:00Z' + duration('P1D')` is therefore a day later, and
+`'1600-01-01T00:00+05:00' < '1600-01-01T00:00Z'` compares the instants. `=` compares
+the characters, as of any text. `'1600-01-01'` has no time and is only text. Arithmetic on durations that leaves 64 bits, or a
 date moved past the last year there is, is an error.
 
 A `date` covers every year: `date('1600-01-01') < date('2000-01-01')` is `true`,

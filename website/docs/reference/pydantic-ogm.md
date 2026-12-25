@@ -673,9 +673,10 @@ Automatic conversion between Python and Uni types:
 | `datetime` | `datetime` | Date and time |
 | `date` | `date` | Date only |
 | `time` | `time` | Time only |
-| `timedelta` | `duration` | Time duration without months or nanoseconds |
-| `uni_pydantic.Duration` | `duration` | Any duration, months and nanoseconds included |
-| `uni_pydantic.Temporal` | `datetime` | Date and time to the nanosecond |
+| `timedelta` | `duration` | Time duration without months |
+| `uni_db.CalendarDuration` | `duration` | Any duration, months included |
+| `uni_db.Duration`, `uni_db.DateTime`, `uni_db.Time` | `duration`, `datetime`, `time` | To the nanosecond, in JSON too |
+| `uni_db.WideDate` | `date` | Date of any year |
 | `bytes` | `bytes` | Binary data |
 | `dict` | `json` | JSON object |
 | `uni_pydantic.Btic` | `btic` | Bounded temporal interval |
@@ -684,10 +685,13 @@ Automatic conversion between Python and Uni types:
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector, saved as `uni_db.SparseVector` |
 | `T \| None` | `T` + nullable | Optional field (`Vector[N] \| None` is a nullable vector column) |
 
-A stored value that a `datetime`, `time` or `timedelta` field cannot hold exactly
-raises `TypeMappingError` when it is loaded; it is never rounded. Declare the
-field as `Duration` or `Temporal`, which take every value, those written from
-Python's own types included.
+A value with nanoseconds loads into a `datetime`, `time` or `timedelta` field as the
+[subclass](python-api.md#dates-times-and-durations) that has them, and is saved with
+them. Pydantic writes such a field to JSON to the microsecond; a field declared as
+one of the `uni_db` types writes every digit, and holds that type for every value. A
+duration with months in a `timedelta` field, and a year past 9999 in a `date` field,
+raise `TypeMappingError` when loaded: declare the field as `uni_db.CalendarDuration`
+or `uni_db.WideDate`.
 
 ---
 

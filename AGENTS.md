@@ -247,8 +247,10 @@
 - **Text is never taken for a date or a duration** by a comparison, an order, a key
   or an operator, whatever it looks like. The one exception is text that carries a
   datetime no value can hold: ask `carried_instant`.
-- **Python gets its own type only where that holds the value exactly**, and
-  `uni_db.Temporal` / `uni_db.Duration` otherwise (`bindings/uni-db/src/temporal.rs`).
+- **The Python type of a value never depends on the value beyond a subclass**: its
+  own type where that is exact, else `uni_db.Duration` / `Time` / `DateTime`, which
+  extend it (`uni_db/_temporal.py`). They follow Python's rules: equal objects have
+  equal hashes. Convert only with `uni_plugin_pyo3::temporal`, plugins included.
 
 ## Value semantics — invariants
 - **Compare, key and order values only with `uni_common::semantics`**: `equals`
