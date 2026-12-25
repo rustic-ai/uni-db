@@ -2024,7 +2024,7 @@ The 3-tier design provides:
 
 **File names.** A table is known by its logical name (`vertices_a b`) in the manifest, the read
 cut, the fork registry and every lock. `table_names::StoredNames` turns it into the name of its
-`.lance` directory, and `table_of_file` reads it back. A file system may ignore case, so of the
+`.lance` directory, and `table_of` reads it back. A file system may ignore case, so of the
 spellings of a name one at most is a file name as it is: `Paper` for a label, `KNOWS` for a
 relationship type, `title` for a property, in ASCII. Every other name is marked with 16 digits of
 its blake3 hash: `c<hash>-vertices_ResearchPaper`, and `x<hash>-vertices_a-20-b` (`names::escaped`)
@@ -2036,6 +2036,15 @@ marked. Datasets of indexes (UID, inverted, sparse, JSON) follow the same rule, 
 property; those of marked labels live under `indexes_x/`, since a label may be called like a marked
 one. They get the listing through `ReadCut::stored_names`; whatever lists `indexes/` goes through
 `INDEX_ROOTS`.
+
+A name has any length. A file name of more than 200 bytes, mark included, is cut to `h<hash>-` with 32
+digits and the first 100 bytes of the readable part; a file system takes 255, and the rest is for
+`.lance`, `_inverted` and the like. Nothing leads back from such a file but the name itself, so
+`StoredNames` remembers the names it was asked for (`table_of`, `label_of`), and
+`StorageManager::learn_file_names` asks for those of the catalog and the manifest before an open, a
+fork or a restore lists tables. A table nobody knows (its first flush crashed before the catalog had
+the name) is listed under its file name, which stands for it everywhere, and emptied like any table
+no manifest names. Branches and tags of forks use `fork::ref_part`, cut in the same way at 134 bytes.
 
 Each label gets its own Lance table with typed columns:
 

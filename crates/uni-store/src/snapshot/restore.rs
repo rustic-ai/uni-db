@@ -189,6 +189,8 @@ pub async fn rewind_storage(
 ) -> Result<()> {
     let snapshot_created_at = snapshot.created_at;
     let backend = storage.head_backend();
+    // A table the snapshot had must not look like one created since.
+    storage.learn_file_names(point.tables.keys());
     let mut failures = Vec::new();
     let current = backend.table_names().await?;
     for table in &current {

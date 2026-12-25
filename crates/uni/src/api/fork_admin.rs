@@ -810,7 +810,8 @@ impl Uni {
     ///
     /// - [`UniError::ForkNotFound`] if the fork is unknown.
     /// - [`UniError::ReadOnly`] on a read-only handle.
-    /// - [`UniError::InvalidArgument`] for an empty tag name.
+    /// - [`UniError::InvalidArgument`] for an empty tag name, and for one too
+    ///   long for the name of a file; 64 bytes always fit.
     /// - [`UniError::ForkLifecycle`] (stage = `tag`) when the fork has no
     ///   branched datasets even after the flush (nothing to tag), when it
     ///   already has this tag, or on Lance failures (invalid tag
@@ -850,6 +851,23 @@ impl Uni {
                 name: fork_name.to_string(),
                 stage: "tag",
                 source: "fork has no branched datasets: nothing to tag".into(),
+            });
+        }
+        // Before the first is written.
+        let longest = info
+            .datasets
+            .keys()
+            .map(|dataset| fork_lance_tag_name(info.id, tag, dataset).len())
+            .max()
+            .unwrap_or_default();
+        if longest > MAX_LANCE_TAG {
+            return Err(UniError::InvalidArgument {
+                arg: "tag".to_string(),
+                message: format!(
+                    "a fork tag name of {} bytes is too long here: use at most {}",
+                    tag.len(),
+                    (tag.len() + MAX_LANCE_TAG).saturating_sub(longest)
+                ),
             });
         }
         let branching = self.fork_branching(fork_name, "tag")?;
@@ -1020,6 +1038,10 @@ struct ForkBranchTag {
     tag: String,
 }
 
+/// The longest Lance tag, in bytes: the name of its file, with an extension and
+/// what a store appends while it writes, has 255 at most.
+const MAX_LANCE_TAG: usize = 240;
+
 /// The Lance tag name for fork tag `tag` on `dataset`.
 ///
 /// Lance tags are table-wide, so the fork id is part of the name: two forks
@@ -1037,20 +1059,20 @@ fn fork_lance_tag_name(fork_id: ForkId, tag: &str, dataset: &str) -> String {
 /// branch all the same.
 fn fork_tag_from_lance_name(lance_tag: &str, fork_id: ForkId, dataset: &str) -> String {
     let scoped = format!("fork_{fork_id}_");
-    let suffix = format!("_{}", uni_store::fork::ref_part(dataset));
-    if let Some(tag) = lance_tag
-        .strip_prefix(&scoped)
-        .and_then(|rest| rest.strip_suffix(&suffix))
-        .filter(|t| !t.is_empty())
-    {
-        return tag.to_string();
-    }
-    if let Some(tag) = lance_tag
-        .strip_prefix("fork_")
-        .and_then(|rest| rest.strip_suffix(&suffix))
-        .filter(|t| !t.is_empty())
-    {
-        return tag.to_string();
+    // The name of a dataset was written whole, however long.
+    let suffixes = [
+        format!("_{}", uni_store::fork::ref_part(dataset)),
+        format!("_{}", uni_store::fork::whole_ref_part(dataset)),
+    ];
+    for prefix in [scoped.as_str(), "fork_"] {
+        let rest = lance_tag.strip_prefix(prefix);
+        let tag = suffixes
+            .iter()
+            .find_map(|suffix| rest?.strip_suffix(suffix.as_str()))
+            .filter(|tag| !tag.is_empty());
+        if let Some(tag) = tag {
+            return tag.to_string();
+        }
     }
     lance_tag.to_string()
 }
@@ -1108,5 +1130,27 @@ mod tests {
             fork_tag_from_lance_name("pinned", id, "vertices_Person"),
             "pinned"
         );
+    }
+
+    #[test]
+    fn a_tag_of_a_dataset_with_a_long_name_leads_back_too() {
+        let id = ForkId::new();
+        let tag = "t".repeat(64);
+        for len in [100, 118, 119, 120, 200, 1_000] {
+            for unit in ["x", "\u{65e5}"] {
+                let dataset = format!("vertices_{}", unit.repeat(len));
+                let name = fork_lance_tag_name(id, &tag, &dataset);
+                assert!(name.len() <= MAX_LANCE_TAG, "{name}");
+                assert_eq!(fork_tag_from_lance_name(&name, id, &dataset), tag);
+                // As an earlier release wrote it.
+                let whole = uni_store::fork::whole_ref_part(&dataset).into_owned();
+                for name in [
+                    format!("fork_{id}_{tag}_{whole}"),
+                    format!("fork_{tag}_{whole}"),
+                ] {
+                    assert_eq!(fork_tag_from_lance_name(&name, id, &dataset), tag);
+                }
+            }
+        }
     }
 }

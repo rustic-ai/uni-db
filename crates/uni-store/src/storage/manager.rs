@@ -297,6 +297,14 @@ impl Drop for WalTruncationHold {
     }
 }
 
+/// Whether `key` of a read cut is the path of an index dataset, not a table.
+///
+/// The name of a table starts with its kind, so none is taken for one.
+fn is_index_key(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(root, _)| table_names::INDEX_ROOTS.contains(&root))
+}
+
 /// RAII counter increment for `StorageManager.flush_in_progress`.
 ///
 /// Acquired during the rotate phase of a flush (see
@@ -308,13 +316,12 @@ impl Drop for WalTruncationHold {
 /// The label or edge type whose user indexes live in `name`, a table name
 /// or an index dataset's key: `vertices_{label}`, `deltas_{type}_{dir}`,
 /// `adjacency_{type}_{dir}`, `indexes/{label}/{property}_inverted|_sparse`.
-fn indexed_entity_of(name: &str) -> Option<String> {
+fn indexed_entity_of(name: &str, files: &table_names::StoredNames) -> Option<String> {
     if let Some((root, rest)) = name.split_once('/')
         && table_names::INDEX_ROOTS.contains(&root)
     {
         let entity = rest.split('/').next()?;
-        return (entity != "uni_id_to_vid")
-            .then(|| table_names::label_of_index_dir(root, entity).into_owned());
+        return (entity != "uni_id_to_vid").then(|| files.label_of(root, entity));
     }
     if let Some(label) = name.strip_prefix("vertices_") {
         return Some(label.to_string());
@@ -1464,6 +1471,7 @@ impl StorageManager {
     /// The manifest or a table version could not be read.
     pub async fn begin_read_cut(&self, writable: bool) -> Result<()> {
         let latest = self.snapshot_manager.load_latest_snapshot().await?;
+        self.learn_file_names(latest.iter().flat_map(|manifest| manifest.tables.keys()));
         match latest {
             Some(manifest) if !manifest.tables.is_empty() => {
                 self.read_cut.adopt(&manifest.snapshot_id, manifest.tables);
@@ -1478,6 +1486,36 @@ impl StorageManager {
             self.read_cut.set_fence(Arc::clone(&self.write_fence));
         }
         Ok(())
+    }
+
+    /// Makes the names of `tables` and of the catalog known to the store's
+    /// file names, which it returns.
+    ///
+    /// The file of a long name holds a part of it only, so a listing has the
+    /// table by its own name only once that name is known
+    /// ([`table_names::StoredNames`]).
+    pub(crate) fn learn_file_names<'t>(
+        &self,
+        tables: impl IntoIterator<Item = &'t String>,
+    ) -> Arc<table_names::StoredNames> {
+        let files = crate::storage::read_cut::ReadCut::stored_names(Some(&self.read_cut));
+        let schema = self.schema_manager.schema();
+        for label in schema.labels.keys() {
+            let _ = files.table(&table_names::vertex_table_name(label));
+            let _ = files.uid_index(label);
+        }
+        let declared = schema.edge_types.keys().map(String::as_str);
+        for edge_type in declared.chain(schema.schemaless_registry.all_names()) {
+            for direction in ["fwd", "bwd"] {
+                let _ = files.table(&table_names::delta_table_name(edge_type, direction));
+                let _ = files.table(&table_names::adjacency_table_name(edge_type, direction));
+            }
+        }
+        // The keys of index datasets are paths already.
+        for table in tables.into_iter().filter(|t| !is_index_key(t)) {
+            let _ = files.table(table);
+        }
+        files
     }
 
     /// The newest version of every table and index dataset.
@@ -1509,6 +1547,7 @@ impl StorageManager {
     /// # Errors
     /// A table could not be read or rewritten, or an index dataset deleted.
     pub async fn discard_unpublished_first_flush(&self) -> Result<Vec<String>> {
+        let files = self.learn_file_names([]);
         let mut undone = Vec::new();
         let mut affected = std::collections::BTreeSet::new();
         for table in self.head.table_names().await? {
@@ -1524,13 +1563,13 @@ impl StorageManager {
                 .replace_table_atomic(&table, Vec::new(), schema)
                 .await?;
             undone.push(table.clone());
-            affected.extend(indexed_entity_of(&table));
+            affected.extend(indexed_entity_of(&table, &files));
         }
         let datasets =
             crate::storage::index_datasets::reconcile(self, &std::collections::BTreeMap::new())
                 .await?;
         for key in &datasets {
-            affected.extend(indexed_entity_of(key));
+            affected.extend(indexed_entity_of(key, &files));
         }
         undone.extend(datasets);
         tracing::warn!(
@@ -1582,6 +1621,7 @@ impl StorageManager {
             return Ok(Vec::new());
         };
         let target = &manifest.tables;
+        let files = self.learn_file_names(target.keys());
         let mut undone = Vec::new();
         let mut affected = std::collections::BTreeSet::new();
         for table in self.head.table_names().await? {
@@ -1592,7 +1632,7 @@ impl StorageManager {
                 Some(&named) if version > named => {
                     self.head.rollback_table(&table, named).await?;
                     undone.push(format!("{table} v{} to v{named}", version));
-                    affected.extend(indexed_entity_of(&table));
+                    affected.extend(indexed_entity_of(&table, &files));
                 }
                 Some(_) => {}
                 None => {
@@ -1606,14 +1646,14 @@ impl StorageManager {
                             .replace_table_atomic(&table, Vec::new(), schema)
                             .await?;
                         undone.push(format!("{table} (named by no manifest)"));
-                        affected.extend(indexed_entity_of(&table));
+                        affected.extend(indexed_entity_of(&table, &files));
                     }
                 }
             }
         }
         let datasets = crate::storage::index_datasets::reconcile(self, target).await?;
         for key in &datasets {
-            affected.extend(indexed_entity_of(key));
+            affected.extend(indexed_entity_of(key, &files));
         }
         undone.extend(datasets);
         if !undone.is_empty() {
@@ -2040,7 +2080,8 @@ impl StorageManager {
             scope.fork_id(),
         ));
         snapshot_manager.set_write_fence(Arc::clone(&self.write_fence));
-        Self {
+        let datasets = scope.fork_info();
+        let fork = Self {
             requires_adjacency_revalidation: self.requires_adjacency_revalidation,
             base_uri: self.base_uri.clone(),
             fs_root: self.fs_root.clone(),
@@ -2090,7 +2131,9 @@ impl StorageManager {
             history_whole: true,
             pinned_l0: None,
             excluded_versions: Arc::from(Vec::new()),
-        }
+        };
+        fork.learn_file_names(datasets.datasets.keys());
+        fork
     }
 
     /// The refusal of a write to a label that plugin label storage serves.
@@ -8375,10 +8418,11 @@ mod label_backfill_tests {
 
 #[cfg(test)]
 mod indexed_entity_tests {
-    use super::indexed_entity_of;
-
     #[test]
     fn a_rolled_back_table_or_dataset_names_its_indexed_entity() {
+        let names = crate::backend::table_names::StoredNames::default();
+        let indexed_entity_of = |name: &str| super::indexed_entity_of(name, &names);
+        let long = "a ".repeat(200);
         assert_eq!(
             indexed_entity_of("vertices_Person").as_deref(),
             Some("Person")
@@ -8391,8 +8435,7 @@ mod indexed_entity_tests {
             indexed_entity_of("adjacency_HAS_PART_bwd").as_deref(),
             Some("HAS_PART")
         );
-        let names = crate::backend::table_names::StoredNames::default();
-        for label in ["a b", "doc", "Doc"] {
+        for label in ["a b", "doc", "Doc", &long] {
             let postings = names.postings(label, "content", "inverted");
             assert_eq!(indexed_entity_of(&postings).as_deref(), Some(label));
             assert_eq!(indexed_entity_of(&names.uid_index(label)), None);

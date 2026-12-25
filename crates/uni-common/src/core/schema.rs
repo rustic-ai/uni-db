@@ -1593,18 +1593,6 @@ pub const VIRTUAL_LABEL_ID_START: u16 = 0xFF00;
 /// Sentinel "no label" marker, kept distinct from any allocatable ID.
 pub const VIRTUAL_LABEL_ID_SENTINEL: u16 = 0xFFFF;
 
-/// Maximum byte length of a label or edge-type name. (L6)
-///
-/// Generous; the cap is hygiene — the name lands in on-disk dataset paths
-/// and Lance branch names — not a storage limit.
-const MAX_SCHEMA_NAME_LEN: usize = 255;
-
-/// Maximum length of the escaped name of a table ([`names::escaped`]).
-///
-/// The name of a file has at most 255 bytes, a fork calls its branch of the
-/// table `fork_{uuid}_{table}`, and a hash of 17 bytes marks the file.
-const MAX_ESCAPED_TABLE_LEN: usize = 200;
-
 /// Returns `true` if `id` is in the virtual (catalog-resolved) range.
 #[inline]
 pub fn is_virtual_label_id(id: u16) -> bool {
@@ -3004,35 +2992,19 @@ impl SchemaManager {
 
     /// Validate a label or edge-type name at definition time. (L6)
     ///
-    /// A name may hold any character: a table whose name no file could have is
-    /// stored under an escaped one ([`names::escaped`]). It must be short enough
-    /// for the files and fork branches called after it.
+    /// A name may hold any character and have any length: a table whose name no
+    /// file could have is stored under an escaped one, cut behind a hash if it
+    /// is long ([`names::escaped`]).
     ///
     /// Public so the fork-create path can apply the same rule as a backstop
     /// over names that entered the schema through an infallible interning
     /// path (e.g. schemaless `get_or_assign_edge_type_id`).
     ///
     /// # Errors
-    /// Returns an error if `name` is empty, exceeds `MAX_SCHEMA_NAME_LEN`
-    /// bytes, or needs escaping and is longer than `MAX_ESCAPED_TABLE_LEN`
-    /// then.
+    /// Returns an error if `name` is empty.
     pub fn validate_schema_element_name(kind: &str, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(anyhow!("{kind} name must not be empty"));
-        }
-        if name.len() > MAX_SCHEMA_NAME_LEN {
-            return Err(anyhow!("{kind} name exceeds {MAX_SCHEMA_NAME_LEN} bytes"));
-        }
-        // The longest name a table of `name` has; plain names keep the limit
-        // they always had.
-        if !names::is_file_safe(name)
-            && names::escaped(&format!("adjacency_{name}_fwd")).len() > MAX_ESCAPED_TABLE_LEN
-        {
-            return Err(anyhow!(
-                "{kind} name '{name}' is too long: with whitespace, control characters, `/`, \
-                 `\\` or `?` in it, every character but ASCII letters, digits and `_` takes up \
-                 to 8 bytes of a file name"
-            ));
         }
         Ok(())
     }
@@ -3269,10 +3241,7 @@ impl SchemaManager {
     }
 
     /// [`Self::get_or_assign_edge_type_id`] for a type an edge is about to be
-    /// written with: a new name must be one its tables can be stored under.
-    ///
-    /// Such a name was accepted, and the edge committed, but every flush
-    /// after it failed on the table's name.
+    /// written with: a new name is held to the rule for a declared one.
     ///
     /// # Errors
     /// As [`SchemaManager::validate_schema_element_name`], for a name that is
@@ -5962,7 +5931,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_or_edge_type_has_any_name_short_enough() {
+    fn a_label_or_edge_type_has_any_name_but_an_empty_one() {
         let check = |name: &str| SchemaManager::validate_schema_element_name("Label", name);
         for name in [
             "Person", "My.Label", "edge_2", " ", "a/b", "a b", "a\nb", "a\\b", "x\0y",
@@ -5970,12 +5939,11 @@ mod tests {
             assert!(check(name).is_ok(), "{name:?}");
         }
         assert!(check("").is_err());
-        assert!(check(&"x".repeat(MAX_SCHEMA_NAME_LEN)).is_ok());
-        assert!(check(&"x".repeat(MAX_SCHEMA_NAME_LEN + 1)).is_err());
-        // Escaped, each of these takes up more than one byte.
-        assert!(check(&" ".repeat(40)).is_ok());
-        assert!(check(&" ".repeat(60)).is_err());
-        assert!(check(&"-".repeat(60)).is_ok());
+        for unit in ["x", " ", "-", "\u{65e5}"] {
+            for units in [40, 60, 255, 256, 10_000] {
+                assert!(check(&unit.repeat(units)).is_ok(), "{units} of {unit:?}");
+            }
+        }
     }
 
     async fn memory_manager() -> (Arc<dyn ObjectStore>, ObjectStorePath, SchemaManager) {

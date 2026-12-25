@@ -336,12 +336,11 @@ async fn create_fork_2pc(
     ttl: Option<Duration>,
 ) -> Result<ForkInfo> {
     // L6 backstop: every schema label/edge-type name becomes part of the name of
-    // a dataset and of a `fork_{id}_…` Lance branch, so one too long for a file
-    // would fail Lance branch creation mid-loop and leave residue.
-    // `add_label`/`add_edge_type` already reject such names, but the
-    // schemaless `get_or_assign_edge_type_id` interning path is infallible
-    // and bypasses that — so re-validate here, before any flush, registry
-    // entry, or branch is created. Fails fast with no residue.
+    // a dataset and of a `fork_{id}_…` Lance branch.
+    // `add_label`/`add_edge_type` already reject a name that cannot be used,
+    // but the schemaless `get_or_assign_edge_type_id` interning path is
+    // infallible and bypasses that — so re-validate here, before any flush,
+    // registry entry, or branch is created. Fails fast with no residue.
     {
         use uni_common::core::schema::SchemaManager;
         let schema = parent.db.schema.schema();

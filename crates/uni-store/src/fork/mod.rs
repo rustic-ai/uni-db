@@ -33,14 +33,34 @@ pub fn branch_name(fork_id: &ForkId, table: &str) -> String {
     format!("fork_{fork_id}_{}", ref_part(table))
 }
 
+/// The longest [`ref_part`]. A ref is a file, whose name has 255 bytes at most,
+/// and a tag has the id of the fork and a text of the user in it too.
+const MAX_REF_PART: usize = 134;
+
 /// `table` as part of the name of a branch or tag.
+///
+/// It is [`whole_ref_part`], cut behind a hash if that is too long for the name
+/// of a file with what else is in it.
+#[must_use]
+pub fn ref_part(table: &str) -> std::borrow::Cow<'_, str> {
+    let whole = whole_ref_part(table);
+    if whole.len() <= MAX_REF_PART {
+        return whole;
+    }
+    // Escaped: a beginning of it could end with a `.`.
+    let escaped = uni_common::core::names::escaped(table);
+    crate::backend::table_names::cut(table, &escaped).into()
+}
+
+/// All of `table` as part of the name of a branch or tag, however long; what
+/// releases before 7.0.0 used.
 ///
 /// Such a name takes letters, digits, `.`, `-` and `_` only, while a label may
 /// hold more: with a label `a:b`, no fork could be created. A tag with a letter
 /// beyond ASCII is written and then not found again. Another character is
 /// written as `-{code}-`, behind an `x-` that no table name starts with.
 #[must_use]
-pub fn ref_part(table: &str) -> std::borrow::Cow<'_, str> {
+pub fn whole_ref_part(table: &str) -> std::borrow::Cow<'_, str> {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
     if table.chars().all(plain)
         && !table.contains("..")
@@ -114,5 +134,28 @@ mod tests {
             );
         }
         assert_eq!(ref_part("vertices_a:b"), "x-vertices_a-3a-b");
+    }
+
+    #[test]
+    fn a_ref_is_short_enough_for_a_file_whatever_the_length_of_the_name() {
+        let id = ForkId::new();
+        let mut seen = std::collections::HashSet::new();
+        for unit in ["x", "X", ".", "\u{65e5}", " "] {
+            for units in (1..=300).chain([70_000]) {
+                let table = format!("deltas_{}_fwd", unit.repeat(units));
+                let part = ref_part(&table);
+                assert!(part.len() <= MAX_REF_PART, "{part}");
+                assert!(
+                    part.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                    "{part}"
+                );
+                if whole_ref_part(&table).len() <= MAX_REF_PART {
+                    assert_eq!(part, whole_ref_part(&table));
+                }
+                assert!(branch_name(&id, &table).len() + ".json".len() < 200);
+                assert!(seen.insert(part.into_owned()), "{table}");
+            }
+        }
     }
 }

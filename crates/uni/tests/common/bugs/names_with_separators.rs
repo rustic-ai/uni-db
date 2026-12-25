@@ -429,16 +429,148 @@ async fn a_table_called_by_its_plain_name_is_still_read() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Refused when it is declared or written, not at the flush.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_too_long_for_a_file_is_refused() -> anyhow::Result<()> {
-    let db = Uni::temporary().build().await?;
-    let long = " ".repeat(100);
-    assert!(db.schema().label(&long).apply().await.is_err());
-    let create = format!("CREATE (:P)-[:`{long}`]->(:P)");
-    let error = db.session().run(&create).await.unwrap_err();
-    assert!(error.to_string().contains("too long"), "{error}");
+/// Checks that `session` has `rows` vertices and relationships of each name.
+async fn check_long_names(
+    session: &uni_db::Session,
+    names: &[String],
+    rows: i64,
+    at: &str,
+) -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for name in names {
+        let quoted = quoted(name);
+        for statement in [
+            format!("MATCH (n:{quoted}) RETURN count(n) AS c"),
+            format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS c"),
+            format!(
+                "MATCH (n:{quoted}) WHERE ANY(t IN n.{quoted} WHERE t IN ['all']) \
+                 RETURN count(n) AS c"
+            ),
+        ] {
+            let got = count(session, &statement).await;
+            if !matches!(got, Ok(c) if c == rows) {
+                let short: String = name.chars().take(3).collect();
+                wrong.push(format!(
+                    "{at}: {} bytes of {short:?}: {got:?}, expected {rows}: {}",
+                    name.len(),
+                    statement.replace(name.as_str(), "..")
+                ));
+            }
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A name of 218 to 235 bytes was accepted, and every flush after a write of it
+/// failed: its file had no room for the mark. Longer ones were refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_of_any_length_is_stored() -> anyhow::Result<()> {
+    let mut names: Vec<String> = [
+        // Around what stays readable, what fits with a mark, what fits without
+        // one, what an earlier release could store, and what a file name holds.
+        99, 100, 101, 163, 164, 165, 171, 172, 173, 182, 183, 188, 189, 190, 200, 201, 217, 218,
+        235, 236, 255, 256, 1_000,
+    ]
+    .iter()
+    .zip(["X", "x"].iter().cycle())
+    .map(|(len, unit)| unit.repeat(*len))
+    .collect();
+    for units in [25, 34, 50, 60, 67, 78, 86, 128] {
+        names.push("\u{e9}".repeat(units));
+        names.push("\u{65e5}".repeat(units));
+        names.push(" ".repeat(units));
+    }
+    // Alike but for the end, which is cut, and for case.
+    for end in ["a", "A", "b"] {
+        names.push(format!("{}{end}", "\u{1f600}".repeat(70)));
+    }
+
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().display().to_string();
+    let db = Uni::open(&uri).build().await?;
+    let mut schema = db.schema();
+    for (i, name) in names.iter().enumerate() {
+        schema = schema
+            .label(name)
+            .property_nullable(name, DataType::List(Box::new(DataType::String)))
+            .index(
+                name,
+                IndexType::Inverted(uni_common::core::schema::InvertedIndexConfig {
+                    name: format!("inv_{i}"),
+                    label: name.clone(),
+                    property: name.clone(),
+                    normalize: true,
+                    max_terms_per_doc: 100,
+                    metadata: Default::default(),
+                }),
+            )
+            .done();
+        // The others are written undeclared.
+        if i % 2 == 0 {
+            schema = schema.edge_type(name, &[name.as_str()], &[name.as_str()]).done();
+        }
+    }
+    schema.apply().await?;
+    let write = |session: uni_db::Session, names: Vec<String>| async move {
+        let tx = session.tx().await?;
+        for name in &names {
+            let name = quoted(name);
+            tx.execute(&format!(
+                "CREATE (a:{name} {{{name}: ['all']}})-[:{name}]->(a)"
+            ))
+            .await?;
+        }
+        tx.commit().await?;
+        anyhow::Ok(())
+    };
+
+    write(db.session(), names.clone()).await?;
     db.flush().await?;
+    check_long_names(&db.session(), &names, 1, "flushed").await?;
+    let snapshot = db.create_snapshot("one").await?;
+    db.shutdown().await?;
+    let mut cut = 0;
+    for entry in std::fs::read_dir(dir.path().join("storage"))? {
+        let name = entry?.file_name();
+        assert!(name.len() <= 215, "{name:?}");
+        cut += usize::from(name.to_string_lossy().starts_with('h'));
+    }
+    assert!(cut > 20, "{cut} files with a cut name");
+
+    let db = Uni::open(&uri).build().await?;
+    check_long_names(&db.session(), &names, 1, "reopened").await?;
+    write(db.session(), names.clone()).await?;
+    db.flush().await?;
+    for name in &names {
+        db.compaction().compact(name).await?;
+    }
+    check_long_names(&db.session(), &names, 2, "compacted").await?;
+    db.restore_snapshot(&snapshot).await?;
+    check_long_names(&db.session(), &names, 1, "restored").await?;
+    db.shutdown().await?;
+
+    let db = Uni::open(&uri).build().await?;
+    check_long_names(&db.session(), &names, 1, "reopened after the restore").await?;
+    let fork = db.session().fork("f").await?;
+    write(fork.clone(), names.clone()).await?;
+    fork.flush().await?;
+    check_long_names(&fork, &names, 2, "fork").await?;
+    drop(fork);
+    db.tag_fork("f", "kept").await?;
+    assert_eq!(db.list_fork_tags("f").await?, ["kept"]);
+    db.untag_fork("f", "kept").await?;
+    let error = db.tag_fork("f", &"t".repeat(200)).await.unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+    db.shutdown().await?;
+
+    let db = Uni::open(&uri).build().await?;
+    check_long_names(&db.session(), &names, 1, "beside the fork").await?;
+    let fork = db.session().fork("f").await?;
+    check_long_names(&fork, &names, 2, "fork reopened").await?;
+    drop(fork);
+    db.drop_fork("f").await?;
+    db.shutdown().await?;
     Ok(())
 }
 

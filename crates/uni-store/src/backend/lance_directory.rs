@@ -396,9 +396,9 @@ impl LanceDirectory {
             .with_context(|| format!("list tables under '{}'", self.base_uri))?;
         let mut names = Vec::new();
         for file in files {
-            let name = table_names::table_of_file(&file);
+            let name = self.stored.table_of(&file);
             if self.is_committed(&name).await? {
-                names.push(name.into_owned());
+                names.push(name);
             }
         }
         names.sort();

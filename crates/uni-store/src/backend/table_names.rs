@@ -7,8 +7,9 @@
 //! Extracted from `LanceDbStore` for backend-agnostic use.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use parking_lot::RwLock;
 use uni_common::core::names::{escaped, is_file_safe, unescaped};
 
 /// Main vertices table name.
@@ -45,6 +46,16 @@ pub(crate) const UID_INDEXES: &str = "uni_id_to_vid";
 /// any other name, that of a marked one too, so they are kept apart.
 pub const INDEX_ROOTS: [&str; 2] = ["indexes", "indexes_x"];
 
+/// The longest name, in bytes, that a file gets from the engine.
+///
+/// A file system takes 255. What comes after the name fits in the rest: the
+/// extension, the kind of an index, the suffix of a file being written.
+const MAX_FILE_NAME: usize = 200;
+
+/// How much of a name, in bytes, stays readable in a file name or ref that has
+/// no room for the whole.
+const READABLE: usize = 100;
+
 /// The names of the files a store had when it was opened, and by them the
 /// names of all it has and will have.
 ///
@@ -54,6 +65,11 @@ pub const INDEX_ROOTS: [&str; 2] = ["indexes", "indexes_x"];
 /// file can have, is marked with a hash of its exact spelling. So where a name
 /// belongs follows from the name alone, for every handle and fork, whichever
 /// spelling came first.
+///
+/// A name that is too long for a file with its mark is cut, behind a longer
+/// hash. Only one who knows the whole name can tell what such a file is of:
+/// [`Self::table_of`] can for each name asked for before, so whoever lists the
+/// files first asks for the names of the catalog and the manifest.
 ///
 /// Earlier releases gave files the names of their tables. Those files keep
 /// their names, and a name that differs from one only in case is marked.
@@ -78,6 +94,8 @@ pub struct StoredNames {
     names: HashSet<String>,
     /// The same in one case.
     folded: HashSet<String>,
+    /// The whole names of those cut for a file.
+    whole: RwLock<HashMap<String, String>>,
 }
 
 impl StoredNames {
@@ -86,15 +104,53 @@ impl StoredNames {
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         let names: HashSet<String> = names.into_iter().collect();
         let folded = names.iter().map(|name| folded(name)).collect();
-        Self { names, folded }
+        Self {
+            names,
+            folded,
+            whole: RwLock::default(),
+        }
     }
 
     /// The name of `table`'s dataset, without its extension.
     ///
-    /// [`table_of_file`] leads back.
+    /// [`Self::table_of`] leads back. The name of a file that was cut stands
+    /// for its table, so one whose whole name nobody knows can be used too.
     #[must_use]
     pub fn table(&self, table: &str) -> String {
-        self.choose(table.to_owned(), is_usual_table(table), || marked(table))
+        if is_cut(table) {
+            return table.to_owned();
+        }
+        self.choose(table.to_owned(), is_usual_table(table), || self.mark(table))
+    }
+
+    /// The table whose dataset is called `file`: `file` itself if it is a cut
+    /// name that was not asked for yet.
+    #[must_use]
+    pub fn table_of(&self, file: &str) -> String {
+        self.whole_name(file)
+            .unwrap_or_else(|| table_of_file(file).into_owned())
+    }
+
+    /// The label whose directory in `root`, of [`INDEX_ROOTS`], is called
+    /// `name`; see [`Self::table_of`].
+    #[must_use]
+    pub fn label_of(&self, root: &str, name: &str) -> String {
+        self.whole_name(name)
+            .filter(|_| root == INDEX_ROOTS[1])
+            .unwrap_or_else(|| label_of_index_dir(root, name).into_owned())
+    }
+
+    fn whole_name(&self, file: &str) -> Option<String> {
+        self.whole.read().get(file).cloned()
+    }
+
+    /// [`marked`], remembered if it is cut.
+    fn mark(&self, name: &str) -> String {
+        let file = marked(name);
+        if is_cut(&file) && !self.whole.read().contains_key(&file) {
+            self.whole.write().insert(file.clone(), name.to_owned());
+        }
+        file
     }
 
     /// The path under the table root of the UID index of `label`.
@@ -129,7 +185,7 @@ impl StoredNames {
 
     /// The directory `within` a root that belongs to `label`.
     fn of_label(&self, within: &str, label: &str) -> String {
-        let marked = || format!("{}/{within}{}", INDEX_ROOTS[1], marked(label));
+        let marked = || format!("{}/{within}{}", INDEX_ROOTS[1], self.mark(label));
         // Such a path would be one of another label.
         if label.contains('/') {
             return marked();
@@ -145,7 +201,9 @@ impl StoredNames {
         }
         let marked = marked();
         // The marked one is there if `plain` was not free earlier.
-        if usual && !self.names.contains(&marked) && !self.folded.contains(&folded(&plain)) {
+        let fits = plain.rsplit('/').next().unwrap_or(&plain).len() <= MAX_FILE_NAME;
+        if usual && fits && !self.names.contains(&marked) && !self.folded.contains(&folded(&plain))
+        {
             plain
         } else {
             marked
@@ -197,16 +255,45 @@ fn is_plain(name: &str) -> bool {
 /// The name of a file for `name` that no other name has, in any case.
 ///
 /// `c<hash>-` before the name, or `x<hash>-` before what [`escaped`] makes of
-/// it if no file can have it.
+/// it if no file can have it. If that is too long, [`cut`].
 fn marked(name: &str) -> String {
     let hash = blake3::hash(name.as_bytes()).to_hex();
     let hash = &hash[..16];
-    if is_file_safe(name) {
+    let file = if is_file_safe(name) {
         format!("c{hash}-{name}")
     } else {
         // Escaped names start with `x-`.
         format!("x{hash}{}", &escaped(name)[1..])
+    };
+    if file.len() <= MAX_FILE_NAME {
+        return file;
     }
+    let (_, readable) = file.split_once('-').unwrap_or_default();
+    cut(name, readable)
+}
+
+/// `h<hash>-` and the beginning of `readable`, which stands for `name`.
+///
+/// The hash alone tells names apart here, so it has 32 digits.
+pub(crate) fn cut(name: &str, readable: &str) -> String {
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    let mut end = readable.len().min(READABLE);
+    while !readable.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("h{}-{}", &hash[..CUT_HASH], &readable[..end])
+}
+
+/// Digits of the hash in a [`cut`] name.
+const CUT_HASH: usize = 32;
+
+/// Whether `file` is what [`cut`] makes; the name of no table is.
+fn is_cut(file: &str) -> bool {
+    file.strip_prefix('h')
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(hash, _)| {
+            hash.len() == CUT_HASH && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// The name that [`marked`] writes as `text`, if there is one.
@@ -220,13 +307,15 @@ fn unmarked(text: &str) -> Option<String> {
     (marked(&name) == text).then_some(name)
 }
 
-/// The table whose dataset is called `file`; see [`StoredNames::table`].
+/// The table whose dataset is called `file`, or `file` if its name was cut;
+/// see [`StoredNames::table_of`].
 #[must_use]
 pub fn table_of_file(file: &str) -> Cow<'_, str> {
     unmarked(file).map_or(file.into(), Cow::Owned)
 }
 
-/// The label whose directory in `root`, of [`INDEX_ROOTS`], is called `name`.
+/// The label whose directory in `root`, of [`INDEX_ROOTS`], is called `name`,
+/// or `name` if it was cut; see [`StoredNames::label_of`].
 #[must_use]
 pub fn label_of_index_dir<'a>(root: &str, name: &'a str) -> Cow<'a, str> {
     if root == INDEX_ROOTS[1] {
@@ -404,6 +493,115 @@ mod tests {
         for file in ["x-a", "c-a", "c0123456789abcdef-vertices_a", "\u{e9}-a"] {
             assert_eq!(table_of_file(file), file);
         }
+    }
+
+    /// Names of `len` bytes or a little less: usual ones, others, some with
+    /// characters of several bytes, and some that no file can have.
+    fn names_of(len: usize) -> Vec<String> {
+        ["X", "x", "\u{e9}", "\u{65e5}", "\u{1f600}", " ", "a "]
+            .iter()
+            .map(|unit| unit.repeat((len / unit.len()).max(1)))
+            .collect()
+    }
+
+    /// The length of the longest name of a file or directory in `path`.
+    fn longest_part(path: &str) -> usize {
+        path.split('/').map(str::len).max().unwrap_or_default()
+    }
+
+    #[test]
+    fn no_file_name_is_too_long_whatever_the_length_of_the_name() {
+        let names = StoredNames::default();
+        let mut done = HashSet::new();
+        let mut seen = HashSet::new();
+        // Every length up to the limit of a file name and past it.
+        for len in (1..=300).chain([1_000, 70_000]) {
+            for name in names_of(len) {
+                if !done.insert(name.clone()) {
+                    continue;
+                }
+                let tables = [
+                    vertex_table_name(&name),
+                    format!("{}_staging", vertex_table_name(&name)),
+                    delta_table_name(&name, "fwd"),
+                    adjacency_table_name(&name, "bwd"),
+                ];
+                let mut files = Vec::new();
+                for table in &tables {
+                    let file = names.table(table);
+                    assert_eq!(names.table_of(&file), *table);
+                    files.push(file);
+                }
+                files.push(names.uid_index(&name));
+                files.push(names.postings(&name, "tags", "inverted"));
+                files.push(names.postings("Doc", &name, "inverted"));
+                files.push(names.json_index(&name, "title"));
+                files.push(names.json_index("Doc", &name));
+                for file in files {
+                    let longest = longest_part(&file);
+                    assert!(longest <= MAX_FILE_NAME + "_inverted".len(), "{file}");
+                    assert!(longest + ".lance".len() < 255);
+                    assert!(seen.insert(folded(&file)), "{file}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_whole_in_its_file_up_to_the_limit() {
+        let names = StoredNames::default();
+        let usual = |len: usize| vertex_table_name(&"X".repeat(len - "vertices_".len()));
+        // One upper case letter after another is not the usual spelling of a
+        // label, so these take the 18 bytes of a mark.
+        let fits = usual(MAX_FILE_NAME - 18);
+        assert_eq!(table_of_file(&names.table(&fits)), fits);
+        assert!(is_cut(&names.table(&usual(MAX_FILE_NAME - 17))));
+
+        let of_type = |len: usize| delta_table_name(&"X".repeat(len - "deltas__fwd".len()), "fwd");
+        let fits = of_type(MAX_FILE_NAME);
+        assert_eq!(names.table(&fits), fits);
+        assert!(is_cut(&names.table(&of_type(MAX_FILE_NAME + 1))));
+    }
+
+    #[test]
+    fn long_names_with_one_beginning_have_files_of_their_own() {
+        let names = StoredNames::default();
+        let start = "\u{65e5}".repeat(100);
+        let mut files = HashSet::new();
+        for end in ["a", "A", "b", " ", "\u{e9}"] {
+            let table = vertex_table_name(&format!("{start}{end}"));
+            let file = names.table(&table);
+            assert!(is_cut(&file) && is_file_safe(&file), "{file}");
+            assert!(files.insert(folded(&file)), "{file}");
+            // Until someone asks for the table, a listing has the file name.
+            let other = StoredNames::new([file.clone()]);
+            assert_eq!(other.table_of(&file), file);
+            assert_eq!(other.table(&file), file);
+            assert_eq!(other.table(&table), file);
+            assert_eq!(other.table_of(&file), table);
+        }
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_file_an_earlier_release_gave_it() {
+        // `adjacency_{type}_fwd.lance` had 255 bytes at most.
+        let table = adjacency_table_name(&"x".repeat(235), "fwd");
+        let names = StoredNames::new([table.clone()]);
+        assert_eq!(names.table(&table), table);
+        assert!(is_cut(&StoredNames::default().table(&table)));
+    }
+
+    #[test]
+    fn the_index_directory_of_a_long_label_leads_back_to_it() {
+        let names = StoredNames::default();
+        let label = "a ".repeat(200);
+        let path = names.postings(&label, "tags", "inverted");
+        let mut parts = path.split('/');
+        let (root, dir) = (parts.next().unwrap(), parts.next().unwrap());
+        assert_eq!(names.label_of(root, dir), label);
+        // In the other root, a label is called like that itself.
+        assert_eq!(names.label_of(INDEX_ROOTS[0], dir), dir);
+        assert_eq!(StoredNames::default().label_of(root, dir), dir);
     }
 
     #[test]

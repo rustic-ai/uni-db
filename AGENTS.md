@@ -126,8 +126,11 @@
   encodes it with `names::in_plan`.
 - **Make the path of a table or index only with `table_names::StoredNames`**
   (through `LanceDirectory` or `ReadCut::stored_names`), and read it back with
-  `table_of_file` / `label_of_index_dir`. A path built from a name puts `Paper`
-  and `paper` in one directory where the file system ignores case.
+  its `table_of` / `label_of`. A path built from a name puts `Paper` and `paper`
+  in one directory where the file system ignores case.
+- **A file or ref never needs the whole name.** Long ones are cut behind a hash
+  (`table_names::cut`), so `table_of` knows only names asked for before: call
+  `StorageManager::learn_file_names` with the names you compare a listing with.
 
 ## Failed lookups — invariant
 - **A failed lookup is an error, never absence.** Propagate it with its type; only

@@ -27,12 +27,9 @@ async fn schema_definition_rejects_unsafe_names() -> Result<()> {
         db.schema().label("").apply().await.is_err(),
         "an empty label must be rejected at definition"
     );
-    assert!(
-        db.schema().label(&" ".repeat(100)).apply().await.is_err(),
-        "a label too long for a file must be rejected at definition"
-    );
-    // Any other name is accepted.
-    for name in ["My.Label", "a/name", "a name"] {
+    // Any other name is accepted, also one too long for a file.
+    let long = " ".repeat(300);
+    for name in ["My.Label", "a/name", "a name", &long] {
         db.schema().label(name).apply().await?;
     }
     db.shutdown().await?;
