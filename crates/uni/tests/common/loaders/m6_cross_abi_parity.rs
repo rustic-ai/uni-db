@@ -37,6 +37,15 @@ const COMPONENT_WASM: &str = concat!(
     "/../../examples/example-wasm-geo/target/wasm32-wasip2/release/example_wasm_geo.wasm",
 );
 
+const EXTISM_STATEFUL_WASM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/example-extism-stateful/target/wasm32-unknown-unknown/release/example_extism_stateful.wasm",
+);
+const COMPONENT_STATEFUL_WASM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/example-wasm-stateful/target/wasm32-wasip2/release/example_wasm_stateful.wasm",
+);
+
 fn read_artifact(path: &str) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| {
         panic!(
@@ -179,6 +188,87 @@ async fn missing_registration_capability_is_a_typed_error_on_both_abis() -> anyh
             ),
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
+    }
+    Ok(())
+}
+
+/// Under `propagate` a row with a null argument answers null, and the guest is
+/// not called for it.
+///
+/// The haversine guests read the slot under a null as a number, so a call
+/// would give a distance; the `boom` guests trap.
+#[tokio::test]
+async fn a_null_argument_never_reaches_a_guest() -> anyhow::Result<()> {
+    use uni_db::Value;
+
+    let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
+    let none = CapabilitySet::new();
+    let extism = Uni::in_memory().build().await?;
+    for path in [EXTISM_WASM, EXTISM_STATEFUL_WASM] {
+        extism.load_wasm_extism(&ExtismLoader::new(), &read_artifact(path), &none, &caps)?;
+    }
+    let component = Uni::in_memory().build().await?;
+    for path in [COMPONENT_WASM, COMPONENT_STATEFUL_WASM] {
+        component.load_wasm_component(&WasmLoader::new(), &read_artifact(path), &none, &caps)?;
+    }
+
+    for (abi, db) in [("extism", &extism), ("component", &component)] {
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:P {i: 0, lat: 0.0}), (:P {i: 1}), (:P {i: 2, lat: 90.0})")
+            .await?;
+        tx.commit().await?;
+        let session = db.session();
+        for query in [
+            // One batch with a null among its rows.
+            "MATCH (p:P) \
+             RETURN ai.example.geo.haversine(p.lat, 0.0, 0.0, 0.0) AS d ORDER BY p.i",
+            // The same call in the body of a list comprehension.
+            "MATCH (p:P) WITH p.i AS i, p.lat AS lat ORDER BY i \
+             WITH collect({lat: lat}) AS rows \
+             UNWIND [r IN rows | ai.example.geo.haversine(r.lat, 0.0, 0.0, 0.0)] AS d \
+             RETURN d",
+        ] {
+            let result = session.query(query).await?;
+            let got: Vec<Value> = result
+                .rows()
+                .iter()
+                .map(|r| r.values()[0].clone())
+                .collect();
+            assert_eq!(got.len(), 3, "{abi}: {query}: {got:?}");
+            assert_eq!(got[0], Value::Float(0.0), "{abi}: {query}");
+            assert_eq!(got[1], Value::Null, "{abi}: {query}");
+            // A quarter of the way round.
+            let quarter = std::f64::consts::FRAC_PI_2 * 6371.0;
+            assert!(
+                matches!(got[2], Value::Float(d) if (d - quarter).abs() < 1e-6),
+                "{abi}: {query}: {got:?}"
+            );
+        }
+        let kept = session
+            .query(
+                "MATCH (p:P) WHERE ai.example.geo.haversine(p.lat, 0.0, 0.0, 0.0) IS NULL \
+                 RETURN p.i AS i",
+            )
+            .await?;
+        assert_eq!(kept.rows().len(), 1, "{abi}");
+        assert_eq!(kept.rows()[0].get::<i64>("i")?, 1, "{abi}");
+
+        let boom = "MATCH (p:P {i: $i}) RETURN ai.example.stateful.boom(p.lat) AS b";
+        let quiet = session
+            .query_with(boom)
+            .param("i", 1_i64)
+            .fetch_all()
+            .await?;
+        assert_eq!(quiet.rows()[0].values()[0], Value::Null, "{abi}");
+        assert!(
+            session
+                .query_with(boom)
+                .param("i", 0_i64)
+                .fetch_all()
+                .await
+                .is_err(),
+            "{abi}: the guest traps when it is called"
+        );
     }
     Ok(())
 }
