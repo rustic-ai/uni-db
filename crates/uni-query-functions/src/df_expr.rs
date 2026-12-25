@@ -3049,23 +3049,36 @@ fn as_condition(expr: DfExpr, schema: &datafusion::common::DFSchema) -> DfExpr {
 }
 
 /// `AND` and `OR` over operands that are not both known to be booleans.
+///
+/// The operands come back, as `Err`, when there is nothing to coerce. They are
+/// moved and not cloned: each holds everything below it, and a chain of `n`
+/// terms has `n` levels.
 fn coerce_logical_operands(
     left: DfExpr,
     right: DfExpr,
     op: datafusion::logical_expr::Operator,
     schema: &datafusion::common::DFSchema,
-) -> Option<DfExpr> {
+) -> std::result::Result<DfExpr, (DfExpr, DfExpr)> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::logical_expr::Operator;
 
     let name = match op {
         Operator::And => "_cypher_and",
         Operator::Or => "_cypher_or",
-        _ => return None,
+        _ => return Err((left, right)),
     };
-    let types = [type_of(&left, schema).ok(), type_of(&right, schema).ok()];
+    // An `AND` or `OR` below was coerced already: its operands are booleans or
+    // of no known type, which counts for nothing here. Typing it again at each
+    // level above it walked the chain once per term.
+    let type_of_operand = |operand: &DfExpr| match operand {
+        DfExpr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+            Some(DataType::Boolean)
+        }
+        operand => type_of(operand, schema).ok(),
+    };
+    let types = [type_of_operand(&left), type_of_operand(&right)];
     if types.iter().flatten().all(|t| *t == DataType::Boolean) {
-        return None;
+        return Err((left, right));
     }
     if types
         .iter()
@@ -3079,9 +3092,9 @@ fn coerce_logical_operands(
         // right operand when the left one decided the whole batch, so
         // `true OR n.i` answered true or a type error depending on which
         // rows shared a batch.
-        return Some(dummy_udf_expr(name, vec![left, right]));
+        return Ok(dummy_udf_expr(name, vec![left, right]));
     }
-    Some(binary_expr(
+    Ok(binary_expr(
         as_condition(left, schema),
         op,
         as_condition(right, schema),
@@ -3631,9 +3644,10 @@ fn coerce_binary_expr(
     );
 
     // AND/OR with Null, Utf8, or LargeBinary operands: coerce to Boolean.
-    if let Some(result) = coerce_logical_operands(left.clone(), right.clone(), binary.op, schema) {
-        return Ok(result);
-    }
+    let (left, right) = match coerce_logical_operands(left, right, binary.op, schema) {
+        Ok(coerced) => return Ok(coerced),
+        Err(operands) => operands,
+    };
 
     if is_comparison || is_arithmetic {
         let left_type = match type_of(&left, schema) {

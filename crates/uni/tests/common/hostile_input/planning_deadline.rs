@@ -70,3 +70,38 @@ async fn a_program_that_is_slow_to_plan_stops_soon_after_its_timeout() -> Result
     }
     Ok(())
 }
+
+/// Every long shape stops, whether it is planned, explained or both.
+///
+/// Each of these held a thread for much longer than its timeout: AND and OR
+/// were typed again at each level, and the text of a deep plan was written
+/// without a look at the clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_long_statement_and_its_explain_stop_at_the_timeout() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let sum = slow_to_plan();
+    let and = format!("RETURN {} AS n", vec!["1 < 2"; 1500].join(" AND "));
+    let or = format!("RETURN {} AS n", vec!["1 > 2"; 1500].join(" OR "));
+    let stages = format!("WITH 1 AS x {} RETURN x", "WITH x + 1 AS x ".repeat(400));
+    for statement in [&sum, &and, &or, &stages] {
+        for text in [statement.clone(), format!("EXPLAIN {statement}")] {
+            let shape: String = text.chars().take(24).collect();
+            let start = Instant::now();
+            let answer = tokio::time::timeout(
+                Duration::from_secs(60),
+                db.session()
+                    .query_with(&text)
+                    .timeout(Duration::from_secs(1))
+                    .fetch_all(),
+            )
+            .await;
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(15), "{shape}: ran {took:?}");
+            match answer.expect("finished") {
+                Ok(_) => {}
+                Err(e) => assert!(matches!(e, UniError::Timeout { .. }), "{shape}: {e}"),
+            }
+        }
+    }
+    Ok(())
+}

@@ -1904,7 +1904,7 @@ impl Executor {
                     // EXPLAIN refuses what running the statement would refuse
                     // at planning.
                     self.check_plan(&plan, prop_manager, params).await?;
-                    let plan_str = plan_as_written(&plan);
+                    let plan_str = plan_as_written(&plan)?;
                     let mut row = HashMap::new();
                     row.insert("plan".to_string(), Value::String(plan_str));
                     Ok(vec![row])

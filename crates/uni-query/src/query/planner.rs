@@ -1392,16 +1392,23 @@ fn validate_merge_clause(merge_clause: &MergeClause, vars_in_scope: &[VariableIn
 
 /// Recursively validate an expression for type errors, undefined variables, etc.
 fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()> {
-    uni_common::statement_limits::check()?;
-    // Validate boolean operators and nested aggregation first
+    // Each of these walks the whole expression, so they run once, here, and
+    // not at every level of `validate_names_and_types`: that took a step per
+    // pair of terms of a long AND, OR or sum.
     validate_boolean_expression(expr)?;
     validate_no_nested_aggregation(expr)?;
     reject_distinct_on_scalar_functions(expr)?;
+    validate_names_and_types(expr, vars_in_scope)
+}
+
+/// The part of [`validate_expression`] that needs the variables in scope.
+fn validate_names_and_types(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()> {
+    uni_common::statement_limits::check()?;
 
     // Helper to validate multiple expressions
     fn validate_all(exprs: &[Expr], vars: &[VariableInfo]) -> Result<()> {
         for e in exprs {
-            validate_expression(e, vars)?;
+            validate_names_and_types(e, vars)?;
         }
         Ok(())
     }
@@ -1420,18 +1427,18 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
             };
             validate_all(&window.partition_by, vars_in_scope)?;
             for item in &window.order_by {
-                validate_expression(&item.expr, vars_in_scope)?;
+                validate_names_and_types(&item.expr, vars_in_scope)?;
             }
             Ok(())
         }
         Expr::BinaryOp { left, right, .. } => {
-            validate_expression(left, vars_in_scope)?;
-            validate_expression(right, vars_in_scope)
+            validate_names_and_types(left, vars_in_scope)?;
+            validate_names_and_types(right, vars_in_scope)
         }
         Expr::UnaryOp { expr: e, .. }
         | Expr::IsNull(e)
         | Expr::IsNotNull(e)
-        | Expr::IsUnique(e) => validate_expression(e, vars_in_scope),
+        | Expr::IsUnique(e) => validate_names_and_types(e, vars_in_scope),
         Expr::Property(base, prop) => {
             if let Expr::Variable(var_name) = base.as_ref()
                 && let Some(var_info) = find_var_in_scope(vars_in_scope, var_name)
@@ -1471,7 +1478,7 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
                     ));
                 }
             }
-            validate_expression(base, vars_in_scope)
+            validate_names_and_types(base, vars_in_scope)
         }
         Expr::List(items) => validate_all(items, vars_in_scope),
         Expr::Case {
@@ -1480,20 +1487,20 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
             else_expr,
         } => {
             if let Some(e) = case_expr {
-                validate_expression(e, vars_in_scope)?;
+                validate_names_and_types(e, vars_in_scope)?;
             }
             for (w, t) in when_then {
-                validate_expression(w, vars_in_scope)?;
-                validate_expression(t, vars_in_scope)?;
+                validate_names_and_types(w, vars_in_scope)?;
+                validate_names_and_types(t, vars_in_scope)?;
             }
             if let Some(e) = else_expr {
-                validate_expression(e, vars_in_scope)?;
+                validate_names_and_types(e, vars_in_scope)?;
             }
             Ok(())
         }
         Expr::In { expr: e, list } => {
-            validate_expression(e, vars_in_scope)?;
-            validate_expression(list, vars_in_scope)
+            validate_names_and_types(e, vars_in_scope)?;
+            validate_names_and_types(list, vars_in_scope)
         }
         Expr::Exists {
             query,
@@ -10493,7 +10500,7 @@ impl QueryPlanner {
                 warnings.push(text);
             }
         }
-        let plan_text = plan_as_written(&executed);
+        let plan_text = plan_as_written(&executed)?;
 
         Ok(ExplainOutput {
             plan_text,

@@ -21,6 +21,9 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::api::error::UniError;
+use crate::statement_limits;
+
 /// What a name stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NameKind {
@@ -204,16 +207,53 @@ pub fn as_written(text: &str) -> Cow<'_, str> {
 
 /// The indented `Debug` text of a plan, with every variable called as in the
 /// statement.
-#[must_use]
-pub fn plan_as_written(plan: &impl fmt::Debug) -> String {
-    let text = format!("{plan:#?}");
+///
+/// Indented text passes through one adapter per level, so a deep plan takes
+/// long to write; the running statement's deadline stops that too.
+///
+/// # Errors
+///
+/// [`UniError::Timeout`] or [`UniError::Cancelled`] when the statement must
+/// stop.
+pub fn plan_as_written(plan: &impl fmt::Debug) -> Result<String, UniError> {
+    let mut out = Interruptible::default();
+    if fmt::write(&mut out, format_args!("{plan:#?}")).is_err() {
+        return Err(out.stopped.unwrap_or_else(|| {
+            UniError::Internal(anyhow::anyhow!("a plan could not be written as text"))
+        }));
+    }
+    let text = out.text;
     // `Debug` writes the control character as an escape.
     if !text.contains("\\u{1}") {
-        return text;
+        return Ok(text);
     }
-    text.replace("\\u{1}2", "")
+    Ok(text
+        .replace("\\u{1}2", "")
         .replace("\\u{1}0", ".")
-        .replace("\\u{1}1", "\\u{1}")
+        .replace("\\u{1}1", "\\u{1}"))
+}
+
+/// Text that stops growing once the running statement must stop.
+#[derive(Default)]
+struct Interruptible {
+    text: String,
+    writes: usize,
+    stopped: Option<UniError>,
+}
+
+impl fmt::Write for Interruptible {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        const WRITES_PER_CHECK: usize = 1024;
+        if self.writes.is_multiple_of(WRITES_PER_CHECK)
+            && let Err(stop) = statement_limits::check()
+        {
+            self.stopped = Some(stop);
+            return Err(fmt::Error);
+        }
+        self.writes += 1;
+        self.text.push_str(part);
+        Ok(())
+    }
 }
 
 /// What an [`escaped`] name starts with.
