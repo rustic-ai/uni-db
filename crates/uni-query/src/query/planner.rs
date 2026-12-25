@@ -42,6 +42,7 @@ pub use crate::query::scope::{VariableInfo, VariableType};
 mod pushdown;
 mod renamed_parameters;
 mod required;
+mod windows;
 
 #[doc(inline)]
 pub use required::UnreadColumns;
@@ -52,6 +53,7 @@ pub(crate) use required::{
 pub use required::{set_unread_column_dropping, unread_column_drops};
 
 use pushdown::{Edit, Reader, bound_by};
+use windows::{ClauseWindows, contains_window, grouped_aggregates};
 
 /// Sentinel column name inserted into a variable's property set to request
 /// that the planner build the bare struct column (`add_structural_projection`)
@@ -268,11 +270,17 @@ fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Exp
             op: *op,
             expr: Box::new(rewrite_order_by_expr_with_aliases(inner, aliases)),
         },
+        // A window is computed below the projection, so its aliases are
+        // resolved where it is planned (`ClauseWindows`).
+        Expr::FunctionCall {
+            window_spec: Some(_),
+            ..
+        } => expr.clone(),
         Expr::FunctionCall {
             name,
             args,
             distinct,
-            window_spec,
+            window_spec: None,
         } => Expr::FunctionCall {
             name: name.clone(),
             args: args
@@ -280,7 +288,7 @@ fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Exp
                 .map(|a| rewrite_order_by_expr_with_aliases(a, aliases))
                 .collect(),
             distinct: *distinct,
-            window_spec: window_spec.clone(),
+            window_spec: None,
         },
         Expr::List(items) => Expr::List(
             items
@@ -545,158 +553,6 @@ fn is_plugin_aggregate(name: &str) -> bool {
     crate::query::df_udfs_plugin::is_plugin_aggregate(None, name)
 }
 
-/// Returns true if the expression is a window function (FunctionCall with window_spec).
-/// Whether `expr` is or contains a window function (`f(...) OVER (...)`).
-fn contains_window_function(expr: &Expr) -> bool {
-    let mut found = Vec::new();
-    QueryPlanner::collect_window_functions(expr, &mut found);
-    !found.is_empty()
-}
-
-/// Apply `f` to every expression a window function reads: its arguments and
-/// its PARTITION BY and ORDER BY expressions. Other expressions are unchanged.
-fn map_window_parts(expr: &Expr, f: &dyn Fn(&Expr) -> Expr) -> Expr {
-    let Expr::FunctionCall {
-        name,
-        args,
-        distinct,
-        window_spec: Some(spec),
-    } = expr
-    else {
-        return expr.clone();
-    };
-    Expr::FunctionCall {
-        name: name.clone(),
-        args: args.iter().map(f).collect(),
-        distinct: *distinct,
-        window_spec: Some(WindowSpec {
-            partition_by: spec.partition_by.iter().map(f).collect(),
-            order_by: spec
-                .order_by
-                .iter()
-                .map(|item| SortItem {
-                    expr: f(&item.expr),
-                    ascending: item.ascending,
-                })
-                .collect(),
-        }),
-    }
-}
-
-/// The aggregates the window functions in `expr` read (`count(*)` in
-/// `sum(count(*)) OVER ()`), which a grouping below the window computes.
-fn window_inner_aggregates(expr: &Expr) -> Vec<Expr> {
-    let mut windows = Vec::new();
-    QueryPlanner::collect_window_functions(expr, &mut windows);
-    let mut out: Vec<Expr> = Vec::new();
-    for window in &windows {
-        let Expr::FunctionCall {
-            args,
-            window_spec: Some(spec),
-            ..
-        } = window
-        else {
-            continue;
-        };
-        let parts = args
-            .iter()
-            .chain(&spec.partition_by)
-            .chain(spec.order_by.iter().map(|item| &item.expr));
-        for part in parts {
-            for agg in extract_inner_aggregates(part) {
-                if !out
-                    .iter()
-                    .any(|e| e.to_string_repr() == agg.to_string_repr())
-                {
-                    out.push(agg);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// `expr` with every sub-expression equal to a grouping key replaced by the
-/// key's output column, as the Aggregate node names it.
-fn replace_group_keys_with_columns(expr: &Expr, keys: &HashSet<String>) -> Expr {
-    let repr = expr.to_string_repr();
-    if keys.contains(&repr) {
-        return Expr::Variable(repr);
-    }
-    expr.clone()
-        .map_children_in_scope(&mut |child| replace_group_keys_with_columns(&child, keys))
-}
-
-/// The window functions of one WITH clause, as a Window node computes them and
-/// as the projection above it reads them back.
-struct WithWindows {
-    /// `(original repr, expression the Window node evaluates)`.
-    windows: Vec<(String, Expr)>,
-}
-
-impl WithWindows {
-    /// `group_by` is the clause's grouping keys when it aggregates: the window
-    /// then runs over the grouped rows, so its aggregates and keys are read
-    /// as the Aggregate node's output columns.
-    fn new(window_exprs: &[Expr], group_by: Option<&Vec<Expr>>) -> Self {
-        let keys: Option<HashSet<String>> =
-            group_by.map(|keys| keys.iter().map(|k| k.to_string_repr()).collect());
-        let windows = window_exprs
-            .iter()
-            .map(|w| {
-                let planned = match &keys {
-                    Some(keys) => map_window_parts(w, &|part| {
-                        replace_group_keys_with_columns(
-                            &replace_aggregates_with_columns(part),
-                            keys,
-                        )
-                    }),
-                    None => w.clone(),
-                };
-                (
-                    w.to_string_repr(),
-                    QueryPlanner::transform_window_expr_properties(planned),
-                )
-            })
-            .collect();
-        Self { windows }
-    }
-
-    /// The Window node's expressions, or `None` when there are no windows.
-    fn plan_exprs(&self) -> Option<Vec<Expr>> {
-        (!self.windows.is_empty()).then(|| self.windows.iter().map(|(_, e)| e.clone()).collect())
-    }
-
-    /// The output column names of the windows, in order.
-    fn columns(&self) -> impl Iterator<Item = String> + '_ {
-        self.windows.iter().map(|(_, e)| e.to_string_repr())
-    }
-
-    /// `expr` with each window function replaced by a reference to its column.
-    fn replace(&self, expr: &Expr) -> Expr {
-        if self.windows.is_empty() {
-            return expr.clone();
-        }
-        if is_window_function(expr) {
-            let repr = expr.to_string_repr();
-            if let Some((_, planned)) = self.windows.iter().find(|(r, _)| *r == repr) {
-                return Expr::Variable(planned.to_string_repr());
-            }
-        }
-        expr.clone().map_children(&mut |child| self.replace(&child))
-    }
-}
-
-fn is_window_function(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::FunctionCall {
-            window_spec: Some(_),
-            ..
-        }
-    )
-}
-
 /// Returns true when `expr` reports `is_aggregate(..)` but is NOT itself a bare
 /// aggregate FunctionCall (or CountSubquery/CollectSubquery). In other words,
 /// the aggregate lives *inside* a wrapper expression (e.g. a ListComprehension,
@@ -783,7 +639,10 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
 
 /// Check if an expression contains any aggregate function (recursively).
 fn contains_aggregate_recursive(expr: &Expr) -> bool {
-    if matches!(expr, Expr::FunctionCall { name, .. } if is_aggregate_function_name(name)) {
+    if matches!(
+        expr,
+        Expr::FunctionCall { name, window_spec: None, .. } if is_aggregate_function_name(name)
+    ) {
         return true;
     }
     // `for_each_child_in_scope`, not `for_each_child`: an aggregate inside a
@@ -1527,9 +1386,22 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
     }
 
     match expr {
-        Expr::FunctionCall { name, args, .. } => {
+        Expr::FunctionCall {
+            name,
+            args,
+            window_spec,
+            ..
+        } => {
             validate_function_call(name, args, vars_in_scope)?;
-            validate_all(args, vars_in_scope)
+            validate_all(args, vars_in_scope)?;
+            let Some(window) = window_spec else {
+                return Ok(());
+            };
+            validate_all(&window.partition_by, vars_in_scope)?;
+            for item in &window.order_by {
+                validate_expression(&item.expr, vars_in_scope)?;
+            }
+            Ok(())
         }
         Expr::BinaryOp { left, right, .. } => {
             validate_expression(left, vars_in_scope)?;
@@ -3923,6 +3795,7 @@ impl QueryPlanner {
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
         uni_common::statement_limits::check()?;
+        windows::refuse_misplaced(&query)?;
         // Apply query rewrites before planning
         let rewritten_query = crate::query::rewrite::rewrite_query(query)?;
         // M5 follow-up #5: function-call rewrite via ReplacementScanProvider.
@@ -4089,10 +3962,10 @@ impl QueryPlanner {
                             _ => source_text.clone(),
                         });
                         projections.push((expr.clone(), effective_alias));
-                        if contains_window_function(expr) {
+                        if contains_window(expr) {
                             // Computed by a Window node, not grouped on; any
                             // aggregates it reads are computed by the grouping.
-                            for inner in window_inner_aggregates(expr) {
+                            for inner in grouped_aggregates(expr) {
                                 has_agg = true;
                                 let repr = inner.to_string_repr();
                                 if projected_aggregate_reprs.insert(repr) {
@@ -4106,9 +3979,8 @@ impl QueryPlanner {
                             has_agg = true;
                             aggregates.push(expr.clone());
                             projected_aggregate_reprs.insert(expr.to_string_repr());
-                        } else if !is_window_function(expr)
-                            && (expr.is_aggregate(&is_plugin_aggregate)
-                                || contains_aggregate_recursive(expr))
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            || contains_aggregate_recursive(expr)
                         {
                             // Compound aggregate or expression containing aggregates —
                             // extract the inner bare aggregates for the Aggregate node
@@ -4161,116 +4033,45 @@ impl QueryPlanner {
             validate_compound_aggregates(&compound_agg_exprs, &group_by)?;
         }
 
-        let mut window_exprs = Vec::new();
-        for (expr, _) in &projections {
-            Self::collect_window_functions(expr, &mut window_exprs);
-        }
-
-        if let Some(order_by) = &return_clause.order_by {
-            for item in order_by {
-                Self::collect_window_functions(&item.expr, &mut window_exprs);
-            }
-        }
-
-        // Windows in an aggregating RETURN run over the grouped rows, as in
-        // WITH: after the Aggregate, reading its output columns. The rest of
-        // the clause then reads each window as a column.
-        let grouped_windows = (has_agg && !window_exprs.is_empty())
-            .then(|| WithWindows::new(&window_exprs, Some(&group_by)));
-
+        // `RETURN DISTINCT … ORDER BY` sorts the projected columns, a window
+        // of the projection among them, and has no other rows to run one over.
+        let sorted_below: &[SortItem] = match &return_clause.order_by {
+            Some(order_by) if !return_clause.distinct => order_by,
+            _ => &[],
+        };
+        let windows = ClauseWindows::new(
+            &projections,
+            sorted_below,
+            has_agg.then_some((group_by.as_slice(), aggregates.as_slice())),
+            vars_in_scope,
+        )?;
         if has_agg {
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
                 group_by,
                 aggregates,
             };
-            if let Some(windows) = &grouped_windows
-                && let Some(window_plan_exprs) = windows.plan_exprs()
-            {
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
         }
-        if let Some(windows) = &grouped_windows {
-            window_exprs.clear();
-            for (expr, _) in projections.iter_mut() {
-                *expr = windows.replace(expr);
+        // The projection as written, for what `ORDER BY` names.
+        let written = projections.clone();
+        // Which projections read a window, whose column is then in its place.
+        let mut reads_window = Vec::with_capacity(projections.len());
+        for (expr, alias) in &mut projections {
+            let reads = contains_window(expr);
+            if reads {
+                alias.get_or_insert_with(|| expr.to_string_repr());
+                *expr = windows.output(expr)?;
             }
+            reads_window.push(reads);
         }
-
-        let has_window_exprs = !window_exprs.is_empty();
-
-        if has_window_exprs {
-            // Before creating the Window node, we need to ensure all properties
-            // referenced by window functions are available. Create a Project node
-            // that loads these properties.
-            let mut props_needed_for_window: Vec<Expr> = Vec::new();
-            for window_expr in &window_exprs {
-                Self::collect_properties_from_expr(window_expr, &mut props_needed_for_window);
-            }
-
-            // Also include non-window expressions from projections that might be needed
-            // Preserve qualified names (e.g., "e.salary") as aliases for properties
-            let non_window_projections: Vec<_> = projections
+        plan = windows.plan(
+            plan,
+            projections
                 .iter()
-                .filter_map(|(expr, alias)| {
-                    // Keep expressions that don't have window_spec
-                    let keep = if let Expr::FunctionCall { window_spec, .. } = expr {
-                        window_spec.is_none()
-                    } else {
-                        true
-                    };
-
-                    if keep {
-                        // For property references, use the qualified name as alias
-                        let new_alias = if matches!(expr, Expr::Property(..)) {
-                            Some(expr.to_string_repr())
-                        } else {
-                            alias.clone()
-                        };
-                        Some((expr.clone(), new_alias))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if !non_window_projections.is_empty() || !props_needed_for_window.is_empty() {
-                let mut intermediate_projections = non_window_projections;
-                // Add any additional property references needed by window functions
-                // IMPORTANT: Preserve qualified names (e.g., "e.salary") as aliases so window functions can reference them
-                for prop in &props_needed_for_window {
-                    if !intermediate_projections
-                        .iter()
-                        .any(|(e, _)| e.to_string_repr() == prop.to_string_repr())
-                    {
-                        let qualified_name = prop.to_string_repr();
-                        intermediate_projections.push((prop.clone(), Some(qualified_name)));
-                    }
-                }
-
-                if !intermediate_projections.is_empty() {
-                    plan = LogicalPlan::Project {
-                        input: Box::new(plan),
-                        projections: intermediate_projections,
-                    };
-                }
-            }
-
-            // Transform property expressions in window functions to use qualified variable names
-            // so that e.dept becomes "e.dept" variable that can be looked up from the row HashMap
-            let transformed_window_exprs: Vec<Expr> = window_exprs
-                .into_iter()
-                .map(Self::transform_window_expr_properties)
-                .collect();
-
-            plan = LogicalPlan::Window {
-                input: Box::new(plan),
-                window_exprs: transformed_window_exprs,
-            };
-        }
+                .map(|(expr, _)| expr)
+                .chain(sorted_below.iter().map(|item| &item.expr)),
+            vars_in_scope,
+        );
 
         // `RETURN DISTINCT … ORDER BY` sorts the deduplicated rows: the sort is
         // added above the `Distinct` below (see `order_by_over_projection_output`).
@@ -4278,12 +4079,13 @@ impl QueryPlanner {
         if let Some(order_by) = &return_clause.order_by {
             let alias_exprs: HashMap<String, Expr> = projections
                 .iter()
-                .filter_map(|(expr, alias)| {
+                .zip(&reads_window)
+                .filter_map(|((expr, alias), reads_window)| {
                     alias.as_ref().map(|a| {
                         // ORDER BY is planned before the final RETURN projection.
                         // In aggregate contexts, aliases must resolve to the
                         // post-aggregate output columns, not raw aggregate calls.
-                        let rewritten = if has_agg && !has_window_exprs {
+                        let rewritten = if has_agg && !reads_window {
                             if expr.is_aggregate(&is_plugin_aggregate)
                                 && !is_compound_aggregate(expr)
                             {
@@ -4310,7 +4112,7 @@ impl QueryPlanner {
                 // DISTINCT in RETURN narrows ORDER BY visibility to returned columns.
                 // Keep aliases and directly returned variables in scope.
                 let mut scope = Vec::new();
-                for (expr, alias) in &projections {
+                for (expr, alias) in &written {
                     if let Some(a) = alias
                         && !is_var_in_scope(&scope, a)
                     {
@@ -4325,7 +4127,7 @@ impl QueryPlanner {
                 scope
             } else {
                 let mut scope = vars_in_scope.to_vec();
-                for (expr, alias) in &projections {
+                for (expr, alias) in &written {
                     if let Some(a) = alias
                         && !is_var_in_scope(&scope, a)
                     {
@@ -4343,7 +4145,7 @@ impl QueryPlanner {
                 // DISTINCT allows ORDER BY on the same projected expression
                 // even when underlying variables are not otherwise visible.
                 let matches_projected_expr = return_clause.distinct
-                    && projections
+                    && written
                         .iter()
                         .any(|(expr, _)| expr.to_string_repr() == item.expr.to_string_repr());
                 if !matches_projected_expr {
@@ -4356,7 +4158,8 @@ impl QueryPlanner {
                         "SyntaxError: InvalidAggregation - Aggregation functions not allowed in ORDER BY after RETURN"
                     ));
                 }
-                if has_agg && has_aggregate_in_item {
+                // `ClauseWindows` judges the aggregates beside a window.
+                if has_agg && has_aggregate_in_item && !contains_window(&item.expr) {
                     validate_with_order_by_aggregate_item(
                         &item.expr,
                         &projected_aggregate_reprs,
@@ -4368,23 +4171,22 @@ impl QueryPlanner {
             if return_clause.distinct {
                 order_after_distinct = Some(order_by.as_slice());
             } else {
-                let rewritten_order_by: Vec<SortItem> = order_by
+                let rewritten_order_by = order_by
                     .iter()
-                    .map(|item| SortItem {
-                        expr: {
-                            let mut rewritten =
-                                rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
-                            if let Some(windows) = &grouped_windows {
-                                rewritten = windows.replace(&rewritten);
-                            }
-                            if has_agg && !has_window_exprs {
-                                rewritten = replace_aggregates_with_columns(&rewritten);
-                            }
-                            rewritten
-                        },
-                        ascending: item.ascending,
+                    .map(|item| {
+                        let mut expr = rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
+                        if contains_window(&expr) {
+                            expr = windows.output(&expr)?;
+                        }
+                        if has_agg {
+                            expr = replace_aggregates_with_columns(&expr);
+                        }
+                        Ok(SortItem {
+                            expr,
+                            ascending: item.ascending,
+                        })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 plan = LogicalPlan::Sort {
                     input: Box::new(plan),
                     order_by: rewritten_order_by,
@@ -4413,62 +4215,38 @@ impl QueryPlanner {
             None
         };
 
-        // The projection as written, for a sort planned above `Distinct`.
-        let source_projections = order_after_distinct.map(|_| projections.clone());
         let mut output_names: Vec<String> = Vec::new();
 
         if !projections.is_empty() {
-            // If we created an Aggregate or Window node, we need to adjust the final projections
-            // to reference aggregate/window function results as columns instead of re-evaluating them
-            let final_projections = if has_agg || has_window_exprs {
-                projections
-                    .into_iter()
-                    .map(|(expr, alias)| {
-                        // Check if this expression is an aggregate function
-                        if expr.is_aggregate(&is_plugin_aggregate)
-                            && !is_compound_aggregate(&expr)
-                            && !has_window_exprs
-                        {
-                            // Bare aggregate — replace with column reference
-                            let col_name = aggregate_column_name(&expr);
-                            (Expr::Variable(col_name), alias)
-                        } else if !has_window_exprs
-                            && (is_compound_aggregate(&expr)
-                                || (!expr.is_aggregate(&is_plugin_aggregate)
-                                    && contains_aggregate_recursive(&expr)))
-                        {
-                            // Compound aggregate — replace inner aggregates with
-                            // column references, keep outer expression for Project
-                            (replace_aggregates_with_columns(&expr), alias)
-                        }
-                        // For grouped RETURN projections, reference the pre-computed
-                        // group-by output column instead of re-evaluating the expression
-                        // against the aggregate schema (which no longer has original vars).
-                        else if has_agg
-                            && !has_window_exprs
-                            && !matches!(expr, Expr::Variable(_) | Expr::Property(_, _))
-                        {
-                            (Expr::Variable(expr.to_string_repr()), alias)
-                        }
-                        // Check if this expression is a window function
-                        else if let Expr::FunctionCall {
-                            window_spec: Some(_),
-                            ..
-                        } = &expr
-                        {
-                            // Replace window function with a column reference to its result
-                            // The column name in the Window output is the full expression string
-                            let window_col_name = expr.to_string_repr();
-                            // Keep the original alias for the final output
-                            (Expr::Variable(window_col_name), alias)
-                        } else {
-                            (expr, alias)
-                        }
-                    })
-                    .collect()
-            } else {
-                projections
-            };
+            // Above an Aggregate node, a projection reads the columns it put
+            // out rather than evaluating its expression again.
+            let final_projections: Vec<(Expr, Option<String>)> = projections
+                .into_iter()
+                .zip(reads_window)
+                .map(|((expr, alias), reads_window)| {
+                    if !has_agg || reads_window {
+                        (expr, alias)
+                    } else if expr.is_aggregate(&is_plugin_aggregate)
+                        && !is_compound_aggregate(&expr)
+                    {
+                        // Bare aggregate — replace with column reference
+                        (Expr::Variable(aggregate_column_name(&expr)), alias)
+                    } else if is_compound_aggregate(&expr)
+                        || (!expr.is_aggregate(&is_plugin_aggregate)
+                            && contains_aggregate_recursive(&expr))
+                    {
+                        // Compound aggregate — replace inner aggregates with
+                        // column references, keep outer expression for Project
+                        (replace_aggregates_with_columns(&expr), alias)
+                    } else if !matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
+                        // A grouping key: the aggregate schema no longer has
+                        // the variables its expression reads.
+                        (Expr::Variable(expr.to_string_repr()), alias)
+                    } else {
+                        (expr, alias)
+                    }
+                })
+                .collect();
 
             // Each column is named as `plan_project_from_input` names it.
             output_names = final_projections
@@ -4491,10 +4269,12 @@ impl QueryPlanner {
         // ORDER BY after DISTINCT sorts the deduplicated rows. Below the
         // `Distinct` it would rely on the hash aggregate emitting groups in
         // input order, which it does not promise and a spilling one breaks.
-        if let (Some(order_by), Some(source)) = (order_after_distinct, &source_projections) {
+        if let Some(order_by) = order_after_distinct {
+            let order_by = order_by_over_projection_output(order_by, &written, &output_names);
+            windows::refuse_after_distinct(&order_by)?;
             plan = LogicalPlan::Sort {
                 input: Box::new(plan),
-                order_by: order_by_over_projection_output(order_by, source, &output_names),
+                order_by,
             };
         }
 
@@ -5227,242 +5007,6 @@ impl QueryPlanner {
         };
 
         Ok(plan)
-    }
-
-    fn collect_properties_from_expr(expr: &Expr, collected: &mut Vec<Expr>) {
-        match expr {
-            Expr::Property(_, _)
-                if !collected
-                    .iter()
-                    .any(|e| e.to_string_repr() == expr.to_string_repr()) =>
-            {
-                collected.push(expr.clone());
-            }
-            Expr::Property(_, _) => {}
-            Expr::Variable(_) => {
-                // Variables are already available, don't need to project them
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                Self::collect_properties_from_expr(left, collected);
-                Self::collect_properties_from_expr(right, collected);
-            }
-            Expr::FunctionCall {
-                args, window_spec, ..
-            } => {
-                for arg in args {
-                    Self::collect_properties_from_expr(arg, collected);
-                }
-                if let Some(spec) = window_spec {
-                    for partition_expr in &spec.partition_by {
-                        Self::collect_properties_from_expr(partition_expr, collected);
-                    }
-                    for sort_item in &spec.order_by {
-                        Self::collect_properties_from_expr(&sort_item.expr, collected);
-                    }
-                }
-            }
-            Expr::List(items) => {
-                for item in items {
-                    Self::collect_properties_from_expr(item, collected);
-                }
-            }
-            Expr::UnaryOp { expr: e, .. }
-            | Expr::IsNull(e)
-            | Expr::IsNotNull(e)
-            | Expr::IsUnique(e) => {
-                Self::collect_properties_from_expr(e, collected);
-            }
-            Expr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(e) = expr {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-                for (w, t) in when_then {
-                    Self::collect_properties_from_expr(w, collected);
-                    Self::collect_properties_from_expr(t, collected);
-                }
-                if let Some(e) = else_expr {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-            }
-            Expr::In { expr, list } => {
-                Self::collect_properties_from_expr(expr, collected);
-                Self::collect_properties_from_expr(list, collected);
-            }
-            Expr::ArrayIndex { array, index } => {
-                Self::collect_properties_from_expr(array, collected);
-                Self::collect_properties_from_expr(index, collected);
-            }
-            Expr::ArraySlice { array, start, end } => {
-                Self::collect_properties_from_expr(array, collected);
-                if let Some(s) = start {
-                    Self::collect_properties_from_expr(s, collected);
-                }
-                if let Some(e) = end {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_window_functions(expr: &Expr, collected: &mut Vec<Expr>) {
-        if let Expr::FunctionCall { window_spec, .. } = expr {
-            // Collect any function with a window spec (OVER clause)
-            if window_spec.is_some() {
-                if !collected
-                    .iter()
-                    .any(|e| e.to_string_repr() == expr.to_string_repr())
-                {
-                    collected.push(expr.clone());
-                }
-                return;
-            }
-        }
-
-        match expr {
-            Expr::BinaryOp { left, right, .. } => {
-                Self::collect_window_functions(left, collected);
-                Self::collect_window_functions(right, collected);
-            }
-            Expr::FunctionCall { args, .. } => {
-                for arg in args {
-                    Self::collect_window_functions(arg, collected);
-                }
-            }
-            Expr::List(items) => {
-                for i in items {
-                    Self::collect_window_functions(i, collected);
-                }
-            }
-            Expr::Map(items) => {
-                for (_, i) in items {
-                    Self::collect_window_functions(i, collected);
-                }
-            }
-            Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::UnaryOp { expr: e, .. } => {
-                Self::collect_window_functions(e, collected);
-            }
-            Expr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(e) = expr {
-                    Self::collect_window_functions(e, collected);
-                }
-                for (w, t) in when_then {
-                    Self::collect_window_functions(w, collected);
-                    Self::collect_window_functions(t, collected);
-                }
-                if let Some(e) = else_expr {
-                    Self::collect_window_functions(e, collected);
-                }
-            }
-            Expr::Reduce {
-                init, list, expr, ..
-            } => {
-                Self::collect_window_functions(init, collected);
-                Self::collect_window_functions(list, collected);
-                Self::collect_window_functions(expr, collected);
-            }
-            Expr::Quantifier {
-                list, predicate, ..
-            } => {
-                Self::collect_window_functions(list, collected);
-                Self::collect_window_functions(predicate, collected);
-            }
-            Expr::In { expr, list } => {
-                Self::collect_window_functions(expr, collected);
-                Self::collect_window_functions(list, collected);
-            }
-            Expr::ArrayIndex { array, index } => {
-                Self::collect_window_functions(array, collected);
-                Self::collect_window_functions(index, collected);
-            }
-            Expr::ArraySlice { array, start, end } => {
-                Self::collect_window_functions(array, collected);
-                if let Some(s) = start {
-                    Self::collect_window_functions(s, collected);
-                }
-                if let Some(e) = end {
-                    Self::collect_window_functions(e, collected);
-                }
-            }
-            Expr::Property(e, _) => Self::collect_window_functions(e, collected),
-            Expr::CountSubquery(_) | Expr::Exists { .. } => {}
-            _ => {}
-        }
-    }
-
-    /// Transform property expressions in manual window functions to use qualified variable names.
-    ///
-    /// Converts `Expr::Property(Expr::Variable("e"), "dept")` to `Expr::Variable("e.dept")`
-    /// so the executor can look up values directly from the row HashMap after the
-    /// intermediate projection has materialized these properties with qualified names.
-    ///
-    /// Transforms ALL window functions (both manual and aggregate).
-    /// Properties like `e.dept` become variables like `Expr::Variable("e.dept")`.
-    fn transform_window_expr_properties(expr: Expr) -> Expr {
-        let Expr::FunctionCall {
-            name,
-            args,
-            window_spec: Some(spec),
-            distinct,
-        } = expr
-        else {
-            return expr;
-        };
-
-        // Transform arguments for ALL window functions
-        // Both manual (ROW_NUMBER, etc.) and aggregate (SUM, AVG, etc.) need this
-        let transformed_args = args
-            .into_iter()
-            .map(Self::transform_property_to_variable)
-            .collect();
-
-        // CRITICAL: ALL window functions (manual and aggregate) need partition_by/order_by transformed
-        let transformed_partition_by = spec
-            .partition_by
-            .into_iter()
-            .map(Self::transform_property_to_variable)
-            .collect();
-
-        let transformed_order_by = spec
-            .order_by
-            .into_iter()
-            .map(|item| SortItem {
-                expr: Self::transform_property_to_variable(item.expr),
-                ascending: item.ascending,
-            })
-            .collect();
-
-        Expr::FunctionCall {
-            name,
-            args: transformed_args,
-            window_spec: Some(WindowSpec {
-                partition_by: transformed_partition_by,
-                order_by: transformed_order_by,
-            }),
-            distinct,
-        }
-    }
-
-    /// Transform a property expression to a variable expression with qualified name.
-    ///
-    /// `Expr::Property(Expr::Variable("e"), "dept")` becomes `Expr::Variable("e.dept")`
-    fn transform_property_to_variable(expr: Expr) -> Expr {
-        let Expr::Property(base, prop) = expr else {
-            return expr;
-        };
-
-        match *base {
-            Expr::Variable(var) => Expr::Variable(format!("{}.{}", var, prop)),
-            other => Expr::Property(Box::new(Self::transform_property_to_variable(other)), prop),
-        }
     }
 
     /// Transform VALID_AT macro into function call
@@ -9786,12 +9330,12 @@ impl QueryPlanner {
                         }
 
                         projections.push((expr.clone(), alias.clone()));
-                        if contains_window_function(expr) {
+                        if contains_window(expr) {
                             // Evaluated by a Window node, after any grouping:
                             // neither a grouping key nor an aggregate itself,
                             // but the aggregates inside it (`sum(count(*))
                             // OVER ()`) are computed by the grouping.
-                            for inner in window_inner_aggregates(expr) {
+                            for inner in grouped_aggregates(expr) {
                                 has_agg = true;
                                 let repr = inner.to_string_repr();
                                 if projected_aggregate_reprs.insert(repr) {
@@ -9805,9 +9349,8 @@ impl QueryPlanner {
                             has_agg = true;
                             aggregates.push(expr.clone());
                             projected_aggregate_reprs.insert(expr.to_string_repr());
-                        } else if !is_window_function(expr)
-                            && (expr.is_aggregate(&is_plugin_aggregate)
-                                || contains_aggregate_recursive(expr))
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            || contains_aggregate_recursive(expr)
                         {
                             // Compound aggregate or expression containing aggregates
                             has_agg = true;
@@ -9894,20 +9437,19 @@ impl QueryPlanner {
 
         // Window functions, from the projection and from ORDER BY. Each is
         // computed by a Window node below the projection, which then reads it
-        // as a column (see `WithWindows`).
-        let mut window_exprs = Vec::new();
-        for (expr, _) in &projections {
-            Self::collect_window_functions(expr, &mut window_exprs);
-        }
-        let projected_window_count = window_exprs.len();
-        if let Some(order_by) = &with_clause.order_by {
-            for item in order_by {
-                Self::collect_window_functions(&item.expr, &mut window_exprs);
-            }
-        }
-        let windows = WithWindows::new(&window_exprs, has_agg.then_some(&group_by));
+        // as a column. A sort after DISTINCT has only the projected columns.
+        let sorted_below: &[SortItem] = match &with_clause.order_by {
+            Some(order_by) if !with_clause.distinct => order_by,
+            _ => &[],
+        };
+        let windows = ClauseWindows::new(
+            &projections,
+            sorted_below,
+            has_agg.then_some((group_by.as_slice(), aggregates.as_slice())),
+            vars_in_scope,
+        )?;
         // A window only ORDER BY names must survive the projection to be sorted on.
-        for column in windows.columns().skip(projected_window_count) {
+        for column in windows.order_by_columns() {
             if seen_passthrough.insert(column.clone()) {
                 passthrough_extras.push(column);
             }
@@ -9928,76 +9470,44 @@ impl QueryPlanner {
                 group_by,
                 aggregates,
             };
-            // Windows run over the grouped rows: their aggregates and grouping
-            // keys are already columns of the Aggregate output.
-            if let Some(window_plan_exprs) = windows.plan_exprs() {
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
+            // Windows run over the grouped rows.
+            plan = windows.plan(plan, [], vars_in_scope);
 
             // Insert a renaming Project so downstream clauses (WHERE, RETURN)
             // can reference the WITH aliases instead of raw column names.
             let rename_projections: Vec<(Expr, Option<String>)> = projections
                 .iter()
                 .map(|(expr, alias)| {
-                    if contains_window_function(expr) {
-                        (windows.replace(expr), alias.clone())
-                    } else if expr.is_aggregate(&is_plugin_aggregate)
-                        && !is_compound_aggregate(expr)
-                    {
-                        // Bare aggregate — reference by column name
-                        (Expr::Variable(aggregate_column_name(expr)), alias.clone())
-                    } else if is_compound_aggregate(expr)
-                        || (!expr.is_aggregate(&is_plugin_aggregate)
-                            && contains_aggregate_recursive(expr))
-                    {
-                        // Compound aggregate — replace inner aggregates with
-                        // column references, keep outer expression
-                        (replace_aggregates_with_columns(expr), alias.clone())
-                    } else {
-                        (Expr::Variable(expr.to_string_repr()), alias.clone())
+                    if contains_window(expr) {
+                        return Ok((windows.output(expr)?, alias.clone()));
                     }
+                    Ok(
+                        if expr.is_aggregate(&is_plugin_aggregate) && !is_compound_aggregate(expr) {
+                            // Bare aggregate — reference by column name
+                            (Expr::Variable(aggregate_column_name(expr)), alias.clone())
+                        } else if is_compound_aggregate(expr)
+                            || (!expr.is_aggregate(&is_plugin_aggregate)
+                                && contains_aggregate_recursive(expr))
+                        {
+                            // Compound aggregate — replace inner aggregates with
+                            // column references, keep outer expression
+                            (replace_aggregates_with_columns(expr), alias.clone())
+                        } else {
+                            (Expr::Variable(expr.to_string_repr()), alias.clone())
+                        },
+                    )
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
                 projections: rename_projections,
             };
         } else if !projections.is_empty() {
-            if let Some(window_plan_exprs) = windows.plan_exprs() {
-                // Materialize the properties the windows read under their
-                // qualified names (`e.salary`), keeping every incoming
-                // variable for the projection above, as RETURN does.
-                let mut props_needed: Vec<Expr> = Vec::new();
-                for window_expr in &window_exprs {
-                    Self::collect_properties_from_expr(window_expr, &mut props_needed);
-                }
-                if !props_needed.is_empty() {
-                    let mut intermediate: Vec<(Expr, Option<String>)> = vars_in_scope
-                        .iter()
-                        .map(|v| (Expr::Variable(v.name.clone()), Some(v.name.clone())))
-                        .collect();
-                    for prop in props_needed {
-                        let name = prop.to_string_repr();
-                        if !intermediate
-                            .iter()
-                            .any(|(_, a)| a.as_deref() == Some(name.as_str()))
-                        {
-                            intermediate.push((prop, Some(name)));
-                        }
-                    }
-                    plan = LogicalPlan::Project {
-                        input: Box::new(plan),
-                        projections: intermediate,
-                    };
-                }
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
+            plan = windows.plan(
+                plan,
+                projections.iter().map(|(expr, _)| expr),
+                vars_in_scope,
+            );
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
                 projections: projections
@@ -10087,7 +9597,8 @@ impl QueryPlanner {
                         "SyntaxError: InvalidAggregation - Aggregation functions not allowed in ORDER BY of WITH"
                     ));
                 }
-                if has_agg && has_aggregate_in_item {
+                // `ClauseWindows` judges the aggregates beside a window.
+                if has_agg && has_aggregate_in_item && !contains_window(&item.expr) {
                     validate_with_order_by_aggregate_item(
                         &item.expr,
                         &projected_aggregate_reprs,
@@ -10113,6 +9624,7 @@ impl QueryPlanner {
                         validate_expression_variables(&item.expr, &new_vars)?;
                     }
                 }
+                windows::refuse_after_distinct(&rewritten)?;
                 order_after_distinct = Some(rewritten);
             } else {
                 let rewritten_order_by: Vec<SortItem> = order_by
@@ -13134,7 +12646,7 @@ fn collect_properties_from_expr_into(
             collect_properties_from_expr_into(map_expr, properties, kinds);
         }
         Expr::Variable(name) => {
-            // Handle transformed property expressions like "e.dept" (after transform_window_expr_properties)
+            // A property the plan reads as the column it already is ("e.dept").
             if is_property_column(name, kinds)
                 && let Some((var, prop)) = split_column(name, |base| kinds.contains_key(base))
                     .or_else(|| name.split_once('.'))

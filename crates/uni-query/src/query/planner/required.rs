@@ -163,7 +163,7 @@ impl Reads {
         }
     }
 
-    fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
+    pub(super) fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
         for expr in exprs {
             self.visit_expr(expr);
         }
@@ -198,7 +198,7 @@ impl Reads {
         self.whole.extend(names);
     }
 
-    fn reads(&self, name: &str) -> bool {
+    pub(super) fn reads(&self, name: &str) -> bool {
         self.everything || self.whole.contains(name) || self.properties.contains_key(name)
     }
 

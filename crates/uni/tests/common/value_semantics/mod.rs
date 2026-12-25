@@ -26,6 +26,7 @@ mod kernels;
 mod one_evaluator;
 mod order;
 mod truth;
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;

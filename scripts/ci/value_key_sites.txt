@@ -31,7 +31,6 @@ crates/uni-query/src/query/df_planner.rs | fn unify_join_key_types | 1 | stays |
 crates/uni-query/src/query/df_planner.rs | fn window_order_key | 1 | stays | picks the UDF that orders a column by its type
 crates/uni-query/src/query/executor/read.rs | fn compare_sort_keys | 1 | stays | orders rows by keys already made
 crates/uni-query/src/query/executor/read.rs | fn evaluate_group_keys | 1 | stays | evaluates the grouping expressions
-crates/uni-query/src/query/planner.rs | fn replace_group_keys_with_columns | 1 | stays | rewrites expressions, compares no value
 crates/uni-store/src/backend/types.rs | .to_bits() | 3 | stays | `==` of a storage filter's literals
 crates/uni-store/src/location.rs | fn canonical_key | 1 | stays | a key of the object store
 crates/uni-store/src/runtime/columnar_scan.rs | fn l0_value_may_equal | 1 | stays | an admission test of unflushed rows; the predicate runs again

@@ -85,6 +85,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **A condition has to be a boolean or null.** `'true' AND x`, `NOT 1`, `CASE WHEN 'yes' THEN ..` and `[x IN xs WHERE x.name]` are type errors; the texts `'true'` and `'false'` counted as booleans, and other values as false or null. Write the comparison you mean, or `toBoolean(x)`. The error is raised for a row that has such a value.
 - **A null list on the right of `IN` gives null** on every route, and `lpad()` and `rpad()` refuse a negative length and one that is no integer.
 - **The arguments of a window function are checked like all others.** `sum(n.i + 1) OVER ()` past the largest integer is an error, where it wrapped around. The offset of `lag()` and `lead()` must be a non-negative integer.
+- **A window function where none can be computed is refused before the statement runs**, with `SyntaxError: InvalidWindowFunction`: outside `RETURN` and `WITH`, in `WHERE`, `SKIP` or `LIMIT`, inside an aggregate or another window, and in the body of a comprehension. Compute it in a `WITH` and use its alias. The offset and default of `lag()` and `lead()`, the count of `ntile()` and the position of `nth_value()` cannot differ between rows (`NonConstantExpression`).
 - **`SKIP` and `LIMIT` compute as every other expression does**: `LIMIT 7 / 2` is 3, and `LIMIT 1 % 0` an error.
 - **`EXPLAIN` refuses what running refuses at planning**, such as an unknown function or an argument type a plugin never accepts. It now builds the physical plan, though the printed plan is still the logical one.
 - **Temporal constructor maps refuse keys they do not read, wrong types and incomplete combinations**: `date({year: 2020, mnth: 3})`, `date({year: 2020, day: 5})`, `time({hour: 1, second: 5})`, or two date forms in one map. The error is `InvalidArgument`. Supply the larger components and one date form.
@@ -697,7 +698,9 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - `uni.periodic.list` and `elementId()` over a computed expression work, and `uni.system.statistics_refresh` refreshes statistics.
 - A background job scheduled with `Schedule::Once` or `Schedule::Manual` runs once. After it succeeded, it ran again each time the database was opened. One that failed or was interrupted still runs at the next open.
 - Rules inside an `ASSUME` body can invoke the program's models. `USE module` resolves registered modules.
-- Window functions work in `WITH`; `pow` accepts integers; the bitwise shift functions can be called.
+- **Window functions read any expression and stand in any expression** of `RETURN`, `WITH` and their `ORDER BY`: `1 + max(size(n.l)) OVER (PARTITION BY n.a + n.b)`. Many failed with "No field named", and two windows whose texts differ only in parentheses shared one result.
+- An aggregate with `OVER` works in a statement that also calls an administrative procedure; it panicked.
+- `pow` accepts integers; the bitwise shift functions can be called.
 - DDL `DEFAULT` values apply to new rows on every write path.
 - OGM: `Field(alias=...)` and `eager=True` work, `Vector[N] | None` fields are nullable, and edges can be created between nodes added in the same transaction.
 - `uni import <name>` runs the importer it names.

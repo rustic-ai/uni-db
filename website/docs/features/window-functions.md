@@ -7,6 +7,8 @@ Uni supports Cypher window queries with `OVER (...)` clauses for both manual win
 - Window specifications with `PARTITION BY` and `ORDER BY`.
 - Manual window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`.
 - Aggregate window functions: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT` with `OVER`.
+- Any expression as argument, partition key or order key, and windows inside larger expressions.
+- Windows in the items and the `ORDER BY` of `RETURN` and `WITH`; anywhere else they are refused with `SyntaxError: InvalidWindowFunction`.
 
 ## Example: Manual Window Function
 

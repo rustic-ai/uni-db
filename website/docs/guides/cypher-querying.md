@@ -812,6 +812,22 @@ RETURN venue, papers, venue_rank, all_papers
 ORDER BY venue_rank
 ```
 
+**Windows in expressions:** arguments, partition keys and order keys can be any
+expression, and a window can be part of a larger one.
+```cypher
+MATCH (p:Paper)
+RETURN p.title,
+       p.citations * 100.0 / sum(p.citations) OVER (PARTITION BY p.year / 10) AS share
+ORDER BY share DESC
+```
+
+A window function stands in the items or the `ORDER BY` of `RETURN` and `WITH`.
+In a `WHERE` or another clause, inside an aggregate or another window function,
+or in the body of a comprehension it is refused with
+`SyntaxError: InvalidWindowFunction`: compute it in a `WITH` and use its alias.
+The offset and default of `lag()` and `lead()`, the count of `ntile()` and the
+position of `nth_value()` are constants or parameters.
+
 ---
 
 ## Scalar Functions

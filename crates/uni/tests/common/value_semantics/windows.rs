@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2024-2026 Dragonscale Team
+
+//! A window function reads any expression and stands in any expression, or is
+//! refused before anything runs.
+//!
+//! openCypher has no `OVER`, so the oracle is openCypher without one: over a
+//! partition of one row `max(e)` is `e`, the rows that `count(*)` counts in a
+//! partition by `e` are those with an equivalent `e`, `row_number()` ordered
+//! by `e` follows `ORDER BY e`, and an expression around a window whose value
+//! is 3 is that expression around the literal `3`.
+
+// Rust guideline compliant
+
+use anyhow::Result;
+use uni_db::{DataType, Session, Uni, Value};
+
+use super::*;
+
+/// One expression of each kind, over a node `n`.
+const OPERANDS: &[&str] = &[
+    "n.i",
+    "n.s",
+    "-n.i",
+    "n.i * 2 + $two",
+    "[n.g, n.i][0]",
+    "{a: n.g}.a",
+    "n.l[0]",
+    "size(n.l[1..])",
+    "CASE WHEN n.i > 1 THEN 'big' ELSE n.s END",
+    "CASE n.g WHEN 1 THEN 'odd' END",
+    "n.i > 1 AND n.g = 1",
+    "NOT n.i IN [1, 2]",
+    "n.gone IS NULL",
+    "n.gone IS NOT NULL",
+    "coalesce(n.gone, n.i)",
+    "coalesce(n.s, null)",
+    "toString(date({year: 2000 + n.i}))",
+    "size([x IN n.l WHERE x > n.i | x * 2])",
+    "any(x IN n.l WHERE x = n.i)",
+    "reduce(t = n.i, x IN n.l | t + x)",
+    "size([(n)-[:R]->(m) | m.i])",
+    "COUNT { MATCH (n)-[:R]->(m) }",
+    "EXISTS { MATCH (n)-[:R]->(:W {i: 1}) }",
+    "size(COLLECT { MATCH (n)-[:R]->(m) RETURN m.i })",
+    "size(keys(n {.i, .gone}))",
+    "CASE WHEN n:Odd THEN 1 ELSE 0 END",
+    "labels(n)[0]",
+    "properties(n).i",
+];
+
+/// Three nodes: `i` is 1, 2 and 3, `g` is `i % 2`.
+async fn stored(declared: bool, flushed: bool) -> Result<Uni> {
+    let db = Uni::temporary().build().await?;
+    if declared {
+        db.schema()
+            .label("W")
+            .property_nullable("i", DataType::Int64)
+            .property_nullable("g", DataType::Int64)
+            .property_nullable("s", DataType::String)
+            .property_nullable("l", DataType::List(Box::new(DataType::Int64)))
+            .property_nullable("gone", DataType::Int64)
+            .label("Odd")
+            .edge_type("R", &["W"], &["W"])
+            .apply()
+            .await?;
+    }
+    commit(
+        &db,
+        "CREATE (a:W:Odd {i: 1, g: 1, s: 'x', l: [1, 2, 3]}), (b:W {i: 2, g: 0, s: 'y', l: [2]}), \
+                (c:W:Odd {i: 3, g: 1, s: 'x', l: [5, 3]}), \
+                (a)-[:R]->(b), (a)-[:R]->(c), (b)-[:R]->(a)",
+        &Params::new(),
+    )
+    .await?;
+    if flushed {
+        db.flush().await?;
+    }
+    Ok(db)
+}
+
+fn parameters() -> Params {
+    Params::from([("two".to_owned(), Value::Int(2))])
+}
+
+async fn values(session: &Session, query: &str) -> Result<Vec<Value>> {
+    column(session, query, &parameters())
+        .await
+        .map_err(|e| anyhow::anyhow!("{query}: {e}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_reads_every_kind_of_expression() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (declared, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = stored(declared, flushed).await?;
+        let session = db.session();
+        for e in OPERANDS {
+            let plain = format!("MATCH (n:W) RETURN {e} AS v ORDER BY n.i");
+            let answers = values(&session, &plain).await?;
+            let counts: Vec<Value> = answers
+                .iter()
+                .map(|a| Value::Int(answers.iter().filter(|b| *b == a).count() as i64))
+                .collect();
+            let ordered = values(
+                &session,
+                &format!("MATCH (n:W) RETURN n.i AS v ORDER BY {e}, n.i"),
+            )
+            .await?;
+            for (window, want, sort) in [
+                (format!("max({e}) OVER (PARTITION BY n.i)"), &answers, "i"),
+                (
+                    format!("first_value({e}) OVER (PARTITION BY n.i ORDER BY n.i)"),
+                    &answers,
+                    "i",
+                ),
+                (format!("count(*) OVER (PARTITION BY {e})"), &counts, "i"),
+                (
+                    format!("row_number() OVER (ORDER BY {e}, n.i)"),
+                    &ordered,
+                    "v",
+                ),
+            ] {
+                // Ranked rows are compared by the `i` of each rank.
+                let shown = if sort == "v" { "i" } else { "v" };
+                for query in [
+                    format!(
+                        "MATCH (n:W) WITH {window} AS v, n.i AS i RETURN {shown} ORDER BY {sort}"
+                    ),
+                    format!(
+                        "CALL {{ MATCH (n:W) RETURN {window} AS v, n.i AS i }} \
+                         RETURN {shown} ORDER BY {sort}"
+                    ),
+                ] {
+                    match values(&session, &query).await {
+                        Ok(got) if got == *want => {}
+                        got => wrong.push(format!("{query}: {got:?}, not {want:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_stands_in_every_kind_of_expression() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (declared, flushed) in [(false, false), (true, true)] {
+        let db = stored(declared, flushed).await?;
+        let session = db.session();
+        for around in [
+            "<w>",
+            "-<w>",
+            "<w> + n.i",
+            "NOT (<w> > n.i)",
+            "[<w>, n.i][1]",
+            "{a: <w>}.a + n.i",
+            "CASE WHEN <w> = n.i THEN 'last' ELSE n.s END",
+            "CASE n.i WHEN <w> THEN <w> END",
+            "<w> IS NULL",
+            "<w> IS NOT NULL",
+            "n.i IN [<w>, 1]",
+            "<w> IN n.l",
+            "n.l[<w> - 3]",
+            "size(n.l[..<w> - n.i])",
+            "coalesce(null, <w>)",
+            "toString(<w>)",
+            "size([x IN range(n.i, <w>) WHERE x > n.g])",
+            "any(x IN range(1, <w>) WHERE x = n.i + 1)",
+            "reduce(t = <w>, x IN n.l | t + x)",
+            "[n {.i, w: <w>}][0].w",
+            "<w> * size([(n)-[:R]->(m) | m.i])",
+            "<w> + COUNT { MATCH (n)-[:R]->(m) }",
+        ] {
+            for clauses in [
+                "RETURN <e> AS v ORDER BY n.i",
+                "WITH <e> AS v, n RETURN v ORDER BY n.i",
+                "WITH n, <e> AS v WHERE v IS NOT NULL RETURN v ORDER BY n.i",
+                "RETURN n.i AS v ORDER BY <e>, n.i DESC",
+                "WITH n.i AS v, n ORDER BY <e>, n.i DESC LIMIT 2 RETURN v ORDER BY v",
+                "RETURN DISTINCT <e> AS v ORDER BY <e>",
+                "WITH DISTINCT <e> AS v ORDER BY v LIMIT 2 RETURN v ORDER BY v",
+            ] {
+                let of = |w: &str| {
+                    let clauses = clauses.replace("<e>", &around.replace("<w>", w));
+                    format!("MATCH (n:W) {clauses}")
+                };
+                let want = values(&session, &of("3")).await?;
+                let query = of("max(n.i) OVER ()");
+                match values(&session, &query).await {
+                    Ok(got) if got == want => {}
+                    got => wrong.push(format!("{query}: {got:?}, not {want:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A window beside an aggregate runs over the groups; `g` is 0 for one node
+/// and 1 for two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_over_groups_stands_in_an_expression() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    for (expr, want) in [
+        ("sum(count(*)) OVER () + 1", [4, 4]),
+        ("count(*) * 10 + sum(count(*)) OVER ()", [13, 23]),
+        ("n.g + sum(count(*)) OVER ()", [3, 4]),
+        (
+            "max(size([x IN collect(n.i) WHERE x > n.g | x])) OVER ()",
+            [1, 1],
+        ),
+        ("rank() OVER (ORDER BY -n.g)", [2, 1]),
+        (
+            "CASE WHEN rank() OVER (ORDER BY count(*) DESC) = 1 THEN 7 ELSE n.g END",
+            [0, 7],
+        ),
+    ] {
+        for query in [
+            format!("MATCH (n:W) RETURN {expr} AS v, n.g AS g, count(*) AS c ORDER BY g"),
+            format!("MATCH (n:W) WITH {expr} AS v, n.g AS g, count(*) AS c RETURN v ORDER BY g"),
+            format!(
+                "MATCH (n:W) RETURN {expr} AS v, n.g, count(*) ORDER BY rank() OVER (ORDER BY n.g)"
+            ),
+        ] {
+            assert_eq!(
+                values(&session, &query).await?,
+                want.map(Value::Int),
+                "{query}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_of_order_by_reads_the_aliases() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    for (query, want) in [
+        (
+            "MATCH (n:W) RETURN n.i AS a ORDER BY rank() OVER (ORDER BY a DESC)",
+            [3, 2, 1],
+        ),
+        (
+            "MATCH (n:W) WITH n.i AS a ORDER BY rank() OVER (ORDER BY -a) LIMIT 3 RETURN a",
+            [3, 2, 1],
+        ),
+        (
+            "MATCH (n:W) RETURN n.i AS a, n.l AS l \
+             ORDER BY max(size([x IN l WHERE x > a])) OVER (PARTITION BY a), a DESC",
+            [2, 3, 1],
+        ),
+        // An aggregate name with `OVER` is no aggregate.
+        (
+            "MATCH (n:W) RETURN n.i AS a ORDER BY sum(n.i) OVER (PARTITION BY n.g), a",
+            [2, 1, 3],
+        ),
+    ] {
+        assert_eq!(
+            values(&session, query).await?,
+            want.map(Value::Int),
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+/// Two windows that print alike are two windows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_are_told_apart_by_what_they_compute() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    let query = "MATCH (n:W) \
+                 WITH sum((n.i + 1) * 2) OVER () AS a, sum(n.i + 1 * 2) OVER () AS b, \
+                      max(COUNT { MATCH (n)-[:R]->() }) OVER () AS c, \
+                      max(COUNT { MATCH (n)-[:R]->(:W {i: 1}) }) OVER () AS d \
+                 RETURN DISTINCT [a, b, c, d] AS v";
+    assert_eq!(
+        values(&session, query).await?,
+        [Value::List([18, 12, 2, 1].map(Value::Int).to_vec())]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_cannot_be_computed_is_refused() -> Result<()> {
+    let db = stored(false, false).await?;
+    let session = db.session();
+    for (clauses, error) in [
+        (
+            "WHERE max(n.i) OVER () > 1 RETURN n",
+            "InvalidWindowFunction",
+        ),
+        (
+            "WITH n WHERE rank() OVER () = 1 RETURN n",
+            "InvalidWindowFunction",
+        ),
+        (
+            "UNWIND [rank() OVER ()] AS r RETURN r",
+            "InvalidWindowFunction",
+        ),
+        ("RETURN n LIMIT max(1) OVER ()", "InvalidWindowFunction"),
+        ("RETURN sum(max(n.i) OVER ()) AS v", "InvalidWindowFunction"),
+        (
+            "RETURN max(rank() OVER ()) OVER () AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN max(1) OVER (ORDER BY rank() OVER ()) AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN [x IN n.l | max(x) OVER ()] AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN all(x IN n.l WHERE max(x) OVER () > 1) AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN reduce(a = 0, x IN n.l | max(a) OVER ()) AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN [(n)-[:R]->(m) | max(m.i) OVER ()] AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN COUNT { MATCH (m) WHERE rank() OVER () = 1 } AS v",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN rank() OVER () AS r ORDER BY max(r) OVER ()",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN DISTINCT n.i AS a ORDER BY max(a) OVER ()",
+            "InvalidWindowFunction",
+        ),
+        (
+            "RETURN lag(n.i, n.g) OVER (ORDER BY n.i) AS v",
+            "NonConstantExpression",
+        ),
+        (
+            "RETURN ntile(n.i) OVER (ORDER BY n.i) AS v",
+            "NonConstantExpression",
+        ),
+        (
+            "RETURN max(n.i) OVER () AS v, count(*) AS c",
+            "AmbiguousAggregationExpression",
+        ),
+        (
+            "RETURN n.i + sum(count(*)) OVER () AS v",
+            "AmbiguousAggregationExpression",
+        ),
+        (
+            "RETURN max(COUNT { MATCH (n)-->() }) OVER () AS v, count(*) AS c",
+            "AmbiguousAggregationExpression",
+        ),
+        (
+            "RETURN max(n.i) OVER (PARTITION BY gone) AS v",
+            "UndefinedVariable",
+        ),
+        (
+            "RETURN max(n.i) OVER (ORDER BY gone.i) AS v",
+            "UndefinedVariable",
+        ),
+        (
+            "RETURN rank() OVER (ORDER BY toUpper()) AS v",
+            "InvalidNumberOfArguments",
+        ),
+        (
+            "RETURN rank() OVER (ORDER BY md5('a')) AS v",
+            "UnknownFunction",
+        ),
+    ] {
+        // Refused although no node has the label.
+        for label in ["W", "Nothing"] {
+            let query = format!("MATCH (n:{label}) {clauses}");
+            let got = column(&session, &query, &Params::new()).await;
+            assert!(
+                matches!(&got, Err(e) if e.contains(error)),
+                "{query}: {got:?}"
+            );
+        }
+    }
+    for write in [
+        "MATCH (n:W) SET n.r = rank() OVER ()",
+        "MATCH (n:W) CREATE (:Made {r: rank() OVER ()})",
+        "MATCH (n:W) MERGE (:Made {r: rank() OVER ()})",
+        "MATCH (n:W) FOREACH (x IN [rank() OVER ()] | SET n.r = x)",
+    ] {
+        let got = ask_after(&session, write, "RETURN 1 AS v", &Params::new()).await;
+        assert!(
+            matches!(&got, Err(e) if e.contains("InvalidWindowFunction")),
+            "{write}: {got:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A statement with an administrative procedure runs in the row executor,
+/// where an aggregate with `OVER` panicked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_row_executor_computes_the_same_windows() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let session = db.session();
+    let rows = "UNWIND [3, 1, 2, 2] AS i";
+    for (at, (window, want)) in [
+        ("sum(i) OVER ()", vec![8, 8, 8, 8]),
+        ("sum(i) OVER (ORDER BY i)", vec![1, 5, 5, 8]),
+        ("sum(i) OVER (PARTITION BY i % 2)", vec![4, 4, 4, 4]),
+        ("count(DISTINCT i) OVER ()", vec![3, 3, 3, 3]),
+        ("count(*) OVER (ORDER BY i DESC)", vec![1, 3, 3, 4]),
+        ("max(-i) OVER () + 1", vec![0, 0, 0, 0]),
+        (
+            "min(size([x IN [i, 2] WHERE x = 2])) OVER (PARTITION BY i)",
+            vec![1, 1, 2, 2],
+        ),
+        ("rank() OVER (ORDER BY i)", vec![1, 2, 2, 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let want: Vec<Value> = want.into_iter().map(Value::Int).collect();
+        let read = format!("{rows} RETURN {window} AS v");
+        let admin = format!(
+            "CALL uni.schema.createLabel('L{at}', {{}}) YIELD success {rows} RETURN {window} AS v"
+        );
+        let mut got = values(&session, &read).await?;
+        got.sort_by_key(|v| v.as_i64());
+        assert_eq!(got, want, "{read}");
+        let tx = session.tx().await?;
+        let mut got: Vec<Value> = tx
+            .query(&admin)
+            .await?
+            .rows()
+            .iter()
+            .map(|row| row.values()[0].clone())
+            .collect();
+        got.sort_by_key(|v| v.as_i64());
+        assert_eq!(got, want, "{admin}");
+        tx.rollback();
+    }
+    Ok(())
+}

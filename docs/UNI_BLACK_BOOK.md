@@ -4294,19 +4294,31 @@ RETURN n.name, n.salary, n.department,
 | `NTH_VALUE(expr, n)` | Nth value |
 | `NTILE(n)` | Distribute into n buckets |
 
-Windows are planned in `RETURN` (`plan_return_clause`) and in `WITH`
-(`plan_with_clause`, through `WithWindows`). In a `WITH` the clause projection
-reads each window as the column its `LogicalPlan::Window` node computed, so the
-clause's `WHERE`, its `ORDER BY` and later clauses use the window's alias
-(`WITH n, ROW_NUMBER() OVER (...) AS rn WHERE rn <= 3` is top-N per group). When
-the `WITH` aggregates, the Window node sits between the `Aggregate` and the
-renaming `Project`: a window item is neither a grouping key nor an aggregate,
-the aggregates it reads (`count(*)` in `SUM(count(*)) OVER ()`) are added to
-the `Aggregate`, and its aggregates and grouping keys are rewritten to that
-node's output columns. A window used only in the clause's `ORDER BY` is carried
-through the projection as a passthrough column. Pinned by
-`cypher_read::window_execution_test` (`test_window_in_with*`,
-`test_window_after_aggregation_in_with`).
+The windows of a `WITH` or `RETURN` are planned by `ClauseWindows`
+(`planner/windows.rs`), wherever in an expression they stand. Each operand
+(argument, `PARTITION BY` or `ORDER BY` key) that is not a variable or a single
+constant is computed by a `Project` below the `LogicalPlan::Window` node, as a
+column `__window_operand_N`, so an operand can be any expression. The clause's
+own projection and `ORDER BY` read each window as the column the node computed,
+and the clause's `WHERE` and later clauses use its alias
+(`WITH n, ROW_NUMBER() OVER (...) AS rn WHERE rn <= 3` is top-N per group).
+
+When the clause aggregates, the Window node runs over the output of the
+`Aggregate`: a window item is neither a grouping key nor an aggregate, the
+aggregates it reads (`count(*)` in `SUM(count(*)) OVER ()`) are added to the
+`Aggregate`, and aggregates and grouping keys around and inside the window become
+that node's columns. Whatever else such an item reads has no single value in a
+group and is refused (`AmbiguousAggregationExpression`). A window in `ORDER BY`
+runs before the projection, so the aliases it names are replaced by their
+expressions; in a `WITH` its column passes through the projection. After a
+`DISTINCT` only a window that is also projected can be sorted on.
+
+`windows::refuse_misplaced` refuses a window anywhere else, before planning, with
+`SyntaxError: InvalidWindowFunction`: in another clause, in `WHERE`, `SKIP` or
+`LIMIT`, inside an aggregate or another window, and in the body of a
+comprehension, quantifier or `reduce`. `Expr::for_each_child` and `map_children`
+visit the keys of a window, so every analysis of an expression sees them. Pinned
+by `value_semantics::windows` and `cypher_read::window_execution_test`.
 
 ## Built-in Functions Reference
 
