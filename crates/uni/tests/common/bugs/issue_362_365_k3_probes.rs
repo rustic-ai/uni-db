@@ -143,12 +143,12 @@ async fn issue_362_365_class_p4_profile_skip_param() -> Result<()> {
 // ── 5. Locy on a read-only handle is L0-blind ────────────────────────────────
 
 #[cfg(all(unix, feature = "failpoints"))]
-const P5_CHILD: &str = "bugs::issue_362_365_k3_probes::issue_362_365_class_p5_child";
+const P5_CHILD: &str = "bugs::issue_362_365_k3_probes::issue_362_365_class_p5_child_resilience";
 
 #[cfg(all(unix, feature = "failpoints"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "internal: child process entry point for the abort harness"]
-async fn issue_362_365_class_p5_child() {
+async fn issue_362_365_class_p5_child_resilience() {
     let Some((_scenario, path)) = crate::crash_harness::child_env() else {
         return;
     };
@@ -173,7 +173,7 @@ async fn issue_362_365_class_p5_child() {
 
 #[cfg(all(unix, feature = "failpoints"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn issue_362_365_class_p5_read_only_locy_sees_wal_rows() -> Result<()> {
+async fn issue_362_365_class_p5_read_only_locy_sees_wal_rows_resilience() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("db");
     crate::crash_harness::run_child_async(P5_CHILD, "wal-only", &path).await;

@@ -1216,7 +1216,7 @@ is DDL and goes through `transact`; Cypher `CREATE INDEX` used to add it to the
 live catalog and then save, so with the save failing the statement reported
 `Err` and the next commit persisted the index anyway (found by the fault model,
 seeds `0xc0ffee52` / `0xc0ffee54`;
-`bugs::issue_366_catalog_draft::save_failure::issue_366_catalog_create_index_save_fails`).
+`bugs::issue_366_catalog_draft::save_failure_resilience::issue_366_catalog_create_index_save_fails`).
 A definition already recorded (same kind, name and label, and for a scalar
 index the same properties) is a build-status update from the flush or rebuild
 path: it is applied in place and saved, without the DDL order, which a flush
@@ -1337,7 +1337,7 @@ What happens on `ADD PROPERTY`:
    label with no flushed rows stays `Online` (`BuildOutcome::NotAttempted`):
    nothing to index yet, and the first flush builds a scalar or full-text one.
    Pinned by
-   `index/index_artifact_reconciled_at_open` (failpoint panic in the build).)
+   `index/index_artifact_reconciled_at_open_resilience` (failpoint panic in the build).)
 
 Two related behaviours:
 

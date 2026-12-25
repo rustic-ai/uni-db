@@ -31,7 +31,7 @@ use anyhow::{Result, ensure};
 use uni_db::{DataType, Uni, UniConfig, Value};
 use uni_store::runtime::wal::{Mutation, decode_segment};
 
-const CHILD: &str = "bugs::issue_366_rejected_commit_resurrected::issue_366_child";
+const CHILD: &str = "bugs::issue_366_rejected_commit_resurrected_resilience::issue_366_child";
 
 async fn open(path: &Path) -> Result<Uni> {
     Ok(Uni::open(path.to_string_lossy())

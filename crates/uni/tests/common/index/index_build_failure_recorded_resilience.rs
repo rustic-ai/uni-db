@@ -10,7 +10,7 @@
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration --features failpoints \
-//!     -E 'test(index_build_failure_recorded)'
+//!     -E 'test(index_build_failure_recorded_resilience)'
 
 #![cfg(feature = "failpoints")]
 

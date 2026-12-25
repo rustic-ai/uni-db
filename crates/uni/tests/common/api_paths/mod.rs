@@ -469,7 +469,7 @@ impl Handles {
 }
 
 #[cfg(all(unix, feature = "failpoints"))]
-const CRASH_CHILD: &str = "api_paths::tests::api_paths_crash_child";
+const CRASH_CHILD: &str = "api_paths::tests::api_paths_crash_child_resilience";
 
 /// The read-only reopen of a database whose writing process aborted after
 /// committing the seed's second half, which is in the WAL only.
@@ -1235,7 +1235,7 @@ mod tests {
     #[cfg(all(unix, feature = "failpoints"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "internal: child process entry point for the abort harness"]
-    async fn api_paths_crash_child() {
+    async fn api_paths_crash_child_resilience() {
         let Some((scenario, path)) = crate::crash_harness::child_env() else {
             return;
         };

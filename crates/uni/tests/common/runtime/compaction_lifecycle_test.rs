@@ -217,7 +217,7 @@ async fn shutdown_leaves_no_background_task_alive() -> Result<()> {
 /// the pass ends, and wait out the whole hold.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_cancels_the_pass_in_flight() -> Result<()> {
+async fn shutdown_cancels_the_pass_in_flight_resilience() -> Result<()> {
     const SEAM: &str = "compaction::safe-point::before-adjacency";
     const HOLD: Duration = Duration::from_secs(10);
 

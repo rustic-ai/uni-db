@@ -262,7 +262,7 @@ pub mod predicate_placement;
 // K1 catalog half: a DDL that fails leaves no trace in the catalog.
 pub mod issue_366_catalog_draft;
 // #366: a commit rejected before its WAL segment was written resurrects on recovery.
-pub mod issue_366_rejected_commit_resurrected;
+pub mod issue_366_rejected_commit_resurrected_resilience;
 // #366 class probes: fork WAL ghost and L0 merge after the WAL commit point.
 pub mod issue_366_class_probes;
 // K3 (#362-#365 class): planners and executors built from scratch lose configuration.
@@ -274,7 +274,7 @@ pub mod issue_362_365_k2_probes;
 // #362: EXPLAIN index usage through DISTINCT / mutations / UNWIND.
 pub mod issue_362_explain_index_usage;
 // #367: keyed MERGE without ON MATCH reads unflushed props twice.
-pub mod issue_367_keyed_merge_double_read;
+pub mod issue_367_keyed_merge_double_read_resilience;
 // SET item visibility within and across clauses, pinned to the reference openCypher behaviour.
 pub mod set_item_visibility;
 // Writes across a per-row (apply) boundary: correlated CALL and its class.
@@ -325,11 +325,11 @@ pub mod long_names_crash_recovery;
 
 // Vertex labels held in memory are those of the rows a handle reads.
 #[cfg(all(unix, feature = "failpoints"))]
-pub mod labels_follow_the_rows_read;
+pub mod labels_follow_the_rows_read_resilience;
 
 // Rows, labels, edges and catalog are of one state across a snapshot restore.
 #[cfg(all(unix, feature = "failpoints"))]
-pub mod restore_is_one_step;
+pub mod restore_is_one_step_resilience;
 
 // A null is one group, however it was stored or computed.
 pub mod nulls_are_one_group;

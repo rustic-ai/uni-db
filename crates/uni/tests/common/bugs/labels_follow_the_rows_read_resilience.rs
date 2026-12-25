@@ -22,7 +22,7 @@ use uni_db::{Session, Uni, UniConfig, Value, Vid};
 
 use crate::crash_harness;
 
-const CHILD: &str = "bugs::labels_follow_the_rows_read::labels_abort_child";
+const CHILD: &str = "bugs::labels_follow_the_rows_read_resilience::labels_abort_child";
 
 /// How long a test waits for another task before it fails.
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);

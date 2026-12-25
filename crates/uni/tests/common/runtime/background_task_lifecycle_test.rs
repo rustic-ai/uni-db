@@ -234,7 +234,7 @@ async fn wait_until_rebuilds_complete(db: &Uni) -> Result<()> {
 /// got past the sleep before `drop` returned" is what proves the wait.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drop_waits_for_an_in_flight_flush_stream() -> Result<()> {
+async fn drop_waits_for_an_in_flight_flush_stream_resilience() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -330,7 +330,7 @@ async fn indexed_label(db: &Uni, rows: i64) -> Result<()> {
 /// down. The retry is now the worker's job, on its own tick.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_rebuild_writes_nothing_after_shutdown() -> Result<()> {
+async fn a_failed_rebuild_writes_nothing_after_shutdown_resilience() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uni_store::storage::IndexRebuildStatus;
@@ -390,7 +390,7 @@ async fn a_failed_rebuild_writes_nothing_after_shutdown() -> Result<()> {
 /// complete before shutdown returns.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_flush_rebuild_scheduling_writes_nothing_after_shutdown() -> Result<()> {
+async fn post_flush_rebuild_scheduling_writes_nothing_after_shutdown_resilience() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -458,7 +458,7 @@ async fn post_flush_rebuild_scheduling_writes_nothing_after_shutdown() -> Result
 /// The Lance write is slowed past `commit_timeout` by a fail point.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_background_flush_does_not_time_out_commits() -> Result<()> {
+async fn a_slow_background_flush_does_not_time_out_commits_resilience() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

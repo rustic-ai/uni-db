@@ -130,7 +130,7 @@ async fn issue_366_class_fork_rejected_commit_absent_after_reopen() -> Result<()
 // ── K1 inverse: merge fails after the WAL commit point ───────────────────────
 
 #[cfg(all(unix, feature = "failpoints"))]
-const MERGE_CHILD: &str = "bugs::issue_366_class_probes::issue_366_class_merge_child";
+const MERGE_CHILD: &str = "bugs::issue_366_class_probes::issue_366_class_merge_child_resilience";
 
 /// Child: with SSI off, tx A creates an edge to `b` while tx B deletes `b`
 /// and commits first. A's commit flushes its WAL segment, then the L0 merge
@@ -139,7 +139,7 @@ const MERGE_CHILD: &str = "bugs::issue_366_class_probes::issue_366_class_merge_c
 #[cfg(all(unix, feature = "failpoints"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "internal: child process entry point for the abort harness"]
-async fn issue_366_class_merge_child() {
+async fn issue_366_class_merge_child_resilience() {
     let Some((_scenario, path)) = crate::crash_harness::child_env() else {
         return;
     };

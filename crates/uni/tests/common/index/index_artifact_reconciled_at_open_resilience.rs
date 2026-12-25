@@ -14,7 +14,7 @@
 //!
 //! Run with:
 //!   cargo nextest run -p uni-db --test integration --features failpoints \
-//!     -E 'test(index_artifact_reconciled_at_open)'
+//!     -E 'test(index_artifact_reconciled_at_open_resilience)'
 
 #![cfg(feature = "failpoints")]
 

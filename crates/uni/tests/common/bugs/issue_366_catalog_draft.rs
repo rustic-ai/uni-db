@@ -555,11 +555,11 @@ async fn issue_366_catalog_refused_create_label_leaves_no_storage_residue() -> R
 /// The catalog save fails: the DDL is `Err`, and its change must not stay
 /// live for a later commit to persist.
 #[cfg(feature = "failpoints")]
-mod save_failure {
+mod save_failure_resilience {
     use super::*;
 
     const CRASH_ENTRY: &str =
-        "bugs::issue_366_catalog_draft::save_failure::add_property_crash_child";
+        "bugs::issue_366_catalog_draft::save_failure_resilience::add_property_crash_child";
 
     /// Child: schemaless `B` rows, then a `SchemaBuilder` declaration of
     /// `B.p2` that aborts in the catalog save.

@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uni_db::{DataType, Session, Uni, UniConfig, UniError, Value, Vid};
 
-use super::labels_follow_the_rows_read::{
+use super::labels_follow_the_rows_read_resilience::{
     PATIENCE, count, labels, open, open_reader, quiet, reached, stop_at, vids,
 };
 

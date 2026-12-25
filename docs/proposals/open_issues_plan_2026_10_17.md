@@ -1845,13 +1845,13 @@ approval.
     `cfg(debug_assertions)`). Reverted to `unwrap_or(false)`: the pass panics
     "EID 0 … not found in main_edges".
   - cancel in `shutdown_in_place`:
-    `compaction_lifecycle_test::shutdown_cancels_the_pass_in_flight`
+    `compaction_lifecycle_test::shutdown_cancels_the_pass_in_flight_resilience`
     (fail point holds the pass at a safe point until cancelled). Reverted:
     shutdown waited 25.6 s and the pass was not cancelled.
   - detached-spawn removals: new fail points `index_rebuild::save-state` and
-    `index_rebuild::execute`; `a_failed_rebuild_writes_nothing_after_shutdown`
+    `index_rebuild::execute`; `a_failed_rebuild_writes_nothing_after_shutdown_resilience`
     (re-adding the detached retry task: a state write lands after shutdown,
-    5 vs 4) and `post_flush_rebuild_scheduling_writes_nothing_after_shutdown`
+    5 vs 4) and `post_flush_rebuild_scheduling_writes_nothing_after_shutdown_resilience`
     (re-adding the detached `schedule` spawn: 3 vs 2).
   - deferral tick on the blocking pool:
     `trigger_defer::a_slow_deferred_fire_does_not_stall_a_current_thread_runtime`.
@@ -1865,7 +1865,7 @@ approval.
     Waits longer than any measured flush hold also occur, so the async
     finalize (which takes `flush_lock`) and scheduling delay contribute.
   - Mechanism shown deterministically with an injected slow Lance write:
-    `a_slow_background_flush_does_not_time_out_commits` (commit_timeout 1 s,
+    `a_slow_background_flush_does_not_time_out_commits_resilience` (commit_timeout 1 s,
     write held 2.5 s → `CommitTimeout`). Fix: `Writer::check_flush_in_background`
     rotates under the lock and writes through the flush coordinator, as the
     commit path does. Revert check: red. That this was the cause of the one
