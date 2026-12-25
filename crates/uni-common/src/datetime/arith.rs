@@ -471,7 +471,7 @@ impl CypherDuration {
     /// Fails if `divisor` is zero or not finite, or a part overflows.
     pub fn divide(&self, divisor: f64) -> Result<Self> {
         let ratio = Decimal::from_f64(divisor)
-            .and_then(|divisor| Ratio::one_over(divisor))
+            .and_then(Ratio::one_over)
             .ok_or_else(|| TemporalRangeError::new(format!("a duration divided by {divisor}")))?;
         self.scale(&ratio)
     }

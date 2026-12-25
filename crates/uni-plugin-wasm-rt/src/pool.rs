@@ -340,18 +340,12 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let bf = Arc::clone(&barrier);
         let pool: Arc<TestPool> = Arc::new(
-            InstancePool::new(
-                PoolConfig {
-                    max_instances: 4,
-                    ..PoolConfig::default()
-                },
-                move || {
-                    // Only completes if a second construction can run
-                    // concurrently with this one.
-                    bf.wait();
-                    Ok(Dummy(0))
-                },
-            )
+            InstancePool::new(PoolConfig { max_instances: 4 }, move || {
+                // Only completes if a second construction can run
+                // concurrently with this one.
+                bf.wait();
+                Ok(Dummy(0))
+            })
             .unwrap(),
         );
 
