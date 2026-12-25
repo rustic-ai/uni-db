@@ -8808,6 +8808,7 @@ dependencies = [
 name = "uni-plugin-custom"
 version = "6.0.0"
 dependencies = [
+ "anyhow",
  "arrow",
  "arrow-array",
  "arrow-schema",
@@ -8822,6 +8823,7 @@ dependencies = [
  "uni-common",
  "uni-cypher",
  "uni-plugin",
+ "uni-query-functions",
  "uni-sidecar",
 ]
 
@@ -8853,6 +8855,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uni-common",
+ "uni-crdt",
  "uni-cypher",
  "uni-plugin",
  "uni-plugin-custom",
@@ -8968,6 +8971,7 @@ dependencies = [
  "uni-common",
  "uni-crdt",
  "uni-cypher",
+ "uni-plugin",
  "uni-sparse-vector",
  "uni-store",
 ]
