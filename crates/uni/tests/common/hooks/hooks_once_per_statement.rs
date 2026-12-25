@@ -306,11 +306,13 @@ async fn a_refusing_hook_holds_on_every_route() -> Result<()> {
     let session = db.session();
     let prepared = session.prepare(READ).await?;
     let program = session.prepare_locy(LOCY).await?;
-    // One transaction for each write: a refused statement poisons its own.
-    let tx = session.tx().await?;
-    let tx_with = session.tx().await?;
-    let tx_locy = session.tx().await?;
-    let tx_apply = session.tx().await?;
+    // One transaction for each write: a refused statement poisons its own. And
+    // one session for each: a session has one open transaction at a time.
+    let writer = db.session();
+    let tx = writer.tx().await?;
+    let tx_with = db.session().tx().await?;
+    let tx_locy = db.session().tx().await?;
+    let tx_apply = db.session().tx().await?;
     register(&db, "test-refusing-hook", |r| {
         r.hook(Arc::new(Refuses)).expect("a hook is registered");
     })?;
@@ -341,6 +343,12 @@ async fn a_refusing_hook_holds_on_every_route() -> Result<()> {
     let applied = tx_apply.apply_with(derived).allow_stale().run().await;
     expect("tx.apply", applied.err());
     assert!(passed.is_empty(), "{}", passed.join("\n"));
+
+    // A refusal holds nothing back: `run` was refused on `session`, a write of
+    // an open transaction on `writer`, and both open another transaction.
+    session.tx().await?.rollback();
+    drop(tx);
+    writer.tx().await?.rollback();
     Ok(())
 }
 
