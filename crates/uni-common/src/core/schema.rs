@@ -1560,6 +1560,12 @@ pub const VIRTUAL_LABEL_ID_SENTINEL: u16 = 0xFFFF;
 /// and Lance branch names — not a storage limit.
 const MAX_SCHEMA_NAME_LEN: usize = 255;
 
+/// Maximum length of the escaped name of a table ([`names::escaped`]).
+///
+/// The name of a file has at most 255 bytes, and a fork calls its branch of
+/// the table `fork_{uuid}_{table}`.
+const MAX_ESCAPED_TABLE_LEN: usize = 200;
+
 /// Returns `true` if `id` is in the virtual (catalog-resolved) range.
 #[inline]
 pub fn is_virtual_label_id(id: u16) -> bool {
@@ -2959,36 +2965,34 @@ impl SchemaManager {
 
     /// Validate a label or edge-type name at definition time. (L6)
     ///
-    /// Names flow into on-disk dataset paths (`vertices_{name}.lance`) and
-    /// Lance branch names (`fork_{id}_{…}`); a name with a path separator,
-    /// whitespace, or a control character corrupts those paths and breaks
-    /// fork creation. Such names were never actually usable, so they are
-    /// rejected up front rather than failing later. `.` is allowed
-    /// (path-safe and common in qualified names).
+    /// A name may hold any character: a table whose name no file could have is
+    /// stored under an escaped one ([`names::escaped`]). It must be short enough
+    /// for the files and fork branches called after it.
     ///
     /// Public so the fork-create path can apply the same rule as a backstop
     /// over names that entered the schema through an infallible interning
     /// path (e.g. schemaless `get_or_assign_edge_type_id`).
     ///
     /// # Errors
-    /// Returns an error if `name` is empty/all-whitespace, exceeds
-    /// `MAX_SCHEMA_NAME_LEN` bytes, or contains a control, whitespace,
-    /// `/`, or `\` character.
+    /// Returns an error if `name` is empty, exceeds `MAX_SCHEMA_NAME_LEN`
+    /// bytes, or needs escaping and is longer than `MAX_ESCAPED_TABLE_LEN`
+    /// then.
     pub fn validate_schema_element_name(kind: &str, name: &str) -> Result<()> {
-        if name.is_empty() || name.chars().all(char::is_whitespace) {
-            return Err(anyhow!(
-                "{kind} name must be non-empty and not all whitespace"
-            ));
+        if name.is_empty() {
+            return Err(anyhow!("{kind} name must not be empty"));
         }
         if name.len() > MAX_SCHEMA_NAME_LEN {
             return Err(anyhow!("{kind} name exceeds {MAX_SCHEMA_NAME_LEN} bytes"));
         }
-        if let Some(c) = name
-            .chars()
-            .find(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+        // The longest name a table of `name` has; plain names keep the limit
+        // they always had.
+        if !names::is_file_safe(name)
+            && names::escaped(&format!("adjacency_{name}_fwd")).len() > MAX_ESCAPED_TABLE_LEN
         {
             return Err(anyhow!(
-                "{kind} name '{name}' contains an unsafe character ({c:?})"
+                "{kind} name '{name}' is too long: with whitespace, control characters, `/`, \
+                 `\\` or `?` in it, every character but ASCII letters, digits and `_` takes up \
+                 to 8 bytes of a file name"
             ));
         }
         Ok(())
@@ -5919,22 +5923,20 @@ mod tests {
     }
 
     #[test]
-    fn validate_schema_element_name_rejects_unsafe() {
-        for bad in ["", "   ", "a/b", "a b", "a\nb", "a\\b", "x\0y"] {
-            assert!(
-                SchemaManager::validate_schema_element_name("Label", bad).is_err(),
-                "expected {bad:?} to be rejected"
-            );
+    fn a_label_or_edge_type_has_any_name_short_enough() {
+        let check = |name: &str| SchemaManager::validate_schema_element_name("Label", name);
+        for name in [
+            "Person", "My.Label", "edge_2", " ", "a/b", "a b", "a\nb", "a\\b", "x\0y",
+        ] {
+            assert!(check(name).is_ok(), "{name:?}");
         }
-        for good in ["Person", "My.Label", "edge_2", "KNOWS"] {
-            assert!(
-                SchemaManager::validate_schema_element_name("Label", good).is_ok(),
-                "expected {good:?} to be accepted"
-            );
-        }
-        // Over-length is rejected.
-        let long = "x".repeat(MAX_SCHEMA_NAME_LEN + 1);
-        assert!(SchemaManager::validate_schema_element_name("Label", &long).is_err());
+        assert!(check("").is_err());
+        assert!(check(&"x".repeat(MAX_SCHEMA_NAME_LEN)).is_ok());
+        assert!(check(&"x".repeat(MAX_SCHEMA_NAME_LEN + 1)).is_err());
+        // Escaped, each of these takes up more than one byte.
+        assert!(check(&" ".repeat(40)).is_ok());
+        assert!(check(&" ".repeat(60)).is_err());
+        assert!(check(&"-".repeat(60)).is_ok());
     }
 
     async fn memory_manager() -> (Arc<dyn ObjectStore>, ObjectStorePath, SchemaManager) {

@@ -30,8 +30,9 @@ pub struct UidIndex {
 
 impl UidIndex {
     pub fn new(base_uri: &str, label: &str) -> Self {
-        let label = crate::location::uri_path(base_uri, label);
-        let uri = format!("{base_uri}/indexes/uni_id_to_vid/{label}/index.lance");
+        let (root, dir) = crate::backend::table_names::index_dir(label);
+        let dir = crate::location::uri_path(base_uri, &dir);
+        let uri = format!("{base_uri}/{root}/uni_id_to_vid/{dir}/index.lance");
         Self {
             uri,
             cut: crate::storage::index_datasets::DatasetCut::none(),

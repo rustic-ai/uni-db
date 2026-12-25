@@ -141,13 +141,16 @@ pub fn finish_commit(ticket: Option<CommitTicket>, read: Option<u64>, version: u
 
 /// Every index dataset under `storage`'s table root, as a key.
 #[cfg(feature = "lance-backend")]
-async fn list(storage: &StorageManager) -> Result<Vec<String>> {
+pub(crate) async fn list(storage: &StorageManager) -> Result<Vec<String>> {
     use crate::store_utils::{DEFAULT_TIMEOUT, list_with_timeout};
     use object_store::path::Path as ObjectStorePath;
 
     let store = storage.store();
-    let prefix = ObjectStorePath::from("indexes");
-    let metas = list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?;
+    let mut metas = Vec::new();
+    for root in crate::backend::table_names::INDEX_ROOTS {
+        let prefix = ObjectStorePath::from(root);
+        metas.extend(list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?);
+    }
     let mut out: Vec<String> = metas
         .iter()
         .filter_map(|m| {

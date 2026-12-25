@@ -78,9 +78,10 @@ impl std::fmt::Debug for InvertedIndex {
 impl InvertedIndex {
     /// The location of the postings of the index on `label`'s `property`.
     pub(crate) fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
-        let rel = format!("{label}/{property}");
+        let (root, dir) = crate::backend::table_names::index_dir(label);
+        let rel = format!("{dir}/{property}");
         format!(
-            "{base_uri}/indexes/{}_inverted",
+            "{base_uri}/{root}/{}_inverted",
             crate::location::uri_path(base_uri, &rel)
         )
     }

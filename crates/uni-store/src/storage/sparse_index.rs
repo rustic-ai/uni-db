@@ -225,9 +225,10 @@ impl SparseVectorIndex {
 
     /// The on-disk dataset path for this index's postings.
     pub(crate) fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
-        let rel = format!("{label}/{property}");
+        let (root, dir) = crate::backend::table_names::index_dir(label);
+        let rel = format!("{dir}/{property}");
         format!(
-            "{base_uri}/indexes/{}_sparse",
+            "{base_uri}/{root}/{}_sparse",
             crate::location::uri_path(base_uri, &rel)
         )
     }

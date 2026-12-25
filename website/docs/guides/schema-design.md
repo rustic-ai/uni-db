@@ -243,11 +243,12 @@ two relationship types, in queries, schema calls, bulk loads, procedures, forks
 and authorization policies. A read that names a known name in another case finds
 nothing of it and warns: ``There is no label `paper`; did you mean `Paper`?``.
 
-**Characters a relationship type cannot use.** Every relationship type has
-tables of its own, declared or not, so its name cannot hold whitespace, `/`,
-`\` or a control character. Declaring such a type, or writing a relationship of
-it, fails with a schema error. The same goes for a declared label; one that is
-not declared may hold any character.
+**Labels and relationship types may hold any character**, declared or not, written
+with backticks in Cypher (`` (:`Pull Request`) ``, `` -[:`IN/OUT`]-> ``). A name with
+whitespace, a control character, `/`, `\` or `?` is stored under an escaped file
+name, in which every character but ASCII letters, digits and `_` takes 4 to 8 bytes.
+One that would take more than about 180 bytes is refused with a schema error when it
+is declared or a relationship of it is written.
 
 ### Avoid Property Bloat
 

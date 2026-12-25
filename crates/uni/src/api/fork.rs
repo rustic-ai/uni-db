@@ -335,10 +335,9 @@ async fn create_fork_2pc(
     name: String,
     ttl: Option<Duration>,
 ) -> Result<ForkInfo> {
-    // L6 backstop: every schema label/edge-type name becomes a `vertices_
-    // {label}` / `deltas_…` / `adjacency_…` dataset path and a `fork_{id}_…`
-    // Lance branch name, so a name with a path separator/whitespace/control
-    // char would fail Lance branch creation mid-loop and leave residue.
+    // L6 backstop: every schema label/edge-type name becomes part of the name of
+    // a dataset and of a `fork_{id}_…` Lance branch, so one too long for a file
+    // would fail Lance branch creation mid-loop and leave residue.
     // `add_label`/`add_edge_type` already reject such names, but the
     // schemaless `get_or_assign_edge_type_id` interning path is infallible
     // and bypasses that — so re-validate here, before any flush, registry
@@ -606,6 +605,8 @@ pub(crate) async fn record_fork_schemaless_edge_types(
 pub(crate) fn fork_candidate_dataset_names(
     schema: &uni_common::core::schema::Schema,
 ) -> Vec<String> {
+    use uni_store::backend::table_names;
+
     let mut names: Vec<String> = Vec::new();
 
     // Main label-agnostic tables. `flush_to_l1` always writes here.
@@ -614,7 +615,7 @@ pub(crate) fn fork_candidate_dataset_names(
 
     // Per-label vertex tables.
     for label in schema.labels.keys() {
-        names.push(format!("vertices_{label}"));
+        names.push(table_names::vertex_table_name(label));
     }
 
     // Per-edge-type delta + adjacency tables, for declared and schemaless
@@ -634,10 +635,10 @@ pub(crate) fn fork_candidate_dataset_names(
         .map(String::as_str)
         .chain(schemaless)
     {
-        names.push(format!("deltas_{edge_type}_fwd"));
-        names.push(format!("deltas_{edge_type}_bwd"));
-        names.push(format!("adjacency_{edge_type}_fwd"));
-        names.push(format!("adjacency_{edge_type}_bwd"));
+        for direction in ["fwd", "bwd"] {
+            names.push(table_names::delta_table_name(edge_type, direction));
+            names.push(table_names::adjacency_table_name(edge_type, direction));
+        }
     }
 
     names

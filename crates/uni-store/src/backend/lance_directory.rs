@@ -33,7 +33,8 @@
 
 // Rust guideline compliant
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -46,6 +47,7 @@ use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOpti
 use lance::session::{CacheSpec, Session};
 use lance_object_store::path::Path as ObjectPath;
 
+use super::table_names;
 use super::types::BackendCacheUsage;
 
 /// Keep newly created or rebuilt Uni datasets on the Lance 11 stable format.
@@ -186,6 +188,9 @@ pub struct LanceDirectory {
     store: Arc<ObjectStore>,
     /// `base_uri`'s path within `store`, as returned by `ObjectStore::from_uri`.
     base_path: ObjectPath,
+    /// The tables with a `?` that were here under their plain names when the
+    /// directory was opened, and keep them; see [`table_names::file_name`].
+    plain: Arc<HashSet<String>>,
     /// Cloud credentials / tuning knobs, re-applied on every dataset open.
     storage_options: Option<HashMap<String, String>>,
     /// Keeps `storage_options` findable by URI while this directory (or a
@@ -290,6 +295,12 @@ impl LanceDirectory {
         let (store, base_path) = ObjectStore::from_uri_and_params(registry, base_uri, &params)
             .await
             .with_context(|| format!("open object store for '{base_uri}'"))?;
+        let plain = dataset_files(&store, &base_path)
+            .await
+            .with_context(|| format!("list tables under '{base_uri}'"))?
+            .into_iter()
+            .filter(|file| table_names::may_have_a_plain_file(file))
+            .collect();
         let cache_sizes = ResolvedCacheSizes {
             index_bytes: cache_sizes.index_bytes.unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
             metadata_bytes: cache_sizes
@@ -313,6 +324,7 @@ impl LanceDirectory {
             base_uri: base_uri.to_string(),
             store,
             base_path,
+            plain: Arc::new(plain),
             storage_options,
             _options_registration: options_registration,
             session: Arc::new(session),
@@ -348,11 +360,21 @@ impl LanceDirectory {
     /// lancedb-written data and with `lance_branch`, not a free choice.
     #[must_use]
     pub fn dataset_uri(&self, table: &str) -> String {
-        let table = crate::location::uri_path(&self.base_uri, table);
+        let table = self.file_name(table);
+        let table = crate::location::uri_path(&self.base_uri, &table);
         if self.base_uri.ends_with('/') {
             format!("{}{table}.{LANCE_EXTENSION}", self.base_uri)
         } else {
             format!("{}/{table}.{LANCE_EXTENSION}", self.base_uri)
+        }
+    }
+
+    /// What `table`'s dataset is called here, without the extension.
+    fn file_name<'a>(&self, table: &'a str) -> Cow<'a, str> {
+        if self.plain.contains(table) {
+            table.into()
+        } else {
+            table_names::file_name(table)
         }
     }
 
@@ -371,24 +393,14 @@ impl LanceDirectory {
     /// path is not an error — it yields an empty list, which is the correct
     /// answer for a database that has never been written.
     pub async fn table_names(&self) -> Result<Vec<String>> {
-        let entries = match self.store.read_dir(self.base_path.clone()).await {
-            Ok(entries) => entries,
-            // A base directory that does not exist yet has no tables. Treating
-            // this as an error would make `table_exists` fail on a fresh
-            // database instead of answering "no".
-            Err(e) if is_not_found(&e) => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(anyhow::anyhow!(e))
-                    .with_context(|| format!("list tables under '{}'", self.base_uri));
-            }
-        };
+        let files = dataset_files(&self.store, &self.base_path)
+            .await
+            .with_context(|| format!("list tables under '{}'", self.base_uri))?;
         let mut names = Vec::new();
-        for name in entries
-            .iter()
-            .filter_map(|entry| entry.strip_suffix(&format!(".{LANCE_EXTENSION}")))
-        {
-            if self.is_committed(name).await? {
-                names.push(name.to_string());
+        for file in files {
+            let name = table_names::table_of_file(&file);
+            if self.is_committed(&name).await? {
+                names.push(name.into_owned());
             }
         }
         names.sort();
@@ -397,7 +409,7 @@ impl LanceDirectory {
 
     /// The path of `table`'s dataset within the store.
     ///
-    /// The name is taken as it is. `Path::join` percent-encodes what it takes
+    /// The name of the file is taken as it is. `Path::join` percent-encodes what it takes
     /// for unsafe, every letter beyond ASCII included, while Lance writes the
     /// dataset under the name as given: a label `Café` was looked for as
     /// `Caf%C3%A9` and read as empty after the store was opened again.
@@ -406,7 +418,8 @@ impl LanceDirectory {
     ///
     /// Returns an error if the name is no single path segment.
     fn table_path(&self, table: &str) -> Result<ObjectPath> {
-        let segment = object_store::path::PathPart::parse(table)
+        let file = self.file_name(table);
+        let segment = object_store::path::PathPart::parse(&file)
             .with_context(|| format!("table name '{table}' is no path segment"))?;
         ObjectPath::parse(format!(
             "{}/{}.{LANCE_EXTENSION}",
@@ -527,6 +540,24 @@ impl LanceDirectory {
             .map_err(|e| anyhow::anyhow!(e))
             .with_context(|| format!("drop table '{table}'"))
     }
+}
+
+/// The names of the datasets in the directory `base`, without the extension.
+///
+/// A directory that does not exist yet has none. Treating this as an error
+/// would make `table_exists` fail on a fresh database instead of answering
+/// "no".
+async fn dataset_files(store: &ObjectStore, base: &ObjectPath) -> lance::Result<Vec<String>> {
+    let entries = match store.read_dir(base.clone()).await {
+        Ok(entries) => entries,
+        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|entry| entry.strip_suffix(&format!(".{LANCE_EXTENSION}")))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Whether a Lance error is a "not found", so a missing base directory can be

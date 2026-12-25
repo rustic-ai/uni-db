@@ -623,9 +623,6 @@ impl StorageBackend for LanceDbBackend {
 
     async fn create_table(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()> {
         self.ensure_writable(name)?;
-        // L6: reject names unsafe for the dataset path / Lance branch names
-        // (a schemaless bad label/edge-type would otherwise panic Lance).
-        crate::backend::table_names::validate_table_name(name)?;
         if batches.is_empty() {
             return Err(anyhow!(
                 "Cannot create table '{}' with empty data. Use create_empty_table instead.",
@@ -660,8 +657,6 @@ impl StorageBackend for LanceDbBackend {
 
     async fn create_empty_table(&self, name: &str, schema: Arc<ArrowSchema>) -> Result<()> {
         self.ensure_writable(name)?;
-        // L6: reject unsafe names before they reach Lance.
-        crate::backend::table_names::validate_table_name(name)?;
         self.write_batches(name, Vec::new(), schema, lance::dataset::WriteMode::Create)
             .await
             .map_err(|e| anyhow!("Failed to create empty table '{name}': {e}"))?;

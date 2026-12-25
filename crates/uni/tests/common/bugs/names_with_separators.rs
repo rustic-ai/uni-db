@@ -49,6 +49,14 @@ async fn a_label_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
             "a~b",
             "a..b",
             "a,b",
+            "a b",
+            " ",
+            "a/b",
+            "/",
+            "a\\b",
+            "a\tb\n",
+            "a\u{1}b",
+            "x-a-20-b",
         ] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("db");
@@ -83,12 +91,6 @@ async fn a_label_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
                 if !matches!(got, Ok(n) if n == expected) {
                     wrong.push(format!("url={url} {statement}: {got:?}"));
                 }
-            }
-            // The table format reads what follows a `?` as no part of the path
-            // of a branch, also where it is escaped.
-            if url && name.contains('?') {
-                db.shutdown().await?;
-                continue;
             }
             let written: anyhow::Result<i64> = async {
                 let fork = session.fork("f").await?;
@@ -256,36 +258,187 @@ async fn an_index_does_not_replace_another_of_its_name() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The edge was committed and every flush after it failed.
+/// The edge was committed and every flush after it failed; later, a type of
+/// such a name was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_edge_type_no_table_can_hold_is_refused() -> anyhow::Result<()> {
-    let db = Uni::temporary().build().await?;
-    let session = db.session();
-    session.run("CREATE (:P {id: 1}), (:P {id: 2})").await?;
+async fn an_edge_type_may_have_any_name() -> anyhow::Result<()> {
     let mut wrong = Vec::new();
-    for name in ["a b", "a/b", "a\\\\b", " ", "a\tb"] {
+    for name in ["a b", "a/b", "a\\b", " ", "a\tb", "a?b"] {
+        let dir = tempfile::tempdir()?;
+        let db = Uni::open(dir.path().display().to_string()).build().await?;
+        let session = db.session();
+        session.run("CREATE (:P {id: 1}), (:P {id: 2})").await?;
         for statement in [
             format!("CREATE (:P)-[:`{name}`]->(:P)"),
             format!("MATCH (a:P {{id: 1}}), (b:P {{id: 2}}) CREATE (a)-[:`{name}`]->(b)"),
-            format!("MATCH (a:P {{id: 1}}), (b:P {{id: 2}}) MERGE (a)-[:`{name}`]->(b)"),
+            format!("MATCH (a:P {{id: 2}}), (b:P {{id: 1}}) MERGE (a)-[:`{name}`]->(b)"),
             format!("MERGE (:P {{id: 3}})-[:`{name}`]->(:P {{id: 4}})"),
         ] {
-            match session.run(&statement).await {
-                Ok(_) => wrong.push(format!("accepted: {statement}")),
-                Err(error) if error.to_string().contains("Edge type") => {}
-                Err(error) => wrong.push(format!("{statement}: {error}")),
+            if let Err(error) = session.run(&statement).await {
+                wrong.push(format!("{statement}: {error}"));
             }
         }
-        let statement = format!("MATCH ()-[r:`{name}`]->() RETURN count(r) AS c");
-        let got = count(&session, &statement).await;
-        if !matches!(got, Ok(0)) {
-            wrong.push(format!("{statement}: {got:?}"));
+        db.flush().await?;
+        session
+            .run(&format!(
+                "MATCH (:P {{id: 1}})-[r:`{name}`]->(:P {{id: 2}}) DELETE r"
+            ))
+            .await?;
+        db.flush().await?;
+        db.shutdown().await?;
+        let db = Uni::open(dir.path().display().to_string()).build().await?;
+        let session = db.session();
+        let types = format!("MATCH ()-[r:`{name}`]->() RETURN type(r) AS t, count(r) AS c");
+        let got = rows(&session, &types).await?;
+        if got != [format!("[String({name:?}), Int(3)]")] {
+            wrong.push(format!("{name:?}: {got:?}"));
         }
-    }
-    if let Err(error) = db.flush().await {
-        wrong.push(format!("flush: {error}"));
+        db.shutdown().await?;
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Everything that is stored by the name of a label keeps labels apart whose
+/// files could be confused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexes_of_a_label_of_any_name_are_its_own() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().display().to_string();
+    let names = ["a b", "x-a-20-b", "a/b", "a", "a?b", "a\\b"];
+    let inverted = |label: &str| {
+        IndexType::Inverted(uni_common::core::schema::InvertedIndexConfig {
+            name: format!("inv {label}"),
+            label: label.to_owned(),
+            property: "tags".to_owned(),
+            normalize: true,
+            max_terms_per_doc: 100,
+            metadata: Default::default(),
+        })
+    };
+    let mut db = Uni::open(&uri).build().await?;
+    let mut schema = db.schema();
+    for name in names {
+        schema = schema
+            .label(name)
+            .property_nullable("name", DataType::String)
+            .property_nullable("tags", DataType::List(Box::new(DataType::String)))
+            .index("name", IndexType::Scalar(ScalarType::BTree))
+            .index("tags", inverted(name))
+            .done();
+    }
+    schema.apply().await?;
+    for (i, name) in names.iter().enumerate() {
+        db.session()
+            .run(&format!(
+                "CREATE CONSTRAINT `one {i}` ON (n:{}) ASSERT n.name IS UNIQUE",
+                quoted(name)
+            ))
+            .await?;
+    }
+    for reopened in [false, true] {
+        if reopened {
+            db.shutdown().await?;
+            db = Uni::open(&uri).build().await?;
+        }
+        for name in names {
+            let label = quoted(name);
+            let key = name.replace('\\', "\\\\");
+            db.session()
+                .run(&format!(
+                    "CREATE (:{label} {{name: '{key} {reopened}', tags: ['{key}', 'all']}})"
+                ))
+                .await?;
+        }
+        db.flush().await?;
+        for name in names {
+            db.compaction().compact(name).await?;
+        }
+        let mut wrong = Vec::new();
+        for name in names {
+            let label = quoted(name);
+            let key = name.replace('\\', "\\\\");
+            let n = 1 + i64::from(reopened);
+            for (statement, expected) in [
+                (format!("MATCH (n:{label}) RETURN count(n) AS c"), n),
+                (
+                    format!("MATCH (n:{label}) WHERE n.name = '{key} false' RETURN count(n) AS c"),
+                    1,
+                ),
+                (
+                    format!(
+                        "MATCH (n:{label}) WHERE ANY(t IN n.tags WHERE t IN ['all']) \
+                         RETURN count(n) AS c"
+                    ),
+                    n,
+                ),
+            ] {
+                let got = count(&db.session(), &statement).await;
+                if !matches!(got, Ok(c) if c == expected) {
+                    wrong.push(format!("{statement}: {got:?}, expected {expected}"));
+                }
+            }
+            let again = format!("CREATE (:{label} {{name: '{key} false'}})");
+            if db.session().run(&again).await.is_ok() {
+                wrong.push(format!("accepted: {again}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "reopened={reopened}\n{}",
+            wrong.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Until the file of a table with a `?` was escaped it had the table's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_called_by_its_plain_name_is_still_read() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().display().to_string();
+    let nodes = "MATCH (n:`a?b`) RETURN count(n) AS c";
+    let edges = "MATCH ()-[r:`a?b`]->() RETURN count(r) AS c";
+    let db = Uni::open(&uri).build().await?;
+    db.schema().label("a?b").apply().await?;
+    db.session()
+        .run("CREATE (:`a?b`)-[:`a?b`]->(:`a?b`)")
+        .await?;
+    db.flush().await?;
+    db.shutdown().await?;
+    let mut renamed = 0;
+    for entry in std::fs::read_dir(dir.path().join("storage"))? {
+        let path = entry?.path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if let Some(rest) = file.strip_prefix("x-") {
+            std::fs::rename(&path, path.with_file_name(rest.replace("-3f-", "?")))?;
+            renamed += 1;
+        }
+    }
+    assert!(renamed >= 3, "{renamed} tables");
+    for n in 1..=2 {
+        let db = Uni::open(&uri).build().await?;
+        let session = db.session();
+        assert_eq!(count(&session, nodes).await?, 2 * n);
+        assert_eq!(count(&session, edges).await?, n);
+        session.run("CREATE (:`a?b`)-[:`a?b`]->(:`a?b`)").await?;
+        db.flush().await?;
+        assert_eq!(count(&session, nodes).await?, 2 * n + 2);
+        db.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Refused when it is declared or written, not at the flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_too_long_for_a_file_is_refused() -> anyhow::Result<()> {
+    let db = Uni::temporary().build().await?;
+    let long = " ".repeat(100);
+    assert!(db.schema().label(&long).apply().await.is_err());
+    let create = format!("CREATE (:P)-[:`{long}`]->(:P)");
+    let error = db.session().run(&create).await.unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+    db.flush().await?;
     Ok(())
 }
 

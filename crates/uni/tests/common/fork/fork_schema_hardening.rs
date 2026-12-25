@@ -24,45 +24,36 @@ use uni_db::{DataType, Uni};
 async fn schema_definition_rejects_unsafe_names() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     assert!(
-        db.schema().label("bad/name").apply().await.is_err(),
-        "a label with '/' must be rejected at definition"
+        db.schema().label("").apply().await.is_err(),
+        "an empty label must be rejected at definition"
     );
     assert!(
-        db.schema().label("bad name").apply().await.is_err(),
-        "a label with whitespace must be rejected at definition"
+        db.schema().label(&" ".repeat(100)).apply().await.is_err(),
+        "a label too long for a file must be rejected at definition"
     );
-    // A benign name with a dot is accepted.
-    db.schema().label("My.Label").apply().await?;
+    // Any other name is accepted.
+    for name in ["My.Label", "a/name", "a name"] {
+        db.schema().label(name).apply().await?;
+    }
     db.shutdown().await?;
     Ok(())
 }
 
 /// L6: a name interned schemalessly (bypassing the `add_edge_type`
-/// validation) is rejected with a CLEAN error at table creation rather than
-/// panicking Lance with an invalid dataset/branch path.
+/// validation) that no file could have is stored, and forked, all the same.
 #[tokio::test]
-async fn schemaless_unsafe_name_errors_cleanly() -> Result<()> {
+async fn schemaless_unsafe_name_is_stored_and_forked() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     let session = db.session();
-
-    // Schemaless: the backticked edge type interns via the infallible
-    // `get_or_assign_edge_type_id` path. The unsafe `deltas_bad/type_fwd`
-    // table name is caught at creation (on commit/flush), not at Lance.
-    let result: Result<()> = async {
-        let tx = session.tx().await?;
-        tx.execute("CREATE (a:A)-[:`bad/type`]->(b:B)").await?;
-        tx.commit().await?;
-        db.flush().await?;
-        Ok(())
-    }
-    .await;
-
-    let err = result.expect_err("an unsafe schemaless name must error, not succeed");
-    assert!(
-        err.to_string().contains("unsafe character"),
-        "expected a clean unsafe-name error, got: {err}"
-    );
-
+    session.run("CREATE (a:A)-[:`bad/type`]->(b:B)").await?;
+    db.flush().await?;
+    let fork = session.fork("f").await?;
+    fork.run("MATCH (a:A), (b:B) CREATE (a)-[:`bad/type`]->(b)")
+        .await?;
+    fork.flush().await?;
+    let edges = "MATCH ()-[r:`bad/type`]->() RETURN r";
+    assert_eq!(fork.query(edges).await?.len(), 2);
+    assert_eq!(session.query(edges).await?.len(), 1);
     db.shutdown().await?;
     Ok(())
 }

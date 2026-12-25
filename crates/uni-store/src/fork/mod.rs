@@ -49,15 +49,7 @@ pub fn ref_part(table: &str) -> std::borrow::Cow<'_, str> {
     {
         return table.into();
     }
-    let mut out = String::from("x-");
-    for c in table.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            out.push(c);
-        } else {
-            out.push_str(&format!("-{:x}-", u32::from(c)));
-        }
-    }
-    out.into()
+    uni_common::core::names::escaped(table).into()
 }
 
 /// Best-effort, idempotent removal of every storage-side artifact a fork wrote.

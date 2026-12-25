@@ -309,9 +309,12 @@ impl Drop for WalTruncationHold {
 /// or an index dataset's key: `vertices_{label}`, `deltas_{type}_{dir}`,
 /// `adjacency_{type}_{dir}`, `indexes/{label}/{property}_inverted|_sparse`.
 fn indexed_entity_of(name: &str) -> Option<String> {
-    if let Some(rest) = name.strip_prefix("indexes/") {
+    if let Some((root, rest)) = name.split_once('/')
+        && table_names::INDEX_ROOTS.contains(&root)
+    {
         let entity = rest.split('/').next()?;
-        return (entity != "uni_id_to_vid").then(|| entity.to_string());
+        return (entity != "uni_id_to_vid")
+            .then(|| table_names::label_of_index_dir(root, entity).into_owned());
     }
     if let Some(label) = name.strip_prefix("vertices_") {
         return Some(label.to_string());
@@ -5588,7 +5591,7 @@ impl StorageManager {
     }
 
     pub fn delta_dataset(&self, edge_type: &str, direction: &str) -> Result<DeltaDataset> {
-        let key = format!("deltas_{edge_type}_{direction}");
+        let key = table_names::delta_table_name(edge_type, direction);
         match self.fork_branch_for(&key) {
             Some(branch) => Ok(DeltaDataset::new_branched(
                 &self.base_uri,
@@ -8388,6 +8391,15 @@ mod indexed_entity_tests {
             indexed_entity_of("adjacency_HAS_PART_bwd").as_deref(),
             Some("HAS_PART")
         );
+        assert_eq!(
+            indexed_entity_of("indexes_x/x-a-20-b/content_inverted").as_deref(),
+            Some("a b")
+        );
+        assert_eq!(
+            indexed_entity_of("indexes_x/uni_id_to_vid/x-a-20-b/i"),
+            None
+        );
+        assert_eq!(indexed_entity_of("vertices_a/b").as_deref(), Some("a/b"));
         assert_eq!(
             indexed_entity_of("indexes/Doc/content_inverted").as_deref(),
             Some("Doc")

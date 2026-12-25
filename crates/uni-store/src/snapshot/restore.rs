@@ -496,28 +496,8 @@ mod index_datasets {
     use object_store::path::Path as ObjectStorePath;
 
     use crate::snapshot::manager::RestorePoint;
+    use crate::storage::index_datasets::list;
     use crate::storage::manager::StorageManager;
-    use crate::store_utils::{DEFAULT_TIMEOUT, list_with_timeout};
-
-    /// Every index dataset, as a path relative to the store root.
-    async fn list(storage: &StorageManager) -> Result<Vec<String>> {
-        let store = storage.store();
-        let prefix = ObjectStorePath::from("indexes");
-        let metas = list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?;
-        let mut out: Vec<String> = metas
-            .iter()
-            .filter_map(|m| {
-                let path = m.location.as_ref();
-                let (root, rest) = path.split_once("/_versions/")?;
-                // A branch of a dataset lives in its `tree/` directory and is
-                // not a dataset of its own.
-                (rest.ends_with(".manifest") && !root.contains("/tree/")).then(|| root.to_string())
-            })
-            .collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
 
     fn uri(storage: &StorageManager, rel: &str) -> String {
         let base = storage.base_path().trim_end_matches('/');

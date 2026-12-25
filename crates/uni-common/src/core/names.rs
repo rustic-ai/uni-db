@@ -140,6 +140,60 @@ pub fn did_you_mean(known: Option<&str>) -> String {
     known.map_or_else(String::new, |known| format!("; did you mean `{known}`?"))
 }
 
+/// What an [`escaped`] name starts with.
+const ESCAPED: &str = "x-";
+
+/// Whether a file can be called `name`, on every store and through every URL.
+///
+/// Whitespace, control characters, `/`, `\` and `?` are what it cannot hold.
+#[must_use]
+pub fn is_file_safe(name: &str) -> bool {
+    !name.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?'))
+}
+
+/// `name` in letters, digits, `_` and `-` of ASCII only, behind an `x-`.
+///
+/// Every other character, `-` among them, is written as `-<hex>-`, so
+/// [`unescaped`] leads back to `name` and no two names become one.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::core::names::{escaped, unescaped};
+///
+/// assert_eq!(escaped("a b-c"), "x-a-20-b-2d-c");
+/// assert_eq!(unescaped("x-a-20-b-2d-c").as_deref(), Some("a b-c"));
+/// assert_eq!(unescaped("x-ray"), Some("ray".to_owned()));
+/// assert_eq!(unescaped("x-a-b"), None);
+/// ```
+#[must_use]
+pub fn escaped(name: &str) -> String {
+    let mut out = ESCAPED.to_owned();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push_str(&format!("-{:x}-", u32::from(c)));
+        }
+    }
+    out
+}
+
+/// The name that [`escaped`] writes as `text`, if there is one.
+#[must_use]
+pub fn unescaped(text: &str) -> Option<String> {
+    let mut out = String::new();
+    // Every other part is the code of a character.
+    for (i, part) in text.strip_prefix(ESCAPED)?.split('-').enumerate() {
+        if i % 2 == 0 {
+            out.push_str(part);
+        } else {
+            out.push(char::from_u32(u32::from_str_radix(part, 16).ok()?)?);
+        }
+    }
+    (escaped(&out) == text).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

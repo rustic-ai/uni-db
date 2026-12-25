@@ -2007,6 +2007,15 @@ The 3-tier design provides:
 
 ### Per-Label Vertex Tables (`vertices_{label}`)
 
+**File names.** A table is known by its logical name (`vertices_a b`) in the manifest, the read
+cut, the fork registry and every lock. `table_names::file_name` turns it into the name of its
+`.lance` directory, in `LanceDirectory` and `LanceBranching` only: unchanged, unless it holds
+whitespace, a control character, `/`, `\` or `?`, then `names::escaped` (`x-vertices_a-20-b`), which
+`table_of_file` reads back. No plain table starts with `x-`. A table with a `?` that already has a
+file under its plain name when the directory is opened keeps it. Index datasets of labels that need
+escaping live under `indexes_x/`, since a label may be called like an escaped one
+(`table_names::index_dir`); whatever lists `indexes/` goes through `INDEX_ROOTS`.
+
 Each label gets its own Lance table with typed columns:
 
 | Column | Arrow Type | Description |
