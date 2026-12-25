@@ -358,6 +358,12 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
                 "`ON {}` names no {what}",
                 on_target.as_deref().unwrap_or_default()
             )))
+        } else if name.contains(['(', ')', '{', '}', '[', ']', '<', '>', ',']) {
+            Err(refuse(format!(
+                "`ON {}` is not one {what}. A declared trigger takes no property list; \
+                 to fire when `x` changes, compare it in `WHEN old.x <> n.x`",
+                on_target.as_deref().unwrap_or_default()
+            )))
         } else {
             Ok(SmolStr::new(name))
         }
@@ -374,14 +380,19 @@ fn parse_event_filter(raw: &str, qname: &str) -> Result<ParsedFilter, String> {
             (Some(vec![label]), None, true, false)
         }
         Some(t) if t.contains("-[:") || t.starts_with("[:") || t.starts_with("-[") => {
-            // Extract the type between `-[:` and `]`.
-            let etype = t
+            // The type between `-[:` and `]`; what is left of any other text
+            // is not a name, and refused as one.
+            let inner = t
+                .strip_suffix("->")
+                .or_else(|| t.strip_suffix('-'))
+                .unwrap_or(t)
+                .trim_end();
+            let etype = inner
+                .strip_suffix(']')
+                .unwrap_or(inner)
                 .trim_start_matches('-')
                 .trim_start_matches('[')
                 .trim_start_matches(':')
-                .split(']')
-                .next()
-                .unwrap_or("")
                 .trim();
             let etype = named(etype, "edge type")?;
             (None, Some(vec![etype]), false, true)
@@ -552,7 +563,16 @@ impl TriggerBodySynthesizer for CypherTriggerSynthesizer {
 
         let judge = judge_of(ctx, registry);
         let subscription = SyntheticTriggerPlugin::from_declaration(decl)
-            .map_err(|e| FnError::new(0xD13, e))?
+            .map_err(|message| {
+                uni_query::typed_error::fn_error_with(
+                    0xD13,
+                    message.clone(),
+                    uni_common::UniError::InvalidArgument {
+                        arg: "event_filter".to_owned(),
+                        message,
+                    },
+                )
+            })?
             .subscription;
         // The action runs once per matching row with its id, so the filter
         // is a read of what it subscribes to.

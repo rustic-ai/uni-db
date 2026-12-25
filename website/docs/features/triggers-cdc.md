@@ -316,6 +316,11 @@ optional fourth `deps_json` (default `'[]'`). The procedure yields
   is compiled when the trigger is declared: a predicate that does not compile
   (for example one calling an unknown function) is refused, naming the
   trigger and the reason, and nothing is stored.
+- A declared trigger takes no property list. `ON :Person(age)`,
+  `ON -[:KNOWS(since)]-` and `UPDATE OF age` are refused. To fire only when a
+  property changes, compare it: `UPDATE ON :Person WHEN old.age <> n.age`.
+  Such a comparison is null, so does not fire, when the property is added or
+  removed; name that case with `IS NULL` if you need it.
 - A malformed filter is refused at declaration, naming the trigger and the
   offending part, and nothing is stored: a word in the verb list that is not
   a verb (`CRAETE ON :Person`, `CREATE|FROB`), an empty verb (`CREATE|`), an

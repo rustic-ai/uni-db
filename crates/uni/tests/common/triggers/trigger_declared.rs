@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use uni_db::Uni;
+use uni_db::{Uni, UniError};
 use uni_plugin::QName;
 
 async fn count_label(db: &Uni, label: &str) -> Result<i64> {
@@ -419,10 +419,28 @@ async fn declared_trigger_with_a_malformed_filter_is_refused() -> Result<()> {
         ("CREATE ON :Person WHEN", "WHEN"),
         ("CREATE ON", "ON"),
         ("CREATE ON -[:]-", "edge type"),
+        // A property list: these were taken for a label or type of that
+        // name, which nothing has, so the trigger never fired.
+        ("UPDATE ON :Person(age)", "WHEN old.x <> n.x"),
+        ("UPDATE ON :Person{age,name}", "WHEN old.x <> n.x"),
+        ("UPDATE ON :Person.{age}", "WHEN old.x <> n.x"),
+        ("UPDATE ON -[:KNOWS(since)]-", "WHEN old.x <> n.x"),
+        ("UPDATE ON -[:KNOWS {since}]-", "edge type"),
+        ("UPDATE ON -[:KNOWS]-(since)", "WHEN old.x <> n.x"),
+        ("UPDATE ON <-[:KNOWS]-", "WHEN old.x <> n.x"),
+        ("UPDATE OF age ON :Person", "UPDATE OF age"),
+        ("UPDATE ON :Person [age]", "[age]"),
     ] {
         let err = declare_trigger(&db, "mycorp.malformed", filter)
             .await
             .expect_err(filter);
+        assert!(
+            matches!(
+                err.downcast_ref::<UniError>(),
+                Some(UniError::InvalidArgument { arg, .. }) if arg == "event_filter"
+            ),
+            "{filter}: {err:?}"
+        );
         let msg = format!("{err:#}");
         assert!(
             msg.contains("mycorp.malformed") && msg.contains(needle),
