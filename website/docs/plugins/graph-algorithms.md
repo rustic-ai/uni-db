@@ -472,10 +472,37 @@ Together these express reachability or SpMV over a random edge subset (percolati
 
 | Kernel | Returns |
 | --- | --- |
-| `emit(name, handle)` | Emit a result column. |
+| `emit(name, handle)` | Emit a result column. Refused in an algorithm that [returns a record](#returning-one-row-of-text). |
 | `free(h)` | Release a handle. **In a loop, free your intermediates** — the handle cap is a real bound, and a leaky guest hits `0x864` within a few hundred iterations. |
 
 ---
+
+## Returning one row of text
+
+An algorithm that computes one result, not a value per vertex, declares only `string` yields and returns them:
+
+```rhai
+fn uni_manifest() {
+    #{ id: "ai.example.sim", version: "0.1.0", determinism: "pure",
+       algorithms: [
+           #{ name: "checkpoint", args: [], yields: ["packet:string"] },
+           #{ name: "summary", args: ["int"], yields: ["state:string", "trace:string"] },
+       ] }
+}
+fn checkpoint(gc) { "..." }
+fn summary(gc, seed) { #{ state: "...", trace: "..." } }
+```
+
+```cypher
+CALL ai.example.sim.checkpoint({nodeLabels: ['Agent'], edgeTypes: ['TRUSTS']}) YIELD packet
+CREATE (:Checkpoint {body: packet})
+```
+
+- The call yields exactly one row, whatever the projection holds, also when it holds nothing. Called once per input row, it yields one row for each.
+- One yield is returned as a string or as a map with that key; several as a map with exactly the declared keys. Rhai returns a string or an object map, Python a `str` or a `dict`. WASM and Extism guests return the same as JSON, in the bytes `invoke-algorithm` or the `algo_.._invoke` export answers with.
+- A missing key, an undeclared one, a null or a value that is no string fails the call with `0x869`. So does `emit`, `emit_walks` or `emit_pairs` in such an algorithm.
+- The strings count towards the session's memory (`GraphComputeArenaBytes`); more is `0x864`. A Rhai string is also bound by the script's own limits.
+- `string` yields do not mix with `int` or `float` ones, which are per vertex. Such a declaration is refused when the plugin is loaded, as are two yields of one name and a `nodeId` that is not `int`.
 
 ## Worked example: a guest-authored MCTS
 

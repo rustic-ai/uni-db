@@ -135,7 +135,26 @@ The signature is in Arrow terms: four `float64` arguments
 (`lat1, lon1, lat2, lon2`), one `float64` return. `volatility: "immutable"`
 is the planner-side echo of `determinism: "pure"`, and
 `null_handling: "propagate"` means a null in any argument yields a null
-result without the plugin being called.
+result without the plugin being called. `"user_handled"` passes the null on.
+
+### The call contract
+
+What an entry declares is what the engine does, in every loader:
+
+- **Number of arguments.** A call with too few or too many is refused before the
+  statement runs, also by `EXPLAIN`, with
+  `SyntaxError: InvalidNumberOfArguments` and the signature. A trailing variadic
+  argument takes any number. An omitted procedure argument takes its declared
+  default.
+- **Null arguments.** Under `"propagate"` a function answers null for the row, an
+  aggregate skips it and a procedure yields no rows; none of them is called. This
+  is the default for functions and aggregates, `"user_handled"` for procedures.
+- **Outputs.** A yield the query reads must come back under its declared name and
+  in its declared type. A result without that column is an error, never null. A Rhai
+  or Python procedure returns rows instead: a row that only leaves a yield out has null
+  there, and one that also has an undeclared key is an error.
+- **Determinism and volatility.** An unknown name is refused when the plugin is
+  loaded. The planner folds or reuses a call only as the declaration allows.
 
 Every value that crosses into or out of a plugin follows one conversion
 contract, on every surface (scalar function, aggregate, window function,

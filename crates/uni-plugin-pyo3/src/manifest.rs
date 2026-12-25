@@ -100,7 +100,8 @@ pub struct PyAlgorithmEntry {
     pub name: SmolStr,
     /// Argument type names (excluding the injected leading `gc`).
     pub args: Vec<SmolStr>,
-    /// Yielded column type names (e.g. `"nodeId:int"`, `"score:float"`).
+    /// Yielded column type names (e.g. `"nodeId:int"`, `"score:float"`), or
+    /// only `string` ones, which the callable returns as one row.
     pub yields: Vec<SmolStr>,
     /// The captured Python callable.
     pub callable: Py<PyAny>,

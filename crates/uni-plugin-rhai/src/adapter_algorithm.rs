@@ -11,6 +11,9 @@
 //! authoring path of the GraphCompute proposal (§4.6): no vertex data crosses
 //! into the interpreter, only opaque handles.
 //!
+//! An algorithm whose yields are all `string` emits nothing: it returns its one
+//! row, a string or a map keyed by the yields (`graph_compute::output`).
+//!
 //! The projection is capability-gated on both `GraphCompute` and `HostQuery`
 //! (proposal §4.6), and the per-invocation budget / arena caps are installed
 //! from the invocation's capabilities, so a runaway guest loop fails closed.

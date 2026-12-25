@@ -139,6 +139,13 @@
   its previous state. `check_source_patterns.py` (rules `swallowed-lookup`,
   `silent-default`) enforces it; an exception needs an allowlist entry with a reason.
 
+## Plugin calls — invariant
+- **`uni_plugin::call` alone decides** how many arguments a call takes, what an
+  omitted one is and what a null does; `uni_plugin::convert` decides what a value
+  converts to. A new call path uses both, and never checks a count or skips a null
+  itself. A declared field nothing reads is wired or removed, never discarded with
+  `let _ = &value.field;` (`check_source_patterns.py`, rule `discarded-field`).
+
 ## PROFILE metrics — invariant
 - **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
   builds a `uni_plugin::metered::OperatorMeter`, passes every child stream through

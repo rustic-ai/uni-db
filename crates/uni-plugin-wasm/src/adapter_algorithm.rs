@@ -8,7 +8,8 @@
 //! the guest's `invoke-algorithm` export with a JSON `{session, graph, args}`
 //! blob, then closes the session and assembles the declared `(nodeId, …)` batch.
 //! The guest drives the coarse kernels through the imported `host-graph`
-//! interface — only handles + scalars cross (proposal §4.5/§4.6).
+//! interface — only handles + scalars cross (proposal §4.5/§4.6). An algorithm
+//! whose yields are all `string` returns its one row as JSON instead of emitting.
 //
 // Rust guideline compliant
 

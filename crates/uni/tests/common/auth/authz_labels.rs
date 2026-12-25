@@ -560,6 +560,28 @@ async fn authz_labels_declared_body_with_a_computed_label() -> Result<()> {
     Ok(())
 }
 
+/// A label a declared procedure takes as an argument is judged for its caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authz_labels_declared_body_with_an_argument_label() -> Result<()> {
+    let db = store().await?;
+    register(&db)?;
+    let owner = as_user(&db, "owner");
+    owner
+        .run(
+            "CALL uni.plugin.declareProcedure('t.near', \
+             'CALL uni.vector.query($l, \"v\", [1.0, 0.0], 5) YIELD vid RETURN vid', \
+             'READ', '[]', '[]', '[\"l\"]')",
+        )
+        .await?;
+    let call = |label: &str| format!("CALL t.near('{label}') YIELD row_json RETURN row_json");
+    owner.query(&call("Secret")).await?;
+    let barred = as_user(&db, "barred");
+    let r = barred.query(&call("Secret")).await;
+    assert!(is_denied(&r), "{r:?}");
+    barred.query(&call("Doc")).await?;
+    Ok(())
+}
+
 /// A rule body reads what it matches: labels, and every label for a pattern
 /// without one, unless a rule binds the variable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

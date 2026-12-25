@@ -94,8 +94,7 @@ impl ProcedurePlugin for PyProcedure {
         let local_name = self.local_name.clone();
 
         // Materialize scalar args (procedures take scalars per the Rhai
-        // procedure contract; vectorized columnar input is the
-        // `batch_input` channel which v1 PyO3 doesn't yet support).
+        // procedure contract).
         let mut scalar_args: Vec<ScalarValue> = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             match arg {

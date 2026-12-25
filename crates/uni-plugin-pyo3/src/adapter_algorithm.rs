@@ -11,6 +11,9 @@
 //! threading the host projection into the guest, and the "no loop bounding" gap
 //! via the session's cooperative deadline.
 //!
+//! An algorithm whose yields are all `string` emits nothing: it returns its one
+//! row, a `str` or a `dict` keyed by the yields (`graph_compute::output`).
+//!
 //! v1 projects the whole graph (all labels / all edge types); a per-algorithm
 //! projection spec is a follow-up.
 //

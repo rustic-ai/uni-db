@@ -8,7 +8,9 @@
 //!   guest drives the coarse kernels via the imported `uni_graph_call` host fn
 //!   (referencing `session` on every call) and publishes its per-vertex result
 //!   with `emit`. The output bytes are ignored; the host reads the emitted
-//!   columns from the session registry (proposal §4.6).
+//!   columns from the session registry (proposal §4.6). An algorithm whose
+//!   yields are all `string` emits nothing, and its output bytes are its one
+//!   row as JSON: a string, or an object keyed by the yields.
 //!
 //! The host projects the graph (capability-gated on `GraphCompute` + `HostQuery`
 //! via the bridge), opens a session in the shared registry, invokes the guest,

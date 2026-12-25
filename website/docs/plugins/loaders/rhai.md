@@ -85,7 +85,8 @@ How the script declares its surface:
   every registered name (the scalar above registers as
   `ai.dragonscale.geo.haversine`).
 - **`determinism`** (for example `"pure"`) flags whether the function is
-  side-effect-free, which the host carries onto the registered signature.
+  side-effect-free, which the host carries onto the registered signature. It is
+  `"pure"`, `"session"` or `"nondeterministic"`; anything else is refused.
 - **`scalar_fns`** lists scalar entries. Each entry gives the function `name`
   (matching a `fn` in the script), the argument type names, and the `returns`
   type. The loader maps these type names to the registered Arrow signature.
@@ -96,6 +97,16 @@ declare `yields` columns and a `mode` (`read` / `write` / `schema` / `dbms`).
 A row that leaves a yield out returns `NULL` for it; a row that leaves one out and
 carries a key no yield declares is an error, since that is a misspelled yield.
 Each entry's function name must resolve to a `fn` defined in the same script.
+A manifest key the loader does not know is refused, not ignored.
+
+`null_handling` says what a null argument does, on any entry:
+
+| Entry | `"propagate"` | `"user_handled"` | Default |
+|---|---|---|---|
+| scalar | the result is null; the function is not called | called with `()` | `"propagate"` |
+| aggregate | the row is skipped | accumulated with `()` | `"propagate"` |
+| procedure | the call yields no rows | called with `()` | `"user_handled"` |
+
 An aggregate declared with `args: []` has its `${name}_accumulate(state)` called
 once per row of the group, with the state alone.
 

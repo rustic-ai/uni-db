@@ -106,6 +106,7 @@ pub enum RegistrationEntry {
         args: Vec<WireArgType>,
         /// Yielded columns as `"name:type"` strings (e.g. `"score:float"`), so
         /// the emitted column and the special `nodeId` column bind by name.
+        /// All `string`: the algorithm returns one row of them instead.
         yields: Vec<String>,
     },
 }

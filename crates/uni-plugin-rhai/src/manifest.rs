@@ -58,7 +58,8 @@ pub struct RhaiManifest {
 /// Mirrors [`ProcedureEntry`] but its guest function receives a `GcSession`
 /// handle as its first argument and drives the coarse kernels, emitting its
 /// result via `session.emit(...)` rather than returning row maps (proposal
-/// §4.6). The declared `yields` become the `AlgorithmSignature::output_fields`.
+/// §4.6). One whose yields are all `string` emits nothing and returns its one
+/// row: a string, or a map keyed by the yields. The declared `yields` become the `AlgorithmSignature::output_fields`.
 #[derive(Debug, Clone)]
 pub struct AlgorithmEntry {
     /// Algorithm name (also the Rhai callable driven per invocation).

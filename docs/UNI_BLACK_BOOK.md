@@ -6739,11 +6739,11 @@ CALL uni.plugin.declareFunction(
   'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
 // (qname, body, return_type, arg_names_json[, deps_json])
 // A procedure (WRITE, SCHEMA and DBMS modes require Capability::ProcedureWrites,
-// ProcedureSchema and ProcedureDbms). It takes no
-// arguments, and yields one string column, `row_json`, per row of its body:
+// ProcedureSchema and ProcedureDbms). Its body reads the arguments as
+// parameters, and it yields one string column, `row_json`, per row of its body:
 CALL uni.plugin.declareProcedure('myco.settle',
-  'MATCH (a:Account) WHERE a.due <= 0 SET a.settled = true', 'WRITE', '[]')
-// (qname, body, mode, yield_json[, deps_json])
+  'MATCH (a:Account) WHERE a.due <= $limit SET a.settled = true', 'WRITE', '[]', '[]', '["limit"]')
+// (qname, body, mode, yield_json[, deps_json[, arg_names_json]])
 CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')
 // (qname, init, update, finalize, return_type, arg_names_json)
 // 3.0.0: declareTrigger installs a REAL firing TriggerPlugin (was a no-op procedure).
@@ -8845,6 +8845,9 @@ Triggers react to mutations. A `TriggerPlugin` (see [Part XVII](#part-xvii-plugi
 - **Outcome** (`TriggerOutcome`): `Continue` (allow), `Reject { reason }` (abort, before-phase only), or `Defer { until }` (re-enqueue for later).
 - The mutation payload is an Arrow `MutationBatch` with columns `event_kind | vid_or_eid | label | property | old_value | new_value`; event kinds are bit-flags (`NODE_CREATE` … `LABEL_REMOVED`).
 - `old_value` is the entity's user property map in the CypherValue codec (`cypher_value_codec::decode`; it was JSON, which lost dates, bytes, NaN and vectors), whether the pre-image came from the L0 chain or from storage (`PreExistingProbe::extend_with_l1`): declared columns and `ext_id`, plus the undeclared properties unpacked from `overflow_json`; no `_`-prefixed storage column and never the blob. The L1 probe used to copy every column, so a flushed vertex's pre-image carried `overflow_json` (its undeclared properties nested under it), `_deleted`, `_uid`, `_created_at` and `_updated_at` (`triggers::trigger_dispatch::update_pre_image_matches_between_l0_and_flushed_vertex`).
+- `TriggerSubscription::properties` is honoured (it was ignored): `RouteEntry::selects` takes an update only when a listed property's value differs from the pre-image. `MutationEvents::from_l0_with_probe` compares the properties `TriggerRouter::properties_watched` names once per updated entity (`changed_properties`; null is absent, CRDTs compare as states). Comparing the row's keys would not do: every write stores the whole row. Creates, deletes and relabels pass (`triggers::trigger_properties`).
+- The stored vertex pre-image is read with `PropertyManager::get_batch_vertex_props_for_label`, as a query would read it. The probe had its own scan, which took whichever stored version of a vertex came back first, counted a deleted row as existing, and found no vertex of an undeclared label, so its update was reported as a create.
+- Event rows are in a fixed order (vertex writes, vertex deletes, relabels, edge writes, edge deletes, each by id); they came in hash-map order.
 - A pre-image read that fails refuses the commit (it runs before the commit point). It used to be logged, and the write announced as a create: the update trigger did not fire, a create trigger did, and CDC recorded a create (`failed_lookup_resilience::injected::a_commit_whose_pre_images_cannot_be_read_is_refused_resilience`).
 - The vertex pre-image read (`PreExistingProbe::extend_with_l1`) runs only for vertices whose node event rows something can receive (wave Q): CDC, or a route `TriggerRouter::wants_node_events_for` matches for a `NODE_CREATE` / `NODE_UPDATE` / `NODE_DELETE` row under one of the vertex's labels in the transaction (the rows' labels; an empty label when it has none). `pending_l1_candidates` also leaves out `L0Buffer::created_vertices` (created through `L0Buffer::insert_vertex_with_labels`, allocator-fresh). Before, the built-in node trigger on one label made it run for every vertex of every commit. Measured with the probe's `uni::trigger_probe` debug event (`triggers::trigger_vertex_probe_cost`, debug build, loaded 22-core box), no user trigger: 1M-vertex `SET` on flushed vertices 18.0 s, 1M creates beside 1M flushed 53.9 s, now not run (commit 67.5 s -> 13.3 s); with a node trigger on the label, 1M creates beside flushed 34.4 s -> not run, while the `SET` (18.2 s -> 18.1 s) still reads, as it must. At 100k: 0.73-1.07 s per arm -> not run.
 - Edge pre-images come from `PreExistingProbe::extend_edges_with_committed_state`: every EID the transaction writes or deletes (minus those the committed L0 chain shows deleted, and minus `L0Buffer::created_edges` -- edges the transaction created through `L0Buffer::insert_edge` have allocator-fresh ids and no committed state) is read through `PropertyManager::get_batch_edge_props` with a `QueryContext` over the committed L0 chain (pending-flush, then current; never the tx buffer) and the `_all_props` wildcard, so the pre-image is the edge's committed state, L0 over L1, in one batched lookup per commit. `from_l0_chain` alone saw only edges still in L0 and only the newest buffer's row, so a flushed edge was `EDGE_CREATE` with no pre-image on its next update and an `EDGE_DELETE` with none. Edge-delete rows resolve the type name from the tombstone's type id, like writes (`triggers::trigger_edge_pre_image`).
@@ -11442,6 +11445,7 @@ The authoritative *surface count* is `SurfaceKind`'s **22 variants** (`crates/un
 A guest implements **`AlgorithmProvider`** (`crates/uni-plugin/src/traits/algorithm.rs`):
 
 - **`signature() -> &AlgorithmSignature`** — declares `output_fields` (Arrow), `docs`, typed positional `args: Vec<NamedArgType>` (arity- and type-checked, default-filled at call time via `coerce_config_json`), and required host kernel-slices. A guest loader's manifest `args` are now populated into this signature and genuinely validated — they were previously parsed then silently ignored, so a guest got no arity/type checking. The manifest arg-type vocabulary (shared by all loaders via `adapter_common::arrow_types::arg_type_from_token`) covers the primitives plus **`value`/`cypherValue`** (accepts a scalar *or* an array — a variable-length seed set) and **`list`/`array`** (array-shaped). A guest therefore declares one `value`-typed argument and passes a Cypher list as a single argument — `CALL myco.spread([1,2,3,4], {nodeLabels:['N'],edgeTypes:['E']})` — instead of generating the plugin per-arity and padding unused slots with a `-1` sentinel. The trailing projection-config object is an implicit optional final argument (`NamedArgType::projection_config`), so it never counts against the declared arity. Required host kernel-slices `slices: Vec<SliceReq>` (checked at registration via `check_slices`; the host implements **`graph-compute@1`** — the read-only kernels over a projection — and **`graph-arena@1`** — mutable session-local structure; `HOST_CAPABILITY_SLICES`). A guest declaring a slice the host lacks fails registration with a typed `0x86A` rather than trapping later on an unknown op.
+- **Output shape** (`graph_compute::output`, one rule for the four loaders). Yields that are all `string` make a record: the guest returns one row (a string, a map, or the same as JSON from WASM and Extism) and may not emit. Any other yields are per vertex and are emitted. A mix, a repeated yield or a `nodeId` that is not `int` is refused at load. A bad record is `0x869`; its bytes are charged to the session's arena, `0x864` past the cap.
 - **`run(ctx: AlgorithmContext) -> SendableRecordBatchStream`** — the control loop. `AlgorithmContext { config_json, host }` gives the parsed args and the `AlgorithmHost`.
 
 The guest builds a graph and drives kernels through an **`AlgoSession`** (the kernel session; `crates/uni-plugin-builtin/src/algorithms/graph_compute/session.rs`). JSON kernel requests are dispatched by `GraphComputeRegistry` (`KernelRequest` / `KernelResponse`), so the same coarse kernel catalog is reachable from any loader.
@@ -11531,6 +11535,15 @@ Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }
 
 Call sites consult the registry directly. The procedure dispatcher (`crates/uni-query/src/query/executor/procedure.rs`) collapses to a resolve-or-fallback: `resolve_user_procedure` maps a dotted call name (`uni.text.toUpper`) onto a registry entry — exact `ns.local` first, then stripping the `uni.` prefix and trying the `["uni","builtin","apoc-core","custom"]` namespaces — and invokes the entry if found. The M4 cutover removed the hardcoded dispatch match; `procedure_call.rs::execute_procedure` is now `if registry.resolve(...) { invoke } else { tck_mock_fallback }`.
 
+### The call contract (`uni_plugin::call`)
+
+One module decides what a declared signature means for a call, for every loader and both engines:
+
+- **Count.** `Arity` is read from the declared types or named arguments; `check_count` and its variants give `SyntaxError: InvalidNumberOfArguments` with the signature. The planner calls it, so `EXPLAIN` refuses too, and the row engine calls it again. `omitted_arguments` fills declared defaults.
+- **Nulls.** `invoke_scalar` calls a propagating function with the rows that have no null and answers null for the rest; `skip_null_rows` drops them for an aggregate; `any_null` makes a propagating procedure yield nothing.
+- **Outputs.** `uni_plugin::convert` checks the type of a result, and the procedure operator that every yield the query reads is a column of it.
+- **Every field is read.** `consumed_inputs.txt` lists the signature structs, and the `discarded-field` rule refuses `let _ = &value.field;`. Remove a field with no reader; do not document it as reserved.
+
 ## Declared Plugins (`uni.plugin.declare*`)
 
 The meta-plugin path — Uni's analogue of `apoc.custom` — lets users define new extensions *from inside Cypher*. The `uni-plugin-custom` crate registers procedures in the `custom` namespace that, when executed, call `PluginRegistrar` themselves; users invoke them as `uni.plugin.*` (the `uni.` prefix is stripped during resolution):
@@ -11540,8 +11553,8 @@ CALL uni.plugin.declareFunction(
   'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
 // (qname, body, return_type, arg_names_json[, deps_json])
 CALL uni.plugin.declareProcedure('myco.settle',
-  'MATCH (a:Account) WHERE a.due <= 0 SET a.settled = true', 'WRITE', '[]')
-  // (qname, body, mode, yield_json[, deps_json]); no arguments, yields row_json;
+  'MATCH (a:Account) WHERE a.due <= $limit SET a.settled = true', 'WRITE', '[]', '[]', '["limit"]')
+  // (qname, body, mode, yield_json[, deps_json[, arg_names_json]]); yields row_json;
   // WRITE mode needs Capability::ProcedureWrites
 CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')  // (qname, init, update, finalize, return_type, arg_names_json)
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',

@@ -92,13 +92,18 @@ The decorator metadata is the manifest:
 - `args` — argument type names, drawn from `"float"`, `"int"`, `"string"`,
   `"bool"`.
 - `returns` — the result type name in the same naming.
-- `determinism` — `"pure"`, `"session"`, or `"nondeterministic"`.
+- `determinism` — `"pure"`, `"session"`, or `"nondeterministic"`; anything else is
+  refused.
+- `null_handling` — what a null argument does. With `"propagate"`, the default for
+  functions and aggregates, a function's result is null and an aggregate skips the row,
+  without a call. With `"user_handled"`, the default for procedures, the callable gets
+  `None`. A procedure with `"propagate"` yields no rows for a null argument.
 - `vectorized` — defaults to `False` (one call per row). Set `vectorized=True`
   to receive each argument as a **PyArrow array** and return a PyArrow array,
   running once per batch.
 
-The function above is row-by-row: it takes scalar floats and handles `None`
-(SQL `NULL`) explicitly. A vectorized variant would instead accept and return
+The function above is row-by-row: it takes scalar floats. To see `None` it declares
+`null_handling="user_handled"`. A vectorized variant would instead accept and return
 PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
 `init` / `accumulate` / `merge` / `finalize` callables (an aggregate declared with
 `args=[]` has `accumulate(state)` called once per row); procedures with

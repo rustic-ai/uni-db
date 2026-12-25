@@ -32,6 +32,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Rewrite plugin grants and manifests.** `Network` and `Filesystem` patterns have a new, stricter syntax, an empty list no longer means everything, and quotas the host grants bind every plugin; see [Plugins](#plugins).
 - **Check text that was loaded through `UNWIND`.** Every release up to 6.0.0 turned some strings into numbers, booleans or lists when a statement bound them to a variable: `UNWIND $codes AS c CREATE (:A {code: c})` stored `'123'` as `123`, `'true'` as `true` and `'1e5'` as `100000.0`, and dropped `'null'`. 7.0.0 stores the string, but it cannot repair what is already stored. See [Strings stored as other types](#strings-stored-as-other-types) for what was affected and a query that finds such values.
 - **Case matters in labels and relationship types.** `MATCH (n:paper)` no longer finds `Paper` vertices. Look for names that differ only in case, in your queries and in your stores. See [Names that differ only in case](#names-that-differ-only-in-case).
+- **Plugin functions and aggregates in Rhai and Python no longer see nulls** unless they declare `null_handling` as `user_handled`, and a call with the wrong number of arguments is refused. See [Plugins](#plugins).
 - **Decode a trigger's `old_value` with the CypherValue codec.** It was JSON. See [Plugins](#plugins).
 - **Counts over `JSON` and undeclared properties can drop.** A null counted as a value once it was flushed, in every release up to 6.0.0. See [Values and types](#values-and-types).
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
@@ -279,6 +280,13 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **Only the declarer, or a principal with `dbms`, replaces or drops a declaration.** Others get `UniError::AuthorizationDenied`. A session without a principal is the declarer `anonymous`. With no policy registered everyone has `dbms`.
 - **Built-in and natively registered names cannot be declared**, in any case, nor anything under `uni.`; the declaration was recorded, and some of them replaced the built-in. A stored declaration of such a name is listed as inactive after the upgrade; drop it and declare it under a name of your own. Names that differ in case only are one name.
 - **The local name of a declared function no longer replaces another function.** `acme.head` was called by every `head()`. `price()` still calls `acme.price` when nothing else is named `price`; use the full name.
+- **A call must have the number of arguments the plugin declares.** Too few or too many are refused before the statement runs, also by `EXPLAIN`, with `SyntaxError: InvalidNumberOfArguments` and the signature: for functions, aggregates, window functions, procedures, algorithms, declared procedures and the engine's own procedures. Extra arguments were ignored, missing ones read as null or failed inside the plugin. An omitted argument with a declared default takes it. An algorithm that declares no arguments still takes any.
+- **A declared null policy is honoured.** Under `propagate` a function answers null for the row, an aggregate skips the row and a procedure yields no rows, without a call; whether that held depended on how the query ran. It is the default for functions and aggregates, also of Rhai and Python plugins, whose code was called with a null. Declare `null_handling` as `user_handled` to go on receiving nulls; it is the default for procedures.
+- **A procedure result without a declared column is an error**, not null in every row.
+- **An unknown `determinism`, and a field of a Rhai manifest that the loader does not know, are refused** when the plugin is loaded. So are an algorithm's repeated yield and a `nodeId` yield that is not `int`.
+- **A declared procedure takes the arguments it names.** `uni.plugin.declareProcedure` has a sixth argument, `arg_names_json`, and the body reads them as parameters. A call that passes an argument the declaration does not name is refused; it was ignored.
+- **A Locy aggregate that is not commutative and associative is refused.** `FOLD` gives an aggregate its rows in no particular order.
+- **A trigger's property list is enforced.** `TriggerSubscription::properties` was ignored: a trigger on `x` also fired when `y` changed. It now gets an update only when a listed property has another value than before the transaction. A subscription to `PROPERTY_CHANGE` alone, which never fired, is refused; use `NODE_UPDATE` or `EDGE_UPDATE` with a list.
 - **Trigger declarations are validated.** A malformed event filter or a `WHEN` predicate that does not compile is refused. A stored trigger with a malformed filter is listed inactive; drop and re-declare it.
 - **A read-mode procedure that declares writes is refused.** Declare it in write mode, and do not use `ExternalIo` to mark nondeterminism.
 - **Guest errors keep the guest's code** (`0x100` and above). Other guest failures are `0x06`, and an exhausted budget is `0x04`. Match the code; the message text changed.
@@ -327,6 +335,8 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`AbduceQuery` and `ExplainRule` have no `return_clause`.**
 - **Value comparison is `uni_common::semantics`.** `expr_eval::cypher_eq`, `df_udfs::canonical_cypher_value` and `df_udfs::canonical_float` are removed: use `equals` and `equivalence_key`.
 - **`ProcedureSignature` requires `reads` and `NamedArgType` requires `names`**: what stored data the procedure reads, and which arguments name a label, an edge type, an index or a projection. Use `GraphReads::Nothing` and `ArgNames::Nothing` for a procedure that reads no graph data, and `GraphReads::Unlisted` for one that runs Cypher or reads data its signature does not list.
+- **Fields of plugin declarations that nothing read are removed**: `ProcedureSignature::{retry_contract, batch_input}` and `PredSignature::batch_hint`, with `RetryContract`, `BatchInputShape` and `BatchHint`. `ProcedureSignature` and `AggSignature` gain `null_handling`. `AggSignature::new` skips rows with a null; set `NullHandling::UserHandled` to receive them.
+- **`uni_plugin::call` decides** the number of arguments, defaults and nulls of a call. A host that calls plugins itself should use it.
 - **`ProcedureBodySynthesizer` and `TriggerBodySynthesizer` require `admit`**, which judges a declaration for the declaring principal, and `uni_bulk::BulkBackend` gains `authorize` (an `AuthorizeLoad`).
 - **Bulk and algorithm config types changed.** `BulkConfig::defer_*_indexes` are `Option<bool>`, `IndexRebuildTask` gains `kinds`, `LabelPropagationConfig` loses its write and seed-property fields, and `ProjectionInput`'s `include_reverse` is `Option<bool>`.
 - **`uni-store` adjacency reads take the caller's CSR leases**, and `warm_adjacency*` returns a `CsrLease`. Hold the lease while reading and pass it. `PropertyManager::new` takes a byte budget.
@@ -337,7 +347,7 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 - **`EpochFencedReload::wait_for_drain` and `DrainError::Timeout` are removed.** The wait never waited for anything.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
 - **`StorageBackend` requires the methods a wrapper must not forget**: `check_write_fence`, `attach_read_cut`, `lock_table_for_write`, `notify_table_created`, `stages_invisibly`, `discard_staged`, `hold_staged_files`, `delete_table_tag`, `at_table_versions`, `list_indexes`, `invalidate_cache` and `clear_cache`. So do `ForkBranching::discard_on_branch`, `DerivedFactSource`'s entity lookups, and `LocyExecutionContext`'s `is_cut_short`, `check_interrupt` and `base_state_token`. Forward each to the wrapped value, or state that there is nothing to do.
-- **`record_batches_to_locy_rows` returns a `Result`**, as do `PreExistingProbe::extend_with_l1` and `extend_edges_with_committed_state`. `uni_fork::diff::run_promote` takes the fork's name first, and `UidIndex::resolve_all_vids` returns `None` when the label has no index.
+- **`record_batches_to_locy_rows` returns a `Result`**, as do `PreExistingProbe::extend_with_l1`, which takes a `PropertyManager` instead of a `StorageManager`, and `extend_edges_with_committed_state`. `MutationEvents::from_l0_with_probe` also takes the properties that triggers list (`TriggerRouter::properties_watched`). `uni_fork::diff::run_promote` takes the fork's name first, and `UidIndex::resolve_all_vids` returns `None` when the label has no index.
 
 ## Security
 
@@ -514,6 +524,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - Every label of a multi-label vertex is auto-embedded, not only the first.
 - Values written outside Cypher are stored in their declared form, so their identity does not depend on the write path.
 - A flush replaces an updated vertex's inverted-index terms, and a `SET` keeps the vertex's `created_at`.
+- The pre-image a trigger or CDC output gets of a flushed vertex is its newest version. With several versions in storage it could be an older one, and an update of a flushed vertex without a declared label was reported as a create.
+- The event rows of a commit are in a fixed order, by id within each kind.
 - One trigger whose predicate does not compile no longer keeps the other triggers from firing, for a bulk load or during recovery. `recovery_trigger_skips()` lists it.
 
 #### Values and types
@@ -650,6 +662,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - **Indexes on more types.** Scalar indexes on `DATETIME`, `TIME`, `BTIC` and point properties, and on a key of a typed map (`n.m.k`), are built and used.
 - **Inverted and JSON full-text prefilters.** `ANY(x IN n.p WHERE x IN $list)` uses an inverted index, and `CONTAINS` on JSON uses a JSON full-text index. `uni.fts.query` searches JSON columns.
 - **Unique constraints in the schema builder**: `.unique(...)` on labels and edge types, in Rust and Python. `uni.schema.createConstraint` accepts edge types.
+- **An algorithm can return one row of text.** A plugin algorithm whose yields are all `string` returns them as its result, a string or a map, instead of a value per vertex, from every loader. See the [guide](https://rustic-ai.github.io/uni-db/plugins/graph-algorithms/#returning-one-row-of-text) (#376).
+- **`null_handling`** can be declared by Rhai and Python plugins, in `scalar_fn`, `aggregate_fn` and `procedure` of the sync and async API.
 - **Plugin management**: `Uni::plugins()` and `Uni::remove_plugin` cover plugins from every loader and are available in Python.
 - **`Session::cancel_handle()`** cancels a session's queries from code that has no access to the session.
 - **`UniBuilder::function(name, f)`** registers a custom function before the open, so trigger predicates can call it during recovery. `recovery_trigger_skips()` lists triggers that missed recovered commits.
