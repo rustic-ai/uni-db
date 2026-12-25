@@ -100,11 +100,10 @@ fn test_shift_right_zero() {
 fn test_bitwise_or_wrong_arg_count() {
     let result = eval_scalar_function("uni_bitwise_or", &[unival!(5)], None);
     assert!(result.is_err());
+    let message = result.unwrap_err().to_string();
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("exactly 2 arguments")
+        message.contains("uni_bitwise_or") && message.contains("takes 2 arguments, got 1;"),
+        "{message}"
     );
 }
 
@@ -131,11 +130,10 @@ fn test_bitwise_xor_non_integer() {
 fn test_bitwise_not_wrong_arg_count() {
     let result = eval_scalar_function("uni_bitwise_not", &[unival!(5), unival!(3)], None);
     assert!(result.is_err());
+    let message = result.unwrap_err().to_string();
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("exactly 1 argument")
+        message.contains("uni_bitwise_not") && message.contains("takes 1 argument, got 2;"),
+        "{message}"
     );
 }
 
