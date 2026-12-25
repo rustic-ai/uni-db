@@ -292,6 +292,90 @@ async fn an_integer_a_window_or_an_aggregate_hands_out_is_signed() -> Result<()>
     Ok(())
 }
 
+/// The default of `lag` and `lead` is returned as written, whatever the type of
+/// the values beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_of_lag_and_lead_keeps_its_type() -> Result<()> {
+    let params = Params::from([
+        ("int".to_owned(), Value::Int(-2)),
+        ("float".to_owned(), Value::Float(2.5)),
+        ("text".to_owned(), Value::String("none".to_owned())),
+        ("none".to_owned(), Value::Null),
+        (
+            "list".to_owned(),
+            Value::List(vec![Value::Int(1), Value::String("a".to_owned())]),
+        ),
+    ]);
+    let defaults = [
+        "0",
+        "-1",
+        "0.5",
+        "2.0",
+        "true",
+        "'none'",
+        "null",
+        "1 + 1",
+        "[1, 'a']",
+        "{a: 1}",
+        "date('2020-01-01')",
+        "datetime('2020-01-01T00:00:00Z')",
+        "duration('P1D')",
+        "$int",
+        "$float",
+        "$text",
+        "$none",
+        "$list",
+    ];
+    let mut wrong = Vec::new();
+    for (declared, flushed) in [(false, false), (true, true)] {
+        let db = stored(declared, flushed).await?;
+        let session = db.session();
+        let ask = async |query: &str| {
+            column(&session, query, &params)
+                .await
+                .map_err(|e| anyhow::anyhow!("{query}: {e}"))
+        };
+        for operand in [
+            "n.i",
+            "n.i * 1.5",
+            "n.s",
+            "n.i > 1",
+            "n.l",
+            "n.gone",
+            "null",
+            "date({year: 2000 + n.i})",
+            "datetime({year: 2000 + n.i})",
+            "duration({days: n.i})",
+        ] {
+            let rows = ask(&format!("MATCH (n:W) RETURN {operand} AS v ORDER BY n.i")).await?;
+            for default in defaults {
+                let written = ask(&format!("RETURN {default} AS v")).await?;
+                let lag = [&written[..], &rows[..2]].concat();
+                let lead = [&rows[1..], &written[..]].concat();
+                for (function, want) in [("lag", lag), ("lead", lead)] {
+                    for before in ["", "CALL uni.admin.compactionStatus() YIELD l1_runs "] {
+                        let query = format!(
+                            "{before}MATCH (n:W) RETURN {function}({operand}, 1, {default}) \
+                             OVER (ORDER BY n.i) AS v ORDER BY n.i"
+                        );
+                        // By their texts, in which 1 is not 1.0.
+                        let want = format!("{want:?}");
+                        match ask(&query).await {
+                            Ok(got) if format!("{got:?}") == want => {}
+                            got => wrong.push(format!("{query}: {got:?}, not {want}")),
+                        }
+                    }
+                }
+            }
+        }
+        let query = "MATCH (n:W) RETURN lag(n.i, 1, 0.5) OVER (ORDER BY n.i) + 1 AS v ORDER BY n.i";
+        let want = [Value::Float(1.5), Value::Int(2), Value::Int(3)];
+        assert_eq!(ask(query).await?, want, "{query}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// What a `DISTINCT` projects can be sorted on as it is written, whole or as a
 /// part, whether it is computed for a row, a group or a window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

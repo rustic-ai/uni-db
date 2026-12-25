@@ -4463,7 +4463,9 @@ own projection and `ORDER BY` read each window as the column the node computed,
 and the clause's `WHERE` and later clauses use its alias
 (`WITH n, ROW_NUMBER() OVER (...) AS rn WHERE rn <= 3` is top-N per group).
 A window that numbers rows is cast from DataFusion's `UInt64` to `Int64` above the
-operator: `UInt64` is the engine's type of ids, never of a value.
+operator: `UInt64` is the engine's type of ids, never of a value. `lag` and `lead`
+with a default of another type than their argument run over Cypher values, as the
+branches of a `CASE` do (`keep_type_of_default`); DataFusion casts the default.
 
 When the clause aggregates, the Window node runs over the output of the
 `Aggregate`: a window item is neither a grouping key nor an aggregate, the

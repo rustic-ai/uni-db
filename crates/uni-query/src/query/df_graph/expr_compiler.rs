@@ -322,7 +322,7 @@ impl PhysicalExpr for ToCypherValueExpr {
 }
 
 /// `expr` as a Cypher value, unless it already is one.
-fn as_cypher_value(
+pub(crate) fn as_cypher_value(
     expr: Arc<dyn PhysicalExpr>,
     schema: &Schema,
 ) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {

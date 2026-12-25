@@ -331,30 +331,56 @@ fn sum_of_nothing_is_zero(
     ))
 }
 
-/// The constant `expr` in the encoding of any value.
+/// The arguments of `lag` or `lead` with a default that keeps its type.
 ///
-/// It stands in for a value of an encoded column. DataFusion casts the default
-/// of `lag` and `lead` to the column's type, which made the bytes of the integer
-/// the encoding. Null and what is no literal are returned as they are.
+/// DataFusion casts the default to the column's type, which made 0.5 an integer
+/// 0, `true` a 1 and a text an error. Where the types differ, both become Cypher
+/// values, as the branches of a `CASE` do.
 ///
 /// # Errors
 ///
-/// For a literal that is no Cypher value.
-fn encoded_constant(
+/// If the default cannot be evaluated.
+fn keep_type_of_default(
+    args: &mut [Arc<dyn datafusion::physical_expr::PhysicalExpr>],
+    schema: &Schema,
+) -> Result<()> {
+    use crate::query::df_graph::expr_compiler::as_cypher_value;
+    let [column, _, default] = args else {
+        return Ok(());
+    };
+    *default = evaluated_constant(default)?;
+    let column_type = column.data_type(schema)?;
+    let default_type = default.data_type(schema)?;
+    if column_type == default_type || column_type.is_null() || default_type.is_null() {
+        return Ok(());
+    }
+    *column = as_cypher_value(Arc::clone(column), schema)?;
+    *default = evaluated_constant(&as_cypher_value(Arc::clone(default), schema)?)?;
+    Ok(())
+}
+
+/// `expr`, which reads no column, as a literal. A null has the type `Null`.
+///
+/// # Errors
+///
+/// If `expr` cannot be evaluated.
+fn evaluated_constant(
     expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
 ) -> Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+    use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
     use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Literal, lit};
-    match expr.downcast_ref::<Literal>().map(Literal::value) {
-        None | Some(ScalarValue::LargeBinary(_)) => Ok(Arc::clone(expr)),
-        Some(value) if value.is_null() => Ok(Arc::clone(expr)),
-        Some(value) => {
-            let value = uni_query_functions::df_udfs::scalar_to_value(value)?;
-            Ok(lit(ScalarValue::LargeBinary(Some(
-                uni_common::cypher_value_codec::encode(&value),
-            ))))
-        }
-    }
+    use datafusion::physical_expr::expressions::lit;
+    let row = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let value = ScalarValue::try_from_array(&expr.evaluate(&row)?.into_array(1)?, 0)?;
+    Ok(lit(if value.is_null() {
+        ScalarValue::Null
+    } else {
+        value
+    }))
 }
 
 /// Tags each row entering an `OPTIONAL MATCH` with a unique id, when this
@@ -8699,11 +8725,8 @@ impl HybridPhysicalPlanner {
                     .collect::<Result<Vec<_>>>()?
             };
 
-            if let ("lag" | "lead", [column, _, default]) =
-                (name_lower.as_str(), physical_args.as_mut_slice())
-                && column.data_type(&input_schema)? == DataType::LargeBinary
-            {
-                *default = encoded_constant(default)?;
+            if matches!(name_lower.as_str(), "lag" | "lead") {
+                keep_type_of_default(&mut physical_args, &input_schema)?;
             }
 
             // Over a column of any value, `min` and `max` order the values, where
