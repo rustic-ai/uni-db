@@ -23,6 +23,7 @@ mod check;
 mod equality;
 mod functions;
 mod kernels;
+mod one_evaluator;
 mod order;
 mod truth;
 
