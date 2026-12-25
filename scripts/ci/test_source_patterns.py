@@ -142,6 +142,14 @@ MUST_REPORT = [
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/builders.rs:15",
     "raw-seconds: `try_from_secs_f64(` at bindings/uni-db/src/builders.rs:19",
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/convert.rs:8",
+    # gated-test.
+    "gated-test: docs/local_ci_runbook.md does not run the failpoints filter",
+    "gated-test: `gated_by_its_attribute` (crates/demo/tests/gated.rs:4, package demo)",
+    "gated-test: `gated_by_its_module::inner` (crates/demo/tests/gated.rs:9",
+    "gated-test: `gated_by_its_file::in_file` (crates/demo/tests/common/file_gate.rs:4",
+    "gated-test: `gated_by_its_mod_line::below_a_gated_mod_line`",
+    "gated-test: `nightly_model::not_ignored_so_nightly_skips_it`",
+    "gated-test: `other_package_resilience` (crates/uni-bulk/tests/gated.rs:4, package uni-bulk)",
 ]
 MUST_NOT_REPORT = [
     # A constant path, one in prose, a list of text and one in a unit test.
@@ -270,6 +278,15 @@ MUST_NOT_REPORT = [
     "bindings/uni-db/src/convert.rs:4",
     "bindings/uni-db/src/builders.rs:12",
     "bindings/uni-db/src/builders.rs:28",
+    # gated-test: selected by the filter or by the nightly command, not gated, no test.
+    "nightly_model::ignored_and_run_nightly",
+    "resilience::named_by_its_module",
+    "named_itself_resilience",
+    "only_without_the_feature",
+    "in_every_test_build",
+    "`ungated`",
+    "gated_helper",
+    "gated_in_prose",
 ]
 
 

@@ -1,0 +1,10 @@
+# Rule `gated-test` reads the filter of the one command that builds with the feature.
+jobs:
+  failpoints:
+    steps:
+      # cargo nextest run -p demo --features failpoints -E 'test(/in_a_comment/)'
+      - run: |
+          cargo nextest run -p demo \
+            --features failpoints --run-ignored all \
+            -E 'test(/resilience|recovery/)'
+      - run: cargo nextest run -p demo -E 'test(/without_the_feature/)'

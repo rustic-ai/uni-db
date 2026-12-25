@@ -297,6 +297,16 @@ allowlist entry carrying its reason. The rules:
                       value, and a panic reaches Python as an exception that
                       `except Exception` does not catch (40 sites).
 
+  gated-test          a `#[test]` / `#[tokio::test]` compiled only with
+                      `feature = "failpoints"` (its own attribute, an
+                      enclosing `mod`, the file's `#![cfg]`, or the gate on
+                      its `mod` line) has a path that pr.yml's failpoints job
+                      selects, in a package the job builds. The filter is read
+                      from pr.yml, and the runbook's copy must equal it. An
+                      ignored test may be selected by nightly.yml's failpoints
+                      command instead. A gated test outside the filter is
+                      compiled by one job and run by none (48 were).
+
 For failpoint-registry, the Rust test
 `fault_model::registry::failpoint_registry_is_complete` checks the same thing
 from inside the test binary; this guard runs without a build,
@@ -2387,6 +2397,197 @@ def check_silent_defaults(root: Path) -> list[str]:
     return problems
 
 
+GATED_FEATURE = "failpoints"
+PR_WORKFLOW = Path(".github/workflows/pr.yml")
+NIGHTLY_WORKFLOW = Path(".github/workflows/nightly.yml")
+RUNBOOK = Path("docs/local_ci_runbook.md")
+# `mod name;`, `mod name {` or `fn name`; a macro's `fn $name` counts too.
+MOD_OR_FN = re.compile(r"\bmod\s+(\w+)\s*([;{])|\bfn\s+(\$?\w+)")
+ITEM_QUALIFIERS = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?$")
+CFG_TERM = re.compile(r'\s*(?:(all|any|not)\s*\(|(\w+)(?:\s*=\s*"([^"]*)")?)')
+TEST_ATTR = re.compile(r"(?:\w+\s*::\s*)*test\s*(?:\(|$)")
+
+
+def cfg_without_feature(expr: str, at: int = 0) -> tuple[bool | None, int]:
+    """What `expr` says in a test build without `failpoints`, and where it ends.
+
+    `None` when it depends on something else (`unix`, another feature)."""
+    m = CFG_TERM.match(expr, at)
+    if not m:
+        return None, len(expr)
+    at = m.end()
+    if not m.group(1):
+        if m.group(2) == "feature" and m.group(3) == GATED_FEATURE:
+            return False, at
+        return (True if m.group(2) == "test" else None), at
+    values = []
+    while at < len(expr):
+        if expr[at] == ")":
+            at += 1
+            break
+        if expr[at] in " \t\n,":
+            at += 1
+            continue
+        value, at = cfg_without_feature(expr, at)
+        values.append(value)
+    if m.group(1) == "not":
+        return (None if values[0] is None else not values[0]), at
+    decided = m.group(1) == "any"
+    if decided in values:
+        return decided, at
+    return (None if None in values else not decided), at
+
+
+def is_gated(attrs: list[str]) -> bool:
+    """Whether one of `attrs` compiles its item out without `failpoints`."""
+    return any(
+        cfg_without_feature(m.group(1))[0] is False
+        for m in (re.match(r"cfg\s*\((.*)\)\s*$", a, re.S) for a in attrs)
+        if m
+    )
+
+
+def outer_attributes(text: str, code: str, at: int) -> list[str]:
+    """The attributes directly above the item whose keyword is at `at`.
+
+    `code` is `text` with its literals blanked, so doc comments between the
+    attributes read as space."""
+    window = max(0, at - 80)
+    at = window + ITEM_QUALIFIERS.search(code[window:at]).start()
+    out = []
+    while True:
+        while at > 0 and code[at - 1].isspace():
+            at -= 1
+        if at == 0 or code[at - 1] != "]":
+            return out
+        end, depth, i = at - 1, 0, at - 1
+        while i >= 0:
+            depth += {"]": 1, "[": -1}.get(code[i], 0)
+            if depth == 0:
+                break
+            i -= 1
+        if i < 1 or code[i - 1] != "#":
+            return out
+        out.append(text[i + 1 : end].strip())
+        at = i - 1
+
+
+def inner_attributes(text: str, code: str) -> list[str]:
+    """The file's `#![..]` attributes."""
+    out = []
+    for m in re.finditer(r"#!\[", code):
+        depth, i = 1, m.end()
+        while depth and i < len(code):
+            depth += {"[": 1, "]": -1}.get(code[i], 0)
+            i += 1
+        out.append(text[m.end() : i - 1].strip())
+    return out
+
+
+def gated_tests(
+    file: Path, mods: list[str], gated: bool, is_root: bool, problems: list[str]
+) -> list[tuple[str, bool, Path, int]]:
+    """(test path, is ignored, file, line) of every gated test of `file` and
+    of the modules it declares. `mods` is its module path."""
+    text = file.read_text(encoding="utf-8", errors="replace")
+    code = blank_literals(text)
+    gated = gated or is_gated(inner_attributes(text, code))
+    own_dir = file.parent if is_root or file.name == "mod.rs" else file.parent / file.stem
+    out = []
+    blocks: list[tuple[int, str, bool]] = []  # (end, name, gated) of each open `mod {`
+    for m in MOD_OR_FN.finditer(code):
+        while blocks and blocks[-1][0] <= m.start():
+            blocks.pop()
+        attrs = outer_attributes(text, code, m.start())
+        here = gated or any(b[2] for b in blocks) or is_gated(attrs)
+        inline = [b[1] for b in blocks]
+        line = text.count("\n", 0, m.start()) + 1
+        if m.group(3):
+            if here and any(TEST_ATTR.match(a) for a in attrs):
+                ignored = any(re.match(r"ignore\b", a) for a in attrs)
+                out.append(("::".join([*mods, *inline, m.group(3)]), ignored, file, line))
+            continue
+        name = m.group(1)
+        if m.group(2) == "{":
+            blocks.append((block_end(code, m.end() - 1), name, here))
+            continue
+        base = own_dir.joinpath(*inline)
+        named = [re.match(r'path\s*=\s*"([^"]*)"', a) for a in attrs]
+        paths = [(base if inline else file.parent) / n.group(1) for n in named if n]
+        found = next(
+            (p for p in paths or [base / f"{name}.rs", base / name / "mod.rs"] if p.is_file()),
+            None,
+        )
+        if found is None:
+            problems.append(f"gated-test: cannot find the file of `mod {name};` ({file}:{line})")
+            continue
+        out += gated_tests(found, [*mods, *inline, name], here, False, problems)
+    return out
+
+
+def failpoint_lanes(path: Path) -> list[tuple[set[str], str | None]]:
+    """(packages, `-E` filter) of every `cargo nextest run` in `path` that
+    builds with `failpoints`."""
+    if not path.is_file():
+        return []
+    text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+    out = []
+    for m in re.finditer(r"^[^#\n]*?\bcargo nextest run\b(.*)$", text, re.M):
+        command = m.group(1)
+        if re.search(rf"--features[ =]\S*\b{GATED_FEATURE}\b", command):
+            flt = re.search(r"-E '([^']*)'", command)
+            out.append((set(re.findall(r"-p (\S+)", command)), flt and flt.group(1)))
+    return out
+
+
+def check_gated_tests(root: Path) -> list[str]:
+    problems: list[str] = []
+    lanes = failpoint_lanes(root / PR_WORKFLOW)
+    if len(lanes) != 1:
+        return [
+            f"gated-test: {PR_WORKFLOW} has {len(lanes)} `cargo nextest run` commands with "
+            f"`--features {GATED_FEATURE}`; the rule reads the filter of exactly one"
+        ]
+    nightly = failpoint_lanes(root / NIGHTLY_WORKFLOW)
+    selects = []
+    for packages, flt in lanes + nightly:
+        one = re.fullmatch(r"test\(/(.*)/\)", flt or "")
+        if not one:
+            return [f"gated-test: cannot read the failpoints filter {flt!r}: not `test(/../)`"]
+        selects.append((packages, re.compile(one.group(1))))
+    copies = [flt for _, flt in failpoint_lanes(root / RUNBOOK)]
+    if lanes[0][1] not in copies:
+        problems.append(
+            f"gated-test: {RUNBOOK} does not run the failpoints filter of {PR_WORKFLOW}: "
+            f"{lanes[0][1]}"
+        )
+    for crate in sorted(p for scan in SCAN_ROOTS for p in (root / scan).glob("*") if p.is_dir()):
+        manifest = crate / "Cargo.toml"
+        name = manifest.is_file() and re.search(
+            r'^name\s*=\s*"([^"]+)"', manifest.read_text(encoding="utf-8"), re.M
+        )
+        package = name.group(1) if name else crate.name
+        if not any(
+            f'"{GATED_FEATURE}"' in p.read_text(encoding="utf-8", errors="replace")
+            for p in crate.rglob("*.rs")
+        ):
+            continue
+        targets = [crate / "src/lib.rs", crate / "src/main.rs"]
+        for pattern in ("src/bin/*.rs", "tests/*.rs", "tests/*/main.rs"):
+            targets += sorted(crate.glob(pattern))
+        for target in targets:
+            if not target.is_file():
+                continue
+            for test, ignored, file, line in gated_tests(target, [], False, True, problems):
+                usable = selects if ignored else selects[:1]
+                if not any(package in packages and r.search(test) for packages, r in usable):
+                    problems.append(
+                        f"gated-test: `{test}` ({file.relative_to(root)}:{line}, package "
+                        f"{package}) needs `{GATED_FEATURE}` and no job runs it"
+                    )
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -2431,6 +2632,7 @@ def main() -> int:
     swallow_problems = check_swallowed_lookups(root)
     default_problems = check_silent_defaults(root)
     query_text_problems = check_query_text(root)
+    gated_test_problems = check_gated_tests(root)
     problems = (
         failpoint_problems
         + query_text_problems
@@ -2459,6 +2661,7 @@ def main() -> int:
         + file_name_problems
         + swallow_problems
         + default_problems
+        + gated_test_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -2610,6 +2813,12 @@ def main() -> int:
                 "\nfix: `let notified = notify.notified(); tokio::pin!(notified); "
                 "notified.as_mut().enable();`, then check the condition, then await"
             )
+        if gated_test_problems:
+            print(
+                "\nfix: end the test's or its module's name in `_resilience`, or put it in a "
+                "`mod resilience`, so that pr.yml's failpoints job selects it; copy a changed "
+                f"filter to {RUNBOOK}"
+            )
         if raw_seconds_problems:
             print("\nfix: convert the caller's seconds with `convert::duration_from_seconds`")
         if file_name_problems:
@@ -2643,6 +2852,7 @@ def main() -> int:
         f"no failed lookup read as absence outside {len(SWALLOW_ALLOWLIST)} allowlisted "
         f"functions; "
         f"no silent trait default ({len(SILENT_DEFAULT_ALLOWLIST)} allowlisted); "
+        f"every test behind `{GATED_FEATURE}` is run by a job; "
         f"every ExecutionPlan is metered ({len(METERED_ALLOWLIST)} allowlisted); "
         f"inputs consumed: {kinds.count('destructure')} exhaustive destructures "
         f"({kinds.count('pending')} pending), {kinds.count('options')} option-map parsers, "
