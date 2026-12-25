@@ -114,6 +114,36 @@ fn cases() -> Vec<Case> {
             literal: None,
         },
         Case {
+            expr: "abs(-n.id)",
+            expected: Value::Int(1),
+            literal: Some("1"),
+        },
+        Case {
+            expr: "abs(-2.5)",
+            expected: Value::Float(2.5),
+            literal: Some("2.5"),
+        },
+        Case {
+            expr: "sign(-n.id)",
+            expected: Value::Int(-1),
+            literal: Some("-1"),
+        },
+        Case {
+            expr: "reverse([1, 2])",
+            expected: list(vec![Value::Int(2), Value::Int(1)]),
+            literal: Some("[2, 1]"),
+        },
+        Case {
+            expr: "reverse('ab')",
+            expected: Value::String("ba".to_string()),
+            literal: Some("'ba'"),
+        },
+        Case {
+            expr: "ln(n.id)",
+            expected: Value::Float(0.0),
+            literal: Some("0.0"),
+        },
+        Case {
             expr: "date('2020-01-02')",
             expected: Value::Temporal(uni_db::common::TemporalValue::Date {
                 days_since_epoch: 18263,

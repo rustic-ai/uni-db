@@ -30,8 +30,8 @@ pub(crate) mod statement_scope;
 // Re-export leaves from uni-query-functions so external code keeps
 // working without path changes.
 pub use uni_query_functions::{
-    cypher_type_coerce, datetime, df_expr, df_udfs, expr_eval, function_props, fusion, pushdown,
-    rewrite, similar_to, spatial,
+    cypher_type_coerce, datetime, df_expr, df_udfs, expr_eval, function_props, functions, fusion,
+    pushdown, rewrite, similar_to, spatial,
 };
 
 /// Supported window function names (uppercase).

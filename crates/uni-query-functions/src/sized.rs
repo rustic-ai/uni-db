@@ -154,24 +154,9 @@ const GUARDED: &[(&str, RowBytes)] = &[
     ("repeat", |a, row| {
         Ok(a[1].count(row)?.saturating_mul(a[0].bytes(row)))
     }),
-    ("replace", |a, row| {
-        let (Some(text), Some(from)) = (a[0].text(row), a[1].text(row)) else {
-            return Ok(0);
-        };
-        Ok(replaced_len(text, from, a[2].bytes(row)))
-    }),
     ("rpad", padded),
     ("translate", |a, row| Ok(a[0].bytes(row).saturating_mul(4))),
 ];
-
-/// Bytes of `text` with every `from` replaced by `to` bytes.
-#[must_use]
-pub fn replaced_len(text: &str, from: &str, to: usize) -> usize {
-    text.matches(from)
-        .count()
-        .saturating_mul(to)
-        .saturating_add(text.len())
-}
 
 fn sum(args: &[Arg], row: usize) -> usize {
     args.iter()
@@ -435,7 +420,7 @@ mod tests {
 
     fn call(name: &str, args: Vec<ScalarValue>) -> DFResult<ScalarValue> {
         let ctx = SessionContext::new();
-        register(&ctx)?;
+        crate::df_udfs::register_cypher_udfs(&ctx)?;
         let udf = Arc::clone(&ctx.state().scalar_functions()[name]);
         let types: Vec<DataType> = args.iter().map(ScalarValue::data_type).collect();
         let arg_fields: Vec<FieldRef> = types

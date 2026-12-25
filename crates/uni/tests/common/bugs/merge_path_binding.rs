@@ -279,7 +279,7 @@ async fn length_rejects_a_value_with_no_length() -> Result<()> {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            msg.contains("not supported") || msg.contains("unsupported type"),
+            msg.contains("TypeError: InvalidArgumentValue - length() takes"),
             "{call} should be a type error, got: {msg:?}"
         );
     }

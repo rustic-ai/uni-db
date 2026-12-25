@@ -2689,7 +2689,8 @@ pub(crate) fn evaluate_simple_expr(
 
         Expr::UnaryOp { op, expr: inner } => {
             let value = evaluate_simple_expr(inner, params, outer_values, functions)?;
-            eval_simple_unary(op, value)
+            uni_query_functions::expr_eval::eval_unary_op(op, &value)
+                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
         }
 
         Expr::BinaryOp { left, op, right } => {
@@ -2725,25 +2726,6 @@ pub(crate) fn evaluate_simple_expr(
             "Unsupported expression type for procedure argument: {:?}",
             expr
         ))),
-    }
-}
-
-/// Applies `-` or `NOT` to an evaluated constant, with Cypher's NULL rules.
-///
-/// `-i64::MIN` is an overflow error rather than a wrapped value.
-fn eval_simple_unary(op: &uni_cypher::ast::UnaryOp, value: Value) -> DFResult<Value> {
-    use uni_cypher::ast::UnaryOp;
-    let err = |msg: String| datafusion::error::DataFusionError::Execution(msg);
-    match (op, value) {
-        (_, Value::Null) => Ok(Value::Null),
-        (UnaryOp::Neg, Value::Int(i)) => i
-            .checked_neg()
-            .map(Value::Int)
-            .ok_or_else(|| err(format!("integer overflow negating {i}"))),
-        (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
-        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (UnaryOp::Neg, other) => Err(err(format!("cannot negate {other:?}"))),
-        (UnaryOp::Not, other) => Err(err(format!("NOT requires a boolean, got {other:?}"))),
     }
 }
 

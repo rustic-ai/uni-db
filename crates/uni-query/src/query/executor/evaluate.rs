@@ -19,14 +19,14 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
 use uni_common::{Edge, Node, Params, Value};
-use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query, UnaryOp};
+use uni_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query};
 use uni_cypher::visit::Mentions;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
 use super::core::Executor;
 use crate::query::datetime::parse_datetime_utc;
-use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_vector_similarity};
+use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_unary_op, eval_vector_similarity};
 
 /// Convert a `Value` to `chrono::DateTime<Utc>`, handling both `Value::Temporal` and `Value::String`.
 fn value_to_datetime_utc(val: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -975,33 +975,7 @@ impl Executor {
                 }
                 Expr::UnaryOp { op, expr } => {
                     let val = this.eval(expr, scope, prop_manager, params, ctx).await?;
-                    match op {
-                        UnaryOp::Not => {
-                            // Three-valued logic: NOT null = null
-                            match val.as_bool() {
-                                Some(b) => Ok(Value::Bool(!b)),
-                                None if val.is_null() => Ok(Value::Null),
-                                None => Err(anyhow!(
-                                    "InvalidArgumentType: NOT requires a boolean argument"
-                                )),
-                            }
-                        }
-                        UnaryOp::Neg => {
-                            // `-null` is null, like every other arithmetic
-                            // operator on a null operand.
-                            if val.is_null() {
-                                Ok(Value::Null)
-                            } else if let Some(i) = val.as_i64() {
-                                i.checked_neg().map(Value::Int).ok_or_else(|| {
-                                    anyhow!("ArithmeticError: integer overflow negating {i}")
-                                })
-                            } else if let Some(f) = val.as_f64() {
-                                Ok(Value::Float(-f))
-                            } else {
-                                Err(anyhow!("Cannot negate non-numeric value: {:?}", val))
-                            }
-                        }
-                    }
+                    eval_unary_op(op, &val)
                 }
                 Expr::IsNull(expr) => {
                     let val = this.eval(expr, scope, prop_manager, params, ctx).await?;

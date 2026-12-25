@@ -132,7 +132,10 @@ pub(crate) fn is_numeric_type(dt: &DataType) -> bool {
 
 /// Returns true if the DataType represents a string type in Cypher.
 pub(crate) fn is_string_type(dt: &DataType) -> bool {
-    matches!(dt, DataType::Utf8 | DataType::LargeUtf8)
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

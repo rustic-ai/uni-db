@@ -781,9 +781,11 @@ ORDER BY venue_rank
 
 ## Scalar Functions
 
-Uni provides a comprehensive set of scalar functions for data transformation.
+Uni provides a comprehensive set of scalar functions for data transformation. A call with too few or too many arguments is a syntax error.
 
 ### String Functions
+
+String functions take strings: `NULL` gives `NULL`, and any other value is a type error, so write `toUpper(toString(n.year))`. The start, length and count arguments must be non-negative integers.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -813,13 +815,14 @@ Math functions take numbers: `NULL` gives `NULL`, and any other value (a string,
 | `ceil(n)` | Round up | `RETURN ceil(4.2)` → `5` |
 | `floor(n)` | Round down | `RETURN floor(4.8)` → `4` |
 | `round(n)` | Round to nearest | `RETURN round(4.5)` → `5` |
-| `sqrt(n)` | Square root | `RETURN sqrt(16)` → `4` |
+| `sqrt(n)` | Square root; `NULL` for a negative number | `RETURN sqrt(16)` → `4` |
 | `sign(n)` | Sign (-1, 0, 1) | `RETURN sign(-5)` → `-1` |
-| `log(n)` | Natural logarithm | `RETURN log(2.718)` → `~1` |
-| `log10(n)` | Base-10 logarithm | `RETURN log10(100)` → `2` |
+| `log(n)` / `ln(n)` | Natural logarithm; `NULL` unless `n` is above 0 | `RETURN log(2.718)` → `~1` |
+| `log10(n)` | Base-10 logarithm; `NULL` unless `n` is above 0 | `RETURN log10(100)` → `2` |
 | `exp(n)` | e^n | `RETURN exp(1)` → `~2.718` |
 | `power(base, exp)` / `pow(base, exp)` | Exponentiation of any numbers, always a float; `base ^ exp` is the operator form | `RETURN pow(2, 3)` → `8.0`; `RETURN 2 ^ 3` → `8.0` |
 | `sin(n)`, `cos(n)`, `tan(n)` | Trigonometric | `RETURN sin(0)` → `0` |
+| `asin(n)`, `acos(n)`, `atan(n)` | Inverse trigonometric; `asin` and `acos` give `NULL` outside -1 to 1 | `RETURN asin(0)` → `0` |
 
 ### List Functions
 

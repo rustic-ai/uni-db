@@ -22,6 +22,7 @@
 mod check;
 mod equality;
 mod functions;
+mod kernels;
 mod order;
 mod truth;
 

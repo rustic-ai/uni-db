@@ -19,7 +19,7 @@ use crate::datetime::{
 };
 use crate::df_udfs::checked_int_op;
 use crate::spatial::eval_spatial_function;
-use uni_cypher::ast::BinaryOp;
+use uni_cypher::ast::{BinaryOp, UnaryOp};
 
 /// Evaluate a binary operation on two already-evaluated values.
 ///
@@ -851,6 +851,55 @@ fn duration_to_value(result: CypherDuration, is_temporal: bool) -> Value {
     }
 }
 
+/// Evaluates `NOT x` or `-x`. Null in, null out.
+///
+/// A duration negates by component (Temporal8 \[6\]).
+///
+/// # Errors
+///
+/// `NOT` of what is no boolean, and `-` of what is neither a number nor a
+/// duration or whose negative the type cannot hold.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::Value;
+/// use uni_cypher::ast::UnaryOp;
+/// use uni_query_functions::expr_eval::eval_unary_op;
+///
+/// assert_eq!(eval_unary_op(&UnaryOp::Neg, &Value::Int(1))?, Value::Int(-1));
+/// assert!(eval_unary_op(&UnaryOp::Neg, &Value::Int(i64::MIN)).is_err());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn eval_unary_op(op: &UnaryOp, value: &Value) -> Result<Value> {
+    let overflow = || anyhow!("ArithmeticError: integer overflow negating {value:?}");
+    match (op, value) {
+        (_, Value::Null) => Ok(Value::Null),
+        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+        (UnaryOp::Not, _) => Err(anyhow!(
+            "InvalidArgumentType: NOT requires boolean, got {value:?}"
+        )),
+        (UnaryOp::Neg, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(overflow),
+        (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+        (
+            UnaryOp::Neg,
+            Value::Temporal(TemporalValue::Duration {
+                months,
+                days,
+                nanos,
+            }),
+        ) => {
+            let part = |i: &i64| i.checked_neg().ok_or_else(overflow);
+            Ok(Value::Temporal(TemporalValue::Duration {
+                months: part(months)?,
+                days: part(days)?,
+                nanos: part(nanos)?,
+            }))
+        }
+        (UnaryOp::Neg, _) => Err(anyhow!("Cannot negate non-numeric value: {value:?}")),
+    }
+}
+
 /// Evaluate multiplication with duration support.
 fn eval_mul(left: &Value, right: &Value) -> Result<Value> {
     if left.is_null() || right.is_null() {
@@ -900,7 +949,9 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
         return if *r == 0 {
             Err(anyhow!("Division by zero"))
         } else {
-            Ok(Value::Int(l / r))
+            checked_int_op(*l, *r, &BinaryOp::Div)
+                .map(Value::Int)
+                .ok_or_else(|| anyhow!("integer overflow"))
         };
     }
 
@@ -1378,7 +1429,14 @@ fn eval_last(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_length(arg: &Value) -> Result<Value> {
+fn length_type_error(value: &Value) -> anyhow::Error {
+    anyhow!(
+        "TypeError: InvalidArgumentValue - length() takes a path, a list or a string, not a {}",
+        cypher_type_name(value)
+    )
+}
+
+pub(crate) fn eval_length(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::Int(arr.len() as i64)),
         Value::Vector(v) => Ok(Value::Int(v.len() as i64)),
@@ -1395,10 +1453,10 @@ fn eval_length(arg: &Value) -> Result<Value> {
             {
                 return Ok(Value::Int(rels.len() as i64));
             }
-            Ok(Value::Null)
+            Err(length_type_error(arg))
         }
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("length() expects a List, Vector, String, or Path")),
+        other => Err(length_type_error(other)),
     }
 }
 
@@ -1424,7 +1482,7 @@ fn eval_relationships(arg: &Value) -> Result<Value> {
     }
 }
 
-/// Evaluate list/collection functions: SIZE, KEYS, HEAD, TAIL, LAST, LENGTH, NODES, RELATIONSHIPS
+/// Evaluate list/collection functions: SIZE, KEYS, HEAD, TAIL, LAST, NODES, RELATIONSHIPS
 fn eval_list_function(name: &str, args: &[&Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(anyhow!("{}() requires 1 argument", name));
@@ -1435,7 +1493,6 @@ fn eval_list_function(name: &str, args: &[&Value]) -> Result<Value> {
         "HEAD" => eval_head(args[0]),
         "TAIL" => eval_tail(args[0]),
         "LAST" => eval_last(args[0]),
-        "LENGTH" => eval_length(args[0]),
         "NODES" => eval_nodes(args[0]),
         "RELATIONSHIPS" => eval_relationships(args[0]),
         _ => Err(anyhow!("Unknown list function: {}", name)),
@@ -1582,31 +1639,21 @@ fn eval_type_function(name: &str, args: &[&Value]) -> Result<Value> {
 // Math function helpers
 // ============================================================================
 
-fn eval_abs(arg: &Value) -> Result<Value> {
+pub(crate) const ABS_OVERFLOW: &str = "integer overflow in abs()";
+
+pub(crate) fn eval_abs(arg: &Value) -> Result<Value> {
     match arg {
-        Value::Int(i) => Ok(Value::Int(i.abs())),
+        Value::Int(i) => i
+            .checked_abs()
+            .map(Value::Int)
+            .ok_or_else(|| anyhow!(ABS_OVERFLOW)),
         Value::Float(f) => Ok(Value::Float(f.abs())),
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("abs() expects a number")),
     }
 }
 
-fn eval_sqrt(arg: &Value) -> Result<Value> {
-    match arg {
-        v if v.is_number() => {
-            let f = v.as_f64().unwrap();
-            if f < 0.0 {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Float(f.sqrt()))
-            }
-        }
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("sqrt() expects a number")),
-    }
-}
-
-fn eval_sign(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_sign(arg: &Value) -> Result<Value> {
     match arg {
         Value::Int(i) => Ok(Value::Int(i.signum())),
         // `f64::signum` returns +/-1.0 for +/-0.0, but Cypher's `sign(0.0)` must
@@ -1641,19 +1688,6 @@ fn eval_power(args: &[&Value]) -> Result<Value> {
     }
 }
 
-/// Apply a unary numeric operation, handling null and type checking.
-fn eval_unary_numeric_op<F>(arg: &Value, func_name: &str, op: F) -> Result<Value>
-where
-    F: Fn(f64) -> f64,
-{
-    match arg {
-        Value::Int(i) => Ok(Value::Float(op(*i as f64))),
-        Value::Float(f) => Ok(Value::Float(op(*f))),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("{}() expects a number", func_name)),
-    }
-}
-
 fn eval_atan2(args: &[&Value]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("atan2() requires 2 arguments"));
@@ -1669,45 +1703,10 @@ fn eval_atan2(args: &[&Value]) -> Result<Value> {
     }
 }
 
-/// Helper to require exactly one argument for a function.
-fn require_one_arg<'a>(name: &str, args: &[&'a Value]) -> Result<&'a Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{} requires 1 argument", name));
-    }
-    Ok(args[0])
-}
-
-/// Evaluate math functions: ABS, CEIL, FLOOR, ROUND, SQRT, SIGN, LOG, LOG10, EXP, POWER, SIN, COS, TAN, etc.
-///
-/// Single-argument trig/math functions that simply delegate to `eval_unary_numeric_op`
-/// are inlined here to reduce unnecessary indirection.
+/// Evaluates the math functions [`crate::functions`] does not hold: POWER,
+/// ATAN2, PI, E and RAND.
 fn eval_math_function(name: &str, args: &[&Value]) -> Result<Value> {
     match name {
-        // Single-argument functions with dedicated implementations
-        "ABS" => eval_abs(require_one_arg(name, args)?),
-        "CEIL" => eval_unary_numeric_op(require_one_arg(name, args)?, "ceil", f64::ceil),
-        "FLOOR" => eval_unary_numeric_op(require_one_arg(name, args)?, "floor", f64::floor),
-        "ROUND" => eval_unary_numeric_op(require_one_arg(name, args)?, "round", f64::round),
-        "SQRT" => eval_sqrt(require_one_arg(name, args)?),
-        "SIGN" => eval_sign(require_one_arg(name, args)?),
-        "LOG" => eval_unary_numeric_op(require_one_arg(name, args)?, "log", f64::ln),
-        "LOG10" => eval_unary_numeric_op(require_one_arg(name, args)?, "log10", f64::log10),
-        "EXP" => eval_unary_numeric_op(require_one_arg(name, args)?, "exp", f64::exp),
-        "SIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "sin", f64::sin),
-        "COS" => eval_unary_numeric_op(require_one_arg(name, args)?, "cos", f64::cos),
-        "TAN" => eval_unary_numeric_op(require_one_arg(name, args)?, "tan", f64::tan),
-        "ASIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "asin", f64::asin),
-        "ACOS" => eval_unary_numeric_op(require_one_arg(name, args)?, "acos", f64::acos),
-        "ATAN" => eval_unary_numeric_op(require_one_arg(name, args)?, "atan", f64::atan),
-        "DEGREES" => {
-            eval_unary_numeric_op(require_one_arg(name, args)?, "degrees", f64::to_degrees)
-        }
-        "RADIANS" => {
-            eval_unary_numeric_op(require_one_arg(name, args)?, "radians", f64::to_radians)
-        }
-        "HAVERSIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "haversin", |f| {
-            (1.0 - f.cos()) / 2.0
-        }),
         // Two-argument functions
         "POWER" | "POW" => eval_power(args),
         "ATAN2" => eval_atan2(args),
@@ -1740,66 +1739,12 @@ fn eval_math_function(name: &str, args: &[&Value]) -> Result<Value> {
 // String function helpers
 // ============================================================================
 
-/// Apply a unary string operation, handling null and type checking.
-fn eval_unary_string_op<F>(arg: &Value, func_name: &str, op: F) -> Result<Value>
-where
-    F: FnOnce(&str) -> String,
-{
-    match arg {
-        Value::String(s) => Ok(Value::String(op(s))),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("{}() expects a string", func_name)),
-    }
-}
-
-fn eval_toupper(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("toUpper", args)?;
-    eval_unary_string_op(arg, "toUpper", |s| s.to_uppercase())
-}
-
-fn eval_tolower(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("toLower", args)?;
-    eval_unary_string_op(arg, "toLower", |s| s.to_lowercase())
-}
-
-fn eval_trim(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("trim", args)?;
-    eval_unary_string_op(arg, "trim", |s| s.trim().to_string())
-}
-
-fn eval_ltrim(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("ltrim", args)?;
-    eval_unary_string_op(arg, "ltrim", |s| s.trim_start().to_string())
-}
-
-fn eval_rtrim(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("rtrim", args)?;
-    eval_unary_string_op(arg, "rtrim", |s| s.trim_end().to_string())
-}
-
-fn eval_reverse(args: &[&Value]) -> Result<Value> {
-    let arg = require_one_arg("reverse", args)?;
+pub(crate) fn eval_reverse(arg: &Value) -> Result<Value> {
     match arg {
         Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
         Value::List(arr) => Ok(Value::List(arr.iter().rev().cloned().collect())),
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("reverse() expects a string or list")),
-    }
-}
-
-fn eval_replace(args: &[&Value]) -> Result<Value> {
-    if args.len() != 3 {
-        return Err(anyhow!("replace() requires 3 arguments"));
-    }
-    match (&args[0], &args[1], &args[2]) {
-        (Value::String(s), Value::String(search), Value::String(replacement)) => {
-            statement_limits::reserve(crate::sized::replaced_len(s, search, replacement.len()))?;
-            Ok(Value::String(
-                s.replace(search.as_str(), replacement.as_str()),
-            ))
-        }
-        (Value::Null, _, _) => Ok(Value::Null),
-        _ => Err(anyhow!("replace() expects string arguments")),
     }
 }
 
@@ -1827,7 +1772,8 @@ pub(crate) fn eval_substring<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
         return Err(anyhow!("substring() requires 2 or 3 arguments"));
     }
-    if args.iter().any(|arg| arg.borrow().is_null()) {
+    // Only a null text is null; a null start or length is refused below.
+    if args[0].borrow().is_null() {
         return Ok(Value::Null);
     }
     match args[0].borrow() {
@@ -1867,68 +1813,6 @@ pub(crate) fn eval_substring<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
             Ok(Value::String(result))
         }
         _ => Err(anyhow!("substring() expects a string")),
-    }
-}
-
-/// Shared count-argument check for `left` / `right`, mirroring the guards
-/// [`eval_substring`] already applies.
-///
-/// Both functions used to read the count as `n.as_i64().unwrap_or(0) as usize`
-/// behind an `n.is_number()` pattern guard, which failed open two ways:
-///
-/// - A negative count cast to `usize::MAX`, so `take(MAX)` /
-///   `saturating_sub(MAX)` returned the **whole string** —
-///   `left('hello', -1)` answered `'hello'`.
-/// - `is_number()` admits a `Float` but `as_i64()` returns `None` for one, so
-///   the guard and the extraction disagreed and `unwrap_or(0)` silently
-///   resolved it to `""` — `left('hello', 2.0)` answered `''`.
-///
-/// Extracting the check once means the two callers cannot drift apart again.
-fn char_count_arg(func: &str, v: &Value) -> Result<usize> {
-    let n = v
-        .as_i64()
-        .ok_or_else(|| anyhow!("{func}() count must be an integer"))?;
-    if n < 0 {
-        return Err(anyhow!(
-            "ArgumentError: NegativeIntegerArgument - {func}() count must be non-negative"
-        ));
-    }
-    Ok(n as usize)
-}
-
-fn eval_left(args: &[&Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("left() requires 2 arguments"));
-    }
-    // Null in, null out — as `substring` already does, rather than erroring
-    // on a null count.
-    if args.iter().any(|arg| arg.is_null()) {
-        return Ok(Value::Null);
-    }
-    match &args[0] {
-        Value::String(s) => {
-            let len = char_count_arg("left", args[1])?;
-            Ok(Value::String(s.chars().take(len).collect()))
-        }
-        _ => Err(anyhow!("left() expects a string and integer")),
-    }
-}
-
-fn eval_right(args: &[&Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("right() requires 2 arguments"));
-    }
-    if args.iter().any(|arg| arg.is_null()) {
-        return Ok(Value::Null);
-    }
-    match &args[0] {
-        Value::String(s) => {
-            let len = char_count_arg("right", args[1])?;
-            let chars: Vec<char> = s.chars().collect();
-            let start = chars.len().saturating_sub(len);
-            Ok(Value::String(chars[start..].iter().collect()))
-        }
-        _ => Err(anyhow!("right() expects a string and integer")),
     }
 }
 
@@ -2015,20 +1899,12 @@ fn eval_rpad(args: &[&Value]) -> Result<Value> {
     eval_pad("rpad", args, false)
 }
 
-/// Evaluate string functions: TOUPPER, TOLOWER, TRIM, LTRIM, RTRIM, REVERSE, REPLACE, SPLIT, SUBSTRING, LEFT, RIGHT, LPAD, RPAD
+/// Evaluates the string functions [`crate::functions`] does not hold: SPLIT,
+/// SUBSTRING, LPAD and RPAD.
 fn eval_string_function(name: &str, args: &[&Value]) -> Result<Value> {
     match name {
-        "TOUPPER" | "UPPER" => eval_toupper(args),
-        "TOLOWER" | "LOWER" => eval_tolower(args),
-        "TRIM" => eval_trim(args),
-        "LTRIM" => eval_ltrim(args),
-        "RTRIM" => eval_rtrim(args),
-        "REVERSE" => eval_reverse(args),
-        "REPLACE" => eval_replace(args),
         "SPLIT" => eval_split(args),
         "SUBSTRING" => eval_substring(args),
-        "LEFT" => eval_left(args),
-        "RIGHT" => eval_right(args),
         "LPAD" => eval_lpad(args),
         "RPAD" => eval_rpad(args),
         _ => Err(anyhow!("Unknown string function: {}", name)),
@@ -2096,6 +1972,10 @@ pub fn eval_scalar_function_with(
 ) -> Result<Value> {
     let name_upper = name.to_uppercase();
     let owned = || args.iter().map(|&arg| arg.clone()).collect::<Vec<_>>();
+    if let Some(function) = crate::functions::find(name) {
+        return function.eval(args);
+    }
+    crate::functions::check_arity(name, args.len())?;
 
     match name_upper.as_str() {
         // Null-handling functions
@@ -2108,14 +1988,11 @@ pub fn eval_scalar_function_with(
             Ok(Value::Null)
         }
         "NULLIF" => {
-            if args.len() != 2 {
-                return Err(anyhow!("NULLIF requires 2 arguments"));
-            }
-            if args[0] == args[1] {
-                Ok(Value::Null)
-            } else {
-                Ok(args[0].clone())
-            }
+            // Null if the arguments are equal as `=` has it: `1 = 1.0`.
+            Ok(match eval_binary_op(args[0], &BinaryOp::Eq, args[1])? {
+                Value::Bool(true) => Value::Null,
+                _ => args[0].clone(),
+            })
         }
 
         // Entity functions. Each caller with entities in its rows used to keep
@@ -2126,7 +2003,7 @@ pub fn eval_scalar_function_with(
         }
 
         // List/Collection functions
-        "SIZE" | "KEYS" | "HEAD" | "TAIL" | "LAST" | "LENGTH" | "NODES" | "RELATIONSHIPS" => {
+        "SIZE" | "KEYS" | "HEAD" | "TAIL" | "LAST" | "NODES" | "RELATIONSHIPS" => {
             eval_list_function(&name_upper, args)
         }
 
@@ -2136,17 +2013,10 @@ pub fn eval_scalar_function_with(
         }
 
         // Math functions
-        "ABS" | "CEIL" | "FLOOR" | "ROUND" | "SQRT" | "SIGN" | "LOG" | "LOG10" | "EXP"
-        | "POWER" | "POW" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
-        | "DEGREES" | "RADIANS" | "HAVERSIN" | "PI" | "E" | "RAND" => {
-            eval_math_function(&name_upper, args)
-        }
+        "POWER" | "POW" | "ATAN2" | "PI" | "E" | "RAND" => eval_math_function(&name_upper, args),
 
         // String functions
-        "TOUPPER" | "UPPER" | "TOLOWER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE"
-        | "REPLACE" | "SPLIT" | "SUBSTRING" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" => {
-            eval_string_function(&name_upper, args)
-        }
+        "SPLIT" | "SUBSTRING" | "LPAD" | "RPAD" => eval_string_function(&name_upper, args),
 
         // Date/Time/BTIC functions
         "DATE"
@@ -2521,7 +2391,6 @@ pub fn is_scalar_function(name: &str) -> bool {
             | "HEAD"
             | "TAIL"
             | "LAST"
-            | "LENGTH"
             | "NODES"
             | "RELATIONSHIPS"
             | "TOINTEGER"
@@ -2530,43 +2399,14 @@ pub fn is_scalar_function(name: &str) -> bool {
             | "TOSTRING"
             | "TOBOOLEAN"
             | "TOBOOL"
-            | "ABS"
-            | "CEIL"
-            | "FLOOR"
-            | "ROUND"
-            | "SQRT"
-            | "SIGN"
-            | "LOG"
-            | "LOG10"
-            | "EXP"
             | "POWER"
             | "POW"
-            | "SIN"
-            | "COS"
-            | "TAN"
-            | "ASIN"
-            | "ACOS"
-            | "ATAN"
             | "ATAN2"
-            | "DEGREES"
-            | "RADIANS"
-            | "HAVERSIN"
             | "PI"
             | "E"
             | "RAND"
-            | "TOUPPER"
-            | "UPPER"
-            | "TOLOWER"
-            | "LOWER"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "REVERSE"
-            | "REPLACE"
             | "SPLIT"
             | "SUBSTRING"
-            | "LEFT"
-            | "RIGHT"
             | "LPAD"
             | "RPAD"
             | "RANGE"
@@ -2597,7 +2437,8 @@ pub fn is_scalar_function(name: &str) -> bool {
             | "ALL"
             | "NONE"
             | "SINGLE"
-    ) || is_btic_function(&name_upper)
+    ) || crate::functions::find(name).is_some()
+        || is_btic_function(&name_upper)
         || name_upper == "CRDT_VALUES"
 }
 
@@ -3937,10 +3778,25 @@ mod tests {
                  silently became 0"
             );
 
-            // Null in, null out — matching `substring`.
-            let null = eval_scalar_function(func, &[s("hello"), Value::Null], None);
-            assert_eq!(null.unwrap(), Value::Null, "{func} must propagate null");
+            // OC9 pp. 185, 187: a null count is an error, unless the text is
+            // null too.
+            let count = eval_scalar_function(func, &[s("hello"), Value::Null], None);
+            assert!(count.is_err(), "{func}('hello', null): {count:?}");
+            for count in [i(2), Value::Null] {
+                let null = eval_scalar_function(func, &[Value::Null, count], None);
+                assert_eq!(null.unwrap(), Value::Null, "{func}(null, _)");
+            }
         }
+
+        // OC9 p. 189: so are the start and the length of `substring`.
+        for args in [
+            vec![s("hello"), Value::Null],
+            vec![s("hello"), i(0), Value::Null],
+        ] {
+            assert!(eval_scalar_function("substring", &args, None).is_err());
+        }
+        let null = eval_scalar_function("substring", &[Value::Null, Value::Null], None);
+        assert_eq!(null.unwrap(), Value::Null);
 
         // The valid cases still answer correctly.
         assert_eq!(

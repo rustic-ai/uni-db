@@ -277,6 +277,12 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_cypher_mul_udf());
     ctx.register_udf(create_cypher_div_udf());
     ctx.register_udf(create_cypher_mod_udf());
+    ctx.register_udf(create_cypher_negate_udf());
+
+    // The one-kernel functions, in place of the library's of the same name.
+    for udf in crate::functions::udfs() {
+        ctx.register_udf(udf.as_ref().clone());
+    }
 
     // Map projection UDF
     ctx.register_udf(create_map_project_udf());
@@ -298,7 +304,6 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_cypher_tail_udf());
     ctx.register_udf(create_cypher_head_udf());
     ctx.register_udf(create_cypher_last_udf());
-    ctx.register_udf(create_cypher_reverse_udf());
     ctx.register_udf(create_cypher_substring_udf());
     ctx.register_udf(create_cypher_split_udf());
     ctx.register_udf(create_cypher_list_to_cv_udf());
@@ -2318,7 +2323,7 @@ macro_rules! downcast_arr {
 ///
 /// Text is text, whatever it looks like: a string that reads as JSON used to
 /// be parsed here, so `reverse('[1,2]')` returned the list `[2, 1]`.
-fn get_value_from_array(
+pub(crate) fn get_value_from_array(
     arr: &ArrayRef,
     row: usize,
     field: Option<&arrow::datatypes::Field>,
@@ -2435,7 +2440,7 @@ fn get_value_args_for_row(
 }
 
 /// Generic implementation for simple Cypher UDFs that process `uni_common::Value` arguments.
-fn invoke_cypher_udf<F>(
+pub(crate) fn invoke_cypher_udf<F>(
     args: ScalarFunctionArgs,
     output_type: &DataType,
     f: F,
@@ -4167,65 +4172,67 @@ pub fn create_cypher_mod_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherArithmeticUdf::new("_cypher_mod", BinaryOp::Mod))
 }
 
-/// Cypher-aware `abs()` that preserves integer/float type through cv_encoded values.
-pub fn create_cypher_abs_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(CypherAbsUdf::new())
+/// Create the `_cypher_negate` UDF: `-x`, which is an error where the type
+/// cannot hold it. Arrow's own operator wraps the smallest integer around.
+pub fn create_cypher_negate_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(CypherNegateUdf {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
 }
 
-/// Wrap a DataFusion expression with `_cypher_abs()` UDF.
-pub fn cypher_abs_expr(arg: datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
+/// Wrap a DataFusion expression with the `_cypher_negate` UDF.
+pub fn cypher_negate_expr(arg: datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
     datafusion::logical_expr::Expr::ScalarFunction(
         datafusion::logical_expr::expr::ScalarFunction::new_udf(
-            Arc::new(create_cypher_abs_udf()),
+            Arc::new(create_cypher_negate_udf()),
             vec![arg],
         ),
     )
 }
 
 #[derive(Debug)]
-struct CypherAbsUdf {
+struct CypherNegateUdf {
     signature: Signature,
 }
 
-impl CypherAbsUdf {
-    fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
+impl_udf_eq_hash!(CypherNegateUdf);
+
+/// Whether Arrow's checked kernel negates `t` as Cypher does.
+fn negates_natively(t: &DataType) -> bool {
+    t.is_signed_integer() || t.is_floating() || matches!(t, DataType::Interval(_))
 }
 
-impl_udf_eq_hash!(CypherAbsUdf);
-
-impl ScalarUDFImpl for CypherAbsUdf {
+impl ScalarUDFImpl for CypherNegateUdf {
     fn name(&self) -> &str {
-        "_cypher_abs"
+        "_cypher_negate"
     }
     fn signature(&self) -> &Signature {
         &self.signature
     }
-    fn return_type(&self, _args: &[DataType]) -> DFResult<DataType> {
-        Ok(DataType::LargeBinary)
+    fn return_type(&self, args: &[DataType]) -> DFResult<DataType> {
+        Ok(match args {
+            [t] if negates_natively(t) || t.is_null() => t.clone(),
+            _ => DataType::LargeBinary,
+        })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-        if args.args.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "_cypher_abs requires exactly 1 argument".into(),
-            ));
+        let output = args.return_field.data_type().clone();
+        if negates_natively(&output) {
+            let [arg] = datafusion::common::utils::take_function_args(self.name(), args.args)?;
+            let negate = |x: &ArrayRef| {
+                arrow::compute::kernels::numeric::neg(x.as_ref()).map_err(to_datafusion_err)
+            };
+            return Ok(match arg {
+                ColumnarValue::Array(x) => ColumnarValue::Array(negate(&x)?),
+                ColumnarValue::Scalar(_) => {
+                    let one = negate(&arg.into_array(1)?)?;
+                    ColumnarValue::Scalar(ScalarValue::try_from_array(&one, 0)?)
+                }
+            });
         }
-        invoke_cypher_udf(args, &DataType::LargeBinary, |val_args| {
-            match &val_args[0] {
-                Value::Int(i) => i.checked_abs().map(Value::Int).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "integer overflow in abs()".into(),
-                    )
-                }),
-                Value::Float(f) => Ok(Value::Float(f.abs())),
-                Value::Null => Ok(Value::Null),
-                other => Err(datafusion::error::DataFusionError::Execution(format!(
-                    "abs() requires a numeric argument, got {other:?}"
-                ))),
-            }
+        invoke_cypher_udf(args, &output, |row| {
+            crate::expr_eval::eval_unary_op(&uni_cypher::ast::UnaryOp::Neg, &row[0])
+                .map_err(to_datafusion_err)
         })
     }
 }
@@ -4257,7 +4264,9 @@ pub(crate) fn checked_int_op(lhs: i64, rhs: i64, op: &BinaryOp) -> Option<i64> {
             if rhs == 0 {
                 None
             } else {
-                lhs.checked_rem(rhs)
+                // The smallest integer is a multiple of -1: only its quotient
+                // overflows.
+                Some(lhs.wrapping_rem(rhs))
             }
         }
         _ => None,
@@ -5030,7 +5039,7 @@ impl ScalarUDFImpl for CvToBoolUdf {
 
 // ============================================================================
 // _cypher_size(value) -> Int64
-// Polymorphic SIZE/LENGTH: dispatches on runtime type
+// Polymorphic SIZE: dispatches on runtime type
 // ============================================================================
 
 cypher_scalar_udf! {
@@ -5116,18 +5125,18 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         ScalarValue::LargeBinary(Some(b)) => {
             let uni_val = uni_common::cypher_value_codec::decode(b).map_err(|e| {
                 datafusion::error::DataFusionError::Execution(format!(
-                    "length(): the argument failed to decode: {e}"
+                    "size(): the argument failed to decode: {e}"
                 ))
             })?;
             match &uni_val {
                     uni_common::Value::Node(_) => {
                         Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - length() is not supported for Node values".to_string(),
+                            "TypeError: InvalidArgumentValue - size() is not supported for Node values".to_string(),
                         ))
                     }
                     uni_common::Value::Edge(_) => {
                         Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - length() is not supported for Relationship values".to_string(),
+                            "TypeError: InvalidArgumentValue - size() is not supported for Relationship values".to_string(),
                         ))
                     }
                     // A path's length is its relationship count, as
@@ -5162,7 +5171,7 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
                             // errors on a type it does not know; this one now
                             // agrees with it.
                             _ => Err(datafusion::error::DataFusionError::Execution(format!(
-                                "TypeError: InvalidArgumentValue - length() is not supported \
+                                "TypeError: InvalidArgumentValue - size() is not supported \
                                  for {type_name} values"
                             ))),
                         }
@@ -5188,7 +5197,8 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
                 // Check if this is a node struct (_vid field present, no "relationships" field)
                 if field_names.contains(&"_vid") && !field_names.contains(&"relationships") {
                     return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - length() is not supported for Node values".to_string(),
+                        "TypeError: InvalidArgumentValue - size() is not supported for Node values"
+                            .to_string(),
                     ));
                 }
                 // Check if this is an edge struct (_eid or _src/_dst fields)
@@ -5196,7 +5206,7 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
                     || (field_names.contains(&"_src") && field_names.contains(&"_dst"))
                 {
                     return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - length() is not supported for Relationship values".to_string(),
+                        "TypeError: InvalidArgumentValue - size() is not supported for Relationship values".to_string(),
                     ));
                 }
                 // Path struct: has "relationships" field
@@ -5739,45 +5749,6 @@ cypher_scalar_udf! {
 }
 
 // ============================================================================
-// _cypher_reverse(val) -> LargeBinary (CypherValue)
-// ============================================================================
-
-cypher_scalar_udf! {
-    /// Create the `_cypher_reverse` UDF for Cypher `reverse()`.
-    ///
-    /// Handles both strings and lists:
-    /// - `reverse("abc")` → `"cba"`
-    /// - `reverse([1,2,3])` → `[3,2,1]`
-    /// - `reverse(null)` → `null`
-    create_cypher_reverse_udf => CypherReverseUdf,
-    name: "_cypher_reverse",
-    signature: Signature::any(1, Volatility::Immutable),
-    return_type: DataType::LargeBinary,
-    invoke(args) {
-    invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-        if vals.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "_cypher_reverse(): requires exactly 1 argument".to_string(),
-            ));
-        }
-        match &vals[0] {
-            Value::Null => Ok(Value::Null),
-            Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
-            Value::List(l) => {
-                let mut reversed = l.clone();
-                reversed.reverse();
-                Ok(Value::List(reversed))
-            }
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_reverse(): expected string or list, got {:?}",
-                other
-            ))),
-        }
-    })
-    }
-}
-
-// ============================================================================
 // _cypher_substring(str, start [, length]) -> Utf8
 // ============================================================================
 
@@ -6157,7 +6128,7 @@ impl ScalarUDFImpl for CypherNumberUdf {
 
 /// Reads every cell of `arr` as a Float64 number: NULL stays NULL, and a
 /// non-null cell that is not a number is an error.
-fn numbers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
+pub(crate) fn numbers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
     let not_a_number = |what: String| {
         datafusion::error::DataFusionError::Execution(format!("cannot read {what} as a number"))
     };

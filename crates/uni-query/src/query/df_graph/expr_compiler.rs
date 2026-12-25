@@ -690,13 +690,14 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             }
 
             // Recursively check other composite types if necessary.
-            Expr::List(items) if items.iter().any(Self::contains_custom_expr) => Err(anyhow!(
-                "List literals containing comprehensions not yet supported in compiler"
-            )),
+            Expr::List(items) if items.iter().any(Self::contains_custom_expr) => {
+                self.compile_over(items, input_schema, Expr::List)
+            }
             Expr::Map(entries) if entries.iter().any(|(_, v)| Self::contains_custom_expr(v)) => {
-                Err(anyhow!(
-                    "Map literals containing comprehensions not yet supported in compiler"
-                ))
+                let (keys, values): (Vec<_>, Vec<_>) = entries.iter().cloned().unzip();
+                self.compile_over(&values, input_schema, |values| {
+                    Expr::Map(keys.into_iter().zip(values).collect())
+                })
             }
 
             // Property access on a struct column — e.g. `x.a` where `x` is Struct
@@ -2281,124 +2282,123 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
 
     /// Compile a function call whose arguments contain custom expressions.
     ///
-    /// Recursively compiles each argument via `self.compile()`, then looks up
-    /// the corresponding UDF in the session registry and builds the physical
-    /// expression.
+    /// Compiles each argument here, and the call over them as the standard
+    /// translation compiles it ([`Self::compile_over`]).
     fn compile_function_with_custom_args(
         &self,
         name: &str,
         args: &[Expr],
-        _distinct: bool,
+        distinct: bool,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        // DataFusion's `coalesce` UDF cannot be invoked: its logical simplifier
-        // rewrites it to a CASE, and planning it physically here, past that
-        // simplifier, failed every such query with an internal error. Lower it
-        // to the same CASE the simplifier would.
-        if name.eq_ignore_ascii_case("coalesce") && !args.is_empty() {
-            let (last, rest) = args.split_last().expect("non-empty");
-            let when_then = rest
+        // The translation of these reads the columns of the entity variable it
+        // is given. An argument compiled here is the entity itself, which the
+        // functions registered under the same names take.
+        const OF_A_VARIABLE: [&str; 4] = ["created_at", "updated_at", "startnode", "endnode"];
+        let lower = name.to_lowercase();
+        if OF_A_VARIABLE.contains(&lower.as_str()) {
+            crate::query::functions::check_call(name, args)?;
+            let udf = self
+                .state
+                .scalar_functions()
+                .get(lower.as_str())
+                .ok_or_else(|| anyhow::Error::new(crate::query::df_expr::unknown_function(name)))?;
+            let compiled = args
                 .iter()
-                .map(|a| (Expr::IsNotNull(Box::new(a.clone())), a.clone()))
-                .collect::<Vec<_>>();
-            if when_then.is_empty() {
-                return self.compile(last, input_schema);
-            }
-            return self.compile_case(
-                &None,
-                &when_then,
-                &Some(Box::new(last.clone())),
-                input_schema,
+                .map(|arg| self.compile(arg, input_schema))
+                .collect::<Result<Vec<_>>>()?;
+            // The second one is the endpoint the engine adds.
+            let names = ["__arg0__", "__arg1__"];
+            let operand_types = names
+                .iter()
+                .zip(&compiled)
+                .map(|(name, arg)| Ok((*name, arg.data_type(input_schema)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let columns = operand_types
+                .iter()
+                .map(|(name, _)| datafusion::logical_expr::col(*name))
+                .collect();
+            return self.plan_udf_physical_expr(
+                &udf.call(columns),
+                &operand_types,
+                compiled,
+                &format!("function {name}"),
             );
         }
-
-        // `elementId(x)` is the string form of `id(x)`, as on the logical path
-        // (`df_expr::translate_graph_function`). There is no `elementid` UDF:
-        // looking one up failed every call whose argument was itself a custom
-        // expression (`elementId(head([x IN ns | x]))`).
-        if name.eq_ignore_ascii_case("elementid") {
-            let id = self.compile_function_with_custom_args("id", args, _distinct, input_schema)?;
-            return Ok(Arc::new(
-                datafusion::physical_expr::expressions::CastExpr::new(id, DataType::Utf8, None),
-            ));
-        }
-
-        // 1. Recursively compile each argument
-        let compiled_args: Vec<Arc<dyn PhysicalExpr>> = args
-            .iter()
-            .map(|arg| self.compile(arg, input_schema))
-            .collect::<Result<Vec<_>>>()?;
-
-        // 2. Resolve UDF name and look it up in the registry
-        let udf_name = Self::cypher_fn_to_udf(name);
-        let udf = self
-            .state
-            .scalar_functions()
-            .get(udf_name.as_str())
-            .ok_or_else(|| anyhow::Error::new(crate::query::df_expr::unknown_function(name)))?;
-
-        // 3. Build operand type list and dummy columns from compiled args
-        let placeholders: &[&str] = &["__arg0__", "__arg1__", "__arg2__", "__argN__"];
-        let operand_types: Vec<(&str, DataType)> = compiled_args
-            .iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                let dt = arg.data_type(input_schema).unwrap_or(DataType::LargeBinary);
-                let placeholder = placeholders[i.min(3)];
-                (placeholder, dt)
-            })
-            .collect();
-
-        let dummy_cols: Vec<datafusion::logical_expr::Expr> = operand_types
-            .iter()
-            .map(|(name, _)| {
-                datafusion::logical_expr::Expr::Column(datafusion::common::Column::new(
-                    None::<String>,
-                    *name,
-                ))
-            })
-            .collect();
-
-        let udf_expr = datafusion::logical_expr::Expr::ScalarFunction(
-            datafusion::logical_expr::expr::ScalarFunction {
-                func: udf.clone(),
-                args: dummy_cols,
-            },
-        );
-
-        // 4. Plan and rebind
-        self.plan_udf_physical_expr(
-            &udf_expr,
-            &operand_types,
-            compiled_args,
-            &format!("function {}", name),
-        )
+        self.compile_over(args, input_schema, |args| Expr::FunctionCall {
+            name: name.to_string(),
+            args,
+            distinct,
+            window_spec: None,
+        })
     }
 
-    /// Map a Cypher function name to the registered UDF name.
+    /// Compiles `operands` with this compiler and `build` of them with the
+    /// standard translation.
     ///
-    /// Mirrors the mapping in `translate_function_call` from `df_expr.rs`.
-    /// The registered UDF names are always lowercase.
-    fn cypher_fn_to_udf(name: &str) -> String {
-        match name.to_uppercase().as_str() {
-            "SIZE" | "LENGTH" => "_cypher_size".to_string(),
-            "REVERSE" => "_cypher_reverse".to_string(),
-            "TOSTRING" => "tostring".to_string(),
-            "TOBOOLEAN" | "TOBOOL" | "TOBOOLEANORNULL" => "toboolean".to_string(),
-            "TOINTEGER" | "TOINT" | "TOINTEGERORNULL" => "tointeger".to_string(),
-            "TOFLOAT" | "TOFLOATORNULL" => "tofloat".to_string(),
-            "HEAD" => "head".to_string(),
-            "LAST" => "last".to_string(),
-            "TAIL" => "_cypher_tail".to_string(),
-            "KEYS" => "keys".to_string(),
-            "TYPE" => "type".to_string(),
-            "PROPERTIES" => "properties".to_string(),
-            "LABELS" => "labels".to_string(),
-            "COALESCE" => "coalesce".to_string(),
-            "ID" => "id".to_string(),
-            // Fallback: lowercase the name (matches dummy_udf_expr behavior)
-            _ => name.to_lowercase(),
+    /// The translation sees a column in place of each operand, of the
+    /// operand's type, so a function, a list or an operator means the same
+    /// whatever its operands are. Literals stay literals.
+    fn compile_over(
+        &self,
+        operands: &[Expr],
+        input_schema: &Schema,
+        build: impl FnOnce(Vec<Expr>) -> Expr,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let mut compiled = Vec::new();
+        let mut standing_in = Vec::with_capacity(operands.len());
+        for operand in operands {
+            if matches!(operand, Expr::Literal(_)) {
+                standing_in.push(operand.clone());
+            } else {
+                standing_in.push(Self::stand_in(compiled.len()));
+                compiled.push(self.compile(operand, input_schema)?);
+            }
         }
+        self.compile_over_compiled(&build(standing_in), compiled, input_schema)
+    }
+
+    /// The expression that stands for the `i`-th compiled operand in
+    /// [`Self::compile_over_compiled`].
+    fn stand_in(i: usize) -> Expr {
+        Expr::Variable(format!("__operand{i}__"))
+    }
+
+    /// Compiles `expr` with the standard translation, with `compiled` in the
+    /// places of its [`Self::stand_in`]s.
+    fn compile_over_compiled(
+        &self,
+        expr: &Expr,
+        compiled: Vec<Arc<dyn PhysicalExpr>>,
+        input_schema: &Schema,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_expr::expressions::Column;
+
+        let columns = input_schema.fields().len();
+        let mut fields = input_schema.fields().to_vec();
+        for (i, operand) in compiled.iter().enumerate() {
+            let Expr::Variable(name) = Self::stand_in(i) else {
+                unreachable!("a stand-in is a variable")
+            };
+            let field = operand.return_field(input_schema)?;
+            fields.push(Arc::new(
+                Field::new(name, field.data_type().clone(), true)
+                    .with_metadata(field.metadata().clone()),
+            ));
+        }
+        let planned = self.compile_standard(expr, &Schema::new(fields))?;
+        // Bottom up, so that the operands themselves are not searched.
+        let placed = planned.transform_up(|node| {
+            let operand = node
+                .downcast_ref::<Column>()
+                .and_then(|column| compiled.get(column.index().checked_sub(columns)?));
+            Ok(match operand {
+                Some(operand) => Transformed::yes(Arc::clone(operand)),
+                None => Transformed::no(node),
+            })
+        })?;
+        Ok(placed.data)
     }
 
     /// Compile a CASE expression with custom sub-expressions in branches.
@@ -2754,6 +2754,23 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             return Ok(answer);
         }
 
+        // Arithmetic is the standard translation's: Arrow's own operators have
+        // no text to concatenate and wrap an integer that overflows.
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+        ) {
+            return self.compile_over_compiled(
+                &Expr::BinaryOp {
+                    left: Box::new(Self::stand_in(0)),
+                    op: *op,
+                    right: Box::new(Self::stand_in(1)),
+                },
+                vec![left, right],
+                input_schema,
+            );
+        }
+
         let (left, right) = match (&left_type, &right_type) {
             (Some(l), Some(r)) if l != r => {
                 match datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer::new(
@@ -2976,7 +2993,16 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     ) -> Result<Arc<dyn PhysicalExpr>> {
         match op {
             UnaryOp::Not => datafusion::physical_expr::expressions::not(expr),
-            UnaryOp::Neg => datafusion::physical_expr::expressions::negative(expr, input_schema),
+            UnaryOp::Neg => {
+                let operand = expr.data_type(input_schema)?;
+                let arg = datafusion::logical_expr::col("__arg0__");
+                return self.plan_udf_physical_expr(
+                    &crate::query::df_udfs::cypher_negate_expr(arg),
+                    &[("__arg0__", operand)],
+                    vec![expr],
+                    "unary minus",
+                );
+            }
         }
         .map_err(|e| {
             crate::typed_error::anyhow_with(format!("Failed to create unary expression: {}", e), e)

@@ -10182,7 +10182,8 @@ cancellation and memory budget where any code can ask for them:
   algorithm steps and plugin columns call `reserve(bytes)` or
   `reserve_elements(count, size)` *before* they allocate. A function whose
   result is as large as an argument asks must do the same; the text functions
-  DataFusion supplies are overridden by name (`sized.rs`).
+  DataFusion supplies are overridden by name (`sized.rs`; `replace` is in
+  `functions.rs`).
 - **Nesting.** A `Value` nests at most `MAX_VALUE_DEPTH` (200) levels.
   Parameters are checked before hooks and planning, every encoding is checked
   when it is decoded, and `refuse_handle` checks what is written.
@@ -12060,10 +12061,37 @@ path, and `ALONG`/`prev` through `eval_locy_binary_op`) calls the shared
 The copy had numeric-only `+` (`'a' + 'b'` failed with "numeric op requires
 number"), wrapping integer arithmetic (a panic in debug builds), no `=~`,
 two-valued list equality, ordered durations and NULL for `AND` over a
-non-boolean. Unary `-` uses `checked_neg` and negates durations. The only
+non-boolean. Unary `-` and `NOT` are `expr_eval::eval_unary_op` everywhere. The only
 Locy-side rule left is the compile-time one Cypher's planner applies
 (`planner::is_non_boolean_literal`): a number, string, list or map literal
 under `AND`/`OR`/`XOR`/`NOT` is a type error.
+
+**One kernel per function.** `uni_query_functions::functions` is a table of the
+built-in functions over one number or one text (`sqrt`, `log`, `trim`, `left`,
+`replace`, `abs`, `length`, ..): the names, and one kernel each. The row
+evaluators call `Function::eval`, and the columnar plans a UDF made from the
+same entry, whose batch loop runs the same kernel over native text and number
+columns and hands anything else row by row to `Function::eval`. The UDFs are
+registered over DataFusion's functions of the same names, which differ: `trim`
+removes only spaces, `log` is base 10, `left` takes a negative count, and
+several answer `Utf8View`. A new function of this kind is one line in the
+table. `functions::check_arity` holds the number of arguments of every
+built-in, and all three dispatchers call it.
+
+*One translation of a call.* An argument DataFusion cannot plan (a
+comprehension, `reduce`, a subquery) is compiled by `expr_compiler`, and the
+call over it by `compile_over`: the standard translation of the call with a
+typed column in place of each such argument, which is then put back. Lists,
+maps and arithmetic over such operands go the same way. The compiler used to
+look the function up in the session by its lower-case name, which found the
+library's functions, not Cypher's. Only `created_at`, `updated_at`,
+`startNode` and `endNode`, whose translation reads the columns of a variable,
+are still looked up.
+
+*Text is `Utf8` in a plan.* A function result of type `Utf8View`, a plugin's or
+the library's, is cast to `Utf8` where the call is planned
+(`df_expr::coerce_scalar_function`, `expr_compiler`), because the kernels above
+it do not read the other type as text.
 
 **One definition of every binary operator (Wave C).** The shared
 `expr_eval::eval_binary_op` is the openCypher definition, and both Cypher

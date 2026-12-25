@@ -381,9 +381,10 @@ fn order_by_over_projection_output(
         .collect()
 }
 
-/// Validate function call argument types.
+/// Validate function call argument count and types.
 /// Returns error if type constraints are violated.
 fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableInfo]) -> Result<()> {
+    super::functions::check_call(name, args)?;
     let name_lower = name.to_lowercase();
 
     // labels() requires Node
@@ -1040,12 +1041,23 @@ enum ConstNumber {
     Float(f64),
 }
 
-impl ConstNumber {
-    fn to_f64(self) -> f64 {
-        match self {
-            Self::Int(v) => v as f64,
-            Self::Float(v) => v,
+impl From<ConstNumber> for uni_common::Value {
+    fn from(number: ConstNumber) -> Self {
+        match number {
+            ConstNumber::Int(v) => Self::Int(v),
+            ConstNumber::Float(v) => Self::Float(v),
         }
+    }
+}
+
+/// The number an operator or function answers for constant operands.
+fn const_number(value: uni_common::Value) -> Result<ConstNumber> {
+    match value {
+        uni_common::Value::Int(v) => Ok(ConstNumber::Int(v)),
+        uni_common::Value::Float(v) => Ok(ConstNumber::Float(v)),
+        other => Err(anyhow!(
+            "SyntaxError: InvalidArgumentType - expected a number, got {other:?}"
+        )),
     }
 }
 
@@ -1074,32 +1086,24 @@ fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<C
         Expr::UnaryOp {
             op: uni_cypher::ast::UnaryOp::Neg,
             expr,
-        } => match eval_const_numeric_expr(expr, params)? {
-            ConstNumber::Int(v) => Ok(ConstNumber::Int(-v)),
-            ConstNumber::Float(v) => Ok(ConstNumber::Float(-v)),
-        },
+        } => const_number(crate::query::expr_eval::eval_unary_op(
+            &uni_cypher::ast::UnaryOp::Neg,
+            &eval_const_numeric_expr(expr, params)?.into(),
+        )?),
         Expr::BinaryOp { left, op, right } => {
             let l = eval_const_numeric_expr(left, params)?;
             let r = eval_const_numeric_expr(right, params)?;
             match op {
-                BinaryOp::Add => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a + b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() + r.to_f64())),
-                },
-                BinaryOp::Sub => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a - b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() - r.to_f64())),
-                },
-                BinaryOp::Mul => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a * b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() * r.to_f64())),
-                },
-                BinaryOp::Div => Ok(ConstNumber::Float(l.to_f64() / r.to_f64())),
-                BinaryOp::Mod => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a % b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() % r.to_f64())),
-                },
-                BinaryOp::Pow => Ok(ConstNumber::Float(l.to_f64().powf(r.to_f64()))),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::Pow => const_number(crate::query::expr_eval::eval_binary_op(
+                    &l.into(),
+                    op,
+                    &r.into(),
+                )?),
                 _ => Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - unsupported operator in constant expression"
                 )),
@@ -1119,16 +1123,14 @@ fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<C
                         ConstNumber::Float(v) => Ok(ConstNumber::Int(v.trunc() as i64)),
                     }
                 }
-                "ceil" if args.len() == 1 => Ok(ConstNumber::Float(
-                    eval_const_numeric_expr(&args[0], params)?.to_f64().ceil(),
-                )),
-                "floor" if args.len() == 1 => Ok(ConstNumber::Float(
-                    eval_const_numeric_expr(&args[0], params)?.to_f64().floor(),
-                )),
-                "abs" if args.len() == 1 => match eval_const_numeric_expr(&args[0], params)? {
-                    ConstNumber::Int(v) => Ok(ConstNumber::Int(v.abs())),
-                    ConstNumber::Float(v) => Ok(ConstNumber::Float(v.abs())),
-                },
+                "ceil" | "floor" | "abs" if args.len() == 1 => {
+                    let arg = eval_const_numeric_expr(&args[0], params)?.into();
+                    const_number(crate::query::expr_eval::eval_scalar_function(
+                        name,
+                        &[arg],
+                        None,
+                    )?)
+                }
                 _ => Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - expression is not a constant integer expression"
                 )),

@@ -16,6 +16,7 @@ pub mod df_expr;
 pub mod df_udfs;
 pub mod expr_eval;
 pub mod function_props;
+pub mod functions;
 pub mod fusion;
 pub mod java_regex;
 pub mod key_bounds;

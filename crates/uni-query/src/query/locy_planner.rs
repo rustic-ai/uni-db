@@ -705,6 +705,23 @@ fn arithmetic_yield_type(
                 var_labels,
                 visited,
             ),
+            // `abs()` answers a number of its argument's type.
+            Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("abs") => {
+                let [arg] = args.as_slice() else {
+                    return None;
+                };
+                kind(
+                    arg,
+                    clause,
+                    node_vars,
+                    along_types,
+                    rule_catalog,
+                    schema,
+                    var_labels,
+                    visited,
+                )
+                .or_else(|| of_type(infer_expr_type(arg, node_vars)))
+            }
             Expr::BinaryOp { left, op, right } => {
                 use uni_cypher::ast::BinaryOp::{Add, Div, Mod, Mul, Pow, Sub};
                 if !matches!(op, Add | Sub | Mul | Div | Mod | Pow) {
@@ -742,7 +759,10 @@ fn arithmetic_yield_type(
     }
     // Only an expression: a bare property or variable is typed by the
     // caller's own rules.
-    if !matches!(expr, Expr::BinaryOp { .. } | Expr::UnaryOp { .. }) {
+    if !matches!(
+        expr,
+        Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::FunctionCall { .. }
+    ) {
         return None;
     }
     let k = kind(
@@ -928,15 +948,15 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
         Expr::FunctionCall { name, .. } => {
             match name.to_uppercase().as_str() {
                 // Numeric functions → Float64
-                "SIMILAR_TO" | "ABS" | "SQRT" | "LOG" | "LOG10" | "EXP" | "CEIL" | "FLOOR"
-                | "ROUND" | "SIGN" | "RAND" | "TOFLOAT" | "TODOUBLE" | "COS" | "SIN" | "TAN"
+                "SIMILAR_TO" | "SQRT" | "LOG" | "LN" | "LOG10" | "EXP" | "CEIL" | "FLOOR"
+                | "CEILING" | "ROUND" | "RAND" | "TOFLOAT" | "TODOUBLE" | "COS" | "SIN" | "TAN"
                 | "ACOS" | "ASIN" | "ATAN" | "ATAN2" | "DEGREES" | "RADIANS" | "PI" | "E"
-                | "DISTANCE" => DataType::Float64,
+                | "HAVERSIN" | "DISTANCE" => DataType::Float64,
                 // Integer-returning functions
-                "TOINTEGER" | "LENGTH" | "SIZE" | "ID" => DataType::Int64,
+                "TOINTEGER" | "LENGTH" | "SIZE" | "ID" | "SIGN" => DataType::Int64,
                 // String-returning functions
                 "TOSTRING" | "TOLOWER" | "TOUPPER" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
-                | "SUBSTRING" | "LEFT" | "RIGHT" | "REVERSE" | "TYPE" => DataType::Utf8,
+                | "SUBSTRING" | "LEFT" | "RIGHT" | "UPPER" | "LOWER" | "TYPE" => DataType::Utf8,
                 // Boolean-returning functions
                 "EXISTS" | "STARTSWITH" | "ENDSWITH" | "CONTAINS" | "TOBOOLEAN" => {
                     DataType::Boolean

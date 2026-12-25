@@ -1576,56 +1576,9 @@ fn translate_binary_op(left: DfExpr, op: &BinaryOp, right: DfExpr) -> Result<DfE
     }
 }
 
-/// Early-return `Some(Err(...))` from an `Option<Result<...>>` function if the args
-/// slice has fewer than the required number of arguments.
-///
-/// Used by the `translate_*_function` family which returns `Option<Result<DfExpr>>`.
-macro_rules! check_args {
-    (1, $df_args:expr, $name:expr) => {
-        if let Err(e) = require_arg($df_args, $name) {
-            return Some(Err(e));
-        }
-    };
-    ($n:expr, $df_args:expr, $name:expr) => {
-        if let Err(e) = require_args($df_args, $n, $name) {
-            return Some(Err(e));
-        }
-    };
-}
-
-/// Require at least N arguments, returning an error with the function name if insufficient.
-/// When `count` is 1, uses singular "argument" in the error message.
-fn require_args(df_args: &[DfExpr], count: usize, func_name: &str) -> Result<()> {
-    if df_args.len() < count {
-        let noun = if count == 1 { "argument" } else { "arguments" };
-        return Err(anyhow!("{} requires {} {}", func_name, count, noun));
-    }
-    Ok(())
-}
-
-/// Shorthand for `require_args(df_args, 1, func_name)`.
-fn require_arg(df_args: &[DfExpr], func_name: &str) -> Result<()> {
-    require_args(df_args, 1, func_name)
-}
-
 /// Get the first argument, cloned.
 fn first_arg(df_args: &[DfExpr]) -> DfExpr {
     df_args[0].clone()
-}
-
-/// The first argument of a string function, with an untyped NULL literal
-/// made a NULL string.
-///
-/// `lower`, `upper` and the trims have no signature for the `Null` type and
-/// fail to plan ("Unsupported data type NULL for function lower"), where
-/// Cypher's answer is NULL. A NULL literal reaches them from the query text
-/// (`toLower(null)`) and from a parameter or an outer value of a subquery
-/// that is NULL for this row.
-fn first_string_arg(df_args: &[DfExpr]) -> DfExpr {
-    match &df_args[0] {
-        DfExpr::Literal(ScalarValue::Null, _) => lit(ScalarValue::Utf8(None)),
-        other => other.clone(),
-    }
 }
 
 /// Create a cast expression to the specified data type.
@@ -2031,28 +1984,6 @@ fn arithmetic_udf_name(op: datafusion::logical_expr::Operator) -> Option<&'stati
     }
 }
 
-/// Apply a single-argument math function with Float64 casting.
-///
-/// This is a common pattern for trig functions and other math operations
-/// that require Float64 input for Int64 compatibility.
-fn apply_unary_math_f64<F>(df_args: &[DfExpr], func_name: &str, math_fn: F) -> Result<DfExpr>
-where
-    F: FnOnce(DfExpr) -> DfExpr,
-{
-    require_arg(df_args, func_name)?;
-    // Use the Cypher-aware Float64 coercion rather than a raw `CAST(_, Float64)`.
-    // A typed value carried as `LargeBinary` (cv_encoded Duration/Btic/etc.) has
-    // no DataFusion `LargeBinary -> Float64` kernel, so a blind cast fails at
-    // PLAN time and — because Locy plans all rules together — poisons every
-    // co-registered rule (issue #111). `cypher_number_expr` decodes a numeric
-    // CypherValue and fails on a value that is not a number (`exp(duration)`),
-    // as the row evaluator does: it answered NULL for one, so
-    // `ceil('x')` was NULL while `abs('x')` was an error.
-    Ok(math_fn(crate::df_udfs::cypher_number_expr(first_arg(
-        df_args,
-    ))))
-}
-
 /// Apply DISTINCT modifier to an aggregate expression if needed.
 fn maybe_distinct(expr: DfExpr, distinct: bool, name: &str) -> Result<DfExpr> {
     if distinct {
@@ -2080,7 +2011,6 @@ fn translate_aggregate_function(
             Some(maybe_distinct(expr, distinct, "COUNT"))
         }
         "SUM" => {
-            check_args!(1, df_args, "SUM");
             let udaf = Arc::new(crate::df_udfs::create_cypher_sum_udaf());
             Some(maybe_distinct(
                 udaf.call(vec![first_arg(df_args)]),
@@ -2089,7 +2019,6 @@ fn translate_aggregate_function(
             ))
         }
         "AVG" => {
-            check_args!(1, df_args, "AVG");
             let udaf = Arc::new(crate::df_udfs::create_cypher_avg_udaf());
             Some(maybe_distinct(
                 udaf.call(vec![first_arg(df_args)]),
@@ -2098,37 +2027,24 @@ fn translate_aggregate_function(
             ))
         }
         "MIN" => {
-            check_args!(1, df_args, "MIN");
             let udaf = Arc::new(crate::df_udfs::create_cypher_min_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "MAX" => {
-            check_args!(1, df_args, "MAX");
             let udaf = Arc::new(crate::df_udfs::create_cypher_max_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "PERCENTILEDISC" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!(
-                    "percentileDisc() requires exactly 2 arguments"
-                )));
-            }
             // Uncast: the aggregate reads exact numbers and rejects the rest.
             let udaf = Arc::new(crate::df_udfs::create_cypher_percentile_disc_udaf());
             Some(Ok(udaf.call(vec![df_args[0].clone(), df_args[1].clone()])))
         }
         "PERCENTILECONT" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!(
-                    "percentileCont() requires exactly 2 arguments"
-                )));
-            }
             // Uncast: the aggregate reads exact numbers and rejects the rest.
             let udaf = Arc::new(crate::df_udfs::create_cypher_percentile_cont_udaf());
             Some(Ok(udaf.call(vec![df_args[0].clone(), df_args[1].clone()])))
         }
         "COLLECT" => {
-            check_args!(1, df_args, "COLLECT");
             // No execution context reaches this translator, so nothing is
             // interned here; the list is carried inline as it always was.
             Some(Ok(crate::df_udfs::create_cypher_collect_expr(
@@ -2139,24 +2055,18 @@ fn translate_aggregate_function(
         }
         // BTIC aggregates
         "BTIC_MIN" => {
-            check_args!(1, df_args, "btic_min");
             let udaf = Arc::new(crate::df_udfs::create_btic_min_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_MAX" => {
-            check_args!(1, df_args, "btic_max");
             let udaf = Arc::new(crate::df_udfs::create_btic_max_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_SPAN_AGG" => {
-            check_args!(1, df_args, "btic_span_agg");
             let udaf = Arc::new(crate::df_udfs::create_btic_span_agg_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_COUNT_AT" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!("btic_count_at requires 2 arguments")));
-            }
             let udaf = Arc::new(crate::df_udfs::create_btic_count_at_udaf());
             Some(Ok(udaf.call(df_args.to_vec())))
         }
@@ -2168,175 +2078,37 @@ fn translate_aggregate_function(
 /// Returns `Some(result)` if the function name matches, `None` otherwise.
 fn translate_string_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
     match name_upper {
-        "TOSTRING" => {
-            check_args!(1, df_args, "toString");
-            Some(Ok(dummy_udf_expr("tostring", df_args.to_vec())))
-        }
-        "TOINTEGER" | "TOINT" => {
-            check_args!(1, df_args, "toInteger");
-            Some(Ok(dummy_udf_expr("toInteger", df_args.to_vec())))
-        }
-        "TOFLOAT" => {
-            check_args!(1, df_args, "toFloat");
-            Some(Ok(dummy_udf_expr("toFloat", df_args.to_vec())))
-        }
-        "TOBOOLEAN" | "TOBOOL" => {
-            check_args!(1, df_args, "toBoolean");
-            Some(Ok(dummy_udf_expr("toBoolean", df_args.to_vec())))
-        }
-        "UPPER" | "TOUPPER" => {
-            check_args!(1, df_args, "upper");
-            Some(Ok(datafusion::functions::string::expr_fn::upper(
-                first_string_arg(df_args),
-            )))
-        }
-        "LOWER" | "TOLOWER" => {
-            check_args!(1, df_args, "lower");
-            Some(Ok(datafusion::functions::string::expr_fn::lower(
-                first_string_arg(df_args),
-            )))
-        }
-        "SUBSTRING" => {
-            check_args!(2, df_args, "substring");
-            Some(Ok(dummy_udf_expr("_cypher_substring", df_args.to_vec())))
-        }
-        "TRIM" => {
-            check_args!(1, df_args, "TRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::btrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "LTRIM" => {
-            check_args!(1, df_args, "LTRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::ltrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "RTRIM" => {
-            check_args!(1, df_args, "RTRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::rtrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "LEFT" => {
-            check_args!(2, df_args, "left");
-            Some(Ok(datafusion::functions::unicode::expr_fn::left(
-                df_args[0].clone(),
-                df_args[1].clone(),
-            )))
-        }
-        "RIGHT" => {
-            check_args!(2, df_args, "right");
-            Some(Ok(datafusion::functions::unicode::expr_fn::right(
-                df_args[0].clone(),
-                df_args[1].clone(),
-            )))
-        }
-        "REPLACE" => {
-            check_args!(3, df_args, "replace");
-            Some(Ok(datafusion::functions::string::expr_fn::replace(
-                df_args[0].clone(),
-                df_args[1].clone(),
-                df_args[2].clone(),
-            )))
-        }
-        "REVERSE" => {
-            check_args!(1, df_args, "reverse");
-            Some(Ok(dummy_udf_expr("_cypher_reverse", df_args.to_vec())))
-        }
-        "SPLIT" => {
-            check_args!(2, df_args, "split");
-            Some(Ok(dummy_udf_expr("_cypher_split", df_args.to_vec())))
-        }
-        "SIZE" | "LENGTH" => {
-            check_args!(1, df_args, name_upper);
-            Some(Ok(dummy_udf_expr("_cypher_size", df_args.to_vec())))
-        }
+        "TOSTRING" => Some(Ok(dummy_udf_expr("tostring", df_args.to_vec()))),
+        "TOINTEGER" | "TOINT" => Some(Ok(dummy_udf_expr("toInteger", df_args.to_vec()))),
+        "TOFLOAT" => Some(Ok(dummy_udf_expr("toFloat", df_args.to_vec()))),
+        "TOBOOLEAN" | "TOBOOL" => Some(Ok(dummy_udf_expr("toBoolean", df_args.to_vec()))),
+        "SUBSTRING" => Some(Ok(dummy_udf_expr("_cypher_substring", df_args.to_vec()))),
+        "SPLIT" => Some(Ok(dummy_udf_expr("_cypher_split", df_args.to_vec()))),
+        "SIZE" => Some(Ok(dummy_udf_expr("_cypher_size", df_args.to_vec()))),
         _ => None,
     }
 }
 
-/// Try to translate a math function.
+/// Try to translate a math function that [`crate::functions`] does not hold.
 /// Returns `Some(result)` if the function name matches, `None` otherwise.
 fn translate_math_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
     use datafusion::functions::math::expr_fn;
 
-    // Helper: apply a unary math function that takes a single Float64 arg
-    let unary_f64 =
-        |name: &str, f: fn(DfExpr) -> DfExpr| Some(apply_unary_math_f64(df_args, name, f));
-
     match name_upper {
-        "ABS" => {
-            check_args!(1, df_args, "abs");
-            // Use Cypher-aware abs to handle cv_encoded (LargeBinary)
-            // arguments from schemaless property arithmetic while
-            // preserving integer/float type semantics.
-            Some(Ok(crate::df_udfs::cypher_abs_expr(first_arg(df_args))))
-        }
-        "CEIL" | "CEILING" => {
-            check_args!(1, df_args, "ceil");
-            // Cypher-aware Float64 coercion: a cv-encoded numeric carried as
-            // LargeBinary would otherwise fail `ceil`'s signature coercion
-            // (issue #111 family). Same for FLOOR/ROUND below.
-            Some(Ok(expr_fn::ceil(crate::df_udfs::cypher_number_expr(
-                first_arg(df_args),
-            ))))
-        }
-        "FLOOR" => {
-            check_args!(1, df_args, "floor");
-            Some(Ok(expr_fn::floor(crate::df_udfs::cypher_number_expr(
-                first_arg(df_args),
-            ))))
-        }
-        "ROUND" => {
-            check_args!(1, df_args, "round");
-            let args = if df_args.len() == 1 {
-                vec![crate::df_udfs::cypher_number_expr(first_arg(df_args))]
-            } else {
-                vec![
-                    crate::df_udfs::cypher_number_expr(df_args[0].clone()),
-                    df_args[1].clone(),
-                ]
-            };
-            Some(Ok(expr_fn::round(args)))
-        }
-        "SIGN" => {
-            check_args!(1, df_args, "sign");
-            let coerced = crate::df_udfs::cypher_number_expr(first_arg(df_args));
-            // An integer, as in the row evaluator; `signum` is a float.
-            Some(Ok(datafusion::logical_expr::cast(
-                expr_fn::signum(coerced),
-                datafusion::arrow::datatypes::DataType::Int64,
-            )))
-        }
-        "POW" | "POWER" => {
-            check_args!(2, df_args, "pow");
-            // The `^` operator's UDF: numbers of any kind (and cv-encoded
-            // ones) in, a float out, as the row evaluator answers.
-            Some(Ok(dummy_udf_expr("_cypher_pow", df_args.to_vec())))
-        }
-        "SQRT" => unary_f64("sqrt", expr_fn::sqrt),
-        "LOG" | "LN" => unary_f64("log", expr_fn::ln),
-        "LOG10" => unary_f64("log10", expr_fn::log10),
-        "EXP" => unary_f64("exp", expr_fn::exp),
-        "SIN" => unary_f64("sin", expr_fn::sin),
-        "COS" => unary_f64("cos", expr_fn::cos),
-        "TAN" => unary_f64("tan", expr_fn::tan),
-        "ASIN" => unary_f64("asin", expr_fn::asin),
-        "ACOS" => unary_f64("acos", expr_fn::acos),
-        "ATAN" => unary_f64("atan", expr_fn::atan),
-        "ATAN2" => {
-            check_args!(2, df_args, "atan2");
-            // Cypher-aware Float64 coercion (see `apply_unary_math_f64`): avoids
-            // the unsupported `LargeBinary -> Float64` cast on cv_encoded args.
-            Some(Ok(expr_fn::atan2(
-                crate::df_udfs::cypher_number_expr(df_args[0].clone()),
-                crate::df_udfs::cypher_number_expr(df_args[1].clone()),
-            )))
-        }
+        // The `^` operator's UDF: numbers of any kind (and cv-encoded
+        // ones) in, a float out, as the row evaluator answers.
+        "POW" | "POWER" => Some(Ok(dummy_udf_expr("_cypher_pow", df_args.to_vec()))),
+        // Cypher-aware Float64 coercion: a typed value carried as
+        // `LargeBinary` has no DataFusion cast to Float64, so a blind cast
+        // fails at PLAN time and, because Locy plans all rules together,
+        // poisons every co-registered rule (issue #111).
+        "ATAN2" => Some(Ok(expr_fn::atan2(
+            crate::df_udfs::cypher_number_expr(df_args[0].clone()),
+            crate::df_udfs::cypher_number_expr(df_args[1].clone()),
+        ))),
         "RAND" | "RANDOM" => Some(Ok(expr_fn::random())),
-        "E" if df_args.is_empty() => Some(Ok(lit(std::f64::consts::E))),
-        "PI" if df_args.is_empty() => Some(Ok(lit(std::f64::consts::PI))),
+        "E" => Some(Ok(lit(std::f64::consts::E))),
+        "PI" => Some(Ok(lit(std::f64::consts::PI))),
         _ => None,
     }
 }
@@ -2552,22 +2324,10 @@ fn translate_btic_function(
 /// Returns `Some(result)` if the function name matches, `None` otherwise.
 fn translate_list_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
     match name_upper {
-        "HEAD" => {
-            check_args!(1, df_args, "head");
-            Some(Ok(dummy_udf_expr("head", df_args.to_vec())))
-        }
-        "LAST" => {
-            check_args!(1, df_args, "last");
-            Some(Ok(dummy_udf_expr("last", df_args.to_vec())))
-        }
-        "TAIL" => {
-            check_args!(1, df_args, "tail");
-            Some(Ok(dummy_udf_expr("_cypher_tail", df_args.to_vec())))
-        }
-        "RANGE" => {
-            check_args!(2, df_args, "range");
-            Some(Ok(dummy_udf_expr("range", df_args.to_vec())))
-        }
+        "HEAD" => Some(Ok(dummy_udf_expr("head", df_args.to_vec()))),
+        "LAST" => Some(Ok(dummy_udf_expr("last", df_args.to_vec()))),
+        "TAIL" => Some(Ok(dummy_udf_expr("_cypher_tail", df_args.to_vec()))),
+        "RANGE" => Some(Ok(dummy_udf_expr("range", df_args.to_vec()))),
         _ => None,
     }
 }
@@ -2764,9 +2524,6 @@ fn translate_graph_function(
         }
         "NODES" | "RELATIONSHIPS" => Some(Ok(dummy_udf_expr(name, df_args.to_vec()))),
         "HASLABEL" => {
-            if let Err(e) = require_args(df_args, 2, "hasLabel") {
-                return Some(Err(e));
-            }
             // First arg should be a variable, second should be the label string
             if let Some(Expr::Variable(var)) = args.first() {
                 if let Some(Expr::Literal(CypherLiteral::String(label))) = args.get(1) {
@@ -2807,6 +2564,10 @@ fn translate_function_call(
         .collect::<Result<Vec<_>>>()?;
 
     let name_upper = name.to_uppercase();
+    crate::functions::check_call(name, args)?;
+    if let Some(call) = crate::functions::call(name, &df_args) {
+        return Ok(call);
+    }
 
     // Try each function category in order.
     // All category functions borrow df_args to avoid unnecessary cloning;
@@ -2842,7 +2603,6 @@ fn translate_function_call(
     // Null handling functions (standalone)
     match name_upper.as_str() {
         "COALESCE" => {
-            require_arg(&df_args, "coalesce")?;
             // DF 52+ rewrites coalesce → CASE WHEN during simplification, but
             // our plans may bypass the optimizer. Build the CASE directly:
             //   CASE WHEN a1 IS NOT NULL THEN a1
@@ -2859,7 +2619,6 @@ fn translate_function_call(
             return Ok(case_expr(None, when_then, Some(last[0].clone())));
         }
         "NULLIF" => {
-            require_args(&df_args, 2, "nullif")?;
             // `nullIf(a, b)` is `a` unless `a = b`, under Cypher equality.
             // DataFusion's `nullif` coerces both arguments to one type, so it
             // refused a pair of different types at planning ("Binary and Int64
@@ -3396,19 +3155,14 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         DfExpr::Negative(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
             let inner_type = type_of(&coerced_inner, schema).ok();
-            // A CypherValue, or a temporal point (Arrow negates a timestamp's
-            // epoch offset, where openCypher has no negative date): the
-            // Cypher evaluator, which negates a number and rejects the rest.
-            if inner_type.as_ref().is_some_and(|t| {
-                matches!(t, DataType::LargeBinary)
-                    || (is_temporal_type(t) && !matches!(t, DataType::Interval(_)))
-            }) {
-                Ok(dummy_udf_expr(
-                    "_cypher_mul",
-                    vec![coerced_inner, lit(ScalarValue::Int64(Some(-1)))],
-                ))
-            } else {
+            // A float's negative is always a float. Everything else goes through
+            // the Cypher operator: Arrow's wraps the smallest integer around,
+            // and negates a timestamp's epoch offset, where openCypher has no
+            // negative date.
+            if inner_type.as_ref().is_some_and(DataType::is_floating) {
                 Ok(DfExpr::Negative(Box::new(coerced_inner)))
+            } else {
+                Ok(crate::df_udfs::cypher_negate_expr(coerced_inner))
             }
         }
         DfExpr::Cast(cast) => {
@@ -4211,7 +3965,7 @@ fn coerce_scalar_function(
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
 
-    let coerced_args: Vec<DfExpr> = func
+    let mut coerced_args: Vec<DfExpr> = func
         .args
         .iter()
         .map(|a| apply_type_coercion(a, schema))
@@ -4241,6 +3995,15 @@ fn coerce_scalar_function(
             // `_make_cypher_list` is `VariadicAny` and converts every argument
             // through `Value`, so the arguments need no casting first.
             return Ok(dummy_udf_expr("_make_cypher_list", coerced_args));
+        }
+        // `make_array` does not bring an untyped NULL to the type of its
+        // siblings (`[null, 1.0 + 1.0]` was an internal error), so do that here.
+        if let Some(common) = types.first().cloned() {
+            for arg in &mut coerced_args {
+                if matches!(type_of(arg, schema), Ok(DataType::Null)) {
+                    *arg = cast_expr(arg.clone(), common.clone());
+                }
+            }
         }
     }
 
@@ -4287,12 +4050,16 @@ fn coerce_scalar_function(
 
     let coerced_args = decode_cypher_value_arguments(func, coerced_args, schema);
 
-    Ok(DfExpr::ScalarFunction(
-        datafusion::logical_expr::expr::ScalarFunction {
-            func: func.func.clone(),
-            args: coerced_args,
-        },
-    ))
+    let call = DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction {
+        func: func.func.clone(),
+        args: coerced_args,
+    });
+    // Several library functions answer text as `Utf8View`, which nothing above
+    // reads as text: `=` answered false for equal text and `<` null.
+    if matches!(type_of(&call, schema), Ok(DataType::Utf8View)) {
+        return Ok(cast_expr(call, DataType::Utf8));
+    }
+    Ok(call)
 }
 
 /// What a callee would coerce these argument types to, or an error if it

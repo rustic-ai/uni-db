@@ -319,43 +319,9 @@ fn get_property(value: &Value, property: &str) -> Value {
 /// overflow error, as in Cypher; it used to panic in a debug build and wrap
 /// in a release one. A duration negates component-wise, as in Cypher.
 fn eval_unary_op(op: &UnaryOp, v: &Value) -> Result<Value, LocyError> {
-    use uni_common::TemporalValue;
-    let overflow = || LocyError::EvaluationError {
-        message: format!("integer overflow negating {v:?}"),
-    };
-    match (op, v) {
-        (_, Value::Null) => Ok(Value::Null),
-        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (UnaryOp::Not, _) => Err(LocyError::TypeError {
-            message: format!("NOT requires boolean, got {v:?}"),
-        }),
-        (UnaryOp::Neg, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(overflow),
-        (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
-        (
-            UnaryOp::Neg,
-            Value::Temporal(TemporalValue::Duration {
-                months,
-                days,
-                nanos,
-            }),
-        ) => match (
-            months.checked_neg(),
-            days.checked_neg(),
-            nanos.checked_neg(),
-        ) {
-            (Some(months), Some(days), Some(nanos)) => {
-                Ok(Value::Temporal(TemporalValue::Duration {
-                    months,
-                    days,
-                    nanos,
-                }))
-            }
-            _ => Err(overflow()),
-        },
-        (UnaryOp::Neg, _) => Err(LocyError::TypeError {
-            message: format!("negation requires numeric, got {v:?}"),
-        }),
-    }
+    uni_query_functions::expr_eval::eval_unary_op(op, v).map_err(|e| LocyError::EvaluationError {
+        message: e.to_string(),
+    })
 }
 
 fn eval_locy_binary_op(left: &Value, op: &LocyBinaryOp, right: &Value) -> Result<Value, LocyError> {
@@ -452,14 +418,6 @@ fn eval_function(name: &str, args: &[&Value]) -> Result<Value, LocyError> {
                 // `toString` over a map, node or path handed the *user* a
                 // `Debug` rendering whose field order varied per call.
                 other => Ok(Value::String(other.canonical_string())),
-            }
-        }
-        "ABS" => {
-            let v = args.first().copied().unwrap_or(&Value::Null);
-            match v {
-                Value::Int(i) => Ok(Value::Int(i.abs())),
-                Value::Float(f) => Ok(Value::Float(f.abs())),
-                _ => Ok(Value::Null),
             }
         }
         "COALESCE" => {

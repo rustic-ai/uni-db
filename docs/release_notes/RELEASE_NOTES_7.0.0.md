@@ -71,6 +71,12 @@ inputs that could abort or hang the process, and a Cypher injection in the Pytho
 ### Cypher
 
 - **Unknown functions are refused before the statement runs**, with `SyntaxError: UnknownFunction` (`UniError::Parse`, `UniParseError`), everywhere: projections, `CREATE` / `MERGE` / `SET` values, `FOREACH` lists and `CALL` arguments. A query over no rows used to succeed. Fix the name or register the function.
+- **A built-in function refuses arguments it does not take**, with `SyntaxError: InvalidNumberOfArguments`: `toUpper(s, 'b')`, `trim(s, 'x')`, `abs(n, 1)`. The extra ones were ignored. Remove them.
+- **Text functions take text.** `trim(5)`, `toUpper(n.year)` or `replace(1, '1', '2')` is an error; some plans turned the number into text first. Write `toUpper(toString(n.year))`.
+- **`left()`, `right()` and `substring()` refuse a negative or null count, length or start**, unless the text is null, which gives null. `left('abc', -1)` gave `'ab'`.
+- **Integer overflow is an error in `abs(x)`, `-x` and `x / -1` too**, for the smallest integer; it wrapped around or panicked.
+- **`length()` of a map is an error**; it counted the keys. Use `size(keys(m))`.
+- **`SKIP` and `LIMIT` compute as every other expression does**: `LIMIT 7 / 2` is 3, and `LIMIT 1 % 0` an error.
 - **`EXPLAIN` refuses what running refuses at planning**, such as an unknown function or an argument type a plugin never accepts. It now builds the physical plan, though the printed plan is still the logical one.
 - **Temporal constructor maps refuse keys they do not read, wrong types and incomplete combinations**: `date({year: 2020, mnth: 3})`, `date({year: 2020, day: 5})`, `time({hour: 1, second: 5})`, or two date forms in one map. The error is `InvalidArgument`. Supply the larger components and one date form.
 - **`point()` refuses** unknown keys, `height`, mixed coordinate forms, and a `crs` or `srid` that does not name the system the coordinates build.
@@ -482,6 +488,15 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 #### Values and types
 
+- `left()`, `right()` and `trim()` answer text that compares. `WHERE left(n.s, 2) = 'ab'` was false for equal text and dropped every row, `<` gave null, and `IN` and `+` failed.
+- A function gives one answer whatever its argument is: a constant, a declared or an undeclared property, or an expression such as `head([x IN xs | x])`. With the last, `trim`, `left`, `abs` and others failed to plan, and `log()` was the logarithm to base 10.
+- `sqrt`, `log`, `log10`, `asin` and `acos` give null outside their domain, as openCypher says; they gave `NaN` or an infinity. `ln()` works everywhere.
+- `trim`, `lTrim` and `rTrim` remove every kind of white space, not only spaces.
+- `replace()` with a null argument is null, and `nullIf(1, 1.0)` is null.
+- `[null, 1.0 + 1.0]` is a list; it was an internal error. A list or map literal can hold a list comprehension, `reduce` or a subquery among its items.
+- `(-9223372036854775808)` in parentheses is the smallest integer; it was a syntax error.
+- `x % -1` is 0 for the smallest integer; it failed with an overflow.
+- In a Locy rule, `abs()` of an integer is an integer, and `reverse()` of a list a list.
 - `DISTINCT`, grouping, `UNION` and `count(DISTINCT x)` treat two equal lists of 1 KB or more from `collect()` as one value. Each was a value of its own.
 - `DISTINCT` and grouping treat equal maps as one value when a number is an integer in one and a float in the other (`{a: 1}` and `{a: 1.0}`), as they do for lists. `PARTITION BY` does so for numbers, lists and maps; it made a partition of each.
 - A list from `COLLECT { }` can be imported into a `CALL { }`. It failed with "value_to_single_row_array: built Utf8".
