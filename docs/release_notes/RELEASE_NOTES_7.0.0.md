@@ -15,6 +15,8 @@ come first.
 ## Upgrading: what to check first
 
 - **Take a backup. There is no way back without one.** Once 7.0.0 has written a new table (which includes the first flush of a new label such as `ResearchPaper`) or a deeply nested `JSON` value, 6.0.0 cannot read it. See [Storage, sessions and configuration](#storage-sessions-and-configuration).
+- **If a store has forks, run `uni fork check --path P` of 7.0.0 before the first writable open.** It changes nothing. Compaction in earlier releases could delete files that forks still read; see [Data loss and durability](#data-loss-and-durability).
+- **A vector index that cannot be built is an error**, and cosine and dot searches can return different, correct rows. The first writable open builds vector indexes that earlier releases never built, so it can take longer once. See [Search and vector indexes](#search-and-vector-indexes).
 - **`NOT NULL` is enforced on relationships and over existing rows.** A write that leaves a declared `NOT NULL` property without a value fails with `UniError::Constraint` (Python `UniConstraintError`), also on an edge type and also when the property was declared after rows existed. The schema builder's `.property(...)` declares `NOT NULL`. Declare optional properties with `.property_nullable(...)`, give them a `DEFAULT`, or supply the value.
 - **Updating an old row can fail.** An update of a row stored before a `NOT NULL` declaration must supply the value in the same statement, for example `SET p.name = 'b', p.age = coalesce(p.age, 0)`.
 - **Re-apply your schema once.** Earlier releases recorded a `NOT NULL` declared over existing rows as plain nullable. 7.0.0 cannot tell which properties those were; the first open logs one warning listing the candidates. Run the schema builder's `apply()` or `load_schema` again to record and enforce them.
@@ -201,6 +203,10 @@ come first.
 - **A fork tag has ASCII letters, digits, `.`, `-` and `_` only**, and must fit a file name; 64 bytes always do. Others fail with `InvalidArgument`. A tag with another letter could be written, and then no tag of the table could be listed or removed.
 - **`promote_from_fork` stops when it cannot check what primary already holds.** It returns `UniError::ForkLifecycle` with stage `promote_lookup` (`UniForkLifecycleError`), keeps the cause as its source, and changes nothing on primary. It used to insert the rows, possibly as duplicates, or skip a delete, commit, and count them as unverified. Run the promote again once the cause is gone. `PromoteReport` loses `vertices_inserted_unverified`, `edges_inserted_unverified` and `vertices_deletes_unverified`, in Rust and Python; delete the checks that read them.
 - **Creating a fork fails when an earlier background flush has failed.** The fork was created without that flush's committed rows. The error names the cause; reopen the database to replay a failed flush.
+- **Local paths are made absolute and symbolic links are followed at open.** `uri()` still returns the path as given. A store opened by a relative path stopped working, or wrote elsewhere, when the process changed its working directory.
+- **A fork reads its files at the path the store had when it was made.** Keep that path, leave a symbolic link at the old one, or promote and drop the forks before you move a store. Copy a store with `BACKUP`, which leaves the forks out.
+- **A fork whose inherited files are not where it looks for them fails with `UniError::ForkDamaged`** (`UniForkDamagedError`), which names the tables. It was an internal error with a path in it.
+- After a release before 7.0.0 created or dropped forks in a store, open it with 7.0.0 once, writable, before you rely on the protection of the forks' files.
 
 ### Transactions
 
@@ -235,6 +241,11 @@ come first.
 - **`SET n += {text: ...}` and `REMOVE n.text` refresh an auto-embedded column** as `SET n.text = ...` does. They kept the embedding of the text before. Name the vector in the same map to keep your own.
 - **The encoding of a MUVERA index is removed with its multi-vector**, and a vertex that gains the label gets one. A vertex without the property could still be a candidate of a search.
 - **NLP procedure options** (`uni.nlp.*`) fail with `InvalidArgument`, not `Query`. `uni.nlp.entities` refuses the relation options, and a `rel_offsets` value must be a finite 32-bit float.
+- **A vector index build that the storage engine refuses is an error** in Cypher, `uni.schema.createIndex`, the schema builder, `db.indexes().rebuild` and Python. The statement reported success. The index stays declared as `STALE`, searches compare every row, and a rebuild tries again. Too few rows to train on is not an error, nor is a column without any vector; such an index is trained at a later compaction.
+- **A `flat`, `ivf_flat` or `hnsw_flat` index on a property named `flat` is refused.** The storage engine uses the name itself, and the build panicked. Use another index type or property name.
+- **An explicit `sub_vectors` must divide the dimension**, also when it is larger than the dimension or the table is empty. An `ivf_rq` index on a dimension that is no multiple of 8 is refused. Stored declarations still open; their sub-vector count is replaced at the next build.
+- **Multi-vector searches re-rank by default.** `refine_factor` is 12, or the higher default of a strongly compressed PQ index, and at most 1,000 documents are read again; so is the first stage of a MUVERA index with a quantized inner index. Recall@10 on a hard synthetic corpus rose from 0.28 to 0.59 (PQ), 0.31 to 0.68 (RaBitQ) and 0.30 to 0.67 (flat), for 28 to 42% more CPU. `refine_factor: 1` restores the old behaviour.
+- **Full-text scores of a label that is not flushed yet are BM25 scores**, as after the flush. They were the share of the query's words.
 
 ### Bulk loading
 
@@ -416,6 +427,9 @@ come first.
 - **`ApplyBuilder` freshness setters set one policy**, and the last call wins.
 - **`StorageBackend` requires the methods a wrapper must not forget**: `check_write_fence`, `attach_read_cut`, `lock_table_for_write`, `notify_table_created`, `stages_invisibly`, `discard_staged`, `hold_staged_files`, `delete_table_tag`, `at_table_versions`, `list_indexes`, `invalidate_cache` and `clear_cache`. So do `ForkBranching::discard_on_branch`, `DerivedFactSource`'s entity lookups, and `LocyExecutionContext`'s `is_cut_short`, `check_interrupt` and `base_state_token`. Forward each to the wrapped value, or state that there is nothing to do.
 - **`record_batches_to_locy_rows` returns a `Result`**, as do `PreExistingProbe::extend_with_l1`, which takes a `PropertyManager` instead of a `StorageManager`, and `extend_edges_with_committed_state`. `MutationEvents::from_l0_with_probe` also takes the router to build rows for (`None` for every row), `PreExistingProbe::pending_l1_candidates` gives an `Option` for the label, `CreatedVertex::properties` and `CreatedEdge::properties` are no longer optional, and `LoadEventReader::next_chunk` takes the router too. `uni_fork::diff::run_promote` takes the fork's name first, and `UidIndex::resolve_all_vids` returns `None` when the label has no index.
+- **`Schema::vector_index_for_property` and `sparse_index_for_property` are replaced** by `declared_vector_index` and `declared_sparse_index`, which answer in every state of the index, and `online_vector_index`.
+- **`StorageBackend` requires `hold_cleanup`, and `ForkBranching` requires `pin_fork_points`, `inspect_branch` and `repair_inherited_indexes`.**
+- `IndexManager::rebuild_indexes_for_label_kinds` returns `Vec<FailedBuild>`. `OptimizeReport` has `failed_indexes` and is no longer `Copy`; `IndexInfo` has `covers_rows`. `similar_to::resolve_source_type` is removed.
 
 ## Security
 
@@ -519,6 +533,7 @@ Upgrade if you run statements or plugins you do not fully trust, or use an `Auth
 - A label that primary declares after a fork was created is readable and writable on the fork. The fork's own rows of it are moved to the label's table when the fork is next opened for writing.
 - A snapshot no longer fails for tables whose names hold 37 or more letters beyond ASCII.
 - An open refuses a write-ahead log path that is a regular file. It read as an empty log.
+- **Compaction no longer deletes files that forks still read.** It did once they were older than `version_retention` (7 days by default), if the store was opened by another path than when the fork was made: through a symbolic link, by a relative path, as `file://`, or with `//`, `/./` or `/../` in it. It could also delete the starting version of a fork that was being created at that moment. Primary never lost data. The first writable open now pins the versions all forks start from, before compaction can run. **Files already lost cannot be restored**; `uni fork check` finds such forks.
 
 ### Strings stored as other types
 
@@ -621,6 +636,12 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - `uni.fts.query` finds unflushed rows of a label that has no index file yet by the analyzer the index declares, as it will after the flush: `quick` finds `Quick`.
 - Locy: `DERIVE (NEW x:L {..})` stores the properties. A vector or list feature reaches a classifier as a vector, not as null. A recursive `REQUIRE` can bound `MAX`, `MIN`, `COUNT` and plugin aggregates.
 - Locy programs read session parameters as `$session.<key>`, `MCOUNT(*)` parses, and `EXPLAIN RULE` works on a rule with a row count beside another fold.
+- **Vector searches rank by the declared metric in every state of the index.** During a rebuild, or after a crash or a failed build, a cosine or dot index ranked, scored and filtered by L2, with no error. The declared embedding model and IDF setting hold in every state too.
+- **Full-text search finds every match.** It found too few rows, or none, when many better-ranked rows had been edited, deleted, relabeled or moved out of the filter: 300 edited rows hid 20 matches. JSON full-text indexes and forks are included.
+- **Full-text search on a label that is not flushed yet, while another one is**, missed matches and ignored phrases, `AND`, `-word`, punctuation and the index's analyzer. It gives the rows and scores that it gives after the flush.
+- Full-text search no longer prefers weaker, newly written rows to better indexed ones.
+- Multi-vector search returned too few flushed documents when 1,000 or more documents had unflushed changes, or when a few documents with many vectors filled the index's answer.
+- Text and vector search on a fork of a fork made by a release before 5.0.0 failed with "Not found". Opening the fork once from a writable handle corrects it.
 
 #### Constraints and writes
 
@@ -788,6 +809,11 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - The ids that `bridges`, `articulationPoints`, `mst`, `maxMatching` and `dijkstra` yield are declared as integers, which they are.
 - Forks: two forks can use one tag name, and `list_fork_tags` and `untag_fork` see the fork's own tags only. `tag_fork` flushes the fork first. An interrupted drop is finished at the next open, also when a table is gone, and stays pending, with the tags named in the log, while a tag blocks it.
 - `promote_from_fork` on a read-only handle fails with `ReadOnly`, `Session.flush` errors keep their type, and a refused registration of a WASM or Extism plugin is `InvalidArgument` and names the capability.
+- `CREATE VECTOR INDEX` without `sub_vectors` builds the index. Over 256 or more flushed rows, or on a dimension that 16 does not divide (20, 50, 100), it was never built. Over fewer rows, it made every later compaction of its label fail.
+- One index that cannot be built or brought up to date no longer stops a compaction, `db.indexes().rebuild`, the schema builder or a bulk load. The others are built; the one that failed is recorded `STALE`, and no longer `ONLINE` after a bulk load.
+- Rebuilding an L2 or dot index on a multi-vector column no longer logs a failure. Such a column is searched exactly.
+- Dropping several forks in parallel no longer fails at random and leaves forks half dropped. A crash while a fork wrote to a table for the first time no longer leaves a branch that no drop removes.
+- Opening a fork of a store that was copied with a file tool logs a warning: the fork still reads the files of the original.
 
 ### Costs that changed
 
@@ -795,6 +821,8 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - **Relationship types with a `UNIQUE` or `NODE KEY` constraint** take one read of their stored relationships, and 16 bytes of memory for each, so that compacted keys are found.
 - **Opening a fork again** reads the labels of the vertices written since the fork was created. A read-only handle reads those of newly flushed vertices when it moves to a newer state.
 - **Promoting a fork reads the whole label on primary** for rows the index of content ids does not hold, in a store that holds rows written by 6.0.0, and after a property was renamed or dropped. In other stores it reads only the unflushed rows.
+- **The first writable open pins every existing fork** (281 ms for 40 tables with 5 forks each on a local disk) and builds the vector indexes that earlier releases left unbuilt. An index that fails again is recorded `FAILED` and not tried at the next open.
+- While a fork cannot be pinned, compaction keeps the old versions of that table and logs a warning. Dropping the fork frees the space.
 
 ## Features
 
@@ -826,6 +854,15 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 - **OGM**: `SparseVector[N]` fields are stored as sparse vectors. `AsyncUniSession` gains `begin()`, `update_edge()` and `get_edge()`; `Field(index=...)` accepts `bitmap` and `inverted`; `hybrid_search` accepts `relative_score`, `rsf` and `dbsf`.
 - **`uni_common::options::OptionMap`** is the strict option reader, for plugins and embedders.
 - **`uni_db::Credentials` and `uni_db::Principal`** are re-exported, and `uni --version` works.
+- **Checking forks.** `Uni::check_forks(name)` (Python: `check_forks(name=None)` on `Uni` and `AsyncUni`) reports for each table of a fork whether the files it inherited are where it looks for them: `Sound`, `AtRisk`, `Copied`, `Moved` or `Damaged`. `uni fork check [NAME] --path P` does the same read-only, and exits with 0 only if every fork is sound.
+- Full-text indexes accept `stopwords: true` for Arabic, Greek, Romanian, Tamil and Turkish.
+
+## Known issues
+
+Both are in the storage library that 7.0.0 uses, and are fixed in later versions of it.
+
+- **A sparse-vector property that some rows lack can become unreadable after a compaction.** It happened in 2 of 5 runs of one test workload. The stored data is intact, and later versions of the storage library read it.
+- **Reading a column that holds few distinct, very large values (around a megabyte each) can reserve far more address space than the data takes**: 12.6 GB in one test, for a store of 6 MiB. Little of it is used, 30 to 160 MiB in our tests. The read fails only where the system refuses so large a request, for example under a limit on virtual memory.
 
 ## Deprecations
 
