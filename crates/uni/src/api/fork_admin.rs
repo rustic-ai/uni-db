@@ -1049,7 +1049,7 @@ impl Uni {
     }
 
     /// The backend's branching surface, or a `stage` lifecycle error.
-    fn fork_branching(
+    pub(crate) fn fork_branching(
         &self,
         fork_name: &str,
         stage: &'static str,

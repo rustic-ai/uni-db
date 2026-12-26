@@ -19,11 +19,13 @@ use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
+use futures::StreamExt;
 
 use super::branching::ForkBranching;
 use super::traits::{RecordBatchStream, StorageBackend};
 use super::types::*;
 use crate::fork::ForkScope;
+use crate::fork::check::BranchRead;
 
 /// Backend decorator that routes reads through a fork's branches.
 ///
@@ -82,6 +84,28 @@ impl BranchedBackend {
     #[must_use]
     pub fn scope(&self) -> Arc<ForkScope> {
         self.scope.clone()
+    }
+
+    /// The read of `table` on `branch`, to explain its error with.
+    ///
+    /// Every read of a branch passes its failure, the errors of a stream's
+    /// items included, through [`BranchRead::explain`].
+    fn read_of(&self, table: &str, branch: &str) -> BranchRead {
+        BranchRead {
+            branching: self.branching.clone(),
+            fork: self.scope.fork_info().name.clone(),
+            table: table.to_string(),
+            branch: branch.to_string(),
+        }
+    }
+
+    /// Scan a table on the branch `request` names, explaining a failure.
+    async fn scan_branch(&self, request: ScanRequest, branch: &str) -> Result<Vec<RecordBatch>> {
+        let read = self.read_of(&request.table_name, branch);
+        match self.inner.scan(request).await {
+            Ok(batches) => Ok(batches),
+            Err(e) => Err(read.explain(e).await),
+        }
     }
 
     /// Apply the fork's branch to a `ScanRequest` if the table has one
@@ -295,17 +319,36 @@ impl StorageBackend for BranchedBackend {
     // ── Reads — branch-aware ─────────────────────────────────────────
 
     async fn scan(&self, request: ScanRequest) -> Result<Vec<RecordBatch>> {
-        if self.scope.branch_for(&request.table_name).is_none() {
+        let Some(branch) = self.scope.branch_for(&request.table_name) else {
             return Ok(Vec::new());
-        }
-        self.inner.scan(self.apply_branch(request)).await
+        };
+        let request = self.apply_branch(request);
+        let branch = request.branch.clone().unwrap_or(branch);
+        self.scan_branch(request, &branch).await
     }
 
     async fn scan_stream(&self, request: ScanRequest) -> Result<RecordBatchStream> {
-        if self.scope.branch_for(&request.table_name).is_none() {
+        let Some(branch) = self.scope.branch_for(&request.table_name) else {
             return Ok(Box::pin(futures::stream::empty()));
-        }
-        self.inner.scan_stream(self.apply_branch(request)).await
+        };
+        let request = self.apply_branch(request);
+        let branch = request.branch.clone().unwrap_or(branch);
+        let read = self.read_of(&request.table_name, &branch);
+        let stream = match self.inner.scan_stream(request).await {
+            Ok(stream) => stream,
+            Err(e) => return Err(read.explain(e).await),
+        };
+        // The files are opened as the stream is read, so most of what is
+        // missing shows in its items.
+        Ok(Box::pin(stream.then(move |batch| {
+            let read = batch.is_err().then(|| read.clone());
+            async move {
+                match (batch, read) {
+                    (Err(e), Some(read)) => Err(read.explain(e).await),
+                    (batch, _) => batch,
+                }
+            }
+        })))
     }
 
     async fn full_text_search_with_unstored(
@@ -320,12 +363,16 @@ impl StorageBackend for BranchedBackend {
         _counters: Option<Arc<crate::runtime::counters::QueryCounters>>,
     ) -> Result<TextSearch> {
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .full_text_search_with_unstored_on_branch(
                     table, &branch, column, query, k, &filter, unstored, analyzer,
                 )
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(TextSearch {
             stored: Vec::new(),
@@ -341,12 +388,12 @@ impl StorageBackend for BranchedBackend {
         // Primary path counts via `Table::count_rows`. Branched count
         // delegates by scanning the branch and summing row counts; the
         // upstream lancedb 0.27.1 doesn't expose branch-aware count.
-        if let Some(_branch) = self.scope.branch_for(table_name) {
-            let mut request = ScanRequest::all(table_name).with_branch(_branch);
+        if let Some(branch) = self.scope.branch_for(table_name) {
+            let mut request = ScanRequest::all(table_name).with_branch(branch.as_str());
             if let Some(f) = filter {
                 request = request.with_filter(f.clone());
             }
-            let batches = self.inner.scan(request).await?;
+            let batches = self.scan_branch(request, &branch).await?;
             Ok(batches.iter().map(|b| b.num_rows()).sum())
         } else {
             Ok(0)
@@ -383,10 +430,14 @@ impl StorageBackend for BranchedBackend {
         // `_deleted = false` guard, and the version HWM pin are all
         // honored — matching the non-branch path's semantics.
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .vector_search_on_branch(table, &branch, column, query, k, metric, &filter, opts)
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(Vec::new())
     }
@@ -434,10 +485,14 @@ impl StorageBackend for BranchedBackend {
         // rows via `base_paths`. The `filter` (M6) is threaded through so
         // the predicate, `_deleted = false`, and the HWM pin are honored.
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .full_text_search_on_branch(table, &branch, column, query, k, &filter)
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(Vec::new())
     }

@@ -22,6 +22,7 @@ use super::lance_directory::{LanceCacheSizes, LanceDirectory};
 use super::traits::{RecordBatchStream, StorageBackend};
 use super::types::*;
 use crate::runtime::counters::{QueryCounters, SearchKind};
+use crate::store_utils::{carrying, explained};
 
 /// Lance implementation of [`StorageBackend`].
 ///
@@ -443,10 +444,10 @@ impl LanceDbBackend {
         let stream = scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Scan stream on '{}': {}", request.table_name, e))?;
+            .map_err(|e| carrying(format!("Scan stream on '{}': {e}", request.table_name), e))?;
 
         let mapped: Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>> =
-            Box::pin(stream.map(|r| r.map_err(|e| anyhow!("{}", e))));
+            Box::pin(stream.map(|r| r.map_err(anyhow::Error::new)));
         Ok(mapped)
     }
 
@@ -506,16 +507,17 @@ impl LanceDbBackend {
         attach_scan_stats(&mut scanner, request);
 
         let stream = scanner.try_into_stream().await.map_err(|e| {
-            anyhow!(
-                "Branched scan stream on '{}@{}': {}",
-                request.table_name,
-                branch,
-                e
+            carrying(
+                format!(
+                    "Branched scan stream on '{}@{branch}': {e}",
+                    request.table_name
+                ),
+                e,
             )
         })?;
 
         let mapped: Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>> =
-            Box::pin(stream.map(|r| r.map_err(|e| anyhow!("{}", e))));
+            Box::pin(stream.map(|r| r.map_err(anyhow::Error::new)));
         Ok(mapped)
     }
 
@@ -861,7 +863,7 @@ impl StorageBackend for LanceDbBackend {
         stream
             .try_collect()
             .await
-            .map_err(|e| anyhow!("Failed to collect scan results: {}", e))
+            .map_err(|e| explained("Failed to collect scan results", e))
     }
 
     async fn scan_stream(&self, request: ScanRequest) -> Result<RecordBatchStream> {
@@ -911,7 +913,7 @@ impl StorageBackend for LanceDbBackend {
         dataset
             .count_rows(predicate)
             .await
-            .map_err(|e| anyhow!("Failed to count rows in '{}': {}", table_name, e))
+            .map_err(|e| carrying(format!("Failed to count rows in '{table_name}': {e}"), e))
     }
 
     // ========================
@@ -1845,14 +1847,18 @@ impl StorageBackend for LanceDbBackend {
         scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Vector search execution failed on '{}': {}", table, e))?
+            .map_err(|e| {
+                carrying(
+                    format!("Vector search execution failed on '{table}': {e}"),
+                    e,
+                )
+            })?
             .try_collect()
             .await
             .map_err(|e| {
-                anyhow!(
-                    "Failed to collect vector search results from '{}': {}",
-                    table,
-                    e
+                carrying(
+                    format!("Failed to collect vector search results from '{table}': {e}"),
+                    e,
                 )
             })
     }
@@ -1921,14 +1927,18 @@ impl StorageBackend for LanceDbBackend {
         scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Multivector search execution failed on '{}': {}", table, e))?
+            .map_err(|e| {
+                carrying(
+                    format!("Multivector search execution failed on '{table}': {e}"),
+                    e,
+                )
+            })?
             .try_collect()
             .await
             .map_err(|e| {
-                anyhow!(
-                    "Failed to collect multivector search results from '{}': {}",
-                    table,
-                    e
+                carrying(
+                    format!("Failed to collect multivector search results from '{table}': {e}"),
+                    e,
                 )
             })
     }
@@ -2016,10 +2026,15 @@ impl StorageBackend for LanceDbBackend {
             scanner
                 .try_into_stream()
                 .await
-                .map_err(|e| anyhow!("FTS search execution failed on '{}': {}", table, e))?
+                .map_err(|e| carrying(format!("FTS search execution failed on '{table}': {e}"), e))?
                 .try_collect()
                 .await
-                .map_err(|e| anyhow!("Failed to collect FTS results from '{}': {}", table, e))
+                .map_err(|e| {
+                    carrying(
+                        format!("Failed to collect FTS results from '{table}': {e}"),
+                        e,
+                    )
+                })
         })
         .await?
     }

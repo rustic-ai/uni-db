@@ -72,6 +72,7 @@ _EXC_INSTANCE_ATTRS: dict[str, set[str]] = {
     "UniForkInflightTxError": {"name"},
     "UniForkHasChildrenError": {"name", "children"},
     "UniForkTaggedError": {"name", "tags"},
+    "UniForkDamagedError": {"name", "state", "tables", "missing"},
     "UniForkSubtreeInUseError": {"blockers"},
     "UniRestoreBlockedByForksError": {"forks"},
     "UniRestoreBlockedError": {"reason"},

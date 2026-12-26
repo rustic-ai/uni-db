@@ -82,6 +82,14 @@ enum Commands {
         #[arg(long, default_value = "./storage")]
         path: String,
     },
+    /// Inspect forks
+    Fork {
+        #[command(subcommand)]
+        command: ForkCmd,
+        /// Path or object-store URI (s3://, gs://, az://, file://) of the DB
+        #[arg(long, global = true, default_value = "./storage")]
+        path: String,
+    },
     /// Manage runtime-loaded plugins
     Plugin {
         #[command(subcommand)]
@@ -162,6 +170,18 @@ impl From<PluginLimitArgs> for uni_db::PluginLimits {
 }
 
 #[derive(Subcommand)]
+enum ForkCmd {
+    /// Check that forks find the files they inherited
+    ///
+    /// Opens the store read-only and changes nothing. Exits with 0 only if
+    /// every fork that was checked is sound.
+    Check {
+        /// The fork to check; every fork if left out
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnapshotCmd {
     /// List all snapshots
     List,
@@ -238,6 +258,29 @@ async fn main() -> Result<()> {
             close_db(db).await?;
             outcome?;
         }
+        Commands::Fork {
+            command: ForkCmd::Check { name },
+            path,
+        } => {
+            // Read-only: a check must not change what it looks at, and there
+            // is nothing to flush.
+            let db = uni_db::Uni::open_existing(&path)
+                .read_only()
+                .storage_options(storage_options.iter().cloned())
+                .build()
+                .await?;
+            let checked = db.check_forks(name.as_deref()).await;
+            let stopped = db.shutdown().await;
+            let checks = checked?;
+            stopped?;
+            print!("{}", fork_report(&checks));
+            if checks
+                .iter()
+                .any(|fork| fork.state != uni_db::ForkState::Sound)
+            {
+                std::process::exit(1);
+            }
+        }
         Commands::Snapshot { command, path } => {
             let db = open_db(&path, &storage_options).await?;
             let outcome = run_snapshot_command(&db, command).await;
@@ -293,6 +336,42 @@ async fn run_snapshot_command(db: &uni_db::Uni, command: SnapshotCmd) -> Result<
     }
 
     Ok(())
+}
+
+/// What `uni fork check` prints: a line for each fork, and below it one for
+/// each table that is not sound.
+fn fork_report(checks: &[uni_db::ForkCheck]) -> String {
+    if checks.is_empty() {
+        return "No forks found.\n".to_string();
+    }
+    let mut lines = Vec::new();
+    for fork in checks {
+        lines.push(format!("{}: {}", fork.name, fork.state));
+        for table in &fork.tables {
+            if table.state == uni_db::ForkState::Sound {
+                continue;
+            }
+            let mut line = format!(
+                "  {}: {}, inherited from {}",
+                table.table, table.state, table.base
+            );
+            if table.missing_files() > 0 {
+                line.push_str(&format!("; {} files missing", table.missing_files()));
+            }
+            if !table.missing_indexes.is_empty() {
+                line.push_str(&format!(
+                    "; indexes without files: {}",
+                    table.missing_indexes.join(", ")
+                ));
+            }
+            if let Some(example) = &table.example {
+                line.push_str(&format!("; for example {example}"));
+            }
+            lines.push(line);
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
 }
 
 /// Close the database opened by [`open_db`], making its writes durable.

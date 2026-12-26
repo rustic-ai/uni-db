@@ -55,7 +55,10 @@ pub use config::{
     RuntimeLimits, UniConfig,
 };
 pub use core::edge_type::EdgeTypeId;
-pub use core::fork::{ForkId, ForkInfo, ForkRegistryFile, ForkStatus, SchemaDelta};
+pub use core::fork::{
+    ForkCheck, ForkId, ForkInfo, ForkRegistryFile, ForkState, ForkStatus, ForkTableCheck,
+    SchemaDelta,
+};
 pub use core::id::{Eid, UniId, Vid};
 pub use core::schema::{CrdtType, DataType, Schema};
 pub use graph::simple_graph::SimpleGraph;

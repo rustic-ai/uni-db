@@ -754,6 +754,31 @@ impl AsyncDatabase {
         })
     }
 
+    /// Check that forks find the files they inherited.
+    ///
+    /// Checks the fork `name`, or every active fork, and returns one
+    /// `ForkCheck` each, by name. Opens no fork, reads no rows and changes
+    /// nothing. Raises `UniForkNotFoundError` if there is no active fork
+    /// `name`.
+    #[pyo3(signature = (name = None))]
+    fn check_forks<'py>(
+        &self,
+        py: Python<'py>,
+        name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let db = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let checks = db
+                .check_forks(name.as_deref())
+                .await
+                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            Ok(checks
+                .into_iter()
+                .map(crate::types::PyForkCheck::from_rust)
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Drop a fork.
     fn drop_fork<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();

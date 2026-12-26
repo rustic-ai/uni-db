@@ -503,6 +503,24 @@ pub enum UniError {
     #[error("Fork '{name}' has tags {tags:?}; untag it with untag_fork before dropping")]
     ForkTagged { name: String, tags: Vec<String> },
 
+    /// Opening or reading a fork failed because files it needs are not where
+    /// it looks for them.
+    ///
+    /// `state` says why: [`Damaged`](crate::ForkState::Damaged) (files are
+    /// gone), [`Moved`](crate::ForkState::Moved) (the store was moved) or
+    /// [`Copied`](crate::ForkState::Copied) (this store is a copy and its
+    /// original lost files). `tables` are the tables concerned and `missing`
+    /// the files with rows that are missing; `Damaged` with none means that
+    /// only an index is missing. The primary graph and the fork's other tables
+    /// still read. `Uni::check_forks` reports every table.
+    #[error("{}", fork_damaged_text(.name, .state, .tables, .missing))]
+    ForkDamaged {
+        name: String,
+        state: crate::ForkState,
+        tables: Vec<String>,
+        missing: usize,
+    },
+
     /// `drop_fork_cascade` refused because at least one fork in the
     /// subtree has live sessions or in-flight transactions. No branch
     /// has been deleted yet — the cascade is atomic at the validation
@@ -521,9 +539,9 @@ pub enum UniError {
     ///
     /// `stage` names the step (`registry_pending`, `create_branch`,
     /// `registry_active`, `tombstone`, `delete_branch`, `registry_clear`,
-    /// `backend_unsupported`, `recovery`, `restore_race`, `promote_lookup`) so
-    /// recovery and humans can triage without parsing prose. `promote_lookup`
-    /// means a promote could not find out what primary already holds and
+    /// `backend_unsupported`, `recovery`, `restore_race`, `promote_lookup`,
+    /// `check`) so recovery and humans can triage without parsing prose.
+    /// `promote_lookup` means a promote could not find out what primary already holds and
     /// applied nothing. `restore_race` means a snapshot restore, or a rename
     /// or drop of a property, ran while the fork was being created; the create
     /// was rolled back and can be retried.
@@ -1297,6 +1315,40 @@ impl GraphComputeIncomplete {
     }
 }
 
+/// What [`UniError::ForkDamaged`] says.
+fn fork_damaged_text(
+    name: &str,
+    state: &crate::ForkState,
+    tables: &[String],
+    missing: &usize,
+) -> String {
+    use crate::ForkState;
+
+    let cause = match state {
+        ForkState::Moved => "the directory it was made in does not exist. The store was moved or \
+                             renamed: move it back, or leave a symbolic link at its old path"
+            .to_string(),
+        _ if *missing == 0 => {
+            "an index has no files where the fork looks for them. No row is lost: open the fork \
+             once from a writable handle, which corrects an index recorded at the wrong place, \
+             or build the index again"
+                .to_string()
+        }
+        ForkState::Copied => format!(
+            "this store is a copy whose forks read the files of the original, and {missing} of \
+             them are missing there"
+        ),
+        ForkState::Damaged | ForkState::AtRisk | ForkState::Sound => format!(
+            "{missing} of its files are missing and cannot be restored. The primary graph and \
+             the fork's other tables can still be read"
+        ),
+    };
+    format!(
+        "Fork '{name}' is {state} (tables {}): {cause}",
+        tables.join(", ")
+    )
+}
+
 /// A typed engine error found in an error's source chain.
 enum TypedRef<'a> {
     Uni(&'a UniError),
@@ -1643,6 +1695,17 @@ impl UniError {
             Self::ForkTagged { name, tags } => Self::ForkTagged {
                 name: name.clone(),
                 tags: tags.clone(),
+            },
+            Self::ForkDamaged {
+                name,
+                state,
+                tables,
+                missing,
+            } => Self::ForkDamaged {
+                name: name.clone(),
+                state: *state,
+                tables: tables.clone(),
+                missing: *missing,
             },
             Self::ForkSubtreeInUse { blockers } => Self::ForkSubtreeInUse {
                 blockers: blockers.clone(),

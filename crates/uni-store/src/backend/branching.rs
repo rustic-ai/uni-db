@@ -39,7 +39,7 @@ use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
-use uni_common::core::fork::ForkId;
+use uni_common::core::fork::{ForkId, ForkTableCheck};
 use uni_common::core::schema::TokenizerConfig;
 
 use super::types::{FilterExpr, TextSearch, VectorQueryOpts};
@@ -67,6 +67,15 @@ pub struct TablePins {
     pub removed: Vec<String>,
     /// Branches of no known fork. They stay, and are pinned.
     pub unknown: Vec<String>,
+}
+
+/// What [`ForkBranching::repair_inherited_indexes`] did to one branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexBaseRepair {
+    /// The indexes whose files the branch now finds, by name.
+    pub repaired: Vec<String>,
+    /// The indexes whose files are nowhere, by name.
+    pub missing: Vec<String>,
 }
 
 /// Copy-on-write branching over individual tables, as required by the fork
@@ -151,6 +160,31 @@ pub trait ForkBranching: Send + Sync + 'static {
 
     /// The number of rows `branch` of `table` has, inherited ones included.
     async fn row_count_on_branch(&self, table: &str, branch: &str) -> Result<usize>;
+
+    /// Correct where `branch` looks for the indexes it inherited.
+    ///
+    /// Releases before 5.0.0 recorded a wrong place for an index a nested
+    /// fork inherits from above its parent. One commit on the branch corrects
+    /// all of them; with nothing to correct there is none. Rows are not
+    /// touched, and branches cut from this one earlier are not corrected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, having changed nothing, if the branch cannot be
+    /// read, a lookup of an index's files fails, or the commit does.
+    async fn repair_inherited_indexes(&self, table: &str, branch: &str) -> Result<IndexBaseRepair>;
+
+    /// Check that the files `branch` reads are there, and whose they are.
+    ///
+    /// Reads no rows and changes nothing. See
+    /// [`ForkState`](uni_common::core::fork::ForkState) for what is told
+    /// apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the branch cannot be opened or a lookup fails for
+    /// another reason than a file's absence.
+    async fn inspect_branch(&self, table: &str, branch: &str) -> Result<ForkTableCheck>;
 
     /// Whether `table` exists in physical storage at all.
     ///

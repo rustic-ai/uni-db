@@ -728,6 +728,7 @@ UniError (base)
   +-- UniForkNotFoundError / UniForkAlreadyExistsError / UniForkInUseError
   +-- UniForkInflightTxError / UniForkHasChildrenError / UniForkSubtreeInUseError
   +-- UniForkTaggedError                  (drop refused while the fork has tags; .name, .tags)
+  +-- UniForkDamagedError                 (files of the fork are not there; .name, .state, .tables, .missing)
   +-- UniForkBudgetExceededError / UniForkLifecycleError (.name, .stage) / UniForkCorruptRegistryError
   +-- UniForkWritesNotYetSupportedError
   +-- UniPluginError                      (plugin refused; .plugin, .reason = snake_case tag)

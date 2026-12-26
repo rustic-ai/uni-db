@@ -22,6 +22,8 @@ pub mod lance_branch;
 #[cfg(feature = "lance-backend")]
 pub mod lance_directory;
 #[cfg(feature = "lance-backend")]
+pub mod lance_fork_files;
+#[cfg(feature = "lance-backend")]
 pub(crate) mod lance_fts;
 #[cfg(feature = "lance-backend")]
 pub(crate) mod lance_refs;
@@ -44,7 +46,7 @@ pub mod table_names;
 pub mod traits;
 pub mod types;
 
-pub use branching::{BranchTag, ForkBranching, TablePins};
+pub use branching::{BranchTag, ForkBranching, IndexBaseRepair, TablePins};
 pub use capabilities::{FullTextSearchCapability, ScalarIndexCapability, VectorSearchCapability};
 pub use traits::StorageBackend;
 pub use types::*;

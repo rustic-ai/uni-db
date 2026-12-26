@@ -432,6 +432,15 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniForkDamagedError,
+    UniError,
+    "Opening or reading a fork failed because files it needs are not where it \
+     looks for them. The primary graph and the fork's other tables still read. \
+     Carries `name: str`, `state: str` (`damaged`, `moved` or `copied`), \
+     `tables: list[str]` and `missing: int`, the files with rows that are missing."
+);
+create_exception!(
+    _uni_db,
     UniForkSubtreeInUseError,
     UniError,
     "drop_fork_cascade refused because the subtree has live sessions / open txes. \
@@ -787,6 +796,18 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
             val.setattr("tags", pyo3::types::PyList::new(py, &tags)?)?;
             Ok(())
         }),
+        ForkDamaged {
+            name,
+            state,
+            tables,
+            missing,
+        } => fork_err_with(UniForkDamagedError::new_err(msg), |py, val| {
+            val.setattr("name", name)?;
+            val.setattr("state", state.as_str())?;
+            val.setattr("tables", pyo3::types::PyList::new(py, &tables)?)?;
+            val.setattr("missing", missing)?;
+            Ok(())
+        }),
         ForkSubtreeInUse { blockers } => {
             fork_err_with(UniForkSubtreeInUseError::new_err(msg), |py, val| {
                 val.setattr("blockers", pyo3::types::PyList::new(py, &blockers)?)?;
@@ -1094,6 +1115,7 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniForkInflightTxError,
         UniForkHasChildrenError,
         UniForkTaggedError,
+        UniForkDamagedError,
         UniForkSubtreeInUseError,
         UniRestoreBlockedByForksError,
         UniRestoreBlockedError,

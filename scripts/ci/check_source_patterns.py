@@ -636,6 +636,14 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a path the store listed, taken as it is",
     ),
     ("crates/uni-store/src/backend/lance_directory.rs", "table_path"): (2, STORED),
+    ("crates/uni-store/src/backend/lance_fork_files.rs", "local_dir"): (
+        1,
+        "the address of a dataset, as Lance recorded it",
+    ),
+    ("crates/uni-store/src/backend/lance_fork_files.rs", "names"): (
+        2,
+        "constant folders and the id of an index, below a dataset's own path",
+    ),
     ("crates/uni-store/src/backend/lance_refs.rs", "in_place"): (
         1,
         "the path of a ref, as it was before Lance encoded it",

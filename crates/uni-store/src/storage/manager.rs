@@ -29,6 +29,7 @@ use crate::storage::inverted_index::InvertedIndex;
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::vertex::VertexDataset;
+use crate::store_utils::explained;
 use anyhow::{Context, Result, anyhow};
 use arrow_array::{Array, Float32Array, TimestampNanosecondArray, UInt64Array};
 use object_store::ObjectStore;
@@ -4658,7 +4659,7 @@ impl StorageManager {
                     .with_filter(filter),
             )
             .await
-            .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
+            .map_err(|e| explained("Failed to query main vertex table", e))?;
         let mut rows = 0;
         let mut found = HashSet::new();
         for batch in &batches {
@@ -4958,7 +4959,7 @@ impl StorageManager {
         let batches = backend
             .scan(request)
             .await
-            .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
+            .map_err(|e| explained("Failed to query main vertex table", e))?;
 
         self.vid_labels_passes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5827,7 +5828,7 @@ impl StorageManager {
         let batches = backend
             .scan(request)
             .await
-            .map_err(|e| anyhow!("get_vertex_ext_ids: {}", e))?;
+            .map_err(|e| explained("get_vertex_ext_ids", e))?;
         // Newest row per VID: (version, deleted, ext_id).
         let mut newest: std::collections::HashMap<Vid, (u64, bool, Option<String>)> =
             std::collections::HashMap::new();

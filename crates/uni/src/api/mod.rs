@@ -39,6 +39,7 @@ pub mod fork_diff {
     pub use uni_fork::types::*;
 }
 pub(crate) mod fork_admin;
+pub(crate) mod fork_check;
 pub(crate) mod fork_maintenance;
 pub mod fork_schema;
 pub mod functions;
@@ -896,6 +897,16 @@ impl UniInner {
         } else {
             Default::default()
         };
+
+        // A fork that is opened again may have been made by an older release or
+        // at another path; one created just now was not. A read-only handle
+        // corrects nothing, and its searches say what does.
+        if vertices_at_fork_point.is_none() {
+            if !self.is_read_only() {
+                fork_check::repair_inherited_indexes(&fork_info, &self.storage).await;
+            }
+            fork_check::warn_of_a_copy(&fork_info, &self.storage).await;
+        }
 
         // The fork's view of its vertices' labels began as a copy of the
         // parent's, which has none of the vertices the fork flushed in an

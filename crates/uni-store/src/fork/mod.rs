@@ -5,9 +5,11 @@
 //!
 //! - [`registry`] — `ForkRegistryHandle`: persists `catalog/fork_registry.json`
 //!   and `catalog/fork_schemas/{fork_id}.json`; runs the create/drop 2PC.
+//! - [`check`] — whether a fork finds the files it inherited.
 //! - [`recovery`] — driver invoked from `Uni::open` that resumes any
 //!   `Pending` create or `Tombstoned` drop left behind by a crash.
 
+pub mod check;
 pub mod id_alloc;
 pub mod index_builder;
 pub mod recovery;

@@ -604,3 +604,83 @@ def test_drop_fork_pending_flush_timeout_is_a_timeout_error():
         db.drop_fork("draining")
     assert "draining" in str(excinfo.value)
     assert "pending flushes" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Checking
+# ---------------------------------------------------------------------------
+
+
+def _forked_store(path):
+    """Build a store at `path` with a person and a fork `f` with another."""
+    db = uni_db.Uni.open(str(path))
+    primary = _seed_person_schema(db)
+    fork = primary.fork("f").build()
+    tx = fork.tx()
+    tx.execute("CREATE (:Person {name: 'in-fork'})")
+    tx.commit()
+    fork.flush()
+    del fork, primary
+    db.shutdown()
+
+
+def test_check_forks_of_a_sound_store(tmp_path):
+    _forked_store(tmp_path / "db")
+    db = uni_db.Uni.open(str(tmp_path / "db"))
+
+    (check,) = db.check_forks()
+    assert (check.name, check.state) == ("f", "sound")
+    person = next(t for t in check.tables if t.table == "vertices_Person")
+    assert person.state == "sound"
+    assert person.pinned
+    assert person.base.endswith("vertices_Person.lance")
+    assert (person.missing_data, person.missing_deletions) == (0, 0)
+    assert person.missing_indexes == []
+    assert person.example is None
+    assert repr(check).startswith('ForkCheck(name="f", state="sound"')
+
+    (named,) = db.check_forks("f")
+    assert named.name == "f"
+    with pytest.raises(uni_db.UniForkNotFoundError) as excinfo:
+        db.check_forks("absent")
+    assert excinfo.value.name == "absent"
+    db.shutdown()
+
+
+def test_a_fork_with_lost_files_raises_fork_damaged(tmp_path):
+    _forked_store(tmp_path / "db")
+    lost = list((tmp_path / "db/storage/vertices_Person.lance/data").iterdir())
+    assert lost
+    for file in lost:
+        file.unlink()
+    db = uni_db.UniBuilder.open(str(tmp_path / "db")).read_only().build()
+
+    (check,) = db.check_forks("f")
+    assert check.state == "damaged"
+    person = next(t for t in check.tables if t.table == "vertices_Person")
+    assert 0 < person.missing_data <= len(lost)
+    assert "/data/" in person.example
+
+    fork = db.session().fork("f").build()
+    with pytest.raises(uni_db.UniForkDamagedError) as excinfo:
+        fork.query("MATCH (n:Person) RETURN n.name AS name")
+    assert excinfo.value.name == "f"
+    assert excinfo.value.state == "damaged"
+    assert excinfo.value.tables == ["vertices_Person"]
+    assert excinfo.value.missing == person.missing_data
+    del fork
+    db.shutdown()
+
+
+def test_a_fork_of_a_moved_store_raises_fork_damaged(tmp_path):
+    _forked_store(tmp_path / "old")
+    (tmp_path / "old").rename(tmp_path / "new")
+    db = uni_db.Uni.open(str(tmp_path / "new"))
+
+    (check,) = db.check_forks()
+    assert check.state == "moved"
+    with pytest.raises(uni_db.UniForkDamagedError) as excinfo:
+        db.session().fork("f").build()
+    assert excinfo.value.state == "moved"
+    assert "vertices" in excinfo.value.tables
+    db.shutdown()

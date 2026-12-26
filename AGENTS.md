@@ -510,6 +510,14 @@ from each phase for deeper context.
   backend, which chains Lance `base_paths` from the fork's branch
   up to main. Never bypass it to read fork data — the branch
   resolution is what gives the fork its isolated view.
+- **A failed read of a branch goes through `BranchRead::explain`**
+  (`uni_store::fork::check`), the items of a stream included, so that files
+  that are not there surface as `ForkDamaged`. Keep Lance's error as the
+  source (`store_utils::carrying` / `explained`), never only its text. A fork
+  is never refused for damage up front: what still reads can be saved.
+- **Where a fork finds an inherited index is corrected only by
+  `ForkBranching::repair_inherited_indexes`**, in `UniInner::at_fork` on a
+  writable handle. A failed listing is an error, never "no files".
 - **`UidIndex` is NOT branch-isolated.** The shared
   `indexes/uni_id_to_vid/{label}/index.lance` dataset accumulates
   entries from both primary and fork branches. Anything that

@@ -1211,6 +1211,30 @@ impl Database {
         }
     }
 
+    /// Check that forks find the files they inherited.
+    ///
+    /// Checks the fork `name`, or every active fork, and returns one
+    /// `ForkCheck` each, by name. Opens no fork, reads no rows and changes
+    /// nothing. Raises `UniForkNotFoundError` if there is no active fork
+    /// `name`.
+    #[pyo3(signature = (name = None))]
+    fn check_forks(
+        &self,
+        py: Python<'_>,
+        name: Option<&str>,
+    ) -> PyResult<Vec<crate::types::PyForkCheck>> {
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.check_forks(name))
+        })
+        .map(|checks| {
+            checks
+                .into_iter()
+                .map(crate::types::PyForkCheck::from_rust)
+                .collect()
+        })
+        .map_err(crate::exceptions::uni_error_to_pyerr)
+    }
+
     /// Drop a fork.
     ///
     /// Errors with `UniForkInUseError`, `UniForkInflightTxError`, or

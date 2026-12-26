@@ -126,6 +126,7 @@ All `async`. Forks are created and opened through `Session::fork`.
 |--------|---------|-------------|
 | `list_forks()` | `Vec<ForkInfo>` | Every known fork. |
 | `fork_info(name)` | `Result<ForkInfo>` | One fork's metadata (`UniError::ForkNotFound` if absent). |
+| `check_forks(name)` | `Result<Vec<ForkCheck>>` | Whether the fork `name`, or with `None` every active fork, finds the files it inherited. Opens no fork and changes nothing. A read of a fork that needs a missing file fails with `UniError::ForkDamaged { name, state, tables, missing }`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store). |
 | `drop_fork(name)` / `drop_fork_cascade(name)` | `Result<()>` | Drop a leaf fork / a fork and its subtree. A tagged fork (anywhere in the subtree) is refused with `UniError::ForkTagged { name, tags }`, and nothing is tombstoned. |
 | `tag_fork(fork, tag)` / `untag_fork(fork, tag)` | `Result<()>` | Flush the fork and pin its current version / remove the fork's own tag. A tagged fork cannot be dropped: untag first. `tag_fork` errors with `ForkLifecycle { stage: "tag" }` on a fork with no branched datasets. |
 | `list_fork_tags(fork)` | `Result<Vec<String>>` | This fork's tags; never another fork's tag of the same name. |

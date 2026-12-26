@@ -1,6 +1,6 @@
 # CLI Reference
 
-Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, and plugin installation.
+Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, fork checks, and plugin installation.
 
 ## Synopsis
 
@@ -158,6 +158,18 @@ uni snapshot --path ./storage create "nightly"
 ```bash
 uni snapshot --path ./storage restore <ID>
 ```
+
+---
+
+### `fork` — Inspect Forks
+
+**`check`** — Check that forks find the files they inherited. Checks the fork `<NAME>`, or every fork if it is left out.
+
+```bash
+uni fork check [NAME] [--path <PATH>]
+```
+
+Prints the state of each fork, and below it every table that is not sound. The store is opened read-only and nothing is changed. The exit code is 0 only if every checked fork is `sound`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store) for the states and what to do about each.
 
 ---
 

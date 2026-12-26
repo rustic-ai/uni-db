@@ -16,7 +16,7 @@ primary and fork data.
 
 ## Status
 
-Forks are **shipped and GA** in both Rust and Python. The full surface is available: writable and nestable forks; lifecycle controls (TTL, budget, Lance tags, parent→child cancellation, pin/refresh on forked sessions); and diff + promotion for write-audit-publish workflows. The Python bindings (`Session.fork`/`fork_schema`, `Uni.list_forks`/`drop_fork`/`drop_fork_cascade`/`tag_fork`/`diff_fork_primary`/`promote_from_fork`/`promote_from_fork_with_options`) mirror the Rust API.
+Forks are **shipped and GA** in both Rust and Python. The full surface is available: writable and nestable forks; lifecycle controls (TTL, budget, Lance tags, parent→child cancellation, pin/refresh on forked sessions); and diff + promotion for write-audit-publish workflows. The Python bindings (`Session.fork`/`fork_schema`, `Uni.list_forks`/`check_forks`/`drop_fork`/`drop_fork_cascade`/`tag_fork`/`diff_fork_primary`/`promote_from_fork`/`promote_from_fork_with_options`) mirror the Rust API.
 
 Fork-local indexes and index fusion are **shipped** in Rust and Python sync/async sessions (see [Fork-local indexes](#fork-local-indexes)). Forks are **not compacted**: long-lived heavy-write forks should be `drop_fork`-and-recreate (or promoted) to bound fragment accumulation (see [Operational signals](#operational-signals)).
 
@@ -72,6 +72,7 @@ assert_eq!(
 |---|---|
 | `Uni::list_forks()` | All Active forks. |
 | `Uni::fork_info(name)` | Metadata for a single fork. |
+| `Uni::check_forks(name)` | Check that one fork, or with `None` every fork, finds the files it inherited. Opens no fork and changes nothing. See [Moving and copying a store](#moving-and-copying-a-store). |
 | `Uni::drop_fork(name)` | Full 2PC drop. Errors with `ForkHasChildren` while nested children exist, and with `ForkTagged` while the fork has tags (nothing is tombstoned; untag first). Waits up to `UniConfig::drop_fork_drain_timeout` (default `10s`) for released sessions to drain before failing with `ForkInUse`. |
 | `Uni::drop_fork_cascade(name)` | Drop the fork and every descendant; pre-validates the subtree for live sessions / open transactions and tags, and surfaces `ForkSubtreeInUse` or `ForkTagged` on any blocker before tombstoning anything. |
 | `Uni::diff_fork_primary(name)` | Structural diff `diff(primary, fork)` returning a `ForkDiff` of added, deleted and changed vertices and edges. Rows pair by content UID; an edited row pairs into `changed` by `(label, ext_id)` or by the id the fork inherited. See [Diff](#diff). |
@@ -117,6 +118,7 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 | `ForkHasChildren` | `name`, `children` | `UniForkHasChildrenError` | `drop_fork` while nested children exist — drop them first or use `drop_fork_cascade`. |
 | `ForkSubtreeInUse` | `blockers` | `UniForkSubtreeInUseError` | `drop_fork_cascade` blocked by live sessions / open transactions in the subtree. No branch is deleted. |
 | `ForkTagged` | `name`, `tags` | `UniForkTaggedError` | `drop_fork` (or `drop_fork_cascade`, naming the first tagged fork of the subtree) on a fork that has tags. Nothing is tombstoned; `untag_fork` each tag, then drop. |
+| `ForkDamaged` | `name`, `state`, `tables`, `missing` | `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them. `state` says why: files were lost (`damaged`), or the store was `moved` or `copied`. See [Moving and copying a store](#moving-and-copying-a-store). |
 | `ForkBudgetExceeded` | `current`, `max` | `UniForkBudgetExceededError` | Fork creation would exceed `UniConfig::max_forks`. |
 | `PendingFlushTimeout` | `name` | (base `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
 | `ForkCorruptRegistry` | `message` | `UniForkCorruptRegistryError` | The on-disk fork registry failed to parse or validate. |
@@ -364,6 +366,44 @@ On disk:
 - `catalog/fork_tombstones/{fork_id}.json` — durable drop intent, removed on completion.
 - `catalog/forks/{fork_id}/id_allocator.json` — per-fork VID/EID allocator, bootstrapped from primary's HWM at fork creation.
 - `wal_forks/{fork_id}/` — per-fork WAL stream. Replayed in `at_fork`; primary's recovery never reads it.
+
+## Moving and copying a store
+
+A fork does not copy the tables it is made from. It reads their files at the path the store had when the fork was made, so a fork depends on that path:
+
+- **Keep the path** of a store that has forks. If it must change, leave a symbolic link at the old path, or [promote](#promote) what you need and drop the forks before the move.
+- **A bind mount at another path counts as a move.** Mount the store in a container at the path it has outside.
+- **Copy a store with [`BACKUP`](../guides/cypher-querying.md#backup)**, which makes a store of its own, without the forks. After a copy made with a file tool, the forks of the copy still read the files of the original, and break when those are cleaned up. Opening such a fork logs a warning.
+- **Lost files cannot be rebuilt.** The primary graph and the other tables of the fork still read, so save from the fork what you can.
+
+`Uni::check_forks` compares the recorded path with the store's and looks for every file a fork reads:
+
+```rust
+for fork in db.check_forks(None).await? {
+    println!("{}: {}", fork.name, fork.state);
+}
+```
+
+```python
+for fork in db.check_forks():
+    print(fork.name, fork.state, [t.table for t in fork.tables if t.state != "sound"])
+```
+
+```bash
+uni fork check --path ./storage    # exits with 0 only if every fork is sound
+```
+
+| State | Meaning | What to do |
+|---|---|---|
+| `Sound` | Every file is there. | Nothing. |
+| `AtRisk` | Every file is there, but the fork was made under another spelling of the store's path and nothing keeps its files from being cleaned up. | Promote what you need and make the fork again. |
+| `Copied` | The files are those of another store: this one is a copy. | Drop the fork here, or keep the original as it is. |
+| `Moved` | The recorded path does not exist. | Move the store back, or leave a symbolic link at the old path. |
+| `Damaged` | Files are missing from the store. | Save the tables that still read, then drop the fork. |
+
+A fork has the worst state of its tables, in the order above. Each table also names one missing file, and the indexes without files. A missing index loses no rows, and only searches that use it fail: open the fork once from a writable handle, which corrects the indexes of a nested fork made by a release before 5.0.0, or build the index again.
+
+A damaged fork opens where it can. A read that needs a missing file, or the open if the `vertices` table lacks one, fails with `ForkDamaged` and never answers without the rows.
 
 ## Concurrency and isolation
 

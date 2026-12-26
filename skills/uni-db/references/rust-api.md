@@ -230,6 +230,7 @@ impl ForkBuilder<'_> {          // implements IntoFuture<Output = Result<Session
 impl Uni {
     pub async fn list_forks(&self) -> Vec<ForkInfo>;   // active forks this handle knows
     pub async fn fork_info(&self, name: &str) -> Result<ForkInfo>;
+    pub async fn check_forks(&self, name: Option<&str>) -> Result<Vec<ForkCheck>>;   // files inherited are there
     pub async fn drop_fork(&self, name: &str) -> Result<()>;
     pub async fn drop_fork_cascade(&self, name: &str) -> Result<()>;
     pub async fn diff_forks(&self, a: &str, b: &str) -> Result<ForkDiff>;
@@ -243,7 +244,7 @@ impl Uni {
 }
 ```
 
-`ForkDiff`, `PromotePattern`, `PromoteOptions`, `PromoteReport` are re-exported from `uni_db`; `ForkInfo` is `uni_db::common::core::fork::ForkInfo`.
+`ForkDiff`, `PromotePattern`, `PromoteOptions`, `PromoteReport`, `ForkCheck`, `ForkTableCheck`, `ForkState` are re-exported from `uni_db`; `ForkInfo` is `uni_db::common::core::fork::ForkInfo`.
 
 ---
 

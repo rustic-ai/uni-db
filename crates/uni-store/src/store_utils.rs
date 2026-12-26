@@ -176,6 +176,39 @@ pub fn is_dataset_not_found(err: &anyhow::Error) -> bool {
     false
 }
 
+/// `message` as an error whose source is `error`.
+///
+/// `message` should quote `error`: many callers show the outermost text only.
+#[cfg(feature = "lance-backend")]
+pub(crate) fn carrying(message: String, error: lance::Error) -> anyhow::Error {
+    anyhow::Error::new(uni_common::CarriedError::new(message, error))
+}
+
+/// `error` under `what`, with its text in the message and itself as the source.
+///
+/// Plain context hides the cause from a caller that shows the outermost text
+/// only, and formatting the cause into a new error loses its type.
+pub(crate) fn explained(what: &str, error: anyhow::Error) -> anyhow::Error {
+    let message = format!("{what}: {error}");
+    error.context(message)
+}
+
+/// Whether a failed read says that something it needs is not there.
+///
+/// Wider than [`is_dataset_not_found`], and only a reason to look: the readers
+/// of indexes and data files wrap the store's error in several layers, some of
+/// which keep nothing but its text. **Never take it for absence.**
+#[must_use]
+pub fn may_miss_a_file(err: &anyhow::Error) -> bool {
+    if is_dataset_not_found(err) {
+        return true;
+    }
+    let text = format!("{err:#}").to_ascii_lowercase();
+    ["not found", "no such file"]
+        .iter()
+        .any(|said| text.contains(said))
+}
+
 /// Puts an object to the store with a timeout and retries.
 ///
 /// # Errors

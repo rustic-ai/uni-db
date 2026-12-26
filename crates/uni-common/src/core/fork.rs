@@ -77,6 +77,153 @@ pub enum ForkStatus {
     Tombstoned,
 }
 
+/// Whether a fork finds the files it inherited.
+///
+/// A fork reads the files of the tables it was made from where they lay when
+/// it was made. Told apart by where that is now, compared with the directory
+/// of the table in the open store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkState {
+    /// Every file is there.
+    Sound,
+    /// Every file is there, but the fork was made under another spelling of
+    /// the store's path and nothing keeps its files from being cleaned up.
+    AtRisk,
+    /// Files are missing from the store.
+    Damaged,
+    /// The place does not exist: the store was moved or renamed.
+    Moved,
+    /// The place is another store: this one is a copy, whose fork reads the
+    /// files of the original.
+    Copied,
+}
+
+impl ForkState {
+    /// The state as a word: `sound`, `at_risk`, `damaged`, `moved`, `copied`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sound => "sound",
+            Self::AtRisk => "at_risk",
+            Self::Damaged => "damaged",
+            Self::Moved => "moved",
+            Self::Copied => "copied",
+        }
+    }
+
+    /// How bad the state is; the worst table decides that of a fork.
+    ///
+    /// A moved store can be moved back and a copied one still reads; files
+    /// that are missing are lost.
+    #[must_use]
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::Sound => 0,
+            Self::AtRisk => 1,
+            Self::Copied => 2,
+            Self::Moved => 3,
+            Self::Damaged => 4,
+        }
+    }
+}
+
+impl std::fmt::Display for ForkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a check found for one table of a fork.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ForkTableCheck {
+    /// The table's name in the store.
+    pub table: String,
+    /// Whether the fork finds its files.
+    pub state: ForkState,
+    /// Where the fork looks for the files that decided `state`; the table's
+    /// own address if the fork inherits none.
+    pub base: String,
+    /// Whether the files it inherited are kept from being cleaned up.
+    pub pinned: bool,
+    /// Missing files with rows.
+    pub missing_data: usize,
+    /// Missing files that say which rows are deleted.
+    pub missing_deletions: usize,
+    /// Indexes without files where the fork looks for them, by name. They
+    /// hold no rows of their own and can be built again.
+    pub missing_indexes: Vec<String>,
+    /// The address of one missing file or index.
+    pub example: Option<String>,
+}
+
+impl ForkTableCheck {
+    /// Missing files that rows depend on; an index has none.
+    #[must_use]
+    pub fn missing_files(&self) -> usize {
+        self.missing_data + self.missing_deletions
+    }
+
+    /// Whether some read of the table must fail.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        match self.state {
+            ForkState::Sound | ForkState::AtRisk => false,
+            ForkState::Damaged | ForkState::Moved => true,
+            ForkState::Copied => self.missing_files() > 0 || !self.missing_indexes.is_empty(),
+        }
+    }
+}
+
+/// What a check found for a fork.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ForkCheck {
+    /// The fork's name.
+    pub name: String,
+    /// The worst state of its tables.
+    pub state: ForkState,
+    /// Every table the fork has a branch of, by name.
+    pub tables: Vec<ForkTableCheck>,
+}
+
+impl ForkCheck {
+    /// The check of the fork `name` over `tables`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, mut tables: Vec<ForkTableCheck>) -> Self {
+        tables.sort_by(|a, b| a.table.cmp(&b.table));
+        Self {
+            name: name.into(),
+            state: worst(&tables),
+            tables,
+        }
+    }
+
+    /// The error a read that failed over missing files stands for.
+    ///
+    /// `None` if no read of the fork needs to fail: then the failure has
+    /// another cause.
+    #[must_use]
+    pub fn damage(&self) -> Option<crate::UniError> {
+        let unreadable = || self.tables.iter().filter(|table| table.is_unreadable());
+        unreadable().next()?;
+        Some(crate::UniError::ForkDamaged {
+            name: self.name.clone(),
+            state: worst(unreadable()),
+            tables: unreadable().map(|table| table.table.clone()).collect(),
+            missing: unreadable().map(ForkTableCheck::missing_files).sum(),
+        })
+    }
+}
+
+/// The worst state among `tables`; sound if there are none.
+fn worst<'a>(tables: impl IntoIterator<Item = &'a ForkTableCheck>) -> ForkState {
+    tables
+        .into_iter()
+        .map(|table| table.state)
+        .max_by_key(|state| state.severity())
+        .unwrap_or(ForkState::Sound)
+}
+
 /// Metadata for a single fork.
 ///
 /// One [`ForkInfo`] per fork in `catalog/fork_registry.json`. The
@@ -515,5 +662,69 @@ mod tests {
             DataType::String
         ));
         assert!(!merged.added_properties[0].nullable);
+    }
+
+    fn table(name: &str, state: ForkState, missing_data: usize) -> ForkTableCheck {
+        ForkTableCheck {
+            table: name.to_string(),
+            state,
+            base: "/db/t.lance".to_string(),
+            pinned: true,
+            missing_data,
+            missing_deletions: 0,
+            missing_indexes: Vec::new(),
+            example: None,
+        }
+    }
+
+    #[test]
+    fn the_worst_table_decides_the_state_of_a_fork() {
+        use ForkState::{AtRisk, Copied, Damaged, Moved, Sound};
+
+        assert_eq!(ForkCheck::new("f", Vec::new()).state, Sound);
+        let check = ForkCheck::new(
+            "f",
+            vec![
+                table("c", Copied, 0),
+                table("d", Damaged, 2),
+                table("a", AtRisk, 0),
+                table("b", Moved, 3),
+                table("e", Sound, 0),
+            ],
+        );
+        assert_eq!(check.state, Damaged);
+        let names: Vec<&str> = check.tables.iter().map(|t| t.table.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
+        // Only the tables a read fails on are named; the copy still reads.
+        match check.damage() {
+            Some(crate::UniError::ForkDamaged {
+                name,
+                state,
+                tables,
+                missing,
+            }) => {
+                assert_eq!((name.as_str(), state, missing), ("f", Damaged, 5));
+                assert_eq!(tables, ["b", "d"]);
+            }
+            other => panic!("expected ForkDamaged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fork_that_reads_is_not_damaged() {
+        for state in [ForkState::Sound, ForkState::AtRisk, ForkState::Copied] {
+            let check = ForkCheck::new("f", vec![table("t", state, 0)]);
+            assert!(check.damage().is_none(), "{state}");
+        }
+        // A copy whose original lost files does not.
+        let check = ForkCheck::new("f", vec![table("t", ForkState::Copied, 1)]);
+        assert!(matches!(
+            check.damage(),
+            Some(crate::UniError::ForkDamaged {
+                state: ForkState::Copied,
+                missing: 1,
+                ..
+            })
+        ));
     }
 }

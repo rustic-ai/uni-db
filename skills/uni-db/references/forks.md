@@ -24,6 +24,7 @@ tx.commit().await?;
 | `Session::fork_schema()` | Fork-local schema mutation builder. Mirrors `db.schema()`. Adds labels and edge types to the fork's overlay only — primary is unaffected. Required under `strict_schema: true` to introduce fork-only labels. Errors with `InvalidArgument` on a non-forked session. |
 | `Uni::list_forks()` | Active forks known to this handle (returns `Vec<ForkInfo>`, no `Result`). The registry is cached per handle: a fork created through a different `Uni` handle on the same store is silently missing until you reopen. |
 | `Uni::fork_info(name)` | Metadata for a single fork. |
+| `Uni::check_forks(name)` | Whether one fork (`Some`) or every fork (`None`) finds the files it inherited: `Sound`, `AtRisk`, `Copied`, `Moved` or `Damaged`, with the tables concerned. Opens no fork, changes nothing. CLI: `uni fork check [NAME] --path P`, exit code 0 only if all are sound. |
 | `Uni::drop_fork(name)` | Full 2PC drop. Errors with `ForkInUse` while sessions are alive, `ForkInflightTx` while a transaction is open on the fork, `ForkHasChildren` while nested children exist, `ForkTagged { name, tags }` while the fork has tags (nothing is tombstoned). |
 | `Uni::drop_fork_cascade(name)` | Drop the fork and every descendant. Pre-validates the whole subtree (every node must satisfy the `ForkInUse`/`ForkInflightTx` checks and have no tags); errors with `ForkSubtreeInUse` or `ForkTagged` before tombstoning anything. Drops deepest-first; crash mid-cascade resumes via tombstone recovery. |
 | `Session::flush()` | Flush the session's writer to L1. On a forked session this flushes the fork's L0 to its Lance branches. Fork creation auto-flushes the parent session's L0 (primary or fork), but `Session::flush()` is the explicit knob when you need it. |
@@ -36,7 +37,9 @@ tx.commit().await?;
 
 ## Errors
 
-`UniError::Fork*`: `ForkNotFound`, `ForkAlreadyExists`, `ForkNameInvalid { reason }` (empty, too long or control characters), `ForkInUse { name, holder_count }`, `ForkInflightTx { name }`, `ForkHasChildren { name, children }`, `ForkTagged { name, tags }`, `ForkSubtreeInUse { blockers }`, `ForkBudgetExceeded { current, max }`, `ForkCorruptRegistry`, `ForkLifecycle { name, stage, source }`.
+`UniError::Fork*`: `ForkNotFound`, `ForkAlreadyExists`, `ForkNameInvalid { reason }` (empty, too long or control characters), `ForkInUse { name, holder_count }`, `ForkInflightTx { name }`, `ForkHasChildren { name, children }`, `ForkTagged { name, tags }`, `ForkDamaged { name, state, tables, missing }`, `ForkSubtreeInUse { blockers }`, `ForkBudgetExceeded { current, max }`, `ForkCorruptRegistry`, `ForkLifecycle { name, stage, source }`.
+
+**A fork depends on the store's path.** It reads the files of the tables it was made from at the path the store had then. Keep the path, or leave a symbolic link at the old one, or promote and drop the forks before a move; a bind mount at another path in a container counts as a move. Copy a store with `BACKUP` (forks are left out), not with a file tool. `ForkDamaged` says that files are not there and why; lost files cannot be rebuilt, and the primary graph and the fork's other tables still read.
 
 Related: `PendingFlushTimeout { name }` (drop refused: the fork's async flushes did not drain within `UniConfig::drop_fork_drain_timeout`) and `RestoreBlockedByForks { forks }` (`restore_snapshot` refused while any fork exists, since a restore does not rewind fork branches; drop them first). `ALTER ... RENAME PROPERTY` / `DROP PROPERTY` is refused while any fork exists too (`PropertyChangeBlocked { entity, property, change, blockers }`).
 

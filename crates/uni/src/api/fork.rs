@@ -176,10 +176,17 @@ impl<'a> ForkBuilder<'a> {
                 existing
             }
             None => {
-                let (new_inner, recovered_loads, recovered_commits) = parent
+                let opened = parent
                     .db
                     .at_fork(scope.clone(), vertices_at_fork_point)
-                    .await?;
+                    .await;
+                let (new_inner, recovered_loads, recovered_commits) = match opened {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        let storage = &parent.db.storage;
+                        return Err(super::fork_check::explain_failed_open(&info, storage, e).await);
+                    }
+                };
                 let new_inner = Arc::new(new_inner);
                 parent
                     .db

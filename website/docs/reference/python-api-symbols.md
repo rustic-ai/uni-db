@@ -8,7 +8,7 @@ Complete symbol surface of the `uni_db` Python bindings, **generated from `bindi
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**231 classes, 6 module functions.**
+**234 classes, 6 module functions.**
 
 ---
 
@@ -601,6 +601,7 @@ The main asynchronous Uni database interface.
 | `async delete_snapshot(snapshot_id: str) -> None` | — |
 | `async list_forks() -> list[ForkInfo]` | — |
 | `async fork_info(name: str) -> ForkInfo | None` | — |
+| `async check_forks(name: str | None=None) -> list[ForkCheck]` | Check that forks find the files they inherited. |
 | `async drop_fork(name: str) -> None` | — |
 | `async drop_fork_cascade(name: str) -> None` | — |
 | `async tag_fork(fork_name: str, tag: str) -> None` | — |
@@ -1363,6 +1364,20 @@ Sync builder returned by `Session.fork(name)`. Drive via `.build()`.
 
 ---
 
+## `ForkCheck`
+
+What `check_forks` found for one fork. ``state`` is the worst of its tables.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `name` | `str` |
+| `state` | `Literal['sound', 'at_risk', 'damaged', 'moved', 'copied']` |
+| `tables` | `list[ForkTableCheck]` |
+
+---
+
 ## `ForkDiff`
 
 Structural delta between two fork views, or a fork and primary.
@@ -1431,6 +1446,25 @@ Lifecycle status of a fork in the registry.
 **Members**
 
 `ForkStatus.Pending`, `ForkStatus.Active`, `ForkStatus.Tombstoned`, `ForkStatus.Unknown`
+
+---
+
+## `ForkTableCheck`
+
+What `check_forks` found for one table of a fork.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `table` | `str` |
+| `state` | `Literal['sound', 'at_risk', 'damaged', 'moved', 'copied']` |
+| `base` | `str` |
+| `pinned` | `bool` |
+| `missing_data` | `int` |
+| `missing_deletions` | `int` |
+| `missing_indexes` | `list[str]` |
+| `example` | `str | None` |
 
 ---
 
@@ -2493,6 +2527,7 @@ The main synchronous Uni database interface.
 | `delete_snapshot(snapshot_id: str) -> None` | — |
 | `list_forks() -> list[ForkInfo]` | — |
 | `fork_info(name: str) -> ForkInfo | None` | — |
+| `check_forks(name: str | None=None) -> list[ForkCheck]` | Check that forks find the files they inherited. |
 | `drop_fork(name: str) -> None` | — |
 | `drop_fork_cascade(name: str) -> None` | — |
 | `tag_fork(fork_name: str, tag: str) -> None` | — |
@@ -2761,6 +2796,21 @@ Base exception for all Uni database errors.
 ## `UniForkCorruptRegistryError` — extends `UniError`
 
 Fork registry on disk is malformed.
+
+---
+
+## `UniForkDamagedError` — extends `UniError`
+
+Opening or reading a fork failed because files it needs are not there.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `name` | `str` |
+| `state` | `Literal['damaged', 'moved', 'copied']` |
+| `tables` | `list[str]` |
+| `missing` | `int` |
 
 ---
 

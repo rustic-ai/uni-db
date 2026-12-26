@@ -2901,6 +2901,15 @@ class Uni:
     # Fork Management & Diff/Promote
     def list_forks(self) -> list[ForkInfo]: ...
     def fork_info(self, name: str) -> ForkInfo | None: ...
+    def check_forks(self, name: str | None = None) -> list[ForkCheck]:
+        """Check that forks find the files they inherited.
+
+        Checks the fork ``name``, or every active fork, by name. Opens no
+        fork, reads no rows and changes nothing, so a read-only handle can run
+        it. Raises ``UniForkNotFoundError`` if there is no active fork
+        ``name``.
+        """
+        ...
     def drop_fork(self, name: str) -> None: ...
     def drop_fork_cascade(self, name: str) -> None: ...
     def tag_fork(self, fork_name: str, tag: str) -> None: ...
@@ -3119,6 +3128,15 @@ class AsyncUni:
     # Fork Management & Diff/Promote
     async def list_forks(self) -> list[ForkInfo]: ...
     async def fork_info(self, name: str) -> ForkInfo | None: ...
+    async def check_forks(self, name: str | None = None) -> list[ForkCheck]:
+        """Check that forks find the files they inherited.
+
+        Checks the fork ``name``, or every active fork, by name. Opens no
+        fork, reads no rows and changes nothing, so a read-only handle can run
+        it. Raises ``UniForkNotFoundError`` if there is no active fork
+        ``name``.
+        """
+        ...
     async def drop_fork(self, name: str) -> None: ...
     async def drop_fork_cascade(self, name: str) -> None: ...
     async def tag_fork(self, fork_name: str, tag: str) -> None: ...
@@ -3906,6 +3924,37 @@ class ForkInfo:
     datasets: dict[str, str]
     status: ForkStatus
 
+class ForkTableCheck:
+    """What `check_forks` found for one table of a fork.
+
+    ``state`` is one of ``"sound"``; ``"at_risk"`` (every file is there, but
+    nothing keeps it from being cleaned up); ``"damaged"`` (files are missing);
+    ``"moved"`` (the store was moved since the fork was made); ``"copied"``
+    (the store is a copy, and its fork reads the files of the original).
+    ``base`` is where the fork looks for the files that decided it, and
+    ``example`` the address of one that is missing.
+    """
+
+    table: str
+    state: Literal["sound", "at_risk", "damaged", "moved", "copied"]
+    base: str
+    pinned: bool
+    missing_data: int
+    missing_deletions: int
+    missing_indexes: list[str]
+    example: str | None
+
+    def __repr__(self) -> str: ...
+
+class ForkCheck:
+    """What `check_forks` found for one fork. ``state`` is the worst of its tables."""
+
+    name: str
+    state: Literal["sound", "at_risk", "damaged", "moved", "copied"]
+    tables: list[ForkTableCheck]
+
+    def __repr__(self) -> str: ...
+
 class ForkBuilder:
     """Sync builder returned by `Session.fork(name)`. Drive via `.build()`."""
 
@@ -4164,6 +4213,21 @@ class UniForkTaggedError(UniError):
 
     name: str
     tags: list[str]
+
+class UniForkDamagedError(UniError):
+    """Opening or reading a fork failed because files it needs are not there.
+
+    ``state`` says why: ``"damaged"`` (files are gone), ``"moved"`` (the store
+    was moved) or ``"copied"`` (the store is a copy whose original lost files).
+    ``tables`` are the tables concerned and ``missing`` the files with rows that
+    are missing; ``"damaged"`` with none means only an index is missing. The
+    primary graph and the fork's other tables still read. See ``check_forks``.
+    """
+
+    name: str
+    state: Literal["damaged", "moved", "copied"]
+    tables: list[str]
+    missing: int
 
 class UniForkSubtreeInUseError(UniError):
     """`drop_fork_cascade` refused because the subtree has live sessions / open tx."""

@@ -4399,6 +4399,92 @@ impl PyForkInfo {
     }
 }
 
+/// What `check_forks` found for one table of a fork.
+#[pyclass(name = "ForkTableCheck", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyForkTableCheck {
+    #[pyo3(get)]
+    pub table: String,
+    /// `sound`, `at_risk`, `damaged`, `moved` or `copied`.
+    #[pyo3(get)]
+    pub state: &'static str,
+    /// Where the fork looks for the files that decided `state`.
+    #[pyo3(get)]
+    pub base: String,
+    #[pyo3(get)]
+    pub pinned: bool,
+    #[pyo3(get)]
+    pub missing_data: usize,
+    #[pyo3(get)]
+    pub missing_deletions: usize,
+    #[pyo3(get)]
+    pub missing_indexes: Vec<String>,
+    /// The address of one missing file or index.
+    #[pyo3(get)]
+    pub example: Option<String>,
+}
+
+#[pymethods]
+impl PyForkTableCheck {
+    fn __repr__(&self) -> String {
+        format!(
+            "ForkTableCheck(table={:?}, state={:?}, missing={})",
+            self.table,
+            self.state,
+            self.missing_data + self.missing_deletions + self.missing_indexes.len(),
+        )
+    }
+}
+
+/// What `check_forks` found for one fork.
+#[pyclass(name = "ForkCheck", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyForkCheck {
+    #[pyo3(get)]
+    pub name: String,
+    /// The worst state of its tables.
+    #[pyo3(get)]
+    pub state: &'static str,
+    #[pyo3(get)]
+    pub tables: Vec<PyForkTableCheck>,
+}
+
+#[pymethods]
+impl PyForkCheck {
+    fn __repr__(&self) -> String {
+        format!(
+            "ForkCheck(name={:?}, state={:?}, tables={})",
+            self.name,
+            self.state,
+            self.tables.len(),
+        )
+    }
+}
+
+impl PyForkCheck {
+    pub(crate) fn from_rust(check: uni_common::core::fork::ForkCheck) -> Self {
+        let tables = check
+            .tables
+            .into_iter()
+            .map(|table| PyForkTableCheck {
+                table: table.table,
+                state: table.state.as_str(),
+                base: table.base,
+                pinned: table.pinned,
+                missing_data: table.missing_data,
+                missing_deletions: table.missing_deletions,
+                missing_indexes: table.missing_indexes,
+                example: table.example,
+            })
+            .collect();
+        Self {
+            name: check.name,
+            state: check.state.as_str(),
+            tables,
+        }
+    }
+}
+
 // ============================================================================
 // Phase 7 — Diff & promote pyclasses (Phase 6/6b feature surface)
 // ============================================================================

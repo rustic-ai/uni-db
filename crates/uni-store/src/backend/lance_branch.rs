@@ -37,6 +37,7 @@ use std::sync::Arc;
 use crate::backend::branching::{ForkBranching, TablePins};
 use crate::backend::types::{DistanceMetric, FilterExpr, TextSearch, VectorQueryOpts};
 use crate::fork::{fork_of_ref, pin_name};
+use crate::store_utils::carrying;
 use anyhow::{Context, Result};
 use arrow_schema::{Field, Schema as ArrowSchema};
 use dashmap::DashMap;
@@ -215,11 +216,7 @@ pub(crate) async fn unprotected_branches(main: &Dataset) -> Result<Vec<String>> 
     };
     let mut unprotected = Vec::new();
     for name in branches.keys() {
-        let (root, start) = first_ancestor(name, &branches);
-        let pinned = tags
-            .get(&*pin_name(root))
-            .is_some_and(|tag| start.is_some_and(|version| is_pin_at(tag, version)));
-        if pinned {
+        if is_pinned(name, &branches, &tags) {
             continue;
         }
         let branch = main
@@ -237,6 +234,20 @@ pub(crate) async fn unprotected_branches(main: &Dataset) -> Result<Vec<String>> 
     }
     unprotected.sort_unstable();
     Ok(unprotected)
+}
+
+/// Whether a pin keeps the files of main that branch `name` reads.
+///
+/// A branch cut from another one reads main at the version that one was cut at,
+/// so the pin of the first of its line covers it.
+pub(super) fn is_pinned(
+    name: &str,
+    branches: &HashMap<String, BranchContents>,
+    tags: &HashMap<String, TagContents>,
+) -> bool {
+    let (root, start) = first_ancestor(name, branches);
+    tags.get(&*pin_name(root))
+        .is_some_and(|tag| start.is_some_and(|version| is_pin_at(tag, version)))
 }
 
 /// The branch off main that `name` descends from, and the version of main it
@@ -539,9 +550,12 @@ pub async fn vector_search_on_branch(
     // fork `base_paths` chain (#106). Result-set neutral — the prefilter still excludes the
     // same rows via a sequential scan.
     scanner.use_scalar_index(false);
-    scanner
-        .nearest(column, &key, k)
-        .map_err(|e| anyhow::anyhow!("vector_search_on_branch nearest({column}, k={k}): {e}"))?;
+    scanner.nearest(column, &key, k).map_err(|e| {
+        carrying(
+            format!("vector_search_on_branch nearest({column}, k={k}): {e}"),
+            e,
+        )
+    })?;
     scanner.distance_metric(match metric {
         DistanceMetric::L2 => lance_linalg::distance::MetricType::L2,
         DistanceMetric::Cosine => lance_linalg::distance::MetricType::Cosine,
@@ -565,16 +579,16 @@ pub async fn vector_search_on_branch(
         scanner.prefilter(true);
         scanner
             .filter(&sql)
-            .map_err(|e| anyhow::anyhow!("vector_search_on_branch filter('{sql}'): {e}"))?;
+            .map_err(|e| carrying(format!("vector_search_on_branch filter('{sql}'): {e}"), e))?;
     }
     let stream = scanner
         .try_into_stream()
         .await
-        .map_err(|e| anyhow::anyhow!("vector_search_on_branch stream: {e}"))?;
+        .map_err(|e| carrying(format!("vector_search_on_branch stream: {e}"), e))?;
     stream
         .try_collect::<Vec<_>>()
         .await
-        .map_err(|e| anyhow::anyhow!("vector_search_on_branch collect: {e}"))
+        .map_err(|e| carrying(format!("vector_search_on_branch collect: {e}"), e))
 }
 
 /// Phase 5b: BM25 full-text search against a branch-checked-out
@@ -607,26 +621,32 @@ pub async fn full_text_search_on_branch(
     // unresolvable across a >1-level fork `base_paths` chain — #106). Only scalar indices are
     // disabled; the FTS inverted index used by `full_text_search` is unaffected.
     scanner.use_scalar_index(false);
-    scanner
-        .full_text_search(fts_query)
-        .map_err(|e| anyhow::anyhow!("full_text_search_on_branch({column}, k={k}): {e}"))?;
+    scanner.full_text_search(fts_query).map_err(|e| {
+        carrying(
+            format!("full_text_search_on_branch({column}, k={k}): {e}"),
+            e,
+        )
+    })?;
     // M6: honor the caller's filter (user predicate + `_deleted = false`
     // + version HWM pin), prefiltered so excluded rows don't take a slot.
     if !filter.is_trivially_true() {
         let sql = filter.to_sql()?;
         scanner.prefilter(true);
-        scanner
-            .filter(&sql)
-            .map_err(|e| anyhow::anyhow!("full_text_search_on_branch filter('{sql}'): {e}"))?;
+        scanner.filter(&sql).map_err(|e| {
+            carrying(
+                format!("full_text_search_on_branch filter('{sql}'): {e}"),
+                e,
+            )
+        })?;
     }
     let stream = scanner
         .try_into_stream()
         .await
-        .map_err(|e| anyhow::anyhow!("full_text_search_on_branch stream: {e}"))?;
+        .map_err(|e| carrying(format!("full_text_search_on_branch stream: {e}"), e))?;
     stream
         .try_collect::<Vec<_>>()
         .await
-        .map_err(|e| anyhow::anyhow!("full_text_search_on_branch collect: {e}"))
+        .map_err(|e| carrying(format!("full_text_search_on_branch collect: {e}"), e))
 }
 
 /// Create a Lance vector index on a branch-checked-out dataset (Phase 5b).
@@ -1536,6 +1556,25 @@ impl ForkBranching for LanceBranching {
     async fn row_count_on_branch(&self, table: &str, branch: &str) -> Result<usize> {
         let dataset = open_branch(&self.dataset_uri(table), branch).await?;
         Ok(dataset.count_rows(None).await?)
+    }
+
+    async fn repair_inherited_indexes(
+        &self,
+        table: &str,
+        branch: &str,
+    ) -> Result<super::branching::IndexBaseRepair> {
+        super::lance_fork_files::repair_inherited_indexes(&self.dataset_uri(table), branch).await
+    }
+
+    async fn inspect_branch(
+        &self,
+        table: &str,
+        branch: &str,
+    ) -> Result<uni_common::core::fork::ForkTableCheck> {
+        let uri = self.dataset_uri(table);
+        // It lists the branches and tags.
+        let _refs = self.ref_locks.lock(&uri).await;
+        super::lance_fork_files::inspect_branch(&uri, table, branch).await
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {

@@ -1010,6 +1010,7 @@ session.is_forked()      # False on the primary session
 |---|---|---|
 | `list_forks()` | `list[ForkInfo]` | Every known fork |
 | `fork_info(name)` | `ForkInfo \| None` | One fork's metadata |
+| `check_forks(name=None)` | `list[ForkCheck]` | Whether one fork, or every fork, finds the files it inherited: `sound`, `at_risk`, `copied`, `moved` or `damaged`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store) |
 | `drop_fork(name)` | `None` | Drop a leaf fork. **Refuses a fork with children or tags** |
 | `drop_fork_cascade(name)` | `None` | Drop a fork and its whole subtree; refuses if any fork in it has tags |
 
@@ -2130,6 +2131,7 @@ with no more specific class.
 | `UniForkHasChildrenError` | `drop_fork` refused because the fork has nested children; `name`, `children` |
 | `UniForkSubtreeInUseError` | `drop_fork_cascade` refused because the subtree has live sessions or open transactions; `blockers` |
 | `UniForkTaggedError` | `drop_fork` / `drop_fork_cascade` refused because a fork has tags; nothing is dropped. `name`, `tags` |
+| `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them; `name`, `state` (`damaged`, `moved` or `copied`), `tables`, `missing` |
 | `UniForkBudgetExceededError` | Fork creation refused at the `max_forks` cap; `current`, `max` |
 | `UniForkCorruptRegistryError` | The fork registry on disk is malformed |
 | `UniForkLifecycleError` | A step of a fork create, open or drop failed; `name`, `stage` |
