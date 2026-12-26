@@ -2069,43 +2069,64 @@ impl Schema {
         Ok(ConstraintDeclaration::Add(candidate))
     }
 
-    /// Returns the vector index configuration for a given label and property.
+    /// The vector index declared on `property` of `label`, whatever the state
+    /// of its artifact; an `Online` one first.
     ///
-    /// Performs a linear scan over all indexes. This is efficient because
-    /// the number of indexes in a schema is typically small.
-    pub fn vector_index_for_property(
-        &self,
-        label: &str,
-        property: &str,
-    ) -> Option<&VectorIndexConfig> {
-        self.indexes.iter().find_map(|idx| {
-            if let IndexDefinition::Vector(config) = idx
-                && config.label == label
-                && config.property == property
-                && config.metadata.status == IndexStatus::Online
-            {
-                return Some(config);
-            }
-            None
-        })
+    /// What a declaration says (the metric, the embedding model, the refine
+    /// default) holds while the index is built, waits for a rebuild or could
+    /// not be built: a search then compares the rows exactly, by the same
+    /// metric. Ask [`Self::online_vector_index`] where the artifact itself is
+    /// read.
+    #[must_use]
+    pub fn declared_vector_index(&self, label: &str, property: &str) -> Option<&VectorIndexConfig> {
+        online_first(
+            self.indexes.iter().filter_map(|idx| match idx {
+                IndexDefinition::Vector(config)
+                    if config.label == label && config.property == property =>
+                {
+                    Some(config)
+                }
+                _ => None,
+            }),
+            |config| &config.metadata,
+        )
     }
 
-    /// Returns the scored sparse-vector index configuration for a label/property.
-    pub fn sparse_index_for_property(
+    /// The scored sparse-vector index declared on `property` of `label`,
+    /// whatever the state of its artifact; an `Online` one first.
+    ///
+    /// As [`Self::declared_vector_index`]: its embedding model and its IDF
+    /// setting hold in every state.
+    #[must_use]
+    pub fn declared_sparse_index(
         &self,
         label: &str,
         property: &str,
     ) -> Option<&SparseVectorIndexConfig> {
-        self.indexes.iter().find_map(|idx| {
-            if let IndexDefinition::Sparse(config) = idx
-                && config.label == label
-                && config.property == property
-                && config.metadata.status == IndexStatus::Online
-            {
-                return Some(config);
-            }
-            None
-        })
+        online_first(
+            self.indexes.iter().filter_map(|idx| match idx {
+                IndexDefinition::Sparse(config)
+                    if config.label == label && config.property == property =>
+                {
+                    Some(config)
+                }
+                _ => None,
+            }),
+            |config| &config.metadata,
+        )
+    }
+
+    /// The vector index on `property` of `label` whose artifact may be read:
+    /// the declared one, if it is `Online`.
+    ///
+    /// For a caller that reads the artifact itself. For what was declared
+    /// (the metric, the model) ask [`Self::declared_vector_index`]: a search
+    /// that took the metric from here ranked by another one whenever the
+    /// index was not `Online`.
+    #[must_use]
+    pub fn online_vector_index(&self, label: &str, property: &str) -> Option<&VectorIndexConfig> {
+        self.declared_vector_index(label, property)
+            .filter(|config| config.metadata.status == IndexStatus::Online)
     }
 
     /// Returns the full-text index configuration for a given label and property.
@@ -2131,7 +2152,7 @@ impl Schema {
 
     /// Returns the scalar index a seek on this label/property could use.
     ///
-    /// The sibling of [`Self::vector_index_for_property`] and friends for the
+    /// The sibling of [`Self::declared_vector_index`] and friends for the
     /// scalar kinds, so a plan-time caller can ask whether an equality on a
     /// property is backed by an index without reaching for an async catalog
     /// read. Used by the planner to rank candidate pattern anchors (#268).
@@ -3942,6 +3963,21 @@ impl Schema {
         users.append(&mut generated);
         users
     }
+}
+
+/// The first `Online` index of `declared`, else the first one.
+fn online_first<'a, T>(
+    declared: impl Iterator<Item = &'a T>,
+    metadata: fn(&T) -> &IndexMetadata,
+) -> Option<&'a T> {
+    let mut first = None;
+    for config in declared {
+        if metadata(config).status == IndexStatus::Online {
+            return Some(config);
+        }
+        first = first.or(Some(config));
+    }
+    first
 }
 
 /// Whether the expression `text` contains `name` as a whole word, or quoted.
@@ -5974,50 +6010,95 @@ mod tests {
         Ok(())
     }
 
+    /// A declaration is found in every state, an `Online` one first; only an
+    /// `Online` one is found where the artifact is read.
     #[test]
-    fn test_vector_index_for_property_skips_non_online() {
-        let mut schema = Schema::default();
-        schema.labels.insert(
-            "Document".to_string(),
-            LabelMeta {
-                id: 1,
-                created_at: chrono::Utc::now(),
-                state: SchemaElementState::Active,
-                description: None,
-            },
-        );
-
-        // Add a vector index with Stale status
-        schema
-            .indexes
-            .push(IndexDefinition::Vector(VectorIndexConfig {
-                name: "vec_doc_embedding".to_string(),
+    fn a_declared_index_is_found_in_every_state() {
+        let vector = |name: &str, metric: DistanceMetric, status: IndexStatus| {
+            IndexDefinition::Vector(VectorIndexConfig {
+                name: name.to_string(),
                 label: "Document".to_string(),
                 property: "embedding".to_string(),
                 index_type: VectorIndexType::Flat,
-                metric: DistanceMetric::Cosine,
+                metric,
                 embedding_config: None,
                 metadata: IndexMetadata {
-                    status: IndexStatus::Stale,
+                    status,
                     ..Default::default()
                 },
                 default_refine_factor: None,
-            }));
-
-        // Stale index should NOT be returned
-        assert!(
+            })
+        };
+        let sparse = |status: IndexStatus| {
+            IndexDefinition::Sparse(SparseVectorIndexConfig {
+                name: "sparse".to_string(),
+                label: "Document".to_string(),
+                property: "terms".to_string(),
+                dimensions: 100,
+                quantize: true,
+                embedding_config: None,
+                idf_modifier: true,
+                metadata: IndexMetadata {
+                    status,
+                    ..Default::default()
+                },
+            })
+        };
+        for status in [
+            IndexStatus::Online,
+            IndexStatus::Building,
+            IndexStatus::Stale,
+            IndexStatus::Failed,
+        ] {
+            let mut schema = Schema::default();
             schema
-                .vector_index_for_property("Document", "embedding")
-                .is_none()
-        );
+                .indexes
+                .push(vector("cosine", DistanceMetric::Cosine, status.clone()));
+            schema.indexes.push(sparse(status.clone()));
 
-        // Set to Online — should now be returned
-        if let IndexDefinition::Vector(cfg) = &mut schema.indexes[0] {
-            cfg.metadata.status = IndexStatus::Online;
+            let declared = schema.declared_vector_index("Document", "embedding");
+            assert_eq!(
+                declared.map(|config| config.metric.clone()),
+                Some(DistanceMetric::Cosine),
+                "{status:?}"
+            );
+            assert!(
+                schema
+                    .declared_sparse_index("Document", "terms")
+                    .is_some_and(|config| config.idf_modifier),
+                "{status:?}"
+            );
+            assert_eq!(
+                schema
+                    .online_vector_index("Document", "embedding")
+                    .is_some(),
+                status == IndexStatus::Online,
+                "{status:?}"
+            );
+
+            // An `Online` index declared later comes before one that is not.
+            schema
+                .indexes
+                .push(vector("dot", DistanceMetric::Dot, IndexStatus::Online));
+            let first = if status == IndexStatus::Online {
+                "cosine"
+            } else {
+                "dot"
+            };
+            for found in [
+                schema.declared_vector_index("Document", "embedding"),
+                schema.online_vector_index("Document", "embedding"),
+            ] {
+                assert_eq!(
+                    found.map(|config| config.name.as_str()),
+                    Some(first),
+                    "{status:?}"
+                );
+            }
+
+            assert!(schema.declared_vector_index("Document", "other").is_none());
+            assert!(schema.declared_vector_index("Other", "embedding").is_none());
         }
-        let result = schema.vector_index_for_property("Document", "embedding");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().metric, DistanceMetric::Cosine);
     }
 
     /// A snapshot is read with its own catalog once a property it has is not

@@ -19,7 +19,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use std::borrow::Borrow;
 use uni_common::Value;
-use uni_common::core::schema::{DistanceMetric, Schema};
+use uni_common::core::schema::DistanceMetric;
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::fusion;
@@ -166,34 +166,6 @@ pub enum SourceType {
     },
     /// String property with a full-text index.
     Fts,
-}
-
-/// Resolve the source type for a property given the schema.
-pub fn resolve_source_type(
-    schema: &Schema,
-    label: &str,
-    property: &str,
-) -> Result<SourceType, SimilarToError> {
-    // Check vector index first
-    if let Some(vec_config) = schema.vector_index_for_property(label, property) {
-        return Ok(SourceType::Vector {
-            metric: vec_config.metric.clone(),
-            has_embedding_config: vec_config.embedding_config.is_some(),
-        });
-    }
-
-    // Check full-text index
-    if schema
-        .fulltext_index_for_property(label, property)
-        .is_some()
-    {
-        return Ok(SourceType::Fts);
-    }
-
-    Err(SimilarToError::NoIndex {
-        label: label.to_string(),
-        property: property.to_string(),
-    })
 }
 
 /// Compute cosine similarity between two vectors, returning a score in [-1, 1].

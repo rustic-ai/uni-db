@@ -1212,7 +1212,7 @@ primary's catalog file, so primary declared the fork's label or index after a
 reopen; the executor now refuses index DDL on a forked session before building
 anything. Index creation records definitions through the index
 manager, which orders the catalog after the build and records the outcome
-(`Online` / `Failed`); the procedures register the definition through
+(`Online` / `Stale` / `Failed`); the procedures register the definition through
 `transact` before building.
 
 The index manager's own catalog writes follow the rule too
@@ -1320,13 +1320,17 @@ What happens on `ADD PROPERTY`:
    `SchemaBuilder::apply`, `uni.schema.createIndex`, `uni.schema.createLabel`
    -- narrow that window two ways. Every refusal the schema alone decides
    (an undeclared label; a vector index whose property is not a declared
-   `VECTOR(N)`, whose metric or algorithm has no ANN backend, or whose PQ
-   sub-vectors do not divide the dimension; an invalid full-text analyzer) is
+   `VECTOR(N)`, whose metric or algorithm has no ANN backend, whose PQ
+   sub-vectors do not divide the dimension, or whose type is IVF-RQ over a
+   dimension that is no multiple of 8; an invalid full-text analyzer) is
    made on the draft by `index_manager::check_index_declaration`, the same
    function each `create_*` build calls, so the whole batch is refused before
    it is published. A build that fails after publishing records each index it
-   did not build `Failed` (`IndexManager::record_failed_builds`) before the
-   error is returned. A crash between the publish and the build, a rebuild
+   did not build (`IndexManager::record_failed_builds`: a vector index `Stale`,
+   any other `Failed`) before the error is returned; the label's other indexes,
+   and the batch's other labels, are built all the same
+   (`rebuild_indexes_for_label_kinds` returns one `FailedBuild` per index that
+   could not be, never stopping at the first). A crash between the publish and the build, a rebuild
    that did not finish (`Building`, which no trigger picks up), and a vector
    index declared before its label had a table (the flush builds scalar and
    full-text indexes only) are reconciled at the next writable primary open:
@@ -1341,8 +1345,36 @@ What happens on `ADD PROPERTY`:
    logged and leaves the index `Stale` for the rebuild policy. An index over a
    label with no flushed rows stays `Online` (`BuildOutcome::NotAttempted`):
    nothing to index yet, and the first flush builds a scalar or full-text one.
+   Then `IndexManager::build_missing_vector_indexes` builds each vector index
+   recorded `Stale` with no artifact, and each PQ index whose artifact covers no
+   fragment though the table has rows enough to train it (what a build with the
+   sub-vector count 0 left behind). One that fails again is recorded `Failed`,
+   so that the next open does not repeat it; `db.indexes().rebuild` does.
    Pinned by
-   `index/index_artifact_reconciled_at_open_resilience` (failpoint panic in the build).)
+   `index/index_artifact_reconciled_at_open_resilience` (failpoint panic in the build)
+   and `vector_search/index_metric`.)
+
+- **What an index declares, and whether its artifact is used, are two
+  questions.** `Schema::declared_vector_index` and `declared_sparse_index` find
+  the definition whatever its status (an `Online` one first): the metric, the
+  embedding model and the IDF modifier hold while the index is rebuilt, after a
+  build that failed and after a crash. `Schema::online_vector_index` is for the
+  one place that needs an artifact: the choice of a physical index (MUVERA
+  candidates). Both used to be one lookup that saw only `Online`, so a cosine
+  index ranked by L2 with no error whenever it was not.
+- **A vector index build that storage refuses is an error of the statement.**
+  `create_vector_index` records the index `Stale` and returns the refusal; it
+  used to log it and report success. Too few rows to train PQ is not a refusal:
+  Lance records the index without an artifact over any fragment
+  (`IndexInfo::covers_rows` is false), searches scan, and the first
+  `optimize_table` that finds enough rows trains it. Work that builds indexes on
+  the side (a bulk load, a restore, semantic compaction, the siblings of a
+  create) records and logs a refusal and goes on.
+- **`optimize_table` brings indexes up to date one at a time.** Lance commits
+  nothing of an `optimize_indices` call in which any index fails, so one bad
+  index froze every other one, and the error returned before `finish_commit`
+  left the rewrite already committed unrecorded. The names that failed come back
+  in `OptimizeReport::failed_indexes`, and `StorageManager` records them `Stale`.
 
 Two related behaviours:
 
@@ -3373,11 +3405,14 @@ Three things this replaces earlier guidance with:
 - **`sub_vectors` is dimension-aware (since 3.5).** It was a fixed 16 regardless
   of `dim`, which meant compression grew with embedding width — 32x at 128-d but
   192x at 768-d and 384x at 1536-d. `default_sub_vectors(dim)` now picks the
-  smallest divisor of `dim` at or above `dim/8`, holding compression near 32x
-  (768-d -> 96, 1536-d -> 192). It must be a **divisor**: `IndexManager` rejects
-  `dim % sub != 0`. Dimensions below 128, and those with no divisor in range,
-  keep 16 — which preserves the deliberate `sub > dim` case that lets an index be
-  declared on an empty table.
+  smallest divisor of `dim` at or above `max(16, dim/8)`, holding compression
+  near 32x (768-d -> 96, 1536-d -> 192), or `dim` itself where that is smaller
+  or no other divisor is in range (8-d -> 8, 20-d -> 20). It is always a
+  **divisor**, because storage refuses `dim % sub != 0` when it trains: a fixed
+  16 below 128 dimensions could never be built at 20 or 50. An explicit count
+  that does not divide the dimension is refused at the declaration, also over an
+  empty table; one an earlier release recorded is replaced by the default at the
+  next build.
 - **The old "HNSW < 1M, IVF-PQ > 1M" rule does not hold.** Both work at 1M;
   IVF-PQ with refine beats HNSW on recall *and* throughput.
 - **`ef_search` saturates.** Recall stops improving at 50 and QPS falls

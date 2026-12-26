@@ -668,11 +668,13 @@ Scalar indexes also work on `DATETIME`, `TIME`, `BTIC` and point properties, and
 check each new index against the schema before anything is recorded: a vector
 index on a property that is not a declared `VECTOR(N)`, a vector metric or
 algorithm that has no ANN index, PQ `sub_vectors` that do not divide the
-dimension, or an invalid full-text analyzer refuses the whole call, and none of
+dimension, an `ivf_rq` index on a dimension that is no multiple of 8, or an invalid full-text analyzer refuses the whole call, and none of
 its labels, properties or indexes is declared. A build that fails after the
 declaration was recorded (an I/O error, for example) returns the error and
-leaves the index listed as `FAILED` (`uni.schema.indexes`, `get_label_info`);
-rebuild it with `db.indexes().rebuild(label)` once the cause is fixed.
+leaves the index listed as `FAILED`, or `STALE` for a vector index
+(`uni.schema.indexes`, `get_label_info`); the other indexes of the call are built.
+Rebuild it with `db.indexes().rebuild(label)` once the cause is fixed. A vector
+search keeps the declared metric meanwhile.
 
 ### Index Selection Guidelines
 

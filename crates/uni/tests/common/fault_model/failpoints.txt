@@ -74,6 +74,7 @@ index_manager::scalar-build error
 index_manager::scalar-built bare
 index_rebuild::execute error
 index_rebuild::save-state bare
+lance::create-vector-index error
 locy::after-command bare
 locy::lazy-derive error
 main_edge::exists-by-eid error

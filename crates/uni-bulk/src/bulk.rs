@@ -2245,8 +2245,14 @@ impl BulkWriter {
 
     /// Rebuild the `kinds` indexes of `labels` before returning, and record
     /// them built.
+    ///
+    /// One index that fails stops neither the others nor the other labels. A
+    /// vector index the storage engine refuses is left `Stale`, for a rebuild
+    /// to try again, and does not fail the load; any other failure is returned
+    /// at the end.
     async fn rebuild_indexes_now(&mut self, labels: &[String], kinds: IndexKinds) -> Result<()> {
         // Sync mode: rebuild indexes blocking
+        let mut first_error = None;
         for label in labels {
             self.report_progress(
                 BulkPhase::RebuildingIndexes {
@@ -2261,14 +2267,16 @@ impl BulkWriter {
             )
             .with_backend(self.backend.storage.head_backend_arc())
             .with_read_cut(std::sync::Arc::clone(self.backend.storage.read_cut()));
-            if let Err(e) = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await {
-                // The label's indexes do not cover the rows just published:
-                // keep the planner off them, and let the rebuild trigger pick
-                // them up.
-                self.mark_label_indexes_stale(label, kinds);
-                return Err(e);
+            let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
+            // Those not built do not cover the rows just published. They are
+            // `Stale`, which keeps the planner off them and lets the rebuild
+            // trigger pick them up, and stay so below.
+            match uni_store::storage::index_manager::first_fault(failed) {
+                Ok(()) => self.stats.indexes_rebuilt += 1,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
-            self.stats.indexes_rebuilt += 1;
 
             // Update index metadata after successful sync rebuild
             let now = Utc::now();
@@ -2299,7 +2307,12 @@ impl BulkWriter {
 
             let schema = self.backend.schema.schema();
             for idx in &schema.indexes {
-                if idx.label() == label.as_str() && kinds.covers(idx) {
+                let built = !matches!(
+                    idx.metadata().status,
+                    uni_common::core::schema::IndexStatus::Stale
+                        | uni_common::core::schema::IndexStatus::Failed
+                );
+                if idx.label() == label.as_str() && kinds.covers(idx) && built {
                     // #233: unlike the Stale write above, failing to record a
                     // SUCCESSFUL build is conservative — the index stays
                     // `Stale` and the rebuild manager picks it up again — so
@@ -2324,24 +2337,9 @@ impl BulkWriter {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Mark every user index of `kinds` on `label` `Stale` in memory. A
-    /// failure means the index is gone, which leaves nothing to keep the
-    /// planner off.
-    fn mark_label_indexes_stale(&self, label: &str, kinds: IndexKinds) {
-        let schema = self.backend.schema.schema();
-        for idx in schema
-            .indexes
-            .iter()
-            .filter(|i| i.label() == label && kinds.covers(i))
-        {
-            if let Err(e) = self.backend.schema.update_index_metadata(idx.name(), |m| {
-                m.status = uni_common::core::schema::IndexStatus::Stale;
-            }) {
-                tracing::warn!(index = %idx.name(), error = %e, "bulk commit: could not mark index Stale");
-            }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 

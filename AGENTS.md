@@ -326,6 +326,20 @@
   that needs it keeps a `Weak` (`uni_plugin_custom`'s `HomeRegistry`); the cycle
   kept every closed database in memory. `memory::open_shutdown` checks.
 
+## Declared and built indexes — invariants
+- **What was declared about an index (metric, model, IDF) is read with
+  `declared_*`; status decides only whether an artifact is used.**
+  `Schema::declared_vector_index` / `declared_sparse_index` answer in every
+  status; `online_vector_index` is only for choosing a physical index. A metric
+  taken from an `Online` lookup ranked by L2 while a cosine index was rebuilt.
+- **One failing index never stops the others, nor the record of a commit made.**
+  Code that builds or optimizes several indexes collects the failures
+  (`FailedBuild`, `OptimizeReport::failed_indexes`), records each index's status
+  and goes on; the statement that asked for a build returns the first.
+- **Resolve a vector index's defaults before its build**
+  (`index_manager::resolve_declared_vector_index`): `AUTO_SUB_VECTORS` never
+  reaches the storage engine or the catalog.
+
 ## Read cut — the manifest is the commit point
 - **Reads see the versions the latest manifest names** (`SnapshotManifest::tables`,
   `uni_store::storage::read_cut`), not each table's newest. `StorageManager::backend()`

@@ -1021,6 +1021,10 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     /// Index type description (backend-specific, e.g., "IVF_PQ", "BTree").
     pub index_type: String,
+    /// Whether the index covers any of the table's rows. A PQ index declared
+    /// over too few rows to train on is recorded and covers none. `true` where
+    /// the backend does not know.
+    pub covers_rows: bool,
 }
 
 /// What a single [`StorageBackend::optimize_table`] call did.
@@ -1041,7 +1045,7 @@ pub struct IndexInfo {
 /// lives one level up, on [`CompactionStats::tables_optimized`].
 ///
 /// [`CompactionStats::tables_optimized`]: crate::compaction::CompactionStats::tables_optimized
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptimizeReport {
     /// Fragments merged away and rewritten.
     pub fragments_removed: usize,
@@ -1064,12 +1068,16 @@ pub struct OptimizeReport {
     pub bytes_reclaimed: u64,
     /// Dataset versions pruned.
     pub old_versions_removed: u64,
+    /// The indexes that could not be brought up to date with the table's rows,
+    /// by the name storage knows them by. The rest of the table was optimized
+    /// all the same.
+    pub failed_indexes: Vec<String>,
 }
 
 impl OptimizeReport {
     /// Did this call find nothing to do?
     ///
-    /// True only for a report that is zero in every field — which the storage
+    /// True only for a report that is zero, or empty, in every field — which the storage
     /// layer produces for an empty compaction plan, and which is therefore a
     /// measurement rather than an absence.
     pub fn is_noop(&self) -> bool {
@@ -1085,6 +1093,7 @@ impl std::ops::AddAssign for OptimizeReport {
         self.files_added += rhs.files_added;
         self.bytes_reclaimed += rhs.bytes_reclaimed;
         self.old_versions_removed += rhs.old_versions_removed;
+        self.failed_indexes.extend(rhs.failed_indexes);
     }
 }
 

@@ -469,9 +469,12 @@ async fn rebuild_indexes(storage: &StorageManager, labels: &[String]) -> Result<
     .with_backend(storage.head_backend_arc())
     .with_read_cut(std::sync::Arc::clone(storage.read_cut()));
     for label in labels {
-        manager
-            .rebuild_indexes_for_label(label)
-            .await
+        // A vector index the storage engine refuses does not undo the restore:
+        // it is recorded `Stale`, and searches compare the rows.
+        let failed = manager
+            .rebuild_indexes_for_label_kinds(label, crate::storage::index_manager::IndexKinds::ALL)
+            .await;
+        crate::storage::index_manager::first_fault(failed)
             .with_context(|| format!("rebuild indexes of '{label}' after restore"))?;
     }
     Ok(())

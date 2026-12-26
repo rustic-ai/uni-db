@@ -590,9 +590,9 @@ impl IndexRebuildManager {
         error!("Index rebuild failed for label '{}': {}", label, err);
 
         if exhausted {
-            self.set_index_status_for_label(label, kinds, IndexStatus::Failed);
+            self.set_unbuilt_status_for_label(label, kinds, IndexStatus::Failed);
         } else {
-            self.set_index_status_for_label(label, kinds, IndexStatus::Stale);
+            self.set_unbuilt_status_for_label(label, kinds, IndexStatus::Stale);
             info!(
                 "Will retry index rebuild for '{}' after delay (attempt {}/{})",
                 label, retry_count, self.config.max_retries
@@ -602,9 +602,31 @@ impl IndexRebuildManager {
 
     /// Set the lifecycle status for the indexes of `kinds` on a given label.
     fn set_index_status_for_label(&self, label: &str, kinds: IndexKinds, status: IndexStatus) {
+        self.set_index_status_where(label, kinds, status, |_| true);
+    }
+
+    /// [`Self::set_index_status_for_label`] after a failed rebuild, for the
+    /// indexes it left unbuilt: one index that fails does not stop the others,
+    /// and those built are `Online` (the rebuild began by setting every one
+    /// `Building`). One that can never be built (`Failed`) stays so.
+    fn set_unbuilt_status_for_label(&self, label: &str, kinds: IndexKinds, status: IndexStatus) {
+        self.set_index_status_where(label, kinds, status, |current| {
+            !matches!(current, IndexStatus::Online | IndexStatus::Failed)
+        });
+    }
+
+    /// Set the status of the indexes of `kinds` on a label whose current status
+    /// `select` accepts.
+    fn set_index_status_where(
+        &self,
+        label: &str,
+        kinds: IndexKinds,
+        status: IndexStatus,
+        select: impl Fn(&IndexStatus) -> bool,
+    ) {
         let schema = self.schema_manager.schema();
         for idx in &schema.indexes {
-            if idx.label() == label && kinds.covers(idx) {
+            if idx.label() == label && kinds.covers(idx) && select(&idx.metadata().status) {
                 let name = idx.name().to_string();
                 if let Err(e) = self.schema_manager.update_index_metadata(&name, |m| {
                     m.status = status.clone();
@@ -694,12 +716,14 @@ impl IndexRebuildManager {
         let idx_mgr = IndexManager::new(self.storage.base_path(), self.schema_manager.clone())
             .with_backend(self.storage.head_backend_arc())
             .with_read_cut(std::sync::Arc::clone(self.storage.read_cut()));
-        idx_mgr
-            .rebuild_indexes_for_label_kinds(label, kinds)
-            .await?;
+        let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
         // Every reader reads the rebuilt indexes before the catalog records
-        // them built.
-        self.storage.publish_cut().await
+        // them built. Published also when one of them failed: the others are
+        // built.
+        self.storage.publish_cut().await?;
+        // A vector index the storage engine refuses stays `Stale`; repeating
+        // the label's whole rebuild at once would refuse it again.
+        super::index_manager::first_fault(failed)
     }
 
     /// Execute the actual index rebuild for a label (stub when lance-backend is disabled).

@@ -3422,7 +3422,7 @@ impl HybridPhysicalPlanner {
         // register a handle in this table).
         let plugin_source = self
             .schema
-            .vector_index_for_property(label_name, property)
+            .online_vector_index(label_name, property)
             .and_then(|cfg| {
                 self.plugin_registry
                     .index_handle(&cfg.name)

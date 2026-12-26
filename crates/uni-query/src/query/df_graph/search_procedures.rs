@@ -544,7 +544,7 @@ pub(crate) async fn multivector_rerank(
         let muvera_hits = if storage.fork_scope().is_none() {
             let schema = storage.schema_manager().schema();
             schema
-                .vector_index_for_property(label, property)
+                .online_vector_index(label, property)
                 .and_then(|cfg| uni_store::storage::muvera_index::fde_spec_for_config(&schema, cfg))
         } else {
             None
@@ -983,7 +983,7 @@ async fn auto_embed_text(
 ) -> DFResult<Vec<f32>> {
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
-    let index_config = uni_schema.vector_index_for_property(label, property);
+    let index_config = uni_schema.declared_vector_index(label, property);
 
     let embedding_config = index_config
         .and_then(|cfg| cfg.embedding_config.as_ref())
@@ -1074,7 +1074,7 @@ async fn auto_embed_multi_text(
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
     let embedding_config = uni_schema
-        .vector_index_for_property(label, property)
+        .declared_vector_index(label, property)
         .and_then(|cfg| cfg.embedding_config.as_ref())
         .ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(format!(
@@ -1133,7 +1133,7 @@ async fn auto_embed_sparse_text(
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
     let embedding_config = uni_schema
-        .sparse_index_for_property(label, property)
+        .declared_sparse_index(label, property)
         .and_then(|cfg| cfg.embedding_config.clone())
         .ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(format!(
@@ -1629,7 +1629,7 @@ pub(crate) async fn run_vector_query(
         // Default Cosine for multi-vector (ColBERT) when the property has no index.
         let metric = {
             let sch = storage.schema_manager().schema();
-            sch.vector_index_for_property(&label, &property)
+            sch.declared_vector_index(&label, &property)
                 .map(|config| config.metric.clone())
                 .unwrap_or(DistanceMetric::Cosine)
         };
@@ -1726,7 +1726,7 @@ pub(crate) async fn run_vector_query(
     let schema_manager = storage.schema_manager();
     let uni_schema = schema_manager.schema();
     let metric = uni_schema
-        .vector_index_for_property(&label, &property)
+        .declared_vector_index(&label, &property)
         .map(|config| config.metric.clone())
         .unwrap_or(DistanceMetric::L2);
 
@@ -2370,7 +2370,7 @@ pub(crate) async fn run_hybrid_search(
         .as_ref()
         .and_then(|vp| {
             uni_schema
-                .vector_index_for_property(&label, vp)
+                .declared_vector_index(&label, vp)
                 .map(|config| config.metric.clone())
         })
         .unwrap_or(DistanceMetric::L2);

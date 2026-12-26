@@ -672,7 +672,7 @@ async fn execute_vector_search(
     let metric = storage
         .schema_manager()
         .schema()
-        .vector_index_for_property(label_name, property)
+        .declared_vector_index(label_name, property)
         .map(|cfg| cfg.metric.clone())
         .unwrap_or(default_metric);
 
@@ -752,7 +752,7 @@ async fn retrieve_vid_scores(
                 let metric = storage
                     .schema_manager()
                     .schema()
-                    .vector_index_for_property(label_name, property)
+                    .declared_vector_index(label_name, property)
                     .map(|cfg| cfg.metric.clone())
                     .unwrap_or(DistanceMetric::Cosine);
                 let retrieval_k = k

@@ -3,6 +3,8 @@ pub mod fts_integration;
 pub mod fts_query_syntax;
 pub mod fts_stop_words;
 pub mod hybrid_query;
+pub mod index_build_reported_resilience;
+pub mod index_metric;
 pub mod inverted_index_prefilter;
 pub mod inverted_index_test;
 pub mod json_fts_derived;

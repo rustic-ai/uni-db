@@ -45,10 +45,10 @@ pub struct VectorIndexOpts<'a> {
 /// Sentinel in `VectorIndexType::{IvfPq, HnswPq}.num_sub_vectors` meaning "not
 /// specified by the caller; resolve from the column's dimensionality".
 ///
-/// Resolved by `resolve_auto_sub_vectors` before the index definition is
-/// persisted, so a stored schema never contains it. `0` is safe as a sentinel:
-/// it is not a legal user value, and `IndexManager`'s divisibility check already
-/// guards `sub != 0`.
+/// Resolved by `IndexManager`'s `resolve_vector_index_defaults` before the index
+/// is built and its definition persisted, so neither the storage engine nor a
+/// stored schema ever sees it. `0` is safe as a sentinel: it is not a legal user
+/// value, and `IndexManager`'s divisibility check already guards `sub != 0`.
 pub const AUTO_SUB_VECTORS: u32 = 0;
 
 /// PQ sub-vector count to use when the caller did not specify one.
@@ -61,33 +61,35 @@ pub const AUTO_SUB_VECTORS: u32 = 0;
 /// refine pass falls 0.878 (8x) -> 0.558 (32x) -> 0.300 (240x); see
 /// `docs/perf/refine-policy-2026-08-26.md`.
 ///
-/// This targets **<= ~32x** compression while respecting two hard constraints:
+/// The result always **divides** `dim`, because PQ can encode nothing else: it
+/// is the smallest divisor that is at least
 ///
-/// * `sub_vectors` must **divide** `dim` — `IndexManager` rejects an index where
-///   `dim >= sub && dim % sub != 0`, so a plain `dim / 8` would make index
-///   creation fail outright for many dimensions (e.g. 100).
-/// * small dimensions keep returning 16, preserving the deliberate `sub > dim`
-///   case that lets an index be declared on an empty table.
+/// * `min(dim, 16)` below 128 dimensions, where 16 is already <= 32x;
+/// * `dim / 8`, rounded up, from 128 on: the most compression that is <= 32x.
 ///
-/// Returns 16 when `dim` is unknown, below 128, or has no divisor in range (a
-/// prime), which leaves today's behaviour untouched in each of those cases.
+/// A dimension with no such divisor but itself (a prime) gives `dim`, one byte
+/// per component. The earlier fallback of 16 gave an index that could never be
+/// built.
+///
+/// Returns 16 when `dim` is unknown or 0.
 #[must_use]
 pub fn default_sub_vectors(dim: Option<usize>) -> u32 {
-    const FALLBACK: u32 = 16;
-    let Some(dim) = dim else {
-        return FALLBACK;
+    const USUAL: usize = 16;
+    let Some(dim) = dim.filter(|dim| *dim > 0) else {
+        return USUAL as u32;
     };
-    // Below this the fixed 16 is already <= 32x (or intentionally exceeds dim).
-    if dim < 128 {
-        return FALLBACK;
-    }
-    // Smallest divisor of `dim` that is >= dim/8 => the least compression at or
-    // above ~32x that PQ can actually encode. Capped at dim/2 so a prime falls
-    // back rather than degenerating to `sub == dim` (no compression at all).
-    let lower = dim.div_ceil(8);
-    (lower..=dim / 2)
-        .find(|c| dim.is_multiple_of(*c))
-        .map_or(FALLBACK, |c| c as u32)
+    let least = if dim < 128 {
+        dim.min(USUAL)
+    } else {
+        dim.div_ceil(8)
+    };
+    // The least divisor from `least` on is `dim` over the greatest one up to
+    // `dim / least`, which is below 9: a huge `dim` costs no more to answer.
+    let per_sub_vector = (1..=dim / least)
+        .rev()
+        .find(|width| dim.is_multiple_of(*width))
+        .unwrap_or(1);
+    u32::try_from(dim / per_sub_vector).unwrap_or(u32::MAX)
 }
 
 /// Default `refine_factor` for a quantized index, derived from how hard it
@@ -539,59 +541,41 @@ mod tests {
 
     #[test]
     fn default_sub_vectors_targets_32x_and_always_divides() {
-        // Unknown / small dims keep today's 16. dim 8 is the case pinned by
-        // `vector_index_options_test.rs`, and is the deliberate `sub > dim`
-        // allowance that lets an index be declared on an empty table.
         assert_eq!(default_sub_vectors(None), 16);
-        assert_eq!(default_sub_vectors(Some(8)), 16);
-        assert_eq!(default_sub_vectors(Some(127)), 16);
+        assert_eq!(default_sub_vectors(Some(0)), 16);
 
-        // At and above 128 the ratio is held near 32x.
         for (dim, want) in [
-            (128usize, 16u32), // unchanged: 128*4/16 == 32x
+            // Below 128: the least divisor from min(dim, 16) on.
+            (1usize, 1u32),
+            (2, 2),
+            (8, 8),
+            (20, 20),
+            (37, 37),
+            (50, 25),
+            (64, 16),
+            (100, 20),
+            (127, 127),
+            // From 128 on: the least divisor from dim / 8 on.
+            (128, 16),
             (256, 32),
+            (300, 50),
             (384, 48),
             (768, 96),
             (960, 120),
+            (1031, 1031), // prime
             (1536, 192),
         ] {
             assert_eq!(default_sub_vectors(Some(dim)), want, "dim {dim}");
-            assert!(
-                (dim as u32).is_multiple_of(want),
-                "dim {dim}: {want} must divide it"
-            );
-            assert!(
-                (dim * 4) as u32 / want <= 32,
-                "dim {dim}: compression must stay <= 32x"
-            );
         }
 
-        // A dimension with no divisor in [dim/8, dim/2] falls back rather than
-        // degenerating to `sub == dim`, which would not compress at all.
-        assert_eq!(default_sub_vectors(Some(1031)), 16); // prime
-
-        // For every dim this rule *acts on* (>= 128), the result must be
-        // encodable: it divides `dim`, or it is the 16 fallback.
-        //
-        // The fallback is deliberate rather than a gap. A dim with no divisor in
-        // range (17, 1031, ...) has no good PQ split, and 16 then surfaces
-        // IndexManager's existing "num_sub_vectors must divide the embedding
-        // dimension" error — a loud, actionable failure. Substituting the
-        // largest divisor instead would silently build a 1-byte-per-vector index
-        // with dismal recall, which is the failure mode this whole change exists
-        // to remove. Note this is unchanged from the previous fixed default.
-        for dim in 128usize..if cfg!(miri) { 512 } else { 4096 } {
+        // What PQ needs of every width: a divisor. And never above 32x.
+        for dim in 1usize..if cfg!(miri) { 512 } else { 4096 } {
             let sub = default_sub_vectors(Some(dim)) as usize;
+            assert!(dim.is_multiple_of(sub), "dim {dim}: {sub} must divide it");
             assert!(
-                dim.is_multiple_of(sub) || sub == 16,
-                "dim {dim}: sub_vectors {sub} must divide dim or be the 16 fallback"
+                dim * 4 <= sub * 32,
+                "dim {dim}: sub_vectors {sub} leaves compression above 32x"
             );
-            if dim.is_multiple_of(sub) {
-                assert!(
-                    (dim * 4) / sub <= 32,
-                    "dim {dim}: sub_vectors {sub} leaves compression above 32x"
-                );
-            }
         }
     }
 

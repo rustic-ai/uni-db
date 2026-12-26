@@ -94,7 +94,8 @@ place that `nprobes=64` cell measures **0.978**.
 
 `sub_vectors` is also dimension-aware since 3.5: it was a fixed 16, which
 compressed 192x at 768-d and 384x at 1536-d. It now targets ~32x by picking the
-smallest divisor of `dim` at or above `dim/8` (768-d -> 96).
+smallest divisor of `dim` at or above `dim/8` (768-d -> 96), and never fewer than
+16 or, if smaller, `dim`. An explicit value that does not divide `dim` is refused.
 
 ```cypher
 CALL uni.vector.query('Document', 'embedding', $q, 10, NULL, NULL,
@@ -494,7 +495,7 @@ OPTIONS { type: 'muvera', inner: 'hnsw_sq', metric: 'cosine' }
 | Parameter | Applies To | Default | Description |
 |---|---|---|---|
 | `partitions` | All IVF variants, all HNSW variants | 256 (IVF) / 1 (HNSW) | Number of Voronoi partitions. HNSW default 1 = single global graph. Increase for >1M vectors. |
-| `sub_vectors` | IVF-PQ, HNSW-PQ | derived from dimension (~32x compression; 16 below 128-d) | Number of PQ sub-quantizers; must divide the dimension. More = better recall, more memory |
+| `sub_vectors` | IVF-PQ, HNSW-PQ | derived from dimension (~32x compression; at least 16, or the dimension itself if smaller) | Number of PQ sub-quantizers; must divide the dimension. More = better recall, more memory |
 | `num_bits` | IVF-PQ, IVF-RQ | 8 (PQ) / 1 (RQ) | Bits per subvector (PQ) or per dimension (RQ/RaBitQ). RQ: 1=classic RaBitQ, 2/4/8 for higher fidelity |
 | `m` | All HNSW variants | 16 | Edges per node in HNSW graph. Higher = better recall, more memory |
 | `ef_construction` | All HNSW variants | 200 | Build-time search width. Higher = better graph quality, slower build |

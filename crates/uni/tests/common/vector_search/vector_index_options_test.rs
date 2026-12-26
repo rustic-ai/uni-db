@@ -773,7 +773,8 @@ async fn test_ddl_procedure_default_algorithm_is_ivf_pq() -> Result<()> {
             cfg.index_type,
             VectorIndexType::IvfPq {
                 num_partitions: 256,
-                num_sub_vectors: 16,
+                // The most precise count that divides 8 dimensions.
+                num_sub_vectors: 8,
                 bits_per_subvector: 8,
             }
         );

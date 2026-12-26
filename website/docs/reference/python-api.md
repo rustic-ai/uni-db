@@ -761,7 +761,7 @@ builder.index("embedding", {
     "type": "vector",
     "algorithm": "ivf_pq",
     "partitions": 256,
-    "sub_vectors": 16,
+    "sub_vectors": 16,  # must divide the dimension; omit it for a fitting default
     "metric": "cosine"
 })
 

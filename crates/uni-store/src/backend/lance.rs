@@ -1649,15 +1649,20 @@ impl StorageBackend for LanceDbBackend {
             .prune_old_versions(table_name, &dataset, version_retention)
             .await;
 
-        // `optimize_indices` reports nothing, so there is nothing to harvest here.
-        lance::index::DatasetIndexExt::optimize_indices(
-            &mut dataset,
-            &lance_index::optimize::OptimizeOptions::default(),
-        )
-        .await
-        .map_err(|e| anyhow!("Failed to optimize indices on '{}': {}", table_name, e))?;
+        let optimized = optimize_each_index(&mut dataset, table_name).await;
+        // The rewrite above, and every index brought up to date, are commits of
+        // this handle whatever became of the rest: unrecorded, readers would
+        // stay on the version before them.
         Self::finish_commit(ticket, None, dataset.version().version)?;
+        let complete = optimized.as_ref().is_ok_and(|failed| failed.is_empty());
+        if !complete {
+            // The commit of an index that failed may have landed all the same.
+            // A ticket dropped unfinished says so, and the next commit takes the
+            // version it finds as this handle's.
+            drop(self.begin_commit(table_name)?);
+        }
         let removal = removal?;
+        let failed_indexes = optimized?;
 
         Ok(OptimizeReport {
             fragments_removed: metrics.fragments_removed,
@@ -1670,6 +1675,7 @@ impl StorageBackend for LanceDbBackend {
             // than it, which is every test fixture.
             bytes_reclaimed: removal.bytes_removed,
             old_versions_removed: removal.old_versions,
+            failed_indexes,
         })
     }
 
@@ -2047,6 +2053,10 @@ impl StorageBackend for LanceDbBackend {
         params: VectorIndexParams,
     ) -> Result<()> {
         self.ensure_writable(table)?;
+        // Test-only seam (no-op without `failpoints`): the build is refused.
+        fail::fail_point!("lance::create-vector-index", |_| Err(anyhow!(
+            "vector index build refused (failpoint)"
+        )));
         use lance::index::vector::VectorIndexParams as LanceVectorParams;
         use lance_index::vector::hnsw::builder::HnswBuildParams;
         use lance_index::vector::ivf::IvfBuildParams;
@@ -2338,9 +2348,56 @@ impl StorageBackend for LanceDbBackend {
                 // production callers of `list_indexes`, which filter on
                 // `columns` alone. Populate it properly if that ever changes.
                 index_type: String::from("unknown"),
+                // An unrecorded bitmap says nothing about what is covered.
+                covers_rows: idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|fragments| !fragments.is_empty()),
             })
             .collect())
     }
+}
+
+/// Brings each index of `dataset` up to date with its rows, one at a time.
+/// Returns the names of those that could not be.
+///
+/// One at a time, because Lance commits nothing of a call in which any index
+/// fails: one index that can never be brought up to date kept every other one of
+/// the table from being so.
+///
+/// # Errors
+/// The table's indexes could not be listed.
+async fn optimize_each_index(
+    dataset: &mut lance::Dataset,
+    table_name: &str,
+) -> Result<Vec<String>> {
+    let indices = lance::index::DatasetIndexExt::load_indices(&*dataset)
+        .await
+        .map_err(|e| anyhow!("Failed to list indexes on '{}': {}", table_name, e))?;
+    // An index has one entry for each of its segments. Lance keeps its own
+    // indexes up to date, and refuses a covering one that is named.
+    let names: std::collections::BTreeSet<String> = indices
+        .iter()
+        .filter(|idx| !lance_index::is_system_index(idx) && idx.covering_fields.is_empty())
+        .map(|idx| idx.name.clone())
+        .collect();
+    drop(indices);
+
+    let mut failed = Vec::new();
+    for name in names {
+        let mut options = lance_index::optimize::OptimizeOptions::default();
+        options.index_names = Some(vec![name.clone()]);
+        if let Err(e) = lance::index::DatasetIndexExt::optimize_indices(dataset, &options).await {
+            tracing::warn!(
+                table = %table_name,
+                index = %name,
+                error = %e,
+                "could not bring the index up to date; searches scan the rows it lacks"
+            );
+            failed.push(name);
+        }
+    }
+    Ok(failed)
 }
 
 /// Attaches Lance's execution-stats callback so a scan reports what its plan
@@ -2964,6 +3021,86 @@ mod tests {
             "released: cleanup must delete an aged unreferenced file"
         );
         drop((staged, staged_u));
+    }
+
+    /// One index that can never be brought up to date keeps none of the table's
+    /// others from being so, whichever is taken first, and is named in the
+    /// report. Lance commits nothing of a call in which any index fails.
+    #[tokio::test]
+    async fn optimize_goes_on_past_an_index_that_fails() {
+        fn rows(ids: std::ops::Range<u64>) -> RecordBatch {
+            let values: Vec<f32> = ids
+                .clone()
+                .flat_map(|id| (0..4).map(move |part| ((id * 7 + part) % 31) as f32))
+                .collect();
+            let item = Arc::new(Field::new("item", DataType::Float32, true));
+            let vectors = arrow_array::FixedSizeListArray::new(
+                item.clone(),
+                4,
+                Arc::new(arrow_array::Float32Array::from(values)),
+                None,
+            );
+            let schema = Arc::new(arrow_schema::Schema::new(vec![
+                Field::new("id", DataType::UInt64, false),
+                Field::new("v", DataType::FixedSizeList(item, 4), false),
+            ]));
+            let ids = Arc::new(UInt64Array::from_iter_values(ids));
+            RecordBatch::try_new(schema, vec![ids, Arc::new(vectors)]).unwrap()
+        }
+
+        let (_dir, backend) = create_test_backend().await;
+        backend.create_table("t", vec![rows(0..100)]).await.unwrap();
+        for name in ["aaa", "zzz"] {
+            backend
+                .create_scalar_index("t", &["id"], ScalarIndexType::BTree, Some(name))
+                .await
+                .unwrap();
+        }
+        // Accepted over too few rows to train on, and refused by every later
+        // training: no vector has 0 parts.
+        let params = VectorIndexParams {
+            metric: DistanceMetric::Cosine,
+            kind: VectorIndexKind::IvfPq {
+                num_partitions: 1,
+                num_sub_vectors: 0,
+                num_bits: 8,
+            },
+        };
+        backend
+            .create_vector_index("t", "v", "bad", params)
+            .await
+            .unwrap();
+        backend
+            .write("t", vec![rows(100..500)], WriteMode::Append)
+            .await
+            .unwrap();
+
+        let report = backend
+            .optimize_table("t", std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(report.failed_indexes, ["bad"]);
+
+        let dataset = backend.directory.open("t").await.unwrap();
+        let indexes = lance::index::DatasetIndexExt::load_indices(&dataset)
+            .await
+            .unwrap();
+        for name in ["aaa", "zzz"] {
+            let covered: std::collections::BTreeSet<u32> = indexes
+                .iter()
+                .filter(|index| index.name == name)
+                .filter_map(|index| index.fragment_bitmap.as_ref())
+                .flat_map(|fragments| fragments.iter())
+                .collect();
+            for fragment in dataset.get_fragments() {
+                let id = u32::try_from(fragment.id()).unwrap();
+                assert!(covered.contains(&id), "{name} lacks fragment {id}");
+            }
+        }
+        let listed = backend.list_indexes("t").await.unwrap();
+        for index in listed {
+            assert_eq!(index.covers_rows, index.name != "bad", "{}", index.name);
+        }
     }
 
     /// **Phase 4B probe — does any per-query I/O count move across a compaction?**

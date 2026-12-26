@@ -591,7 +591,7 @@ OPTIONS {type: 'hnsw_sq', metric: 'cosine', m: 32, ef_construction: 400}
 | `metric` | `cosine` (default), `l2` (`euclidean`), `dot`, `l1` (`manhattan`), `hamming`, `jaccard` |
 | `partitions` | IVF partitions (default 256); optional for the HNSW types |
 | `m`, `ef_construction` | HNSW graph degree and build beam (defaults 16 and 200) |
-| `sub_vectors` | PQ sub-vectors for `ivf_pq` / `hnsw_pq` (default derived from the dimension) |
+| `sub_vectors` | PQ sub-vectors for `ivf_pq` / `hnsw_pq` (default derived from the dimension); an explicit value must divide it |
 | `num_bits` | Bits per PQ sub-vector for `ivf_pq` (default 8), or the quantization bits for `ivf_rq` |
 | `k_sim`, `reps`, `d_proj`, `seed`, `inner` | `muvera` only (defaults 4, 20, 16, a fixed seed, and `ivf_pq`) |
 | `embedding` | Auto-embedding configuration |

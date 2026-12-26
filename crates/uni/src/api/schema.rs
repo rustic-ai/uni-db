@@ -478,30 +478,46 @@ impl<'a> SchemaBuilder<'a> {
         }
 
         // Build the new indexes, label by label. The catalog already holds
-        // them, so a build that fails here records each of them it did not
-        // build `FAILED` (not the `ONLINE` of the declaration) before the
-        // error is returned.
+        // them, so each that could not be built is recorded as not built (not
+        // the `ONLINE` of the declaration), and every label is done before the
+        // first error is returned.
         let mut labels: Vec<&str> = indexes_to_build.iter().map(|(l, _)| l.as_str()).collect();
         labels.sort_unstable();
         labels.dedup();
+        let mut first_error = None;
         for label in labels {
-            if let Err(e) = self.db.indexes().rebuild(label, false).await {
-                let names: Vec<&str> = indexes_to_build
-                    .iter()
-                    .filter(|(l, _)| l == label)
-                    .map(|(_, n)| n.as_str())
-                    .collect();
-                self.db
-                    .inner
-                    .storage
-                    .index_manager()
-                    .record_failed_builds(&names, &e)
-                    .await;
-                return Err(e);
+            for failure in self.db.indexes().rebuild_now(label).await? {
+                let index = failure.index.as_deref();
+                if let Some(index) = index {
+                    let declared_here = indexes_to_build
+                        .iter()
+                        .any(|(l, name)| l == label && name == index);
+                    if !declared_here {
+                        // An index declared before this batch, rebuilt with the
+                        // label. Its status says so; this declaration did not
+                        // fail.
+                        tracing::warn!(
+                            label,
+                            index,
+                            error = %failure.error,
+                            "an index declared earlier could not be rebuilt"
+                        );
+                        continue;
+                    }
+                    self.db
+                        .inner
+                        .storage
+                        .index_manager()
+                        .record_failed_builds(&[index], &failure.error)
+                        .await;
+                }
+                first_error.get_or_insert(failure.error);
             }
         }
-
-        Ok(())
+        match first_error {
+            Some(e) => Err(UniError::Internal(e)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -658,7 +674,8 @@ fn build_draft(
                 // refine default) against the declared column type before it
                 // is registered, so a persisted schema never holds the
                 // sentinel regardless of which surface created the index.
-                let idx = match idx.clone() {
+                let declared = idx;
+                let idx = match declared.clone() {
                     uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
                         let dim = uni_store::storage::index_manager::index_build_dim(
                             draft.schema(),
@@ -666,6 +683,12 @@ fn build_draft(
                         );
                         uni_store::storage::index_manager::resolve_vector_index_defaults(
                             &mut cfg, dim, None,
+                        );
+                        // A MUVERA inner count chosen without the width of the
+                        // derived column may not divide it.
+                        uni_store::storage::index_manager::resolve_declared_vector_index(
+                            draft.schema(),
+                            &mut cfg,
                         );
                         uni_common::core::schema::IndexDefinition::Vector(cfg)
                     }
@@ -703,10 +726,11 @@ fn build_draft(
                     .is_some_and(|existing| existing.same_config_as(&idx));
                 if !already_present {
                     // What the build would refuse from the schema alone is
-                    // refused here, before the batch is published.
+                    // refused here, before the batch is published. As declared:
+                    // resolving replaced a sub-vector count that does not fit.
                     uni_store::storage::index_manager::check_index_declaration(
                         draft.schema(),
-                        &idx,
+                        declared,
                     )
                     .map_err(schema_err)?;
                     let added = (idx.label().to_string(), idx.name().to_string());

@@ -604,16 +604,23 @@ async fn create_index_internal(
         .schema_manager()
         .transact(
             |draft| {
-                let def = index_definition(draft.schema(), label, config)?;
+                let mut def = index_definition(draft.schema(), label, config)?;
                 uni_store::storage::index_manager::check_index_declaration(draft.schema(), &def)?;
+                // The catalog never holds the sentinel for "not named".
+                if let IndexDefinition::Vector(cfg) = &mut def {
+                    uni_store::storage::index_manager::resolve_declared_vector_index(
+                        draft.schema(),
+                        cfg,
+                    );
+                }
                 draft.add_index(def.clone())?;
                 Ok(draft.get_index(def.name()).unwrap_or(def))
             },
             no_widening,
         )
         .await?;
-    // The catalog holds the index now: a failed build records it FAILED, not
-    // the ONLINE of the declaration.
+    // The catalog holds the index now: a failed build records it as not built,
+    // not the ONLINE of the declaration.
     let name = def.name().to_string();
     if let Err(e) = build_index(storage, label, def).await {
         storage

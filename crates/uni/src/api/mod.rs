@@ -3767,7 +3767,10 @@ impl UniBuilder {
                 .reconcile_index_artifacts()
                 .await
                 .map_err(UniError::Internal)?;
-            if !upgraded.is_empty() || !reconciled.is_empty() {
+            // A vector index left without a usable artifact is built.
+            let built = storage.index_manager().build_missing_vector_indexes().await;
+            let built = built.map_err(UniError::Internal)?;
+            if !upgraded.is_empty() || !reconciled.is_empty() || !built.is_empty() {
                 storage.publish_cut().await.map_err(UniError::Internal)?;
             }
             // Vertices an older binary bulk-loaded without registering them

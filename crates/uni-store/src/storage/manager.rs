@@ -3786,8 +3786,55 @@ impl StorageManager {
                 .await?;
             stats.absorb(&report);
             self.head.invalidate_cache(table);
+            self.record_unoptimized_indexes(table, &report.failed_indexes)
+                .await;
         }
         Ok(())
+    }
+
+    /// Records the indexes an optimize of `table` could not bring up to date
+    /// `Stale`, so that a rebuild picks them up. Searches read them as before:
+    /// the storage engine scans the rows an index does not cover.
+    ///
+    /// Only the catalog's own indexes: the default ones have no entry, and the
+    /// backend has logged them. A failure to record is logged; the optimize
+    /// itself is done. On a fork nothing is recorded: the table optimized is
+    /// primary's, whose catalog a fork never saves.
+    async fn record_unoptimized_indexes(&self, table: &str, failed: &[String]) {
+        use uni_common::core::schema::{IndexDefinition, IndexStatus};
+        if failed.is_empty() || self.fork_scope.is_some() {
+            return;
+        }
+        let schema = self.schema_manager.schema();
+        let mut recorded = false;
+        for idx in &schema.indexes {
+            if table_names::vertex_table_name(idx.label()) != table
+                || idx.metadata().status != IndexStatus::Online
+            {
+                continue;
+            }
+            let hit = match idx {
+                // A keyed index is one storage index for each key column.
+                IndexDefinition::Scalar(config) => config
+                    .physical_index_names()
+                    .iter()
+                    .any(|name| failed.contains(name)),
+                other => failed.iter().any(|name| name == other.name()),
+            };
+            if !hit {
+                continue;
+            }
+            match self
+                .schema_manager
+                .update_index_metadata(idx.name(), |meta| meta.status = IndexStatus::Stale)
+            {
+                Ok(()) => recorded = true,
+                Err(e) => log::warn!("Could not record index '{}' STALE: {e}", idx.name()),
+            }
+        }
+        if recorded && let Err(e) = self.schema_manager.save().await {
+            log::warn!("Could not save the STALE status of indexes of '{table}': {e}");
+        }
     }
 
     /// Every table the schema owns: vertex tables, per-edge-type delta and
@@ -4347,6 +4394,8 @@ impl StorageManager {
             {
                 stats.absorb(&report);
                 backend.invalidate_cache(&table);
+                this.record_unoptimized_indexes(&table, &report.failed_indexes)
+                    .await;
             }
         }
 
@@ -6481,7 +6530,7 @@ impl StorageManager {
             ));
         }
 
-        let index_cfg = schema.vector_index_for_property(label, property);
+        let index_cfg = schema.declared_vector_index(label, property);
         let metric = index_cfg
             .map(|config| config.metric.clone())
             .unwrap_or(DistanceMetric::L2);
@@ -6737,7 +6786,7 @@ impl StorageManager {
 
         let schema = self.schema_manager.schema();
         let metric = schema
-            .vector_index_for_property(label, property)
+            .declared_vector_index(label, property)
             .map(|config| config.metric.clone())
             .unwrap_or(DistanceMetric::Cosine);
         let declared = schema.declared_vector_index(label, property);
@@ -6888,7 +6937,7 @@ impl StorageManager {
         let enabled = self
             .schema_manager()
             .schema()
-            .sparse_index_for_property(label, property)
+            .declared_sparse_index(label, property)
             .is_some_and(|cfg| cfg.idf_modifier);
         if !enabled || query.is_empty() {
             return Ok(query.to_vec());

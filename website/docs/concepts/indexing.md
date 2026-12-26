@@ -757,7 +757,7 @@ db.indexes().rebuild("Paper", background=False)
 
 ## Index Lifecycle Management
 
-Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This ensures queries only use up-to-date indexes, while stale or rebuilding indexes transparently fall back to full scans.
+Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This ensures queries only use up-to-date indexes, while stale or rebuilding indexes transparently fall back to full scans. The metric, embedding model and IDF setting an index declares apply in every state.
 
 ### Index States
 
@@ -765,10 +765,14 @@ Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This 
 |--------|-------------|------------------------|
 | **Online** | Index is up-to-date and queryable | Yes |
 | **Building** | Rebuild is in progress | No (see below) |
-| **Stale** | Outdated, scheduled for rebuild | No (see below) |
-| **Failed** | Rebuild failed after retries exhausted | No (falls back to scan) |
+| **Stale** | Outdated or not built; a rebuild brings it up to date | No (see below) |
+| **Failed** | Rebuild failed after retries exhausted, or at an open | No (falls back to scan) |
 
 **Status gating:** The query planner only relies on `Online` indexes. When an index is in any other state, queries fall back to a scan: the answers are the same, and no action is needed. While a scalar index is `Building` or `Stale`, a comparison on its property is still applied inside the storage scan, so a lookup returns only the matching rows instead of reading the whole label. (`DATETIME` and other properties indexed through a derived key read the label until the index is `Online`.)
+
+**Vector indexes:** a search always ranks and scores by the metric the index declares, in every state. If the storage engine refuses to build a vector index, the statement that asked for the build (`CREATE VECTOR INDEX`, `uni.schema.createIndex`, the schema builder, `db.indexes().rebuild`) returns the error. The index stays declared as `Stale`, and searches compare every row until a rebuild succeeds. The next writable open tries once more, and records the index `Failed` if that does not work either.
+
+An index with product quantization (`ivf_pq`, `hnsw_pq`) needs 256 rows with a vector to train on (`2^num_bits` in general). Below that it is recorded and `Online`, searches compare every row, and it is trained when the label is next compacted with enough rows. That is not an error.
 
 ### State Transitions
 
