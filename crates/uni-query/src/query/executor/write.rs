@@ -1876,7 +1876,7 @@ impl Executor {
             ConstraintType::Check { expression } => {
                 vec![
                     uni_common::core::check_constraint::supported_property(expression)
-                        .map_err(&refuse)?,
+                        .map_err(refuse)?,
                 ]
             }
             _ => {
