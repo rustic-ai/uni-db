@@ -751,9 +751,12 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// full-text index's tokenizer, used for documents no built index covers
     /// yet, so that they are tokenized as the index will tokenize them.
     ///
-    /// The default runs [`Self::full_text_search`] and scores an unstored
-    /// document by the fraction of query words it contains (lowercased,
-    /// whitespace-split), for a backend that cannot say how it ranks.
+    /// `stored` holds the best `k` stored rows, no more, so that a caller that
+    /// drops some of them can tell whether enough of the best are left.
+    ///
+    /// The default runs [`Self::full_text_search`] and scores the unstored
+    /// documents by BM25 on their own statistics, with the same query syntax
+    /// and analyzer, for a backend that cannot say how it ranks.
     ///
     /// # Errors
     /// Returns an error if the search fails or the documents cannot be
@@ -770,7 +773,6 @@ pub trait StorageBackend: Send + Sync + 'static {
         analyzer: Option<&uni_common::core::schema::TokenizerConfig>,
         counters: Option<std::sync::Arc<crate::runtime::counters::QueryCounters>>,
     ) -> Result<TextSearch> {
-        let _ = analyzer;
         let stored = if self.table_exists(table).await? {
             self.full_text_search(table, column, query, k, filter, counters)
                 .await?
@@ -779,13 +781,7 @@ pub trait StorageBackend: Send + Sync + 'static {
         };
         Ok(TextSearch {
             stored,
-            unstored: unstored
-                .into_iter()
-                .filter_map(|(id, text)| {
-                    let score = crate::storage::manager::compute_text_relevance(query, &text);
-                    (score > 0.0).then_some((id, score))
-                })
-                .collect(),
+            unstored: super::score_documents(column, query, unstored, analyzer, || Ok(())).await?,
         })
     }
 

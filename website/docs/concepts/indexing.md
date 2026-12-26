@@ -189,7 +189,7 @@ Vector ANN queries accept tuning options in the procedure OPTIONS map to trade r
 | Option | Type | Applies to | Description |
 |--------|------|-----------|-------------|
 | `nprobes` | Integer | IVF indexes | Number of IVF partitions to probe (higher = better recall, slower) |
-| `refine_factor` | Integer | IVF-PQ/SQ | Re-rank `refine_factor × k` candidates with exact distances (recovers quantization error) |
+| `refine_factor` | Integer | IVF-PQ/SQ/RQ, multi-vector | Re-rank `refine_factor × k` candidates with exact distances (recovers quantization error) |
 | `ef_search` (alias `ef`) | Integer | HNSW indexes | Search-time beam width (candidate list size); see [Choosing `ef_search`](#choosing-ef_search-for-hnsw) |
 | `over_fetch` | Float | multi-vector | Candidate over-fetch multiplier before MaxSim re-rank (default `4.0`) |
 
@@ -209,6 +209,11 @@ ORDER BY score DESC
     compression ratio, so a query that passes nothing still re-scores candidates
     against the original vectors. Pass `refine_factor` explicitly to override it,
     or `refine_factor: 1` to opt out entirely.
+
+    A search on a multi-vector property has a default over every index type
+    (since 7.0), because it estimates a document's score from a few of its
+    vectors: the factor above, or 12, limited to 1,000 documents. A MUVERA
+    index has one when its `inner` index is quantized.
 
     This matters because the un-refined answer is much worse than the index is
     capable of, with no error and nothing unusual in the result. Measured on
@@ -444,6 +449,8 @@ ON EACH [p.title, p.abstract]
 The default is `standard`. Choose another tokenizer and analyzer through `OPTIONS`: `tokenizer` (or `analyzer`), `language`, `stemmer` (bool), `stopwords` (bool or list of words), `lower_case`, `ascii_folding`, `max_token_length`, `ngram_min`, `ngram_max`, and `with_positions` (bool, default `true`: store term positions, which phrase queries need; an `ngram` tokenizer never stores them). Any other key is refused with an error naming it; `normalize` and `max_terms_per_doc` belong to `CREATE INVERTED INDEX`. Every value is type-checked and none falls back to its default: a string where a boolean or integer belongs (`lower_case: 'no'`, `ngram_min: '2'`), a `max_token_length` below 1, a stop-word list with a non-string entry, gram bounds on a tokenizer other than `ngram`, or both spellings of one option (`analyzer` and `tokenizer`, `stemmer` and `stem`, `stopwords` and `stop_words`) is refused with `InvalidArgument` naming the option, and no index is declared.
 
 A tokenizer name means one index, whether Cypher's `OPTIONS {tokenizer: ...}` or the Python schema builder's `{"type": "fulltext", "tokenizer": ...}` declares it. Unset filters take that tokenizer's defaults: `standard` and `whitespace` lowercase, fold accents to ASCII, stem (English) and drop English stop words; `ngram` (3-grams unless `ngram_min`/`ngram_max` say otherwise) lowercases and folds but neither stems nor drops stop words, so `'the'` still matches `theory`. Tokens longer than 40 bytes are not indexed unless `max_token_length` raises the limit. An explicit option overrides the default.
+
+`stopwords: true` drops the built-in stop words of `language`: Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil or Turkish. A list of words replaces the built-in one. The stemmer runs first, so a stop word that it shortens is compared in its short form. The `standard` tokenizer splits Tamil words at the pulli sign (்); use `whitespace` to match Tamil stop words that contain it.
 
 ```cypher
 CREATE FULLTEXT INDEX paper_title_ngram

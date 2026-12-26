@@ -2235,8 +2235,8 @@ impl StorageBackend for LanceDbBackend {
     ) -> Result<()> {
         self.ensure_writable(table)?;
         // Translate the requested analyzer pipeline into Lance params. A
-        // config error (bad ngram bounds, unsupported stop-word language) is
-        // surfaced here before we touch the table.
+        // config error (bad ngram bounds) is surfaced here before we touch the
+        // table.
         //
         // `to_inverted_params` already returns `InvertedIndexParams`, which is
         // a `lance_index` type — lancedb only wrapped it in `Index::FTS`, so

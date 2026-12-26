@@ -67,12 +67,13 @@ RETURN node.text, score
 
 | Option | Applies to | Effect |
 |---|---|---|
-| `refine_factor` | IVF-PQ / IVF-SQ | Re-score `refine_factor x k` candidates against the original vectors |
+| `refine_factor` | IVF-PQ / IVF-SQ / IVF-RQ, multi-vector | Re-score `refine_factor x k` candidates against the original vectors |
 | `nprobes` | all IVF families | How many IVF partitions to probe |
 | `ef_search` | HNSW families | Search beam width |
 
 **Since 3.5 a product-quantized index (IVF-PQ, HNSW-PQ) applies a `refine_factor` by default**, derived
-from its compression ratio (scalar and RaBitQ indexes get none); pass one explicitly to tune, or `refine_factor: 1` to
+from its compression ratio (scalar and RaBitQ indexes get none, except in a multi-vector search, which
+refines by 12 over any index type since 7.0); pass one explicitly to tune, or `refine_factor: 1` to
 opt out. The reason it exists: IVF-PQ is the *default* algorithm and stores lossy
 codes, so ranking on approximate distances alone caps recall — with no error and
 nothing unusual in the output. Measured on SIFT-1M (1M x 128-d, L2, K=10, against the dataset's own

@@ -36,11 +36,15 @@ pub(crate) use lance_fts::score_documents;
 pub(crate) async fn score_documents(
     _column: &str,
     _query: &str,
-    _docs: Vec<(u64, String)>,
+    docs: Vec<(u64, String)>,
+    _analyzer: Option<&uni_common::core::schema::TokenizerConfig>,
     check: impl Fn() -> anyhow::Result<()> + Clone + Send + Sync + 'static,
 ) -> anyhow::Result<Vec<(u64, f32)>> {
     check()?;
-    anyhow::bail!("Schemaless full-text scoring requires BM25 support")
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::bail!("Full-text scoring requires BM25 support")
 }
 pub mod table_names;
 pub mod traits;

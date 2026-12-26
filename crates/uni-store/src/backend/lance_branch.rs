@@ -709,8 +709,7 @@ pub async fn create_vector_index_on_branch(
 ///
 /// - The dataset or branch cannot be opened.
 /// - The column type is not text.
-/// - The tokenizer configuration is invalid (bad N-gram bounds, unsupported
-///   stop-word language).
+/// - The tokenizer configuration is invalid (bad N-gram bounds).
 /// - Object-store IO failures.
 pub async fn create_fts_index_on_branch(
     uri: &str,

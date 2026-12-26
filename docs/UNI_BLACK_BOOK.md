@@ -3362,6 +3362,14 @@ Three things this replaces earlier guidance with:
   Resolved by `uni_common::vector_index_opts::default_refine_factor`, stored on
   `VectorIndexConfig.default_refine_factor` at creation, and recomputed at query
   time for indexes created before the field existed.
+- **A multi-vector search refines by default over every index type.** It scores
+  a document from the few of its vectors the index returned, so even an index of
+  full-precision vectors ranks documents roughly. On a hard synthetic corpus
+  recall@10 went from 0.28 to 0.59 (PQ), 0.31 to 0.68 (RaBitQ) and 0.30 to 0.67
+  (flat), for 28 to 42% more CPU. `default_multivector_refine_factor` answers the
+  default above or 12, cut so that at most 1,000 documents are read
+  (`MULTIVECTOR_REFINE_CANDIDATE_CAP`). The first stage of a MUVERA index does
+  the same unless its inner index holds full-precision vectors.
 - **`sub_vectors` is dimension-aware (since 3.5).** It was a fixed 16 regardless
   of `dim`, which meant compression grew with embedding width — 32x at 128-d but
   192x at 768-d and 384x at 1536-d. `default_sub_vectors(dim)` now picks the
@@ -6168,7 +6176,7 @@ CREATE FULLTEXT INDEX article_fts FOR (a:Article) ON EACH [a.content] OPTIONS {
 }
 ```
 
-`stemmer` is a bool and `stopwords` a bool or a list of stop words; the language comes from `language`. `QueryPlanner::parse_tokenizer_options` reads them through `OptionMap`, so a value of the wrong type, a `max_token_length` below 1, gram bounds on a tokenizer other than `ngram`, or both spellings of one option (`analyzer`/`tokenizer`, `stemmer`/`stem`, `stopwords`/`stop_words`) is refused with `InvalidArgument` before the index is declared; nothing falls back to a default. 18-language stemming and stop-words plus ngram tokenization (default `ngram_min` 3) are supported (`TokenizerConfig::Analyzer`); CJK requires dictionary files under `LANCE_LANGUAGE_MODEL_HOME`.
+`stemmer` is a bool and `stopwords` a bool or a list of stop words; the language comes from `language`. `QueryPlanner::parse_tokenizer_options` reads them through `OptionMap`, so a value of the wrong type, a `max_token_length` below 1, gram bounds on a tokenizer other than `ngram`, or both spellings of one option (`analyzer`/`tokenizer`, `stemmer`/`stem`, `stopwords`/`stop_words`) is refused with `InvalidArgument` before the index is declared; nothing falls back to a default. 18-language stemming and built-in stop words (every language has a list; `fts_analyzer::tests::every_language_drops_its_built_in_stop_words`) plus ngram tokenization (default `ngram_min` 3) are supported (`TokenizerConfig::Analyzer`); CJK requires dictionary files under `LANCE_LANGUAGE_MODEL_HOME`.
 
 One name, one index: unset options take `AnalyzerConfig::defaults_for(base)` (all filters on, except no stemming or stop words for n-grams; `max_token_length` unset keeps Lance's 40-byte default, `fts_analyzer::analyzer_to_params` no longer overrides it with "no limit"). Those are exactly the parameters the plain `TokenizerConfig::{Standard, Whitespace, Ngram}` build, so `OPTIONS {tokenizer: 'ngram'}` and the Python schema builder's `{"tokenizer": "ngram"}` (default 3..3 grams too) store different `TokenizerConfig` variants but the same Lance index (`fts_analyzer::tests::a_plain_tokenizer_equals_its_default_analyzer`).
 
@@ -6194,20 +6202,34 @@ search gives after a flush:
   append-only, and a search index matches every row version a vertex has. A
   hit on a superseded version is dropped by `keep_latest_row_versions`; without
   that, a filter matched a flushed vertex through a value it no longer has.
-  Dense and full-text search apply it in `vector_search` / `fts_search`,
-  multi-vector and MUVERA through `search_latest_row_versions` (which also
-  widens the fetch when dropped hits leave the answer short), and sparse
-  through `flushed_vids_passing_filter`. The version lookup is an indexed
+  Dense, full-text, multi-vector and MUVERA search go through
+  `search_latest_row_versions`, the only loop that widens a search: while
+  dropped hits leave fewer rows than wanted and the backend returned a full
+  page, it doubles the fetch, with no cap but the deadline. Text search stopped
+  at `8 * k` before, and 300 edited rows ranked above 20 matches hid them all.
+  A page of a multi-vector index can be short because a few documents with many
+  vectors filled it (`Page::Vectors`), so there it goes on until a larger fetch
+  finds no more documents. Sparse search uses `flushed_vids_passing_filter`. The version lookup is an indexed
   `_vid IN (…)` read unless the hits are at least a quarter of the table, when
   the two columns are read whole.
 - **Unflushed rows widen the flushed fetch.** Each unflushed vid of the label —
   live, tombstoned, or failing the filter — can displace one flushed hit: it is
-  dropped, or re-scored against its new value. Dense search fetches
-  `k + shadowed`; the two re-rank helpers fetch `retrieval_k +` the same count
+  dropped, or re-scored against its new value. Dense and text search fetch
+  `k + shadowed` (`shadowed_vids`); the two re-rank helpers fetch `retrieval_k +` the same count
   (`shadow_count`). With a fixed over-fetch a search returned fewer than `k`
-  rows, or none, when its best matches had unflushed updates or deletes. The
-  multi-vector fetch stops at `MULTIVECTOR_MAX_CANDIDATES`.
+  rows, or none, when its best matches had unflushed updates or deletes.
+- **A text search returns the best `k` stored rows, not `k` of each part.** Lance
+  searches the rows an index covers and the newer ones apart.
+  `lance_fts::search_with_unstored` cuts both together (`best_rows`): old
+  versions that filled the first part would otherwise leave the answer to weaker
+  rows of the second.
+- **A label with no published table is scored like any other.** While another
+  label is flushed and this one is not, `ReadCutBackend` answers with
+  `score_documents`: BM25, the index's analyzer and the full query syntax.
 - **`MULTIVECTOR_MAX_CANDIDATES` caps the flushed candidates, not the union.**
+  Neither does it cap the fetch, and a hit that is live in L0 takes no place
+  under it; else a thousand unflushed changes to the best matches left no
+  flushed candidate.
   Lance returns its hits best first, so truncating them sheds the weakest. The
   unflushed rows are unranked until the exact re-score; capping the union
   dropped an arbitrary share of them once a label had about a thousand
@@ -6281,9 +6303,9 @@ merges as for a declared property.
 
 - **Scoring.** A vector is scored with the same `compute_distance` (L2: no index
   can be declared on the property) and the same length guard as unflushed rows.
-  Text is scored by `compute_text_relevance`, the fraction of query tokens the
-  text holds. This is not BM25. A row therefore scores the same before and
-  after a flush, which BM25 over the flushed rows could not promise.
+  Text is scored by `score_documents`: BM25 over the visible rows of the label,
+  flushed and unflushed together, so a row scores the same before and after a
+  flush.
 - **Which rows count.** A vertex counts only if its latest row is live and
   still carries the label. The read filters on the label to find candidates,
   then re-reads all their rows. A label filter alone would also match the

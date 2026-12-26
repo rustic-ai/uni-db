@@ -424,13 +424,8 @@ impl StorageBackend for ReadCutBackend {
             }
             Reader::Unpublished => Ok(TextSearch {
                 stored: Vec::new(),
-                unstored: unstored
-                    .into_iter()
-                    .filter_map(|(id, text)| {
-                        let score = crate::storage::manager::compute_text_relevance(query, &text);
-                        (score > 0.0).then_some((id, score))
-                    })
-                    .collect(),
+                unstored: super::score_documents(column, query, unstored, analyzer, || Ok(()))
+                    .await?,
             }),
         }
     }

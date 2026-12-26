@@ -155,6 +155,37 @@ pub fn default_refine_factor(index_type: &VectorIndexType, dim: Option<usize>) -
     Some((ratio / 4).clamp(MIN, MAX))
 }
 
+/// Default `refine_factor` of a multi-vector search, for any index type.
+///
+/// Such a search estimates a document's score from the few of its vectors that
+/// the index returned, so even an index of full-precision vectors ranks
+/// documents only roughly. Measured recall@10 without and with this factor, on
+/// a hard synthetic corpus: PQ 0.28 and 0.59, RaBitQ 0.31 and 0.68, flat 0.30
+/// and 0.67. Where [`default_refine_factor`] has a value that one holds.
+///
+/// A MUVERA index searches one derived vector per document, which is as exact
+/// as its codes: `None` for an inner index of full precision.
+#[must_use]
+pub fn default_multivector_refine_factor(
+    index_type: &VectorIndexType,
+    dim: Option<usize>,
+) -> Option<u32> {
+    // The floor of `default_refine_factor`, and the factor of the measurement.
+    const FACTOR: u32 = 12;
+
+    if let VectorIndexType::Muvera { inner, .. } = index_type
+        && matches!(
+            **inner,
+            VectorIndexType::Flat
+                | VectorIndexType::IvfFlat { .. }
+                | VectorIndexType::HnswFlat { .. }
+        )
+    {
+        return None;
+    }
+    Some(default_refine_factor(index_type, dim).unwrap_or(FACTOR))
+}
+
 /// The single-vector ANN type names, as `OPTIONS.type`, the procedure's and
 /// the Python dict's `algorithm`, and MUVERA's `inner` accept them.
 ///
@@ -476,6 +507,34 @@ mod tests {
             type_name,
             ..Default::default()
         }
+    }
+
+    /// A multi-vector search has a default for every index type, and the one of
+    /// the single-vector search where that has one; only a MUVERA index over
+    /// full-precision vectors has none.
+    #[test]
+    fn every_multivector_index_has_a_default_refine_factor() {
+        let ivf_flat = VectorIndexType::IvfFlat { num_partitions: 4 };
+        let pq = |num_sub_vectors| VectorIndexType::IvfPq {
+            num_partitions: 4,
+            num_sub_vectors,
+            bits_per_subvector: 8,
+        };
+        let muvera = |inner: &VectorIndexType| VectorIndexType::Muvera {
+            k_sim: 4,
+            reps: 8,
+            d_proj: 8,
+            seed: 1,
+            inner: Box::new(inner.clone()),
+        };
+        let default = default_multivector_refine_factor;
+        assert_eq!(default(&VectorIndexType::Flat, Some(64)), Some(12));
+        assert_eq!(default(&ivf_flat, Some(64)), Some(12));
+        // 64 * 4 / 4 = 64x, and a quarter of that.
+        assert_eq!(default(&pq(4), Some(64)), Some(16));
+        assert_eq!(default(&muvera(&pq(4)), Some(64)), Some(16));
+        assert_eq!(default(&muvera(&ivf_flat), Some(64)), None);
+        assert_eq!(default(&muvera(&VectorIndexType::Flat), Some(64)), None);
     }
 
     #[test]

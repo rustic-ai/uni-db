@@ -614,9 +614,8 @@ pub enum BaseTokenizer {
 
 /// Language used for stemming and built-in stop-word removal.
 ///
-/// Mirrors the 18 languages the Lance tokenizer supports. Note that not every
-/// language ships a built-in stop-word list; the backend mapper handles those
-/// cases (see `uni-store`).
+/// Mirrors the 18 languages the Lance tokenizer supports. Each has a built-in
+/// stop-word list.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum FtsLanguage {

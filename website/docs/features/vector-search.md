@@ -22,6 +22,9 @@ Uni provides native vector search over embedding properties with 8 single-vector
     [Indexing — Query-Time Tuning](../concepts/indexing.md#query-time-tuning)
     for the measured numbers and the equivalent `ef_search` guidance for HNSW.
 
+    Searches on a [multi-vector property](#multi-vector-search-colbert-late-interaction)
+    refine by default too, over every index type (since 7.0).
+
 ## What It Provides
 
 - Vector properties stored alongside graph data.

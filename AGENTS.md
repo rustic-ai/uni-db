@@ -432,6 +432,12 @@
   Arrow filter and in the `Filter` above. No key bound on a pinned view (a
   transaction's included) or a fork. A key may admit more rows than the
   predicate, never fewer.
+- **A search widens only through `search_latest_row_versions`, and asks for `k`
+  plus the shadowed rows** (`shadowed_vids`, `shadow_count`). What drops hits
+  after the backend cut its answer counts them into the fetch; no fixed factor or
+  cap bounds it. The backend must return the best `fetch` rows, over all parts of
+  an index together. `vector_search::visible_rows` holds every search kind to a
+  brute-force oracle: add a new kind there.
 - **An index name names one index, of any kind.** `Schema::index_name_clash`
   refuses an index (scalar, vector, full-text, inverted, sparse or JSON
   full-text) whose name another index holds with another kind, label or

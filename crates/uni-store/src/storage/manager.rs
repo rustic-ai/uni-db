@@ -936,6 +936,22 @@ impl Drop for CompactionGuard {
 /// verbatim and never clamped.
 const REFINE_CANDIDATE_CAP: usize = 10_000;
 
+/// [`REFINE_CANDIDATE_CAP`] for a multi-vector search and a MUVERA first stage.
+///
+/// Lower, because each candidate reads all the vectors of a document (or its
+/// encoding, thousands of numbers wide) instead of one short vector.
+const MULTIVECTOR_REFINE_CANDIDATE_CAP: usize = 1_000;
+
+/// What a full page of hits means to [`StorageManager::search_latest_row_versions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The search returns the best rows; fewer than asked for are all there are.
+    Rows,
+    /// The search picks rows by the best of their vectors, so a page can be
+    /// short because a few rows with many vectors filled it.
+    Vectors,
+}
+
 /// Clamp a **defaulted** refine factor so a refine pass re-scores at most
 /// [`REFINE_CANDIDATE_CAP`] candidates. A caller-supplied `refine_factor` never
 /// reaches here — it is honoured verbatim.
@@ -949,7 +965,12 @@ const REFINE_CANDIDATE_CAP: usize = 10_000;
 /// with no signal at all. Only the case where the cap actually *binds* is
 /// counted; an unclamped default is not an event (#233).
 fn clamp_defaulted_refine(refine_factor: u32, fetch_k: usize) -> u32 {
-    let budget = (REFINE_CANDIDATE_CAP / fetch_k.max(1)).max(1);
+    clamp_refine_to(refine_factor, fetch_k, REFINE_CANDIDATE_CAP)
+}
+
+/// [`clamp_defaulted_refine`] with the candidates bounded by `cap`.
+fn clamp_refine_to(refine_factor: u32, fetch_k: usize, cap: usize) -> u32 {
+    let budget = (cap / fetch_k.max(1)).max(1);
     let clamped = refine_factor.min(budget as u32).max(1);
     if clamped < refine_factor {
         metrics::counter!("uni_vector_refine_factor_clamped_total").increment(1);
@@ -6532,28 +6553,7 @@ impl StorageManager {
             let fetch_k = if matches!(metric, DistanceMetric::L1) {
                 backend.count_rows(&name, None).await?.max(k)
             } else {
-                // Each buffered VID can shadow at most one latest disk row.
-                // Fetch enough unaffected neighbors even when every shadowed
-                // row precedes them. This is a data-dependent bound, not a
-                // fixed over-fetch factor.
-                let mut shadowed = HashSet::new();
-                if let Some(ctx) = ctx {
-                    for buffer in l0_buffers_in_precedence(ctx) {
-                        let buffer = buffer.read();
-                        shadowed.extend(buffer.vertex_properties.iter().filter_map(
-                            |(vid, props)| {
-                                let relevant = buffer.vertex_labels.get(vid).is_none_or(|labels| {
-                                    labels.is_empty() || labels.iter().any(|l| l == label)
-                                });
-                                (relevant && (props.contains_key(property) || filter.is_some()))
-                                    .then_some(*vid)
-                            },
-                        ));
-                        shadowed.extend(buffer.vertex_tombstones.iter().copied());
-                        shadowed.extend(buffer.vertex_label_overwrites.iter().copied());
-                    }
-                }
-                k.saturating_add(shadowed.len())
+                k.saturating_add(shadowed_count(ctx, label, property, filter.is_some()))
             };
 
             // Cap the *work* a defaulted refine may do, now that `fetch_k` is
@@ -6564,12 +6564,10 @@ impl StorageManager {
                 opts.refine_factor = Some(clamp_defaulted_refine(r, fetch_k));
             }
 
-            // Hits on superseded row versions are dropped; only when that
-            // happened and left the answer short is the search widened.
-            let mut fetch = fetch_k;
-            let batches = loop {
-                let raw = backend
-                    .vector_search(
+            let counters = ctx.and_then(|c| c.counters.clone());
+            let batches = self
+                .search_latest_row_versions(&name, fetch_k, Page::Rows, hwm, ctx, |fetch| {
+                    backend.vector_search(
                         &name,
                         property,
                         query,
@@ -6577,20 +6575,10 @@ impl StorageManager {
                         backend_metric,
                         combined_filter.clone(),
                         opts,
-                        ctx.and_then(|c| c.counters.clone()),
+                        counters.clone(),
                     )
-                    .await?;
-                let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-                let (kept, dropped) = self.keep_latest_row_versions(&name, raw, hwm).await?;
-                let kept_rows: usize = kept.iter().map(|b| b.num_rows()).sum();
-                if dropped == 0 || kept_rows >= fetch_k || returned < fetch || fetch == usize::MAX {
-                    break kept;
-                }
-                if let Some(ctx) = ctx {
-                    ctx.check_timeout()?;
-                }
-                fetch = fetch.saturating_mul(2);
-            };
+                })
+                .await?;
 
             // Re-score ANN candidates with an EXACT distance rather than trusting
             // Lance's `_distance`. Lance's cosine ANN distance is on a different
@@ -6648,6 +6636,9 @@ impl StorageManager {
     /// `Writer::materialize_fde_columns`). L0 visibility is provided one layer up by
     /// `multivector_rerank`, which unions live L0 vids and re-scores everything by exact
     /// MaxSim. Scores returned here are placeholder distances (the caller re-ranks).
+    ///
+    /// Without an explicit `refine_factor`, a quantized inner index gets
+    /// [`default_multivector_refine`].
     #[expect(clippy::too_many_arguments)]
     pub async fn muvera_fde_candidates(
         &self,
@@ -6677,9 +6668,24 @@ impl StorageManager {
         }
         let combined_filter = FilterExpr::all(filter_parts);
 
+        // The index of the derived column ranks on lossy codes like any other.
+        let schema = self.schema_manager.schema();
+        let default_refine = schema
+            .indexes
+            .iter()
+            .find_map(|idx| match idx {
+                IndexDefinition::Vector(cfg) if cfg.label == label => {
+                    crate::storage::muvera_index::fde_spec_for_config(&schema, cfg)
+                        .filter(|spec| spec.derived_col == fde_column)
+                        .map(|spec| (cfg, spec.params.fde_dim()))
+                }
+                _ => None,
+            })
+            .and_then(|(cfg, dim)| default_multivector_refine(cfg, Some(dim)));
+
         let counters = ctx.and_then(|c| c.counters.clone());
         let batches = self
-            .search_latest_row_versions(&name, k, hwm, ctx, |fetch| {
+            .search_latest_row_versions(&name, k, Page::Rows, hwm, ctx, |fetch| {
                 backend.vector_search(
                     &name,
                     fde_column,
@@ -6687,7 +6693,7 @@ impl StorageManager {
                     fetch,
                     BackendMetric::Dot,
                     combined_filter.clone(),
-                    opts,
+                    with_default_refine(opts, default_refine, fetch),
                     counters.clone(),
                 )
             })
@@ -6701,7 +6707,8 @@ impl StorageManager {
     /// Issues a multi-token query — Lance scores each row's token set by MaxSim —
     /// and defaults to **Cosine** (the ColBERT convention) when the property has
     /// no index, vs `L2` for dense vectors. `opts` (`nprobes` / `refine_factor`)
-    /// tune the underlying ANN index.
+    /// tune the underlying ANN index; without an explicit `refine_factor` a
+    /// declared index gets [`default_multivector_refine`].
     ///
     /// This is a **candidate generator over flushed/indexed data only** — it does
     /// not merge unflushed L0 rows (unlike [`Self::vector_search`], which can,
@@ -6733,6 +6740,21 @@ impl StorageManager {
             .vector_index_for_property(label, property)
             .map(|config| config.metric.clone())
             .unwrap_or(DistanceMetric::Cosine);
+        let declared = schema.declared_vector_index(label, property);
+        let default_refine = declared.and_then(|cfg| {
+            let dim = schema
+                .properties
+                .get(label)
+                .and_then(|props| props.get(property))
+                .and_then(|meta| crate::storage::muvera_index::resolve_vector_dim(&meta.r#type));
+            default_multivector_refine(cfg, dim)
+        });
+        // An index picks documents by their single vectors; a scan does not.
+        let page = if declared.is_some() {
+            Page::Vectors
+        } else {
+            Page::Rows
+        };
 
         let backend = self.backend.as_ref();
         let name = table_names::vertex_table_name(label);
@@ -6813,7 +6835,7 @@ impl StorageManager {
 
             let counters = ctx.and_then(|c| c.counters.clone());
             let batches = self
-                .search_latest_row_versions(&name, k, hwm, ctx, |fetch| {
+                .search_latest_row_versions(&name, k, page, hwm, ctx, |fetch| {
                     backend.multivector_search(
                         &name,
                         property,
@@ -6821,7 +6843,7 @@ impl StorageManager {
                         fetch,
                         backend_metric,
                         combined_filter.clone(),
-                        opts,
+                        with_default_refine(opts, default_refine, fetch),
                         counters.clone(),
                     )
                 })
@@ -7235,7 +7257,8 @@ impl StorageManager {
             return Ok(hits);
         }
 
-        let mut scores: HashMap<Vid, f32> = HashMap::new();
+        // The unflushed rows' scores, as the last search gave them.
+        let scores: parking_lot::Mutex<HashMap<Vid, f32>> = parking_lot::Mutex::default();
         let mut results = if docs.is_empty() && !backend.table_exists(&name).await? {
             Vec::new()
         } else {
@@ -7247,55 +7270,45 @@ impl StorageManager {
             }
             let combined_filter = FilterExpr::all(filter_parts);
 
-            // Hits on superseded row versions are dropped; only when that
-            // happened and left the answer short is the search widened.
-            let mut fetch = k;
-            let batches = loop {
-                let counters = ctx.and_then(|c| c.counters.clone());
-                let raw = if docs.is_empty() {
-                    backend
-                        .full_text_search(
-                            &name,
-                            property,
-                            query,
-                            fetch,
-                            combined_filter.clone(),
-                            counters,
-                        )
-                        .await?
-                } else {
-                    // Scored by the backend, on the scale, tokenizer and
-                    // statistics its search will use once these rows are
-                    // flushed, together with the flushed rows.
-                    let searched = backend
-                        .full_text_search_with_unstored(
-                            &name,
-                            property,
-                            query,
-                            fetch,
-                            combined_filter.clone(),
-                            docs.clone(),
-                            analyzer.as_ref(),
-                            counters,
-                        )
-                        .await?;
-                    scores = searched
-                        .unstored
-                        .into_iter()
-                        .map(|(vid, score)| (Vid::new(vid), score))
-                        .collect();
-                    searched.stored
-                };
-                let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-                if returned == 0 {
-                    break raw;
-                }
-                let (kept, dropped) = self.keep_latest_row_versions(&name, raw, hwm).await?;
-                if dropped == 0 || returned < fetch || fetch >= k.saturating_mul(8) {
-                    break kept;
-                }
-                fetch = fetch.saturating_mul(2);
-            };
+            // The merge below drops the flushed hits that an unflushed row
+            // hides, so that many more are asked for.
+            let want = k.saturating_add(shadowed_count(ctx, label, source, filter.is_some()));
+            let batches = self
+                .search_latest_row_versions(&name, want, Page::Rows, hwm, ctx, |fetch| {
+                    let counters = ctx.and_then(|c| c.counters.clone());
+                    let filter = combined_filter.clone();
+                    let (name, docs, scores) = (&name, &docs, &scores);
+                    let analyzer = analyzer.as_ref();
+                    async move {
+                        if docs.is_empty() {
+                            return backend
+                                .full_text_search(name, property, query, fetch, filter, counters)
+                                .await;
+                        }
+                        // Scored by the backend, on the scale, tokenizer and
+                        // statistics its search will use once these rows are
+                        // flushed, together with the flushed rows.
+                        let searched = backend
+                            .full_text_search_with_unstored(
+                                name,
+                                property,
+                                query,
+                                fetch,
+                                filter,
+                                docs.clone(),
+                                analyzer,
+                                counters,
+                            )
+                            .await?;
+                        *scores.lock() = searched
+                            .unstored
+                            .into_iter()
+                            .map(|(vid, score)| (Vid::new(vid), score))
+                            .collect();
+                        Ok(searched.stored)
+                    }
+                })
+                .await?;
 
             let mut fts_results = extract_vid_score_pairs(&batches, "_vid", "_score")?;
             fts_results.sort_by(|a, b| {
@@ -7307,7 +7320,7 @@ impl StorageManager {
         };
 
         if let Some((excluded, l0)) = unflushed {
-            merge_l0_text_scores(&mut results, l0, &scores, k, &excluded);
+            merge_l0_text_scores(&mut results, l0, &scores.into_inner(), k, &excluded);
         }
         results.truncate(k);
 
@@ -7499,21 +7512,32 @@ impl StorageManager {
     }
 
     /// The hits of `search(fetch)` that are their vertex's latest row version,
-    /// widening `fetch` when superseded hits left the answer short of `k`.
+    /// widening `fetch` until `want` of them are found or there are no more.
     ///
     /// A search index matches every row version a vertex has, so a hit can be
     /// a row the vertex no longer has: with a filter, an old version that
     /// still passes returned a vertex whose current values fail (#343).
-    /// Superseded hits are dropped; when that happened, fewer than `k` remain
+    /// Superseded hits are dropped, and while that leaves fewer than `want`
     /// and the backend returned a full page, the search is repeated with twice
-    /// the fetch. The same loop `vector_search` runs inline.
+    /// the fetch. There is no other bound: any number of superseded rows can
+    /// rank above the first current one.
+    ///
+    /// This is the only loop that widens a search. A caller that drops hits
+    /// itself, those an unflushed row hides, adds their number to `want`
+    /// ([`shadowed_vids`]). `search` must return the best `fetch` hits, so that
+    /// what is left of them is the best of the current rows.
+    ///
+    /// `page` says what a short page means. For [`Page::Vectors`] it does not
+    /// mean the end, whether or not hits were dropped, so the search goes on
+    /// until a much larger fetch finds no more rows.
     ///
     /// # Errors
     /// Propagates search and version-lookup failures and a query timeout.
     async fn search_latest_row_versions<F, Fut>(
         &self,
         table: &str,
-        k: usize,
+        want: usize,
+        page: Page,
         hwm: Option<u64>,
         ctx: Option<&QueryContext>,
         mut search: F,
@@ -7522,19 +7546,31 @@ impl StorageManager {
         F: FnMut(usize) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<arrow_array::RecordBatch>>>,
     {
-        let mut fetch = k;
+        let mut fetch = want;
+        // Rows the last short page held.
+        let mut short_page = 0;
         loop {
             let raw = search(fetch).await?;
             let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-            let (kept, dropped) = self.keep_latest_row_versions(table, raw, hwm).await?;
+            let (kept, _) = self.keep_latest_row_versions(table, raw, hwm).await?;
             let kept_rows: usize = kept.iter().map(|b| b.num_rows()).sum();
-            if dropped == 0 || kept_rows >= k || returned < fetch || fetch == usize::MAX {
+            if kept_rows >= want || fetch == usize::MAX {
                 return Ok(kept);
             }
+            // A full page that is not enough lost some of its hits.
+            let factor = if returned >= fetch {
+                2
+            } else {
+                if page == Page::Rows || returned <= short_page {
+                    return Ok(kept);
+                }
+                short_page = returned;
+                4
+            };
             if let Some(ctx) = ctx {
                 ctx.check_timeout()?;
             }
-            fetch = fetch.saturating_mul(2);
+            fetch = fetch.saturating_mul(factor);
         }
     }
 
@@ -8028,6 +8064,74 @@ fn l0_buffers_in_precedence(ctx: &QueryContext) -> Vec<Arc<parking_lot::RwLock<L
     buffers
 }
 
+/// Vids whose flushed row an unflushed one hides from a search on `property`.
+///
+/// The merge of the unflushed rows drops or re-scores the flushed hits of
+/// these vertices, after the backend cut its answer. A search that asks for
+/// that many more keeps enough unaffected hits even when every hidden row
+/// ranks above them: each buffered vid hides at most one current flushed row.
+///
+/// A row counts when it writes `property`, is deleted or relabeled, or, for a
+/// search with a filter (`filtered`), when it writes anything: any property
+/// can move it out of the filter. `property` is the one the caller wrote, not a
+/// column derived from it. The set may name vids with no flushed row.
+fn shadowed_vids(ctx: &QueryContext, label: &str, property: &str, filtered: bool) -> HashSet<Vid> {
+    let mut shadowed = HashSet::new();
+    for buffer in l0_buffers_in_precedence(ctx) {
+        let buffer = buffer.read();
+        shadowed.extend(buffer.vertex_properties.iter().filter_map(|(vid, props)| {
+            let relevant = buffer
+                .vertex_labels
+                .get(vid)
+                .is_none_or(|labels| labels.is_empty() || labels.iter().any(|l| l == label));
+            (relevant && (filtered || props.contains_key(property))).then_some(*vid)
+        }));
+        shadowed.extend(buffer.vertex_tombstones.iter().copied());
+        shadowed.extend(buffer.vertex_label_overwrites.iter().copied());
+    }
+    shadowed
+}
+
+/// The number of [`shadowed_vids`]; none without a context, which reads no
+/// unflushed rows.
+fn shadowed_count(
+    ctx: Option<&QueryContext>,
+    label: &str,
+    property: &str,
+    filtered: bool,
+) -> usize {
+    ctx.map_or(0, |ctx| shadowed_vids(ctx, label, property, filtered).len())
+}
+
+/// The refine factor of a multi-vector search that names none, for index
+/// `cfg` over vectors of `dim` numbers: the stored default, else the computed.
+///
+/// `None` only where a refine pass could change nothing.
+fn default_multivector_refine(
+    cfg: &uni_common::core::schema::VectorIndexConfig,
+    dim: Option<usize>,
+) -> Option<u32> {
+    cfg.default_refine_factor.or_else(|| {
+        uni_common::vector_index_opts::default_multivector_refine_factor(&cfg.index_type, dim)
+    })
+}
+
+/// `opts` with `default` as its refine factor if the caller gave none.
+///
+/// The default is cut so that `fetch` hits refine at most
+/// [`MULTIVECTOR_REFINE_CANDIDATE_CAP`] candidates; an explicit one is kept.
+fn with_default_refine(
+    mut opts: VectorQueryOpts,
+    default: Option<u32>,
+    fetch: usize,
+) -> VectorQueryOpts {
+    if opts.refine_factor.is_none() {
+        opts.refine_factor =
+            default.map(|r| clamp_refine_to(r, fetch, MULTIVECTOR_REFINE_CANDIDATE_CAP));
+    }
+    opts
+}
+
 /// Merges L0 buffer vertices into LanceDB vector search results.
 ///
 /// Visits L0 buffers in precedence order (pending flush → main → transaction),
@@ -8299,24 +8403,6 @@ fn reject_schemaless_filter(label: &str, property: &str, filter: Option<&str>) -
     }
 }
 
-/// Computes a simple token-overlap relevance score between a query and text.
-///
-/// Returns the fraction of query tokens found in the text (case-insensitive),
-/// producing a score in [0.0, 1.0]. Sufficient for the small L0 buffer.
-pub(crate) fn compute_text_relevance(query: &str, text: &str) -> f32 {
-    let query_tokens: HashSet<String> =
-        query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    if query_tokens.is_empty() {
-        return 0.0;
-    }
-    let text_tokens: HashSet<String> = text.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let hits = query_tokens
-        .iter()
-        .filter(|t| text_tokens.contains(t.as_str()))
-        .count();
-    hits as f32 / query_tokens.len() as f32
-}
-
 /// The unflushed side of a full-text search: each L0 vertex of the label
 /// whose text L0 now determines, and the vids L0 tombstoned.
 ///
@@ -8431,7 +8517,28 @@ fn merge_l0_text_scores(
 #[cfg(test)]
 mod conflict_classification_tests {
     use super::is_lance_conflict;
-    use super::{REFINE_CANDIDATE_CAP, clamp_defaulted_refine};
+    use super::{
+        REFINE_CANDIDATE_CAP, VectorQueryOpts, clamp_defaulted_refine, with_default_refine,
+    };
+
+    /// A multi-vector search keeps a factor it was given, 1 included, and cuts
+    /// a default to a thousand documents.
+    #[test]
+    fn a_multivector_default_yields_to_an_explicit_factor() {
+        let given = |refine_factor| VectorQueryOpts {
+            refine_factor,
+            ..Default::default()
+        };
+        let refine = |factor, default, fetch| {
+            with_default_refine(given(factor), default, fetch).refine_factor
+        };
+        assert_eq!(refine(Some(1), Some(12), 40), Some(1));
+        assert_eq!(refine(Some(500), Some(12), 40), Some(500));
+        assert_eq!(refine(None, Some(12), 40), Some(12));
+        assert_eq!(refine(None, Some(32), 40), Some(25));
+        assert_eq!(refine(None, Some(32), 5_000), Some(1));
+        assert_eq!(refine(None, None, 40), None);
+    }
 
     /// A defaulted refine factor is left alone while the work stays under the cap.
     ///

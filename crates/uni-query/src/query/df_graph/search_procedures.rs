@@ -527,17 +527,10 @@ pub(crate) async fn multivector_rerank(
     //    tombstoned or filtered out, or re-scored lower against its new
     //    tokens. Fetching that many more keeps `retrieval_k` unaffected flushed
     //    candidates; a fixed over-fetch returned too few rows, or none, when
-    //    the best matches had unflushed changes. The widening stops at the cap
-    //    on flushed candidates below.
-    let fetch_k = {
-        let shadow = shadow_count(&l0_live, &tombstoned, &excluded);
-        let widened = retrieval_k.saturating_add(shadow);
-        if storage.fork_scope().is_none() {
-            widened.min(retrieval_k.max(MULTIVECTOR_MAX_CANDIDATES))
-        } else {
-            widened
-        }
-    };
+    //    the best matches had unflushed changes. The cap on candidates below
+    //    must not bound this number: with that many unflushed changes to the
+    //    best matches, every hit would be one of them.
+    let fetch_k = retrieval_k.saturating_add(shadow_count(&l0_live, &tombstoned, &excluded));
 
     // 2. Candidate generation over flushed/indexed data.
     //
@@ -589,11 +582,18 @@ pub(crate) async fn multivector_rerank(
         }
     };
 
-    // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped.
+    // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped. The hits
+    //    that are live in L0 are left to the second loop, so that they take no
+    //    place under the cap.
     let mut seen: std::collections::HashSet<Vid> = std::collections::HashSet::new();
     let mut candidates: Vec<Vid> = Vec::new();
+    let buffered: std::collections::HashSet<Vid> = l0_live.iter().copied().collect();
     for (vid, _) in &lance_hits {
-        if !tombstoned.contains(vid) && !excluded.contains(vid) && seen.insert(*vid) {
+        if !buffered.contains(vid)
+            && !tombstoned.contains(vid)
+            && !excluded.contains(vid)
+            && seen.insert(*vid)
+        {
             candidates.push(*vid);
         }
     }
@@ -608,9 +608,9 @@ pub(crate) async fn multivector_rerank(
     // rows) unordered, so truncating would silently drop recall — score them
     // all (brute-force).
     if storage.fork_scope().is_none() && candidates.len() > MULTIVECTOR_MAX_CANDIDATES {
-        // The fetch above is clamped to the cap, so this is reached only when
-        // the caller's own `retrieval_k` exceeds it. Count what was dropped so
-        // that is visible in production rather than only in review (#233).
+        // Reached when the caller's own `retrieval_k` exceeds the cap, or when
+        // many of the unflushed rows hid no hit. Count what was dropped so that
+        // is visible in production rather than only in review (#233).
         metrics::counter!("uni_multivector_candidates_truncated_total")
             .increment((candidates.len() - MULTIVECTOR_MAX_CANDIDATES) as u64);
         for vid in candidates.drain(MULTIVECTOR_MAX_CANDIDATES..) {
