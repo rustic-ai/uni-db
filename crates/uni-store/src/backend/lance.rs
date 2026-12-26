@@ -2057,6 +2057,7 @@ impl StorageBackend for LanceDbBackend {
         fail::fail_point!("lance::create-vector-index", |_| Err(anyhow!(
             "vector index build refused (failpoint)"
         )));
+        check_vector_column(&params.kind, column)?;
         use lance::index::vector::VectorIndexParams as LanceVectorParams;
         use lance_index::vector::hnsw::builder::HnswBuildParams;
         use lance_index::vector::ivf::IvfBuildParams;
@@ -2168,27 +2169,11 @@ impl StorageBackend for LanceDbBackend {
         };
 
         let (mut dataset, ticket) = self.open_for_commit(table).await?;
-        let built = lance::index::DatasetIndexExt::create_index(
-            &mut dataset,
-            &[column],
-            lance_index::IndexType::Vector,
-            Some(name.to_string()),
-            &lance_params,
-            true,
-        )
-        .await
-        // `create_index` hands back the new IndexMetadata; the trait returns unit.
-        .map(|_| ())
-        .map_err(|e| {
-            anyhow!(
-                "Failed to create vector index '{}' on '{}.{}': {}",
-                name,
-                table,
-                column,
-                e
-            )
-        });
-        built?;
+        build_vector_index(&mut dataset, column, name, &lance_params)
+            .await
+            .map_err(|e| {
+                anyhow!("Failed to create vector index '{name}' on '{table}.{column}': {e}")
+            })?;
         Self::finish_commit(ticket, None, dataset.version().version)
     }
 
@@ -2358,15 +2343,131 @@ impl StorageBackend for LanceDbBackend {
     }
 }
 
+/// Refuses to index a column that has the name of one Lance adds itself.
+///
+/// Lance takes a batch with a column of the quantizer's name for one it has
+/// encoded already, and one with a partition column for one it has assigned.
+/// Building a flat index on a property called `flat` ended in a panic.
+///
+/// # Errors
+///
+/// `column` has such a name for an index of `kind`.
+pub(crate) fn check_vector_column(kind: &VectorIndexKind, column: &str) -> Result<()> {
+    use lance_index::vector::bq::storage::RABIT_CODE_COLUMN;
+    use lance_index::vector::flat::storage::FLAT_COLUMN;
+    use lance_index::vector::{
+        CENTROID_DIST_COLUMN, PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN,
+    };
+
+    let codes = match kind {
+        VectorIndexKind::Flat
+        | VectorIndexKind::IvfFlat { .. }
+        | VectorIndexKind::HnswFlat { .. } => FLAT_COLUMN,
+        VectorIndexKind::IvfPq { .. } | VectorIndexKind::HnswPq { .. } => PQ_CODE_COLUMN,
+        VectorIndexKind::IvfSq { .. } | VectorIndexKind::HnswSq { .. } => SQ_CODE_COLUMN,
+        VectorIndexKind::IvfRq { .. } => RABIT_CODE_COLUMN,
+    };
+    if [codes, PART_ID_COLUMN, CENTROID_DIST_COLUMN].contains(&column) {
+        return Err(anyhow!(
+            "a property named '{column}' cannot have a vector index of this type, which uses \
+             the name itself; rename the property or use another type, for example ivf_sq"
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the vector index `name` over `column`, replacing one of the name.
+///
+/// Over a column that holds no vector it records the definition alone, which
+/// covers no rows. Lance does so by itself only for an index with a PQ
+/// quantizer; for any other type it fails to train on nothing.
+///
+/// # Errors
+///
+/// The column could not be read, or Lance refuses the build.
+pub(super) async fn build_vector_index(
+    dataset: &mut lance::Dataset,
+    column: &str,
+    name: &str,
+    params: &lance::index::vector::VectorIndexParams,
+) -> Result<()> {
+    use lance::index::DatasetIndexExt;
+
+    let train = has_vectors(dataset, column).await?;
+    dataset
+        .create_index_builder(&[column], lance_index::IndexType::Vector, params)
+        .name(name.to_string())
+        .replace(true)
+        .train(train)
+        .await?;
+    Ok(())
+}
+
+/// Whether any row of `column`, of vectors or of lists of vectors, holds one.
+///
+/// Reads until the first.
+async fn has_vectors(dataset: &lance::Dataset, column: &str) -> Result<bool> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+
+    /// Rows read at a time.
+    const BATCH: usize = 1024;
+
+    let mut scanner = dataset.scan();
+    scanner.project(&[column])?.batch_size(BATCH);
+    let mut batches = scanner.try_into_stream().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let values = batch.column(0);
+        let found = match values.as_list_opt::<i32>() {
+            Some(lists) => lists.iter().flatten().any(|list| !list.is_empty()),
+            None => values.null_count() < values.len(),
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `index` is a vector index that covers no rows, over a column that
+/// holds no vector to train it on.
+async fn has_nothing_to_train_on(
+    dataset: &lance::Dataset,
+    index: &lance::table::format::IndexMetadata,
+) -> Result<bool> {
+    use arrow_schema::DataType;
+
+    let covers_none = index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|fragments| fragments.is_empty());
+    let Some(field) = index
+        .fields
+        .first()
+        .and_then(|id| dataset.schema().field_by_id(*id))
+    else {
+        return Ok(false);
+    };
+    let of_vectors = match field.data_type() {
+        DataType::FixedSizeList(..) => true,
+        DataType::List(item) => matches!(item.data_type(), DataType::FixedSizeList(..)),
+        _ => false,
+    };
+    Ok(covers_none && of_vectors && !has_vectors(dataset, &field.name).await?)
+}
+
 /// Brings each index of `dataset` up to date with its rows, one at a time.
 /// Returns the names of those that could not be.
+///
+/// A vector index over a column without vectors is up to date as it is
+/// ([`build_vector_index`]); Lance would fail to train it.
 ///
 /// One at a time, because Lance commits nothing of a call in which any index
 /// fails: one index that can never be brought up to date kept every other one of
 /// the table from being so.
 ///
 /// # Errors
-/// The table's indexes could not be listed.
+/// The table's indexes could not be listed, or a column not be read.
 async fn optimize_each_index(
     dataset: &mut lance::Dataset,
     table_name: &str,
@@ -2376,11 +2477,15 @@ async fn optimize_each_index(
         .map_err(|e| anyhow!("Failed to list indexes on '{}': {}", table_name, e))?;
     // An index has one entry for each of its segments. Lance keeps its own
     // indexes up to date, and refuses a covering one that is named.
-    let names: std::collections::BTreeSet<String> = indices
-        .iter()
-        .filter(|idx| !lance_index::is_system_index(idx) && idx.covering_fields.is_empty())
-        .map(|idx| idx.name.clone())
-        .collect();
+    let mut names = std::collections::BTreeSet::new();
+    for idx in indices.iter() {
+        if !lance_index::is_system_index(idx)
+            && idx.covering_fields.is_empty()
+            && !has_nothing_to_train_on(dataset, idx).await?
+        {
+            names.insert(idx.name.clone());
+        }
+    }
     drop(indices);
 
     let mut failed = Vec::new();

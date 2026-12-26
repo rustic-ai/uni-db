@@ -673,26 +673,15 @@ pub async fn create_vector_index_on_branch(
     column: &str,
     index_name: &str,
 ) -> Result<()> {
-    use lance::index::DatasetIndexExt;
     use lance::index::vector::VectorIndexParams;
-    use lance_index::IndexType;
     use lance_linalg::distance::MetricType;
 
+    super::lance::check_vector_column(&crate::backend::types::VectorIndexKind::Flat, column)?;
     let mut on_branch = open_branch(uri, branch).await?;
     let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
-    on_branch
-        .create_index(
-            &[column],
-            IndexType::Vector,
-            Some(index_name.to_string()),
-            &params,
-            true,
-        )
+    super::lance::build_vector_index(&mut on_branch, column, index_name, &params)
         .await
-        .with_context(|| {
-            format!("create_vector_index_on_branch({uri}@{branch}, column={column})")
-        })?;
-    Ok(())
+        .with_context(|| format!("create_vector_index_on_branch({uri}@{branch}, column={column})"))
 }
 
 /// Create a Lance native FTS / inverted index on a branch-checked-out

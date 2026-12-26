@@ -2983,8 +2983,9 @@ fn searched_exactly(schema: &uni_common::core::schema::Schema, config: &VectorIn
 /// Checks: the label is declared; a vector index is on a declared
 /// `VECTOR(N)` property with `N > 0`, its metric and algorithm have an ANN
 /// backend (an L1 index needs none: it is searched exactly), its PQ
-/// sub-vectors divide the dimension, and an IVF_RQ index's dimension is a
-/// multiple of 8; a full-text index's analyzer is valid.
+/// sub-vectors divide the dimension, an IVF_RQ index's dimension is a
+/// multiple of 8, and the property's name is none the build uses itself; a
+/// full-text index's analyzer is valid.
 ///
 /// # Errors
 ///
@@ -3063,6 +3064,9 @@ fn check_vector_declaration(
         return Ok(());
     }
     to_backend_vector_params(metric, &index_type)
+        .and_then(|params| {
+            crate::backend::lance::check_vector_column(&params.kind, &ann_column(config))
+        })
         .map_err(|e| anyhow!("vector index '{}': {e}", config.name))?;
     if matches!(index_type, VectorIndexType::IvfRq { .. })
         && let Some(width) = width

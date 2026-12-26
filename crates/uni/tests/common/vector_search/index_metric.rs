@@ -21,6 +21,7 @@ use uni_common::core::schema::{
 };
 use uni_db::{DataType, Session, Uni, Value};
 use uni_store::backend::types as storage;
+use uni_store::fork::ForkLocalIndexKind;
 
 const STATUSES: [IndexStatus; 4] = [
     IndexStatus::Online,
@@ -295,6 +296,12 @@ const KINDS: [(&str, bool); 8] = [
     ("hnsw_pq", true),
 ];
 
+/// The property an index of `kind` is on. Not `kind` itself: see
+/// `a_property_named_like_a_column_of_the_build`.
+fn column(kind: &str) -> String {
+    format!("of_{kind}")
+}
+
 const DIMENSIONS: [usize; 7] = [2, 8, 20, 50, 64, 100, 300];
 
 /// A vector of `dimensions` components, different for each `k`.
@@ -323,14 +330,14 @@ async fn default_indexes_over(rows: i64) -> Result<()> {
         let label = format!("D{dimensions}");
         let mut schema = db.schema().label(&label).property("k", DataType::Int64);
         for (kind, _) in KINDS {
-            schema = schema.property(kind, DataType::Vector { dimensions });
+            schema = schema.property(&column(kind), DataType::Vector { dimensions });
         }
         schema.apply().await?;
         let vertices = (0..rows)
             .map(|k| {
                 let mut row = HashMap::from([("k".to_string(), Value::Int(k))]);
                 for (kind, _) in KINDS {
-                    row.insert(kind.to_string(), scattered(k, dimensions));
+                    row.insert(column(kind), scattered(k, dimensions));
                 }
                 row
             })
@@ -346,8 +353,9 @@ async fn default_indexes_over(rows: i64) -> Result<()> {
             let created = db
                 .session()
                 .run(&format!(
-                    "CREATE VECTOR INDEX {name} FOR (d:D{dimensions}) ON (d.{kind}) \
-                     OPTIONS {{type: '{kind}'}}"
+                    "CREATE VECTOR INDEX {name} FOR (d:D{dimensions}) ON (d.{}) \
+                     OPTIONS {{type: '{kind}'}}",
+                    column(kind)
                 ))
                 .await;
             if buildable(kind, dimensions) {
@@ -419,8 +427,9 @@ async fn check_default_indexes(
             let found = db
                 .session()
                 .query_with(&format!(
-                    "CALL uni.vector.query('{label}', '{kind}', $q, 1, null, null, \
-                     {{nprobes: 300, refine_factor: 300}}) YIELD node RETURN node.k AS k"
+                    "CALL uni.vector.query('{label}', '{}', $q, 1, null, null, \
+                     {{nprobes: 300, refine_factor: 300}}) YIELD node RETURN node.k AS k",
+                    column(kind)
                 ))
                 .param("q", scattered(wanted, dimensions))
                 .fetch_all()
@@ -505,7 +514,9 @@ async fn small_index_does_not_block_compaction() -> Result<()> {
     db.session()
         .run("CREATE INDEX doc_k FOR (d:Doc) ON (d.k)")
         .await?;
-    add_docs(&db, 100..500).await?;
+    // Two flushes: rows `doc_k` covers are not merged with rows it lacks.
+    add_docs(&db, 100..300).await?;
+    add_docs(&db, 300..500).await?;
     assert_eq!(artifact(&db, "Doc", "doc_emb").await?, Some(false));
 
     let stats = db.compaction().compact("Doc").await?;
@@ -657,6 +668,153 @@ async fn sub_vectors_that_do_not_divide_are_refused() -> Result<()> {
         }
         let recorded = fits.then_some(count);
         assert_eq!(sub_vectors(&db, &format!("sub{count}")), recorded);
+    }
+    Ok(())
+}
+
+/// A property may have the name of a column the build adds to its batches. Such
+/// a batch was taken for one already encoded, and the build panicked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_property_named_like_a_column_of_the_build() -> Result<()> {
+    let db = Uni::temporary().build().await?;
+    db.schema()
+        .label("Doc")
+        .property("k", DataType::Int64)
+        .property_nullable("flat", DataType::Vector { dimensions: 8 })
+        .apply()
+        .await?;
+    let rows = (0..300)
+        .map(|k| {
+            HashMap::from([
+                ("k".to_string(), Value::Int(k)),
+                ("flat".to_string(), scattered(k, 8)),
+            ])
+        })
+        .collect();
+    insert(&db, "Doc", rows).await?;
+    db.flush().await?;
+    for (kind, _) in KINDS {
+        let name = format!("by_{kind}");
+        let created = db
+            .session()
+            .run(&format!(
+                "CREATE VECTOR INDEX {name} FOR (d:Doc) ON (d.flat) OPTIONS {{type: '{kind}'}}"
+            ))
+            .await;
+        if kind.ends_with("flat") {
+            let e = created.expect_err(kind).to_string();
+            assert!(e.contains("property named 'flat'"), "{kind}: {e}");
+            assert_eq!(status(&db, &name), None, "{kind} is recorded");
+            continue;
+        }
+        created.with_context(|| name.clone())?;
+        assert_eq!(artifact(&db, "Doc", &name).await?, Some(true), "{kind}");
+        let found = db
+            .session()
+            .query_with("CALL uni.vector.query('Doc', 'flat', $q, 1) YIELD node RETURN node.k AS k")
+            .param("q", scattered(123, 8))
+            .fetch_all()
+            .await?;
+        assert_eq!(found.rows()[0].get::<i64>("k")?, 123, "{kind}");
+        db.session().run(&format!("DROP INDEX {name}")).await?;
+    }
+    let fork = db.session().fork("f").await?;
+    let tx = fork.tx().await?;
+    tx.execute("CREATE (:Doc {k: 1000})").await?;
+    tx.commit().await?;
+    fork.flush().await?;
+    let e = fork
+        .build_fork_local_index("Doc", "flat", ForkLocalIndexKind::Vector)
+        .await
+        .expect_err("a flat index on the fork");
+    assert!(format!("{e:?}").contains("property named 'flat'"), "{e:?}");
+    Ok(())
+}
+
+/// An index over rows none of which has a vector is complete: it stays `ONLINE`
+/// through compactions, and is trained once there are vectors.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_over_rows_without_vectors_waits_for_them() -> Result<()> {
+    let db = Uni::temporary().build().await?;
+    let mut schema = db.schema().label("Doc").property("k", DataType::Int64);
+    for (kind, _) in KINDS {
+        schema = schema.property_nullable(&column(kind), DataType::Vector { dimensions: 8 });
+    }
+    schema
+        .property_nullable(
+            "tokens",
+            DataType::List(Box::new(DataType::Vector { dimensions: 8 })),
+        )
+        .apply()
+        .await?;
+    let bare = |ks: std::ops::Range<i64>| -> Vec<HashMap<String, Value>> {
+        ks.map(|k| {
+            HashMap::from([
+                ("k".to_string(), Value::Int(k)),
+                ("tokens".to_string(), Value::List(Vec::new())),
+            ])
+        })
+        .collect()
+    };
+    insert(&db, "Doc", bare(0..10)).await?;
+    db.flush().await?;
+    let mut names = Vec::new();
+    for (kind, _) in KINDS {
+        let name = format!("i_{kind}");
+        db.session()
+            .run(&format!(
+                "CREATE VECTOR INDEX {name} FOR (d:Doc) ON (d.{}) OPTIONS {{type: '{kind}'}}",
+                column(kind)
+            ))
+            .await
+            .with_context(|| name.clone())?;
+        names.push(name);
+    }
+    db.session()
+        .run(
+            "CREATE VECTOR INDEX i_tokens FOR (d:Doc) ON (d.tokens) \
+             OPTIONS {type: 'ivf_flat', partitions: 1, metric: 'cosine'}",
+        )
+        .await?;
+    names.push("i_tokens".to_string());
+
+    // Twice, with nothing to train on, then with vectors.
+    for round in 0..3_i64 {
+        let from = 1000 * (round + 1);
+        let mut rows = bare(from..from + 300);
+        if round == 2 {
+            for (row, k) in rows.iter_mut().zip(from..) {
+                for (kind, _) in KINDS {
+                    row.insert(column(kind), scattered(k, 8));
+                }
+                row.insert("tokens".to_string(), Value::List(vec![scattered(k, 8)]));
+            }
+        }
+        insert(&db, "Doc", rows).await?;
+        db.flush().await?;
+        db.compaction().compact("Doc").await?;
+        for name in &names {
+            let what = format!("{name}, round {round}");
+            assert_eq!(status(&db, name), Some(IndexStatus::Online), "{what}");
+            assert_eq!(
+                artifact(&db, "Doc", name).await?,
+                Some(round == 2),
+                "{what}"
+            );
+        }
+    }
+    for (kind, _) in KINDS {
+        let found = db
+            .session()
+            .query_with(&format!(
+                "CALL uni.vector.query('Doc', '{}', $q, 1, null, null, \
+                 {{nprobes: 300, refine_factor: 300}}) YIELD node RETURN node.k AS k",
+                column(kind)
+            ))
+            .param("q", scattered(3123, 8))
+            .fetch_all()
+            .await?;
+        assert_eq!(found.rows()[0].get::<i64>("k")?, 3123, "{kind}");
     }
     Ok(())
 }
