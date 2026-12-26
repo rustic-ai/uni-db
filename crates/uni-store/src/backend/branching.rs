@@ -32,12 +32,14 @@
 //! [`StorageBackend::replace_table_atomic`]: super::traits::StorageBackend::replace_table_atomic
 //! [`StorageBackend::branching`]: super::traits::StorageBackend::branching
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
+use uni_common::core::fork::ForkId;
 use uni_common::core::schema::TokenizerConfig;
 
 use super::types::{FilterExpr, TextSearch, VectorQueryOpts};
@@ -53,6 +55,20 @@ pub struct BranchTag {
     pub version: u64,
 }
 
+/// What [`ForkBranching::pin_fork_points`] did to one table, by the names of
+/// its branches and pins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TablePins {
+    /// Branches that got a pin, or whose pin was at another version.
+    pub pinned: Vec<String>,
+    /// Branches that cannot have one: the version they start from is gone.
+    pub lost: Vec<String>,
+    /// Pins that were removed, as neither their fork nor their branch exists.
+    pub removed: Vec<String>,
+    /// Branches of no known fork. They stay, and are pinned.
+    pub unknown: Vec<String>,
+}
+
 /// Copy-on-write branching over individual tables, as required by the fork
 /// engine.
 ///
@@ -66,6 +82,10 @@ pub struct BranchTag {
 ///   can leave a zombie branch. Implementations must make
 ///   [`Self::delete_branch`] a force-delete that tolerates a partially created
 ///   branch, since that is how recovery clears the way for a retry.
+/// - **What a branch reads is kept.** Version cleanup of the trunk must spare
+///   every file a branch still reads, however the store is addressed.
+///   [`Self::create_branch`] arranges that before the branch exists and
+///   [`Self::delete_branch`] ends it after the branch is gone.
 /// - **Reads on a branch must fuse.** A scan of `branch` is required to
 ///   surface both the branch's own rows and those inherited from its parent.
 /// - **Versions are opaque monotonic counters.** Callers only ever pass a
@@ -80,6 +100,11 @@ pub trait ForkBranching: Send + Sync + 'static {
     // ========================
 
     /// Create `branch` on `table`, rooted at `parent_version` of the trunk.
+    ///
+    /// Hold [`StorageBackend::hold_cleanup`] from before `parent_version` is
+    /// read until this returns, or a cleanup may take that version first.
+    ///
+    /// [`StorageBackend::hold_cleanup`]: super::traits::StorageBackend::hold_cleanup
     async fn create_branch(&self, table: &str, branch: &str, parent_version: u64) -> Result<()>;
 
     /// Create `new_branch` rooted at `parent_version` of `parent_branch`
@@ -101,6 +126,19 @@ pub trait ForkBranching: Send + Sync + 'static {
     /// Must succeed (or report "already absent") when called on the debris of
     /// a crashed [`Self::create_branch`]; recovery relies on this to retry.
     async fn delete_branch(&self, table: &str, branch: &str) -> Result<()>;
+
+    /// Make up for [`Self::create_branch`] calls that did not pin what the
+    /// branch starts from, as those of releases before 7.0.0 did not.
+    ///
+    /// `forks` are the forks the registry names. A pin whose fork is not among
+    /// them and that has no branch is removed. May be repeated, and does
+    /// nothing to a table that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the refs of the table cannot be read or written. A
+    /// version that is gone is no error; see [`TablePins::lost`].
+    async fn pin_fork_points(&self, table: &str, forks: &BTreeSet<ForkId>) -> Result<TablePins>;
 
     /// List every branch present on `table`.
     async fn list_branches(&self, table: &str) -> Result<Vec<String>>;

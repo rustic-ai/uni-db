@@ -3041,6 +3041,38 @@ impl UniBuilder {
                 .map_err(UniError::Internal)?;
         }
 
+        // The fork registry, from the metadata store (the same store the
+        // snapshot manager uses).
+        let fork_registry = Arc::new(
+            uni_store::fork::ForkRegistryHandle::load(data_store.clone())
+                .await
+                .map_err(|e| match e {
+                    UniError::Internal(inner) => UniError::Internal(inner),
+                    other => UniError::Internal(anyhow::anyhow!(other.to_string())),
+                })?,
+        );
+        fork_registry.set_write_fence(Arc::clone(&fence));
+        // Before anything below can clean up old versions, compaction first of
+        // all: forks made by earlier releases need their fork points pinned.
+        if !read_only && !fork_registry.snapshot().await.fork_points_pinned {
+            let head = storage.head_backend();
+            match (head.table_names().await, head.branching()) {
+                (Ok(tables), Some(branching)) => {
+                    uni_store::fork::recovery::pin_fork_points(
+                        &fork_registry,
+                        &tables,
+                        branching.as_ref(),
+                    )
+                    .await;
+                }
+                (Err(e), Some(_)) => tracing::warn!(
+                    "the tables of the store could not be listed to protect its forks against \
+                     version cleanup; the next open tries again: {e:#}"
+                ),
+                (_, None) => {}
+            }
+        }
+
         // Create shutdown handle
         let shutdown_handle = Arc::new(ShutdownHandle::new(Duration::from_secs(30)));
 
@@ -3907,19 +3939,9 @@ impl UniBuilder {
         let id_allocator_field = Some(Arc::clone(&writer.allocator));
         let writer_field = if read_only { None } else { Some(writer) };
 
-        // Build the fork registry from the metadata store (the same
-        // store the snapshot manager uses), then run recovery before
-        // any session is exposed. Recovery resumes any partial fork
-        // create or drop left behind by an earlier crash.
-        let fork_registry = Arc::new(
-            uni_store::fork::ForkRegistryHandle::load(data_store.clone())
-                .await
-                .map_err(|e| match e {
-                    UniError::Internal(inner) => UniError::Internal(inner),
-                    other => UniError::Internal(anyhow::anyhow!(other.to_string())),
-                })?,
-        );
-        fork_registry.set_write_fence(Arc::clone(&fence));
+        // Run fork recovery before any session is exposed. It resumes any
+        // partial fork create or drop left behind by an earlier crash. The
+        // registry was loaded above, before compaction started.
         // Phase 4a: apply the configured fork budget cap.
         fork_registry.set_max_forks(config.max_forks).await;
         // Let storage-side DDL reach the registry, so declaring a property
@@ -3930,8 +3952,26 @@ impl UniBuilder {
         // L3: pass the schema-derived candidate dataset names so recovery can
         // reconstruct and reclaim zombie `fork_{id}_{dataset}` branches left
         // by a create that crashed before recording them in the registry.
-        let recovery_candidates =
+        // An unfinished fork may have branched any table on disk, so these are
+        // added when there is one.
+        let mut recovery_candidates =
             crate::api::fork::fork_candidate_dataset_names(&schema_manager.schema());
+        let unfinished = fork_registry
+            .snapshot()
+            .await
+            .forks
+            .values()
+            .any(|fork| fork.status != uni_common::core::fork::ForkStatus::Active);
+        if !read_only && unfinished {
+            let on_disk = storage
+                .head_backend()
+                .table_names()
+                .await
+                .map_err(UniError::Internal)?;
+            recovery_candidates.extend(on_disk);
+            recovery_candidates.sort_unstable();
+            recovery_candidates.dedup();
+        }
         let recovered = if read_only {
             0
         } else {

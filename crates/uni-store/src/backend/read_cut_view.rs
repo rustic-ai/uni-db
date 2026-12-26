@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 
 use super::branching::ForkBranching;
 use super::traits::{
-    RecordBatchStream, RecordedPublish, StagedAppend, StagedFilesHold, StorageBackend,
+    CleanupHold, RecordBatchStream, RecordedPublish, StagedAppend, StagedFilesHold, StorageBackend,
     TableWriteGuard,
 };
 use super::types::*;
@@ -260,6 +260,10 @@ impl StorageBackend for ReadCutBackend {
 
     fn hold_staged_files(&self, table_name: &str) -> StagedFilesHold {
         self.inner.hold_staged_files(table_name)
+    }
+
+    fn hold_cleanup(&self) -> CleanupHold {
+        self.inner.hold_cleanup()
     }
 
     fn staged_record(

@@ -156,6 +156,33 @@ impl std::fmt::Debug for StagedFilesHold {
     }
 }
 
+/// Keeps version cleanup from running while it is held.
+///
+/// Returned by [`StorageBackend::hold_cleanup`]; dropping it releases it.
+#[must_use = "dropping the hold releases it immediately"]
+pub struct CleanupHold(Option<Box<dyn std::any::Any + Send + Sync>>);
+
+impl CleanupHold {
+    /// A hold that prevents nothing, for a backend that never deletes a
+    /// version.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// A hold released when `guard` is dropped.
+    pub fn new(guard: Box<dyn std::any::Any + Send + Sync>) -> Self {
+        Self(Some(guard))
+    }
+}
+
+impl std::fmt::Debug for CleanupHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CleanupHold")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// What [`StorageBackend::publish_staged_record`] found and did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedPublish {
@@ -461,6 +488,19 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// A backend whose cleanup never deletes files no version references
     /// returns [`StagedFilesHold::none`].
     fn hold_staged_files(&self, table_name: &str) -> StagedFilesHold;
+
+    /// Keep version cleanup from starting on any table until the returned
+    /// [`CleanupHold`] is dropped.
+    ///
+    /// Held from before a table's version is read until a fork's branch keeps
+    /// it: a cleanup that began in between knows neither the branch nor its
+    /// pin. One that is already running spares the versions readers read, and
+    /// all later ones, so also any read under the hold. Everything else goes on
+    /// meanwhile, compaction included.
+    ///
+    /// It has no default, so that a wrapper cannot forget to forward it. A
+    /// backend that never deletes a version returns [`CleanupHold::none`].
+    fn hold_cleanup(&self) -> CleanupHold;
 
     /// A durable, backend-private description of the rows in `staged`.
     ///

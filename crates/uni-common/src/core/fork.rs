@@ -324,6 +324,14 @@ pub struct ForkRegistryFile {
     /// Fork name → metadata.
     #[serde(default)]
     pub forks: BTreeMap<String, ForkInfo>,
+    /// Whether every branch of a fork has its pin, which version cleanup needs.
+    ///
+    /// Forks made by releases before 7.0.0 have none until a writable open made
+    /// them. Those releases do not know this field and drop it whenever they
+    /// write the registry, so the next open looks again after they made or
+    /// dropped a fork.
+    #[serde(default)]
+    pub fork_points_pinned: bool,
 }
 
 #[cfg(test)]

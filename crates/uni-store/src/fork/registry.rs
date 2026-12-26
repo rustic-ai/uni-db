@@ -199,7 +199,11 @@ impl ForkRegistryHandle {
                 // Only then is an empty registry correct; the recovery driver in
                 // `super::recovery` runs after load and reconciles any orphaned
                 // partial states.
-                ForkRegistryFile::default()
+                ForkRegistryFile {
+                    // No fork was ever made, so none lacks its pins.
+                    fork_points_pinned: true,
+                    ..ForkRegistryFile::default()
+                }
             }
             Err(e) => {
                 // A transient/IO failure must NOT be read as "no registry":
@@ -592,6 +596,24 @@ impl ForkRegistryHandle {
         }
     }
 
+    /// Record that every fork's branches have their pins.
+    ///
+    /// See [`super::recovery::pin_fork_points`]. A no-op if it is on record.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::ForkLifecycle`] if the registry could not be written.
+    pub async fn record_fork_points_pinned(&self) -> Result<(), UniError> {
+        let mut cache = self.inner.cache.lock().await;
+        if cache.fork_points_pinned {
+            return Ok(());
+        }
+        let mut draft = cache.clone();
+        draft.fork_points_pinned = true;
+        self.publish(&mut cache, draft, "<registry>", "fork_points_pinned")
+            .await
+    }
+
     /// Phase 2 Day 10: register a branch created after fork-point on
     /// the named dataset. Mutates the in-memory `ForkInfo.datasets`
     /// map and PUTs the updated registry file so a restart recovers
@@ -939,6 +961,32 @@ mod tests {
     async fn empty_registry_loads_clean() {
         let (_dir, h) = fresh_handle().await;
         assert!(h.snapshot().await.forks.is_empty());
+    }
+
+    /// A new store has nothing to pin; one of an earlier release may have.
+    #[tokio::test]
+    async fn only_an_older_registry_asks_for_the_pins() {
+        let (_dir, h) = fresh_handle().await;
+        assert!(h.snapshot().await.fork_points_pinned);
+        h.begin_create(ForkInfo::new_pending(ForkId::new(), "f", "snap-1", 1))
+            .await
+            .unwrap();
+        let path = registry_path();
+        let store = h.inner.store.clone();
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["fork_points_pinned"], true);
+
+        file.as_object_mut().unwrap().remove("fork_points_pinned");
+        let older = serde_json::to_vec(&file).unwrap();
+        store.put(&path, older.into()).await.unwrap();
+        let h = ForkRegistryHandle::load(store.clone()).await.unwrap();
+        assert!(!h.snapshot().await.fork_points_pinned);
+        h.record_fork_points_pinned().await.unwrap();
+        let h = ForkRegistryHandle::load(store).await.unwrap();
+        let snapshot = h.snapshot().await;
+        assert!(snapshot.fork_points_pinned);
+        assert_eq!(snapshot.forks.len(), 1);
     }
 
     #[tokio::test]

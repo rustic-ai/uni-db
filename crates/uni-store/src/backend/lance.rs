@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
@@ -76,6 +77,10 @@ pub struct LanceDbBackend {
     /// recovery would then read "every staged file gone" as "published and
     /// since rewritten" and skip it silently.
     staged_holds: Arc<DashMap<String, usize>>,
+    /// How many [`StorageBackend::hold_cleanup`] guards are alive.
+    cleanup_holds: Arc<AtomicUsize>,
+    /// Shared with every [`lance_branch::LanceBranching`] this backend hands out.
+    ref_locks: lance_branch::RefLocks,
     /// The table versions a snapshot view reads at; `None` for a live
     /// backend. See [`StorageBackend::at_table_versions`].
     read_versions: Option<Arc<HashMap<String, u64>>>,
@@ -123,6 +128,15 @@ impl Drop for StagedHoldGuard {
     }
 }
 
+/// One hold on version cleanup; released on drop.
+struct CleanupHoldGuard(Arc<AtomicUsize>);
+
+impl Drop for CleanupHoldGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Map uni's backend-neutral metric onto Lance's.
 fn distance_metric_of(metric: DistanceMetric) -> lance_linalg::distance::MetricType {
     match metric {
@@ -166,6 +180,8 @@ impl LanceDbBackend {
             existence_cache: DashMap::new(),
             schema_cache: DashMap::new(),
             staged_holds: Arc::new(DashMap::new()),
+            cleanup_holds: Arc::default(),
+            ref_locks: lance_branch::RefLocks::default(),
             read_versions: None,
             read_cut: Arc::new(std::sync::OnceLock::new()),
         })
@@ -228,6 +244,99 @@ impl LanceDbBackend {
             Some(ticket) => ticket.finish(read, version),
             None => Ok(()),
         }
+    }
+
+    /// Waits until no other task lists or deletes tags or branches of `table`;
+    /// see [`lance_branch::RefLocks`].
+    async fn lock_refs(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.ref_locks
+            .lock(&self.directory.dataset_uri(table))
+            .await
+    }
+
+    /// Deletes the versions of `table` older than `version_retention`, with the
+    /// files that only they use.
+    ///
+    /// `dataset` is `table` at its newest version. A version that a tag names
+    /// stays, and with it, whatever its age, the fork point of every fork: its
+    /// pin is a tag (see [`lance_branch`]). Lance looks for branches too, but
+    /// knows one only by the path it was made under.
+    ///
+    /// Nothing is deleted, and the space is left to a later pass, while
+    ///
+    /// - staged files of the table are held: Lance also deletes every
+    ///   unreferenced data file older than 7 days, and a staged file is
+    ///   unreferenced until it is published;
+    /// - a fork is being made ([`StorageBackend::hold_cleanup`]);
+    /// - a branch without a pin reads files of the table that Lance does not see
+    ///   it reads ([`lance_branch::unprotected_branches`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the branches and tags cannot be read, and if Lance
+    /// fails to delete.
+    async fn prune_old_versions(
+        &self,
+        table: &str,
+        dataset: &lance::Dataset,
+        version_retention: std::time::Duration,
+    ) -> Result<lance::dataset::cleanup::RemovalStats> {
+        let nothing = lance::dataset::cleanup::RemovalStats::default();
+        if self.staged_holds.get(table).is_some_and(|count| *count > 0) {
+            tracing::info!(
+                table = %table,
+                "skipping version cleanup: a bulk load holds staged files of this table"
+            );
+            return Ok(nothing);
+        }
+        let policy = lance::dataset::cleanup::CleanupPolicy {
+            before_timestamp: Some(
+                chrono::Utc::now()
+                    - chrono::Duration::from_std(version_retention)
+                        .unwrap_or_else(|_| chrono::Duration::days(7)),
+            ),
+            // A tagged version is kept on purpose: a restorable snapshot
+            // pins every table's version with a tag. Lance's default turns
+            // an old tagged version into an error, which would fail every
+            // compaction of a table once its snapshot outlived the
+            // retention window. Tagged versions are kept either way.
+            error_if_tagged_old_versions: false,
+            // Never the version readers read, nor any after it: until a
+            // manifest names this pass's result, readers read the version
+            // before it.
+            before_version: self
+                .read_cut
+                .get()
+                .and_then(|cut| cut.published())
+                .and_then(|published| published.tables.get(table).copied()),
+            ..Default::default()
+        };
+        // After the published version was read: whoever takes a hold from here
+        // on reads that version of the table or a later one.
+        if self.cleanup_holds.load(Ordering::SeqCst) > 0 {
+            tracing::info!(
+                table = %table,
+                "skipping version cleanup: a fork is being created"
+            );
+            return Ok(nothing);
+        }
+        let _refs = self.lock_refs(table).await;
+        let unprotected = lance_branch::unprotected_branches(dataset)
+            .await
+            .map_err(|e| anyhow!("Failed to look for forks of '{table}' before cleanup: {e:#}"))?;
+        if !unprotected.is_empty() {
+            tracing::warn!(
+                table = %table,
+                branches = ?unprotected,
+                "skipping version cleanup: these branches of forks were made under another path \
+                 and could not be pinned, so it might delete files they read; old versions of \
+                 the table stay on disk until the forks are dropped"
+            );
+            return Ok(nothing);
+        }
+        lance::dataset::cleanup::cleanup_old_versions(dataset, policy)
+            .await
+            .map_err(|e| anyhow!("Failed to prune old versions of '{table}': {e}"))
     }
 
     /// Get or insert the per-table write mutex used to serialize
@@ -1253,6 +1362,13 @@ impl StorageBackend for LanceDbBackend {
         }))
     }
 
+    fn hold_cleanup(&self) -> crate::backend::traits::CleanupHold {
+        self.cleanup_holds.fetch_add(1, Ordering::SeqCst);
+        crate::backend::traits::CleanupHold::new(Box::new(CleanupHoldGuard(Arc::clone(
+            &self.cleanup_holds,
+        ))))
+    }
+
     fn staged_record(
         &self,
         table_name: &str,
@@ -1472,6 +1588,7 @@ impl StorageBackend for LanceDbBackend {
         if !self.table_exists(table_name).await? {
             return Ok(());
         }
+        let _refs = self.lock_refs(table_name).await;
         let dataset = self.directory.open(table_name).await?;
         match dataset.tags().delete(tag).await {
             Ok(()) => Ok(()),
@@ -1525,56 +1642,10 @@ impl StorageBackend for LanceDbBackend {
         // so this boundary is the finest granularity uni controls.
         fail::fail_point!("compaction::after-compact-files-before-cleanup");
 
-        // Prune versions older than the configured retention window (7 days by
-        // default, matching lancedb's hardcoded value). This is safe for forks
-        // despite the "retention must not drop
-        // below the longest live fork chain" invariant: Lance's cleanup is
-        // branch-aware — it calls `find_referenced_branches()` and then
-        // `retain_branch_lineage_files()`, and `clean_referenced_branches`
-        // defaults to false, so versions a live fork branch still needs are
-        // retained regardless of age (`lance/src/dataset/cleanup.rs:146,181,930`).
-        //
-        // Skipped while staged files of this table are held: the pass would
-        // also delete every unreferenced data file older than Lance's 7-day
-        // grace period, and a held staged file is unreferenced until it is
-        // published. Skipping only defers reclaiming space to a later pass.
-        let held = self
-            .staged_holds
-            .get(table_name)
-            .is_some_and(|count| *count > 0);
-        let removal = if held {
-            tracing::info!(
-                table = %table_name,
-                "skipping version cleanup: a bulk load holds staged files of this table"
-            );
-            lance::dataset::cleanup::RemovalStats::default()
-        } else {
-            let policy = lance::dataset::cleanup::CleanupPolicy {
-                before_timestamp: Some(
-                    chrono::Utc::now()
-                        - chrono::Duration::from_std(version_retention)
-                            .unwrap_or_else(|_| chrono::Duration::days(7)),
-                ),
-                // A tagged version is kept on purpose: a restorable snapshot
-                // pins every table's version with a tag. Lance's default turns
-                // an old tagged version into an error, which would fail every
-                // compaction of a table once its snapshot outlived the
-                // retention window. Tagged versions are kept either way.
-                error_if_tagged_old_versions: false,
-                // Never the version readers read, nor any after it: until a
-                // manifest names this pass's result, readers read the version
-                // before it.
-                before_version: self
-                    .read_cut
-                    .get()
-                    .and_then(|cut| cut.published())
-                    .and_then(|published| published.tables.get(table_name).copied()),
-                ..Default::default()
-            };
-            lance::dataset::cleanup::cleanup_old_versions(&dataset, policy)
-                .await
-                .map_err(|e| anyhow!("Failed to prune old versions of '{}': {}", table_name, e))?
-        };
+        // Its failure is reported below, once the compaction is on record.
+        let removal = self
+            .prune_old_versions(table_name, &dataset, version_retention)
+            .await;
 
         // `optimize_indices` reports nothing, so there is nothing to harvest here.
         lance::index::DatasetIndexExt::optimize_indices(
@@ -1584,6 +1655,7 @@ impl StorageBackend for LanceDbBackend {
         .await
         .map_err(|e| anyhow!("Failed to optimize indices on '{}': {}", table_name, e))?;
         Self::finish_commit(ticket, None, dataset.version().version)?;
+        let removal = removal?;
 
         Ok(OptimizeReport {
             fragments_removed: metrics.fragments_removed,
@@ -1682,6 +1754,8 @@ impl StorageBackend for LanceDbBackend {
             // Per view: a table's schema at an older version can be narrower.
             schema_cache: DashMap::new(),
             staged_holds: Arc::clone(&self.staged_holds),
+            cleanup_holds: Arc::clone(&self.cleanup_holds),
+            ref_locks: self.ref_locks.clone(),
             read_versions: Some(Arc::new(
                 versions.iter().map(|(t, v)| (t.clone(), *v)).collect(),
             )),
@@ -1692,6 +1766,7 @@ impl StorageBackend for LanceDbBackend {
     fn branching(&self) -> Option<Arc<dyn crate::backend::branching::ForkBranching>> {
         Some(Arc::new(super::lance_branch::LanceBranching::over(
             self.directory.clone(),
+            self.ref_locks.clone(),
         )))
     }
 

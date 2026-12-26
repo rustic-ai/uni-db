@@ -264,6 +264,10 @@ impl StorageBackend for FaultBackend {
         uni_store::backend::traits::StagedFilesHold::none()
     }
 
+    fn hold_cleanup(&self) -> uni_store::backend::traits::CleanupHold {
+        self.inner.hold_cleanup()
+    }
+
     async fn delete_table_tag(&self, table_name: &str, tag: &str) -> AnyResult<()> {
         self.inner.delete_table_tag(table_name, tag).await
     }

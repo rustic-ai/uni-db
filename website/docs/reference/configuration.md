@@ -323,7 +323,7 @@ pub struct CompactionConfig {
 
     /// How long old table versions are kept before compaction may delete
     /// them; nothing is reclaimed until a version is older than this
-    /// (default: 7 days). Versions a live fork branch still needs are kept
+    /// (default: 7 days). Versions a live fork starts from are kept
     /// regardless of age.
     pub version_retention: Duration,
 }

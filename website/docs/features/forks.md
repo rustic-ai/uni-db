@@ -371,7 +371,8 @@ On disk:
 - **Different forks proceed in parallel.** Same-name open-or-create serializes via a per-name async mutex.
 - **Same-name fork sessions share a writer.** Two `session.fork("x")` calls on the same name resolve to the same `UniInner` (cached as `Weak<UniInner>` so the cache never extends a session's lifetime). A commit on session A is immediately visible to session B's reads — no flush required.
 - **Multiple sessions can hold the same fork.** A holder count is tracked and `drop_fork` refuses with `ForkInUse` while sessions are alive, or with `ForkInflightTx` when an open transaction has yet to commit or roll back.
-- **Lance compaction honors branch references.** Primary GC will not reclaim fragments that a live fork still references.
+- **Compaction keeps what forks read.** The version of each primary table that a fork starts from is pinned until the fork is dropped, by whichever path the store is opened. Pins are internal: `list_fork_tags` does not show them and they do not block a drop. They keep old files of primary on disk, so drop forks you no longer need. Creating a fork and compaction may run at the same time; compaction then leaves the cleanup of old versions to its next run.
+- **Forks can be dropped in parallel**, from one database handle.
 
 !!! warning "Forks isolate data, not code"
     A fork isolates graph data and schema. Database-level plugin registrations are
@@ -479,6 +480,8 @@ Recovery runs in `Uni::open` before any session is exposed.
 
 - **Pending fork** (create crashed before completion) → rolled back. Branches force-deleted via the missing-branch-tolerant `lance_branch::delete_branch` wrapper.
 - **Tombstoned fork** (drop crashed mid-2PC) → completed. Branches deleted, registry entry removed, tombstone + overlay files cleaned. If a branch cannot be deleted — a tag added to it while the fork was Tombstoned blocks the delete — the fork stays Tombstoned, with a warning naming the blocking tags, and the next open retries once they are removed.
+
+- **Forks of releases before 7.0.0** → pinned. Those releases kept the files of a fork only as long as the store was opened by the path it had when the fork was made. The first writable open pins every existing fork, once, and logs a fork whose starting version is already gone. If a fork cannot be pinned, the open goes on, and compaction leaves old versions of that table on disk, with a warning, while the fork might need them.
 
 Recovery is idempotent — running it twice is a no-op the second time.
 

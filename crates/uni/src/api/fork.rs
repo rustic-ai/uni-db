@@ -413,6 +413,9 @@ async fn create_fork_2pc(
             .collect(),
         None => BTreeMap::new(),
     };
+    // From before the versions to branch from are read until the branches keep
+    // them: a version cleanup in between could delete them.
+    let hold = parent.db.storage.backend().hold_cleanup();
     // A bulk load publishes table by table, hidden from the parent's readers
     // by its bulk visibility gate until the last table lands. A fork point
     // captured part way through would cut the branches with only some of the
@@ -576,6 +579,8 @@ async fn create_fork_2pc(
             return Err(e);
         }
     };
+
+    drop(hold);
 
     // Step 4: promote to Active with the full datasets map.
     match registry.finish_create(&name, datasets.clone()).await {

@@ -17,16 +17,53 @@
 //! dataset that prevents re-creating the same branch name. The recovery
 //! driver must call `force_delete_branch` before retrying. See
 //! `crates/uni-store/src/fork/recovery.rs` for the recovery logic.
+//!
+//! # Pins
+//!
+//! A branch reads files of main. Lance's version cleanup knows that only by
+//! comparing the path stored in the branch with the path main was opened by, as
+//! text, so a store opened through a symlink or a relative path lost the files
+//! of its forks. A *pin* does not depend on paths: a tag on main at the version
+//! the branch starts from, named [`pin_name`]. [`create_branch`] makes it before
+//! the branch and [`delete_branch`] removes it after; nothing else makes or
+//! deletes a branch off main. A branch off a branch needs none, since the pin of
+//! its ancestor keeps what they share of main.
 
 // Rust guideline compliant
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::backend::branching::ForkBranching;
+use crate::backend::branching::{ForkBranching, TablePins};
 use crate::backend::types::{DistanceMetric, FilterExpr, TextSearch, VectorQueryOpts};
+use crate::fork::{fork_of_ref, pin_name};
 use anyhow::{Context, Result};
 use arrow_schema::{Field, Schema as ArrowSchema};
+use dashmap::DashMap;
 use lance::Dataset;
+use lance::dataset::refs::{BranchContents, TagContents};
+use uni_common::core::fork::ForkId;
+
+/// One mutex per table, for whatever lists or deletes the table's refs.
+///
+/// Lance lists the names of the refs and then reads each, so a listing fails
+/// when a ref it saw is deleted meanwhile, and every delete of a branch lists
+/// all branches: forks dropped in parallel failed each other's drops. A ref
+/// that is added while they are listed does no harm, so making one takes no
+/// lock.
+///
+/// Keyed by the address of the table, as a table may be asked for by the name of
+/// its file too. Never held while another is taken.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RefLocks(Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl RefLocks {
+    /// Waits until no other task lists or deletes refs of the table at `uri`.
+    pub(crate) async fn lock(&self, uri: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(self.0.entry(uri.to_string()).or_default().value());
+        lock.lock_owned().await
+    }
+}
 
 /// Open the dataset at `uri` on its main branch.
 ///
@@ -83,14 +120,19 @@ pub async fn current_version(uri: &str) -> Result<u64> {
 /// already exists in the schema at fork point. The resulting branch
 /// shares fragments with the parent until its first write.
 ///
-/// **Not atomic.** A crash between the shallow-clone and BranchContents
-/// phases leaves a zombie branch dataset. Recovery must use
-/// `force_delete_branch` to clean up before retry.
+/// The pin of the branch is made first, so that no cleanup can take the files
+/// of `parent_version` once the branch exists.
+///
+/// **Not atomic.** A crash leaves the pin alone, or with a zombie branch
+/// dataset when it falls between the shallow-clone and BranchContents phases.
+/// The pin may stay for a retry at the same version; a zombie, or a retry at
+/// another version, needs [`delete_branch`] first.
 ///
 /// # Errors
 ///
-/// Returns an error if the branch already exists, the parent version
-/// does not exist, or the underlying object store call fails.
+/// Returns an error if the branch already exists or is pinned at another
+/// version, the parent version does not exist, or the underlying object store
+/// call fails.
 ///
 /// # Fault injection
 ///
@@ -102,11 +144,197 @@ pub async fn current_version(uri: &str) -> Result<u64> {
 pub async fn create_branch(uri: &str, branch: &str, parent_version: u64) -> Result<()> {
     inject_fault_create_branch()?;
     let mut dataset = open_for_refs(uri).await?;
+    pin_fork_point(&dataset, branch, parent_version)
+        .await
+        .with_context(|| format!("pin branch {branch} on {uri} at v{parent_version}"))?;
+    // Crash seam: the version is kept, and no branch needs it yet.
+    fail::fail_point!("fork::branch-after-pin");
     dataset
         .create_branch(branch, parent_version, None)
         .await
         .with_context(|| format!("create branch {branch} on {uri} at v{parent_version}"))?;
     Ok(())
+}
+
+/// Pins `version` of `main` for `branch`.
+///
+/// Done if the pin is there at that version, as after a crash behind it. One at
+/// another version is not moved: it may keep the files of a live branch.
+///
+/// # Errors
+///
+/// `RefConflict` for a pin at another version, and whatever Lance reports: the
+/// version does not exist or the store failed.
+async fn pin_fork_point(main: &Dataset, branch: &str, version: u64) -> lance::Result<()> {
+    let pin = pin_name(branch);
+    let conflict = match main.tags().create(&pin, version).await {
+        Err(e) if matches!(e.find_root(), lance::Error::RefConflict { .. }) => e,
+        made => return made,
+    };
+    let found = main.tags().get(&pin).await?;
+    if is_pin_at(&found, version) {
+        return Ok(());
+    }
+    tracing::debug!(
+        pin = %pin,
+        found = found.version,
+        wanted = version,
+        "a pin at another version is in the way"
+    );
+    Err(conflict)
+}
+
+/// Whether `tag` keeps `version` of main.
+fn is_pin_at(tag: &TagContents, version: u64) -> bool {
+    tag.branch.is_none() && tag.version == version
+}
+
+/// The branches of `main` that a version cleanup of it may take files from.
+///
+/// These have no pin, nor has the branch they come from, and they name their
+/// files by another path than `main` was opened by, so that Lance does not see
+/// that they read files of `main`. `main` is the dataset the cleanup is to run
+/// on; call this under the table's lock of [`RefLocks`].
+///
+/// # Errors
+///
+/// Returns an error if the refs or an unpinned branch cannot be read: that
+/// answers nothing about the branches.
+pub(crate) async fn unprotected_branches(main: &Dataset) -> Result<Vec<String>> {
+    // Branches first: a branch made in between was pinned before.
+    let branches = main.list_branches().await.context("list branches")?;
+    if branches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tags = main.tags().list().await.context("list tags")?;
+    let own = main.uri();
+    // Main itself, or the directory of a branch below it.
+    let is_own = |path: &str| {
+        path.strip_prefix(own)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("/tree/"))
+    };
+    let mut unprotected = Vec::new();
+    for name in branches.keys() {
+        let (root, start) = first_ancestor(name, &branches);
+        let pinned = tags
+            .get(&*pin_name(root))
+            .is_some_and(|tag| start.is_some_and(|version| is_pin_at(tag, version)));
+        if pinned {
+            continue;
+        }
+        let branch = main
+            .checkout_branch(name)
+            .await
+            .with_context(|| format!("checkout branch {name}"))?;
+        if branch
+            .manifest()
+            .base_paths
+            .values()
+            .any(|base| !is_own(&base.path))
+        {
+            unprotected.push(name.clone());
+        }
+    }
+    unprotected.sort_unstable();
+    Ok(unprotected)
+}
+
+/// The branch off main that `name` descends from, and the version of main it
+/// starts from; `None` for that if an ancestor is missing.
+fn first_ancestor<'b>(
+    name: &'b str,
+    branches: &'b HashMap<String, BranchContents>,
+) -> (&'b str, Option<u64>) {
+    let mut current = name;
+    // A chain is no longer than there are branches.
+    for _ in 0..branches.len() {
+        let Some(contents) = branches.get(current) else {
+            break;
+        };
+        match &contents.parent_branch {
+            Some(parent) => current = parent,
+            None => return (current, Some(contents.parent_version)),
+        }
+    }
+    (current, None)
+}
+
+/// [`ForkBranching::pin_fork_points`] for the dataset at `uri`.
+async fn pin_fork_points(uri: &str, forks: &BTreeSet<ForkId>) -> Result<TablePins> {
+    let main = match open_for_refs(uri).await {
+        Ok(main) => main,
+        Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(TablePins::default()),
+        Err(e) => return Err(e),
+    };
+    let branches = main
+        .list_branches()
+        .await
+        .with_context(|| format!("list branches on {uri}"))?;
+    let tags = main
+        .tags()
+        .list()
+        .await
+        .with_context(|| format!("list tags on {uri}"))?;
+    let is_known = |name: &str| fork_of_ref(name).is_some_and(|fork| forks.contains(&fork));
+    let mut done = TablePins::default();
+    let mut wanted = BTreeSet::new();
+    for (branch, contents) in &branches {
+        if !is_known(branch) {
+            done.unknown.push(branch.clone());
+        }
+        if contents.parent_branch.is_some() {
+            continue;
+        }
+        let pin = pin_name(branch);
+        wanted.insert(pin.clone());
+        let version = contents.parent_version;
+        let made = match tags.get(&*pin) {
+            Some(tag) if is_pin_at(tag, version) => continue,
+            // Neither the branch nor the tag is ours.
+            Some(_) if fork_of_ref(branch).is_none() => continue,
+            // An earlier release made the branch again and knew no pins. This
+            // one serves that branch alone, whose start is on record.
+            Some(tag) if tag.branch.is_none() => main.tags().update(&pin, version).await,
+            Some(_) => anyhow::bail!("the tag {pin} on {uri} is not on main, so it is no pin"),
+            None => main.tags().create(&pin, version).await,
+        };
+        match made {
+            Ok(()) => done.pinned.push(branch.clone()),
+            Err(e) if is_version_gone(&e) => done.lost.push(branch.clone()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("pin branch {branch} on {uri} at v{version}"));
+            }
+        }
+        // Crash seam: some fork points are pinned, and nothing says so yet.
+        fail::fail_point!("fork::pin-pass-after-pin");
+    }
+    for (name, tag) in &tags {
+        let orphaned = tag.branch.is_none()
+            && fork_of_ref(name).is_some_and(|fork| !forks.contains(&fork))
+            && !wanted.contains(name.as_str());
+        if orphaned {
+            delete_pin(&main, name)
+                .await
+                .with_context(|| format!("delete pin {name} on {uri}"))?;
+            done.removed.push(name.clone());
+        }
+    }
+    Ok(done)
+}
+
+/// Whether `error`, met while a version of an open dataset was tagged, says
+/// that there is no such version.
+fn is_version_gone(error: &lance::Error) -> bool {
+    matches!(error.find_root(), lance::Error::VersionNotFound { .. }) || error.is_not_found()
+}
+
+/// Deletes the tag `pin`; done if there is none.
+async fn delete_pin(main: &Dataset, pin: &str) -> lance::Result<()> {
+    match main.tags().delete(pin).await {
+        Err(e) if matches!(e.find_root(), lance::Error::RefNotFound { .. }) => Ok(()),
+        deleted => deleted,
+    }
 }
 
 /// Return the current version number of the named branch (Phase 3).
@@ -575,10 +803,13 @@ pub async fn list_tags(uri: &str) -> Result<Vec<super::branching::BranchTag>> {
 /// this even when nothing was created, and the spec's drop step 3 is
 /// declared idempotent.
 ///
+/// The pin of the branch goes last, and also when the branch is gone already:
+/// a crash may have come between the two.
+///
 /// # Errors
 ///
 /// Returns an error only on object-store failures unrelated to the
-/// missing-branch case.
+/// missing-branch case, and for a tagged branch, which Lance does not delete.
 pub async fn delete_branch(uri: &str, branch: &str) -> Result<()> {
     inject_fault_delete_branch()?;
     // A dataset that is gone holds no branch: as for a missing branch below,
@@ -590,33 +821,41 @@ pub async fn delete_branch(uri: &str, branch: &str) -> Result<()> {
         Err(e) => return Err(e),
     };
 
-    // Cheap pre-check: skip the force-delete if neither BranchContents
-    // nor the shallow-clone tree exist. lance::Dataset::force_delete_branch
-    // treats truly-missing branches as an error, but the recovery
-    // contract requires idempotence — so we filter that case here.
+    if branch_or_zombie_exists(&dataset, uri, branch).await? {
+        dataset
+            .force_delete_branch(branch)
+            .await
+            .with_context(|| format!("force-delete branch {branch} on {uri}"))?;
+    }
+    // Crash seam: nothing reads the fork point any more, and its pin is there.
+    fail::fail_point!("fork::branch-before-unpin");
+    let pin = pin_name(branch);
+    delete_pin(&dataset, &pin)
+        .await
+        .with_context(|| format!("delete pin {pin} on {uri}"))
+}
+
+/// Whether there is anything of `branch` to delete.
+///
+/// `lance::Dataset::force_delete_branch` takes a truly missing branch for an
+/// error, while the recovery contract requires idempotence.
+async fn branch_or_zombie_exists(dataset: &Dataset, uri: &str, branch: &str) -> Result<bool> {
     let branches = dataset
         .list_branches()
         .await
         .with_context(|| format!("list branches on {uri}"))?;
-    if !branches.contains_key(branch) {
-        // Probe the shallow-clone path to catch zombies that have no
-        // BranchContents but still occupy `tree/{branch}`.
-        let zombie_uri = format!("{uri}/tree/{branch}");
-        match super::lance_directory::open_dataset_uri(&zombie_uri)
-            .await
-            .map_err(anyhow::Error::from)
-        {
-            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(()),
-            // Something is there, readable or not: delete it.
-            Ok(_) | Err(_) => {}
-        }
+    if branches.contains_key(branch) {
+        return Ok(true);
     }
-
-    dataset
-        .force_delete_branch(branch)
+    // Probe the shallow-clone path to catch zombies that have no
+    // BranchContents but still occupy `tree/{branch}`.
+    let zombie_uri = format!("{uri}/tree/{branch}");
+    let absent = super::lance_directory::open_dataset_uri(&zombie_uri)
         .await
-        .with_context(|| format!("force-delete branch {branch} on {uri}"))?;
-    Ok(())
+        .map_err(anyhow::Error::from)
+        .is_err_and(|e| crate::store_utils::is_dataset_not_found(&e));
+    // What is there, readable or not, is to be deleted.
+    Ok(!absent)
 }
 
 /// List branch names on the dataset.
@@ -1151,6 +1390,8 @@ pub struct LanceBranching {
     /// from one: it answers whether a table exists on any store, where
     /// [`has_committed_manifest`] can only look at a local filesystem.
     directory: Option<super::lance_directory::LanceDirectory>,
+    /// Shared with the backend whose refs these are.
+    ref_locks: RefLocks,
 }
 
 /// Whether the local dataset at `dataset` has a committed version.
@@ -1174,15 +1415,22 @@ impl LanceBranching {
         Self {
             base_uri: base_uri.into(),
             directory: None,
+            ref_locks: RefLocks::default(),
         }
     }
 
     /// Adapter over the datasets of `directory`, which also answers
     /// [`ForkBranching::table_exists`] for an object store.
-    pub(crate) fn over(directory: super::lance_directory::LanceDirectory) -> Self {
+    ///
+    /// `ref_locks` are those of the backend that has `directory`.
+    pub(crate) fn over(
+        directory: super::lance_directory::LanceDirectory,
+        ref_locks: RefLocks,
+    ) -> Self {
         Self {
             base_uri: directory.base_uri().to_string(),
             directory: Some(directory),
+            ref_locks,
         }
     }
 
@@ -1260,11 +1508,21 @@ impl ForkBranching for LanceBranching {
     }
 
     async fn delete_branch(&self, table: &str, branch: &str) -> Result<()> {
-        delete_branch(&self.dataset_uri(table), branch).await
+        let uri = self.dataset_uri(table);
+        let _refs = self.ref_locks.lock(&uri).await;
+        delete_branch(&uri, branch).await
+    }
+
+    async fn pin_fork_points(&self, table: &str, forks: &BTreeSet<ForkId>) -> Result<TablePins> {
+        let uri = self.dataset_uri(table);
+        let _refs = self.ref_locks.lock(&uri).await;
+        pin_fork_points(&uri, forks).await
     }
 
     async fn list_branches(&self, table: &str) -> Result<Vec<String>> {
-        list_branches(&self.dataset_uri(table)).await
+        let uri = self.dataset_uri(table);
+        let _refs = self.ref_locks.lock(&uri).await;
+        list_branches(&uri).await
     }
 
     async fn current_version(&self, table: &str) -> Result<u64> {
@@ -1304,11 +1562,15 @@ impl ForkBranching for LanceBranching {
     }
 
     async fn delete_tag(&self, table: &str, tag: &str) -> Result<()> {
-        delete_tag(&self.dataset_uri(table), tag).await
+        let uri = self.dataset_uri(table);
+        let _refs = self.ref_locks.lock(&uri).await;
+        delete_tag(&uri, tag).await
     }
 
     async fn list_tags(&self, table: &str) -> Result<Vec<super::branching::BranchTag>> {
-        list_tags(&self.dataset_uri(table)).await
+        let uri = self.dataset_uri(table);
+        let _refs = self.ref_locks.lock(&uri).await;
+        list_tags(&uri).await
     }
 
     async fn write_to_branch(

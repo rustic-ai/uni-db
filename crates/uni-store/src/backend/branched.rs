@@ -145,6 +145,8 @@ impl BranchedBackend {
         }
         let branching = self.branching()?;
         let branch_name = crate::fork::branch_name(&self.scope.fork_id(), table_name);
+        // Until the branch exists and keeps the version read here.
+        let _hold = self.inner.hold_cleanup();
         if branching.table_exists(table_name).await? {
             // No mapping means absent in this fork's snapshot. Create a
             // private empty tip before publishing the mapping, even if main
@@ -777,6 +779,10 @@ impl StorageBackend for BranchedBackend {
         // A fork's optimize runs the primary backend's (see `optimize_table`),
         // so the hold belongs there too.
         self.inner.hold_staged_files(table_name)
+    }
+
+    fn hold_cleanup(&self) -> crate::backend::traits::CleanupHold {
+        self.inner.hold_cleanup()
     }
 
     async fn discard_staged(

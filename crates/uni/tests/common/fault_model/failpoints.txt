@@ -56,6 +56,8 @@ flush::before-label-tables bare
 flush::before-manifest bare
 flush::rotate-fail error
 flush::stream-async-stall value
+fork::branch-after-pin bare
+fork::branch-before-unpin bare
 fork::create-after-allocator bare
 fork::create-after-begin bare
 fork::create-before-begin bare
@@ -66,6 +68,8 @@ fork::drop-after-artifacts bare
 fork::drop-after-begin bare
 fork::drop-before-finish bare
 fork::drop-mid-delete-loop bare
+fork::pin-pass-after-pin bare
+fork::pin-pass-before-mark bare
 index_manager::scalar-build error
 index_manager::scalar-built bare
 index_rebuild::execute error

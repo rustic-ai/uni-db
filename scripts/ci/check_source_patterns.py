@@ -618,7 +618,7 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a data file that Lance named",
     ),
     ("crates/uni-store/src/backend/lance_branch.rs", "dataset_uri"): (3, STORED),
-    ("crates/uni-store/src/backend/lance_branch.rs", "delete_branch"): (
+    ("crates/uni-store/src/backend/lance_branch.rs", "branch_or_zombie_exists"): (
         1,
         "a branch, whose name `fork::branch_name` makes",
     ),
@@ -705,7 +705,7 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "only looked for, and only where it fits",
     ),
     ("crates/uni-store/src/storage/sparse_index.rs", "postings_path"): (1, STORED),
-    ("crates/uni/src/api/mod.rs", "build_holding"): (3, CALLER),
+    ("crates/uni/src/api/mod.rs", "build_holding"): (2, CALLER),
 }
 
 

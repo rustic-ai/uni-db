@@ -206,6 +206,19 @@ impl Uni {
         // queue. yield_now repeatedly lets the runtime work through
         // those destructors before we check holder_count.
         self.wait_for_holders_drained(preview.id).await;
+        // Every table on disk: the fork may have a branch it did not record.
+        // Listed while a failure still leaves the fork as it is.
+        let tables = self
+            .inner
+            .storage
+            .head_backend()
+            .table_names()
+            .await
+            .map_err(|e| UniError::ForkLifecycle {
+                name: name.to_string(),
+                stage: "drop",
+                source: e.into(),
+            })?;
         let info = self.inner.fork_registry.begin_drop(name).await?;
         // Crash seam: the tombstone and the Tombstoned registry entry are now
         // durable, and nothing else has happened. Recovery must finish the drop.
@@ -234,7 +247,7 @@ impl Uni {
                         .into(),
                 })?;
         let mut delete_failure: Option<String> = None;
-        for (dataset, branch) in &info.datasets {
+        for (dataset, branch) in &uni_store::fork::recovery::branches_to_delete(&info, &tables) {
             if let Err(e) = branching.delete_branch(dataset, branch).await {
                 tracing::warn!(
                     dataset = %dataset,
