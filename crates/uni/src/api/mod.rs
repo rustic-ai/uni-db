@@ -2738,6 +2738,12 @@ impl UniBuilder {
                 .ok_or_else(|| UniError::Internal(anyhow::anyhow!("Invalid file URI: {}", uri)))?;
             ensure_dir(&path)?;
         }
+        // What a hybrid store keeps locally, by its real path. That of any other
+        // local store comes from its location below; `uri` stays as it was given.
+        let hybrid_dir: Option<PathBuf> = is_hybrid
+            .then(|| uni_store::location::real_dir(Path::new(&uri)))
+            .transpose()
+            .map_err(UniError::Internal)?;
 
         // One resolved location for everything but a hybrid store's WAL and
         // ID allocator: the data root `R`, its option map, and the store
@@ -2824,7 +2830,7 @@ impl UniBuilder {
             writer_lock::acquire(
                 &mut write_lease,
                 &location,
-                is_hybrid.then(|| Path::new(&uri)),
+                hybrid_dir.as_deref(),
                 uni_store::lease::LeaseSettings {
                     ttl: lease_cfg.ttl,
                     renew_interval: lease_cfg.renew_interval,
@@ -2845,19 +2851,16 @@ impl UniBuilder {
 
         let data_store = location.meta_store();
         // The store the WAL and ID allocator use, when it is not `data_store`.
-        let local_store_opt: Option<Arc<dyn ObjectStore>> = if is_hybrid {
-            Some(Arc::new(
-                LocalFileSystem::new_with_prefix(&uri).map_err(|e| UniError::Io(e.into()))?,
-            ))
-        } else {
-            None
+        let local_store_opt: Option<Arc<dyn ObjectStore>> = match &hybrid_dir {
+            Some(dir) => Some(Arc::new(
+                LocalFileSystem::new_with_prefix(dir).map_err(|e| UniError::Io(e.into()))?,
+            )),
+            None => None,
         };
         // The local directory those live in, when there is one.
-        let wal_fs_root: Option<PathBuf> = if is_hybrid {
-            Some(PathBuf::from(&uri))
-        } else {
-            location.fs_root().map(Path::to_path_buf)
-        };
+        let wal_fs_root: Option<PathBuf> = hybrid_dir
+            .clone()
+            .or_else(|| location.fs_root().map(Path::to_path_buf));
 
         // Canonical schema location in metadata catalog.
         let schema_obj_path = object_store::path::Path::from("catalog/schema.json");
@@ -3359,8 +3362,8 @@ impl UniBuilder {
         // writer may have reused. A store whose WAL lives beside it shares the
         // WAL with every writer and is not checked.
         let mut skip_wal_replay = false;
-        if is_hybrid {
-            let wal_dir = Path::new(&uri).join("wal").display().to_string();
+        if let Some(hybrid_dir) = &hybrid_dir {
+            let wal_dir = hybrid_dir.join("wal").display().to_string();
             let local_wal_id = if read_only {
                 wal_lineage::load(&wal_store).await
             } else {
@@ -3372,7 +3375,7 @@ impl UniBuilder {
                 .map_err(UniError::Internal)?;
             // The directory this WAL lives in: a copy of it (a VM image, an
             // rsync to a standby) carries the WAL's id but not its home.
-            let home = wal_lineage::WalHome::of(Path::new(&uri));
+            let home = wal_lineage::WalHome::of(hybrid_dir);
             let followed = match (&claimed, local_wal_id.as_deref()) {
                 (Some(claim), Some(id)) => claim.names(id, Some(&home)),
                 (Some(_), None) => false,

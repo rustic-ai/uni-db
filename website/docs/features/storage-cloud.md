@@ -99,6 +99,8 @@ Also:
 | Azure | `az://container/prefix`, account from the configuration or `AZURE_STORAGE_ACCOUNT_NAME`; or `abfss://container@account.dfs.core.windows.net/prefix` |
 | Local | a path, or `file:///path` |
 
+A local path is resolved once, when the store is opened: made absolute, and symbolic links followed. All spellings of a directory are the same store, and a store opened by a relative path stays the same if the process changes its working directory. A link that leads to nothing is an error. `uri()` returns the path as you gave it.
+
 The form `az://account/container` documented before 6.0 is no longer read: `az://acme/data` is container `acme` with prefix `data`, whatever account is configured. Write `az://container/prefix` with the account in the configuration. (The old reading made `az://acme/data` mean container `data` only when the configured account was `acme`, so a container named like its account could not be addressed.)
 
 A store on Microsoft Fabric (`abfss://…@account.dfs.fabric.microsoft.com`) needs its endpoint as the `azure_endpoint` storage option. An `AWS_SESSION_TOKEN` in the environment is kept alongside keys you configure explicitly, as Lance keeps it too: unset it when configuring a different account's static keys (a MinIO's, say), or the service rejects the token.

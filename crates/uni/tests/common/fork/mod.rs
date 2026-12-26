@@ -45,6 +45,8 @@ pub mod fork_no_primary_blocking;
 pub mod fork_not_null_declared_after_fork;
 pub mod fork_params;
 pub mod fork_partial_mutation_inherited;
+// By whichever path a store is opened, cleanup leaves the files of its forks.
+pub mod fork_path_spelling;
 pub mod fork_pin;
 pub mod fork_point_pins;
 pub mod fork_point_pins_recovery_resilience;

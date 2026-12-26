@@ -23,10 +23,10 @@
 //! `R` ([`StoreLayout::Flat`]); they are recognized, not moved.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::prefix::PrefixStore;
@@ -371,6 +371,85 @@ struct ParsedUri {
     kind: LocationKind,
     /// Account named by the URI (Azure `abfss://c@acct…`).
     account: Option<String>,
+}
+
+/// The one path of `dir`: absolute, and without symbolic links.
+///
+/// Table formats write the address a table was opened by into its files and
+/// compare it as text later. Under two spellings a store has two addresses: a
+/// fork made through one lost its files to a cleanup that ran through the other.
+/// A relative path also names another directory once the process changes its
+/// working directory.
+///
+/// Parts at the end that do not exist yet are taken as they are. A path that is
+/// not UTF-8 once its links are resolved is only made absolute, as a table's
+/// address has to be text. On Windows it is only made absolute in any case: the
+/// resolved form (`\\?\..`) is one other programs do not take.
+///
+/// # Errors
+///
+/// Returns an error if a part of the path cannot be looked up, if it leads
+/// through a link to something that does not exist, or if it is empty.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use uni_store::location::real_dir;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let here = real_dir(Path::new("."))?;
+/// assert!(here.is_absolute());
+/// assert_eq!(real_dir(&here)?, here);
+/// # Ok(())
+/// # }
+/// ```
+pub fn real_dir(dir: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(dir)
+        .with_context(|| format!("make the path '{}' absolute", dir.display()))?;
+    if !cfg!(windows) {
+        let real = resolve_links(&absolute)?;
+        if real.to_str().is_some() {
+            return Ok(real);
+        }
+    }
+    // The working directory may be what is not text.
+    Ok(if absolute.to_str().is_some() {
+        absolute
+    } else {
+        dir.to_path_buf()
+    })
+}
+
+/// `path` without symbolic links; what does not exist yet stays at the end.
+fn resolve_links(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if existing.is_symlink() {
+                    bail!(
+                        "The link '{}' leads to something that does not exist",
+                        existing.display()
+                    );
+                }
+                // `..` has no name, and what it leads to is unknown here.
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(e).with_context(|| format!("look up '{}'", existing.display()));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("look up '{}'", existing.display()));
+            }
+        }
+    }
 }
 
 fn parse_uri(uri: &str) -> Result<ParsedUri> {
@@ -1079,6 +1158,7 @@ impl StoreLocation {
                          remote half of a hybrid store); remove them"
                     );
                 }
+                let dir = real_dir(&dir)?;
                 let meta: Arc<dyn ObjectStore> = Arc::new(
                     LocalFileSystem::new_with_prefix(&dir)
                         .map_err(|e| anyhow!("Open local store at {}: {e}", dir.display()))?,
@@ -1108,10 +1188,20 @@ impl StoreLocation {
                     );
                 }
                 let path = PathBuf::from(format!("/{prefix}"));
+                // On Windows the path keeps the `/` in front of its drive.
+                let real = |path: PathBuf| {
+                    if cfg!(windows) {
+                        Ok(path)
+                    } else {
+                        real_dir(&path)
+                    }
+                };
+                let path = real(path)?;
+                let prefix = path.to_string_lossy().trim_matches('/').to_string();
                 let (bucket_store, rel, bucket_root): (Arc<dyn ObjectStore>, String, bool) =
                     match spec.options.get(FILE_BUCKET_ROOT_OPTION) {
                         Some(root) => {
-                            let root = PathBuf::from(root);
+                            let root = real(PathBuf::from(root))?;
                             let rel = path
                                 .strip_prefix(&root)
                                 .map_err(|_| {
@@ -1719,31 +1809,70 @@ mod tests {
     #[tokio::test]
     async fn file_uri_is_a_remote_style_local_location() {
         let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
         let uri = format!("file://{}/store", dir.path().display());
         let loc = resolve(&spec(&uri), &env(&[])).await;
         let (scheme, _, prefix) = remote(&loc);
         assert_eq!(scheme, Scheme::File);
         assert!(prefix.ends_with("store"), "{prefix}");
         assert!(!loc.is_remote());
-        assert_eq!(loc.fs_root(), Some(dir.path().join("store").as_path()));
+        assert_eq!(loc.fs_root(), Some(real.join("store").as_path()));
         assert!(loc.lance_storage_options().is_none());
     }
 
     #[tokio::test]
     async fn plain_path_is_local() {
         let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
         let loc = resolve(&spec(&dir.path().display().to_string()), &env(&[])).await;
-        assert_eq!(
-            loc.kind(),
-            &LocationKind::Local {
-                dir: dir.path().to_path_buf()
-            }
-        );
-        assert_eq!(loc.fs_root(), Some(dir.path()));
+        assert_eq!(loc.kind(), &LocationKind::Local { dir: real.clone() });
+        assert_eq!(loc.fs_root(), Some(real.as_path()));
         assert_eq!(
             loc.table_uri(StoreLayout::Standard),
-            dir.path().join("storage").display().to_string()
+            real.join("storage").display().to_string()
         );
+    }
+
+    /// One directory has one path, whether it exists yet or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_has_one_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/db")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let written = root.display();
+        for (path, want) in [
+            (format!("{written}/real/db"), "real/db"),
+            (format!("{written}/real/db/"), "real/db"),
+            (format!("{written}//real/./db"), "real/db"),
+            (format!("{written}/real/../real/db"), "real/db"),
+            (format!("{written}/link/db"), "real/db"),
+            (format!("{written}/link/new/store"), "real/new/store"),
+            (format!("{written}/new/./store/"), "new/store"),
+        ] {
+            let got = real_dir(Path::new(&path)).unwrap();
+            assert_eq!(got, root.join(want), "{path}");
+            assert_eq!(real_dir(&got).unwrap(), got, "{path} twice");
+        }
+        assert!(!root.join("new").exists(), "a lookup made a directory");
+
+        let relative = real_dir(Path::new("no-such-store")).unwrap();
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(relative, here.join("no-such-store"));
+    }
+
+    /// A link to nothing may lead to the store tomorrow: it is no new store.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_is_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &link).unwrap();
+        for path in [link.clone(), link.join("db")] {
+            let refused = real_dir(&path);
+            assert!(refused.is_err(), "{}: {refused:?}", path.display());
+        }
     }
 
     #[tokio::test]
