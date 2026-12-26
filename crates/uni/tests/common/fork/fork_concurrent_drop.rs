@@ -62,6 +62,7 @@ async fn forks_are_dropped_in_parallel() -> Result<()> {
         check_no_refs(dir.path())?;
     }
     assert_eq!(people(&db.session()).await?, SEEDED);
+    let db = Arc::into_inner(db).expect("every task has ended");
     db.shutdown().await?;
     Ok(())
 }

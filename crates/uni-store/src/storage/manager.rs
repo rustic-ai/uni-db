@@ -6687,7 +6687,7 @@ impl StorageManager {
     /// MaxSim. Scores returned here are placeholder distances (the caller re-ranks).
     ///
     /// Without an explicit `refine_factor`, a quantized inner index gets
-    /// [`default_multivector_refine`].
+    /// `default_multivector_refine`.
     #[expect(clippy::too_many_arguments)]
     pub async fn muvera_fde_candidates(
         &self,
@@ -6757,7 +6757,7 @@ impl StorageManager {
     /// and defaults to **Cosine** (the ColBERT convention) when the property has
     /// no index, vs `L2` for dense vectors. `opts` (`nprobes` / `refine_factor`)
     /// tune the underlying ANN index; without an explicit `refine_factor` a
-    /// declared index gets [`default_multivector_refine`].
+    /// declared index gets `default_multivector_refine`.
     ///
     /// This is a **candidate generator over flushed/indexed data only** — it does
     /// not merge unflushed L0 rows (unlike [`Self::vector_search`], which can,

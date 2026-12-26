@@ -12,7 +12,7 @@ from __future__ import annotations
 import builtins  # qualify annotations where methods shadow builtins (e.g. Value.bool)
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, datetime, time, timedelta, tzinfo
-from typing import Any, ClassVar, Literal, NamedTuple, TypeVar, overload
+from typing import Any, ClassVar, Literal, NamedTuple, TypeVar, final, overload
 
 from typing_extensions import Self, deprecated
 
@@ -3924,6 +3924,7 @@ class ForkInfo:
     datasets: dict[str, str]
     status: ForkStatus
 
+@final
 class ForkTableCheck:
     """What `check_forks` found for one table of a fork.
 
@@ -3946,6 +3947,7 @@ class ForkTableCheck:
 
     def __repr__(self) -> str: ...
 
+@final
 class ForkCheck:
     """What `check_forks` found for one fork. ``state`` is the worst of its tables."""
 

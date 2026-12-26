@@ -1851,13 +1851,13 @@ mod tests {
             (format!("{written}/link/new/store"), "real/new/store"),
             (format!("{written}/new/./store/"), "new/store"),
         ] {
-            let got = real_dir(Path::new(&path)).unwrap();
+            let got = real_dir(std::path::Path::new(&path)).unwrap();
             assert_eq!(got, root.join(want), "{path}");
             assert_eq!(real_dir(&got).unwrap(), got, "{path} twice");
         }
         assert!(!root.join("new").exists(), "a lookup made a directory");
 
-        let relative = real_dir(Path::new("no-such-store")).unwrap();
+        let relative = real_dir(std::path::Path::new("no-such-store")).unwrap();
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(relative, here.join("no-such-store"));
     }

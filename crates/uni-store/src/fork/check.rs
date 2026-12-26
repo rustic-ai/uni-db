@@ -3,7 +3,7 @@
 
 //! Whether a fork finds the files it inherited from the tables it was made of.
 //!
-//! [`check_fork`] looks at every table. [`BranchRead::explain`] looks at one,
+//! [`check_fork`] looks at every table. `BranchRead::explain` looks at one,
 //! after a read of it failed, and names the cause if the files are it. A fork
 //! is never refused for damage: what still reads can be saved.
 
