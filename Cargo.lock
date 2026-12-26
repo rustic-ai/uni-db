@@ -1050,7 +1050,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.6",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7448,9 +7448,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -9020,9 +9020,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -9040,18 +9040,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10463,7 +10463,7 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "uni-algo"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -10484,7 +10484,7 @@ dependencies = [
 
 [[package]]
 name = "uni-btic"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -10494,7 +10494,7 @@ dependencies = [
 
 [[package]]
 name = "uni-bulk"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -10519,7 +10519,7 @@ dependencies = [
 
 [[package]]
 name = "uni-cli"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -10539,7 +10539,7 @@ dependencies = [
 
 [[package]]
 name = "uni-common"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -10569,7 +10569,7 @@ dependencies = [
 
 [[package]]
 name = "uni-crdt"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "proptest",
  "rmp-serde",
@@ -10585,7 +10585,7 @@ dependencies = [
 
 [[package]]
 name = "uni-cypher"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "pest",
  "pest_derive",
@@ -10597,7 +10597,7 @@ dependencies = [
 
 [[package]]
 name = "uni-db"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -10671,7 +10671,7 @@ dependencies = [
 
 [[package]]
 name = "uni-fork"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -10691,7 +10691,7 @@ dependencies = [
 
 [[package]]
 name = "uni-locy"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10708,7 +10708,7 @@ dependencies = [
 
 [[package]]
 name = "uni-locy-oracle"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -10719,7 +10719,7 @@ dependencies = [
 
 [[package]]
 name = "uni-locy-tck"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10746,7 +10746,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -10786,7 +10786,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-apoc-core"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -10807,7 +10807,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-builtin"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -10837,7 +10837,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-conformance"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "semver",
  "serde",
@@ -10849,7 +10849,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-custom"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -10874,7 +10874,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-extism"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -10905,7 +10905,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-host"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -10943,7 +10943,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-pyo3"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -10969,7 +10969,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-rhai"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -11001,7 +11001,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-wasm"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -11031,7 +11031,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-wasm-rt"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -11042,7 +11042,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11068,7 +11068,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python-cuda"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11091,7 +11091,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python-metal"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11114,7 +11114,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python-onnx"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11137,7 +11137,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python-onnx-cuda"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11160,7 +11160,7 @@ dependencies = [
 
 [[package]]
 name = "uni-python-onnx-metal"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -11183,7 +11183,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -11235,7 +11235,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query-functions"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -11273,7 +11273,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sidecar"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -11283,7 +11283,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sparse-vector"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "proptest",
  "serde",
@@ -11292,7 +11292,7 @@ dependencies = [
 
 [[package]]
 name = "uni-store"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -11346,7 +11346,7 @@ dependencies = [
 
 [[package]]
 name = "uni-tck"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

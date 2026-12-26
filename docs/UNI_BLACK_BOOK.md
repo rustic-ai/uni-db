@@ -13331,7 +13331,7 @@ Quick reference of all anti-patterns from every chapter:
 
 ---
 
-*The Uni Black Book — Version 6.0.0*
+*The Uni Black Book — Version 7.0.0*
 *Generated from Uni DB codebase analysis*
 
 

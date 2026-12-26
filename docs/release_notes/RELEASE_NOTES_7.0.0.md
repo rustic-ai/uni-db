@@ -1,4 +1,4 @@
-# uni-db 7.0.0 — unreleased
+# uni-db 7.0.0
 
 Changes since 6.0.0.
 
