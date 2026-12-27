@@ -17,7 +17,7 @@ ignored test in the workspace EXCEPT the ones a dedicated lane already runs
 therefore runs nightly unless someone writes down why it cannot.
 
     python3 scripts/ci/ignored_tests.py sweep-filter   # the sweep's -E filter
-    python3 scripts/ci/ignored_tests.py check          # static guard (pr.yml)
+    python3 scripts/ci/ignored_tests.py check          # static guard (ci.yml)
 
 `check` needs no build: each `ON_DEMAND` entry must name an ignored test that
 exists, and each dedicated lane's filter must still appear verbatim in its
@@ -74,7 +74,7 @@ DEDICATED_LANES: list[tuple[str, str, str]] = [
         "binary_id(uni-db::integration)",
     ),
     (
-        ".github/workflows/pr.yml",  # failpoint crash suite, --run-ignored all
+        ".github/workflows/ci.yml",  # failpoint crash suite, --run-ignored all
         "test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)",
         "package(uni-db) | package(uni-store)",
     ),

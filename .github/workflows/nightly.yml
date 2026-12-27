@@ -12,7 +12,7 @@ name: Nightly
 #            case costs two queries; see docs/perf/dqp-feasibility-2026-08-12.md.
 #   - miri:  uni-crdt's lib tests under the miri interpreter — UB reached
 #            through dependencies, plus leaks. 40 min measured, which is why it
-#            is here and not in pr.yml (that lane runs the three cheap crates).
+#            is here and not in ci.yml (that lane runs the three cheap crates).
 #   - bench: criterion benches with results uploaded as artifacts for
 #            manual trend comparison (no external regression service).
 #   - ignored-sweep: every other #[ignore]'d test in the workspace -- the ones
@@ -203,7 +203,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # pr.yml's failpoints job writes this cache; the feature resolution
+          # ci.yml's failpoints job writes this cache; the feature resolution
           # is the same, so reuse it rather than evicting "ci" entries.
           shared-key: "failpoints"
           cache-on-failure: true
@@ -637,8 +637,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned nightly — see pr.yml's miri job for why this one lane pins when
-      # nothing else in the repo does. KEEP THE DATE IN SYNC WITH pr.yml: the
+      # Pinned nightly — see ci.yml's miri job for why this one lane pins when
+      # nothing else in the repo does. KEEP THE DATE IN SYNC WITH ci.yml: the
       # two share the "miri" cache key, and a mismatch means each run rebuilds
       # the other's sysroot and dependency tree.
       - name: Setup Rust (pinned nightly + miri)

@@ -9,7 +9,7 @@ because the machine it came from turns out to matter more than it looks.
 
 | document | measures | date | machine | gates? |
 |---|---|---|---|---|
-| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-09-17 | **CI** — 5 `ubuntu-xlarge` shards, 25 samples/target | **yes** — `perf-gate` in `pr.yml` |
+| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-09-17 | **CI** — 5 `ubuntu-xlarge` shards, 25 samples/target | **yes** — `perf-gate` in `ci.yml` |
 | [iai-qualification-2026-08-12.md](iai-qualification-2026-08-12.md) | which hot paths *can* honestly be gated on instruction counts; 5 of 7 qualify | 2026-08-12 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no — a pilot, gates nothing |
 | [ann-2026-08-25.md](ann-2026-08-25.md) | ANN recall@10 vs QPS on SIFT-1M, against SIFT's own ground truth | 2026-08-25 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no |
 | [contention-2026-08-25.md](contention-2026-08-25.md) | SSI throughput **and abort rate** vs Zipf skew × writer count | 2026-08-25 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no |

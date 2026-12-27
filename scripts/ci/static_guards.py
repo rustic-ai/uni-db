@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024-2026 Dragonscale Team
-"""Run every static guard of pr.yml's `static-guards` job, in one command.
+"""Run every static guard of ci.yml's `static-guards` job, in one command.
 
-This file is the job's single list: pr.yml runs it, and so does the local
+This file is the job's single list: ci.yml runs it, and so does the local
 quick path in docs/local_ci_runbook.md. Before it existed the list lived in the
 workflow and was copied into the runbook, and a change to the Python bindings
 reached CI without the generated API reference having been regenerated (PR
@@ -11,10 +11,10 @@ reached CI without the generated API reference having been regenerated (PR
 
 Every guard runs even when an earlier one fails, so one run reports them all.
 
-    python3 scripts/ci/static_guards.py                 # the pr.yml job
+    python3 scripts/ci/static_guards.py                 # the ci.yml job
     python3 scripts/ci/static_guards.py --with-fuzz-lock
 
-`--with-fuzz-lock` also asserts fuzz/Cargo.lock is current, as pr.yml's
+`--with-fuzz-lock` also asserts fuzz/Cargo.lock is current, as ci.yml's
 `fuzz-smoke` job does before fuzzing. fuzz/ is a separate workspace with its
 own tracked lock that no ordinary build touches, so a dependency added to any
 crate the fuzz targets reach (uni-common, uni-store, uni-cypher, uni-btic)
@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# (name, argv, what to do when it fails). Order matches the former pr.yml steps.
+# (name, argv, what to do when it fails).
 GUARDS: list[tuple[str, list[str], str]] = [
     # Static check (no compile): every wheel variant must enable the plugin
     # loader features its shared binding source calls unconditionally.
@@ -44,7 +44,7 @@ GUARDS: list[tuple[str, list[str], str]] = [
     ),
     # Every Python-visible version must track the workspace Cargo version.
     # release.yml checks pyproject.toml, but only at release time; this runs
-    # per-PR and also forbids re-introducing a hardcoded `__version__`.
+    # on every merge and also forbids re-introducing a hardcoded `__version__`.
     (
         "Python version consistency",
         [sys.executable, "scripts/ci/check_version_consistency.py"],

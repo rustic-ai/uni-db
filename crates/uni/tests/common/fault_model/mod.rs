@@ -27,7 +27,7 @@
 //!
 //! # CI
 //!
-//! - PR (`pr.yml`, `failpoints` job): the `pr_seed_*` tests, fixed seeds,
+//! - Every merge (`ci.yml`, `failpoints` job): the `pr_seed_*` tests, fixed seeds,
 //!   about 200 steps in all.
 //! - Nightly (`nightly.yml`, `fault-model` job): [`soak_nightly`], random
 //!   seeds, `#[ignore]`d here and selected by that lane.

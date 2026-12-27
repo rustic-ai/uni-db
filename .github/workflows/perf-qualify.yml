@@ -57,8 +57,7 @@ jobs:
     # Hardcoded, NOT the `vars.CI_RUNNER_*` indirection the other workflows use,
     # for two reasons that both matter:
     #
-    #   1. Phase 7 puts `perf-gate` in pr.yml, whose heavy jobs are hardcoded
-    #      `ubuntu-xlarge`. The measurement has to characterize the hardware the
+    #   1. ci.yml hardcodes its `perf-gate` to `ubuntu-xlarge`. The measurement has to characterize the hardware the
     #      gate will actually run on.
     #   2. Five shards on an identical label give five fresh VMs — variance
     #      across runner *instantiations*, which is the question being asked.
