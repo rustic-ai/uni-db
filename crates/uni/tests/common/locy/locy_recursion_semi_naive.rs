@@ -137,7 +137,8 @@ async fn profile(
             for it in &rule.iterations {
                 let mut rows: BTreeMap<String, usize> = BTreeMap::new();
                 for op in &it.operators {
-                    *rows.entry(short_op(&op.operator)).or_default() += op.actual_rows;
+                    *rows.entry(short_op(&op.operator)).or_default() +=
+                        op.actual_rows.unwrap_or_default();
                 }
                 its.push(Iteration {
                     iteration: it.iteration,

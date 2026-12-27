@@ -41,9 +41,9 @@ async fn test_cypher_optional_match() -> anyhow::Result<()> {
     );
 
     let prop_manager = PropertyManager::new(storage.clone(), storage.schema_manager_arc(), 1024);
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema);
-    let params = HashMap::new();
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
+    let params = Default::default();
 
     // 2. Create data: Alice knows Bob. Charlie knows no one.
     let query = "CREATE (a:Person {name: 'Alice'}) CREATE (b:Person {name: 'Bob'}) CREATE (c:Person {name: 'Charlie'}) CREATE (a)-[:KNOWS]->(b)";

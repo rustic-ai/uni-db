@@ -73,7 +73,7 @@ async fn test_subgraph_loading_merge_logic() -> anyhow::Result<()> {
 
     // Warm the adjacency cache for L2 data
     use uni_db::storage::direction::Direction as CacheDir;
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_type_id, CacheDir::Outgoing, None)
         .await?;
 

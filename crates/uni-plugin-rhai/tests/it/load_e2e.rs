@@ -128,3 +128,24 @@ fn loads_and_invokes_haversine_geo_plugin() {
         "expected ~4129 km between NYC and SF, got {km}"
     );
 }
+
+/// A misspelled procedure mode registered a read-only procedure, which needs
+/// no more than `Procedure` and may run where writes are refused.
+#[test]
+fn an_unknown_procedure_mode_is_refused() {
+    let script = r#"
+        fn uni_manifest() {
+            #{ id: "ai.example.mode", version: "0.1.0", determinism: "pure",
+               procedures: [ #{ name: "p", args: [], yields: ["int"], mode: "wirte" } ] }
+        }
+        fn p() { [] }
+    "#;
+    let registry = PluginRegistry::new();
+    let caps = CapabilitySet::from_iter_of([Capability::Procedure]);
+    let mut r = PluginRegistrar::new(PluginId::new("rhai.loading"), &caps, &registry);
+    let loaded = RhaiLoader::new().load(script, &mut r, &caps);
+    let err = loaded
+        .expect_err("the mode is not one of the four")
+        .to_string();
+    assert!(err.contains("wirte"), "{err}");
+}

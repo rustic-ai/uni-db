@@ -25,7 +25,7 @@ change a contract:
 - **C11 inverted indexes:** used by the planner as a candidate prefilter for
   `ANY(x IN n.p WHERE x IN …)`, with `CREATE INVERTED INDEX` DDL.
 - **C12 full-text query syntax:** phrases, `NOT`/`-term`, `AND`/`OR`, in flushed and unflushed data alike.
-- **C16 `DROP LABEL` / `DROP EDGE TYPE`:** refused while data exists. Neo4j has no `DROP LABEL`
+- **C16 `DROP LABEL` / `DROP EDGE TYPE`:** refused while data exists. The reference implementation has no `DROP LABEL`
   (labels disappear with their last node); the user removes the label or deletes the data first.
 - **C23 CALIBRATE:** a model's FEATURES expressions supply its INPUT values by position, as at a
   call site.

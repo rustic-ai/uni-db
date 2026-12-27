@@ -212,13 +212,7 @@ async fn schemaless_prob_property_stays_numeric() -> Result<()> {
     Ok(())
 }
 
-/// Probe for the `uni_raw_bytes` question raised while fixing the above: does a
-/// **typed** `DataType::Bytes` property round-trip through Locy `derived`?
-///
-/// `record_batches_to_locy_rows` does not honour the `uni_raw_bytes` field
-/// marker that its Cypher twin (`executor/read.rs`) checks, so raw bytes could
-/// in principle be fed to the CypherValue codec and mis-decode. This test
-/// records the actual behaviour rather than assuming it.
+/// A **typed** `DataType::Bytes` property comes back as it was stored.
 #[tokio::test]
 async fn typed_bytes_property_round_trips_through_derived() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -251,6 +245,65 @@ async fn typed_bytes_property_round_trips_through_derived() -> Result<()> {
         Some(Value::Bytes(vec![1, 2, 3, 4])),
         "a typed Bytes property must survive projection into `derived` intact"
     );
+    Ok(())
+}
+
+/// Raw bytes stay bytes as KEYs, through `IS`, and beside a clause that fills
+/// the column with a stored Cypher value.
+///
+/// The rule's schema has no raw-bytes marker, so the bytes were read as an
+/// encoded value there: those of the second payload encode the integer 3.
+#[tokio::test]
+async fn bytes_stay_bytes_in_facts_and_through_is() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("Blob")
+        .property("payload", DataType::Bytes)
+        .done()
+        .apply()
+        .await?;
+    let payloads = [
+        vec![0xff, 0xfe],
+        uni_common::cypher_value_codec::encode(&Value::Int(3)),
+    ];
+    let session = db.session();
+    let tx = session.tx().await?;
+    for payload in &payloads {
+        // `Note` is not declared: its payload is a stored Cypher value.
+        for create in [
+            "CREATE (:Blob {payload: $p})",
+            "CREATE (:Blob {payload: $p})",
+            "CREATE (:Note {payload: $p})",
+        ] {
+            tx.execute_with(create)
+                .param("p", Value::Bytes(payload.clone()))
+                .run()
+                .await?;
+        }
+    }
+    tx.commit().await?;
+
+    let program = "CREATE RULE payload AS MATCH (b:Blob) YIELD KEY b.payload AS p\n\
+         CREATE RULE payload AS MATCH (n:Note) YIELD KEY n.payload AS p\n\
+         CREATE RULE blob AS MATCH (b:Blob) YIELD KEY b, b.payload AS p\n\
+         CREATE RULE read AS MATCH (b:Blob) WHERE b IS blob YIELD KEY b, p";
+    let result = db.session().locy(program).await?;
+    for (rule, copies) in [("payload", 1), ("read", 2)] {
+        let mut got: Vec<String> = result
+            .derived_rule(rule)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(|row| format!("{:?}", row.get("p")))
+            .collect();
+        got.sort();
+        let mut want: Vec<String> = payloads
+            .iter()
+            .flat_map(|p| vec![format!("{:?}", Some(Value::Bytes(p.clone()))); copies])
+            .collect();
+        want.sort();
+        assert_eq!(got, want, "rule `{rule}`");
+    }
     Ok(())
 }
 

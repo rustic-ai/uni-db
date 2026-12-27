@@ -33,6 +33,7 @@
 //! ```
 
 mod id_map;
+pub mod interrupt;
 pub mod projection;
 pub mod reduce;
 pub mod rng;

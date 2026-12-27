@@ -26,6 +26,8 @@ Schemaless search does not accept a pushed-down property filter.
     let session = db.session();
 
     let tx = session.tx().await?;
+    // A full-text index needs its label declared first.
+    tx.execute("CREATE LABEL Doc (title STRING, body STRING)").await?;
     tx.execute("CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.title, d.body]")
         .await?;
     tx.commit().await?;
@@ -45,6 +47,8 @@ Schemaless search does not accept a pushed-down property filter.
     session = db.session()
 
     tx = session.tx()
+    # A full-text index needs its label declared first.
+    tx.execute("CREATE LABEL Doc (title STRING, body STRING)")
     tx.execute("CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.title, d.body]")
     tx.commit()
 
@@ -59,6 +63,9 @@ Schemaless search does not accept a pushed-down property filter.
 For BM25-scored search with normalized relevance scores:
 
 ```cypher
+// Declare the label (an index on an undeclared label fails with "Label 'Article' not found")
+CREATE LABEL Article (title STRING, content STRING, doc JSON)
+
 // Create a fulltext index
 CREATE FULLTEXT INDEX article_content FOR (a:Article) ON EACH [a.content]
 
@@ -77,7 +84,7 @@ YIELD node, score
 RETURN node.title, score
 ```
 
-On a `JSON` column with a JSON full-text index, `uni.fts.query` searches the document's string values:
+On a `JSON` column with a JSON full-text index, `uni.fts.query` searches the document's string values (`Article.doc` is declared `JSON` in the first snippet of this section):
 
 ```cypher
 CREATE JSON FULLTEXT INDEX article_doc FOR (a:Article) ON doc
@@ -93,12 +100,17 @@ RETURN node.title, score
 - `property` - Text property with inverted index
 - `search_term` - Search query string
 - `k` - Number of results
+- `filter` (optional) - Pushdown filter expression (string); pass `null` to skip it
 - `threshold` (optional) - Minimum score (0-1)
+- `options` (optional) - Map of reranker and extra options
+
+Arguments are positional: to set `threshold`, pass `null` for `filter` first, for example `uni.fts.query('Article', 'content', 'graph', 10, null, 0.5)`.
 
 **Yields:**
 
 - `vid` - Vertex ID
 - `score` - Normalized BM25 score (0-1)
+- `rerank_score` - Reranker score; `null` when no reranker is configured
 - `node` - Full node with properties
 
 ## How It Works
@@ -109,6 +121,7 @@ When you run `CREATE FULLTEXT INDEX`, Uni automatically builds the FTS index ove
 
 ```cypher
 // This both creates AND builds the index in one step
+// (Article is declared in the FTS Query Procedure section above)
 CREATE FULLTEXT INDEX article_content FOR (a:Article) ON EACH [a.content]
 ```
 

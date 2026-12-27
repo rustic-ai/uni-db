@@ -101,29 +101,16 @@ impl RuleStats {
 }
 
 /// Configuration options for query rewriting
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RewriteConfig {
-    /// Enable temporal function rewrites
-    pub enable_temporal: bool,
-
     /// Enable verbose logging of rewrite operations
     pub verbose_logging: bool,
-}
-
-impl Default for RewriteConfig {
-    fn default() -> Self {
-        Self {
-            enable_temporal: true,
-            verbose_logging: false,
-        }
-    }
 }
 
 impl RewriteConfig {
     /// Create a config with all rewrites enabled
     pub fn all_enabled() -> Self {
         Self {
-            enable_temporal: true,
             verbose_logging: false,
         }
     }
@@ -143,7 +130,7 @@ mod tests {
     fn test_context_default() {
         let ctx = RewriteContext::default();
         assert_eq!(ctx.stats.functions_visited, 0);
-        assert!(ctx.config.enable_temporal);
+        assert!(!ctx.config.verbose_logging);
     }
 
     #[test]
@@ -167,7 +154,7 @@ mod tests {
     #[test]
     fn test_config_builders() {
         let all_enabled = RewriteConfig::all_enabled();
-        assert!(all_enabled.enable_temporal);
+        assert!(!all_enabled.verbose_logging);
 
         let verbose = RewriteConfig::default().with_verbose_logging();
         assert!(verbose.verbose_logging);

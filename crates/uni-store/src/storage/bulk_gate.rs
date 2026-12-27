@@ -285,6 +285,15 @@ impl BulkVisibilityGate {
         Arc::clone(&self.exclusion).try_write_owned().ok()
     }
 
+    /// Runs `under_lock` with no CSR being installed, and refuses the ones that
+    /// were being read ([`Self::install_if_current`]): they hold what the rows
+    /// were before a restore, which `under_lock` forgets.
+    pub fn supersede(&self, under_lock: impl FnOnce()) {
+        let mut state = self.state.write();
+        state.changed();
+        under_lock();
+    }
+
     fn unhide(&self, version: u64, under_lock: impl FnOnce()) {
         let mut state = self.state.write();
         if let Some(n) = state.hidden.get_mut(&version) {
@@ -365,6 +374,18 @@ mod tests {
         let sql = v.filter().unwrap().to_sql().unwrap();
         assert!(sql.contains("_version"), "{sql}");
         assert!(sql.contains("NOT"), "{sql}");
+    }
+
+    #[test]
+    fn a_read_from_before_a_restore_is_not_installed() {
+        let gate = BulkVisibilityGate::new();
+        let before = gate.epoch();
+        let mut reset = false;
+        gate.supersede(|| reset = true);
+        assert!(reset);
+        assert!(gate.install_if_current(before, || ()).is_none());
+        assert!(gate.install_if_current(gate.epoch(), || ()).is_some());
+        assert!(!gate.is_closed());
     }
 
     #[tokio::test]

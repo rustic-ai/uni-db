@@ -225,10 +225,10 @@ async fn test_hybrid_vector_graph_query() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("WROTE")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(wrote_edge_type_id, CacheDir::Outgoing, None)
         .await?;
-    storage
+    let _csr_lease_2 = storage
         .warm_adjacency(wrote_edge_type_id, CacheDir::Incoming, None)
         .await?;
 
@@ -242,12 +242,12 @@ async fn test_hybrid_vector_graph_query() -> anyhow::Result<()> {
 
     let query = uni_cypher::parse(query_sql)?;
 
-    let planner = QueryPlanner::new(schema_manager.schema_arc());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema_arc()).planner();
     let plan = planner.plan(query)?;
 
-    let executor = Executor::new(storage.clone());
+    let executor = Executor::root(storage.clone());
     let results = executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // 6. Verify

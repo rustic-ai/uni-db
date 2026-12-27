@@ -205,7 +205,7 @@ impl KeyedPredicate {
     #[must_use]
     pub fn lance_bound(
         &self,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         statement_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<FilterExpr> {
         let bound = self.key_bound(params, statement_time)?;
@@ -225,7 +225,7 @@ impl KeyedPredicate {
     #[must_use]
     pub fn key_bound(
         &self,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         statement_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<KeyBound> {
         use uni_store::storage::index_keys::constant_key;
@@ -245,6 +245,10 @@ impl KeyedPredicate {
                 let value = fold_constant_operand(operand, params, statement_time)?;
                 if *op == CmpOp::Eq {
                     return equal(&value);
+                }
+                // Compared by instant, where the key is ordered as text.
+                if matches!(&value, Value::String(s) if super::df_expr::is_carried_datetime(s)) {
+                    return None;
                 }
                 match (kind, constant_key(kind, &value)?.as_slice()) {
                     (KeyKind::DateTimeInstant, [k]) => Some(KeyBound::cmp(0, *op, k.clone())),
@@ -355,7 +359,8 @@ impl KeyedPredicate {
 /// Analyzer that considers available indexes when categorizing predicates.
 ///
 /// Unlike `PredicateAnalyzer` which only categorizes into pushable/residual,
-/// this analyzer routes predicates to the most optimal execution path:
+/// this analyzer routes each `AND`-ed predicate to the first path that fits,
+/// in a fixed order (a rule, not a cost model: no statistics are consulted):
 /// 1. UID index lookup (most selective, O(1) lookup)
 /// 2. BTree prefix scan (STARTS WITH on scalar-indexed properties)
 /// 3. JSON FTS lookup (BM25 full-text search)
@@ -438,7 +443,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
 
             // 4. Check if pushable to Lance
             if lance_analyzer.is_pushable(&conj, variable) {
-                // 4a. Indexed point lookup: equality / IN against an Online
+                // 4a. Indexed point lookup: equality / IN against a
                 // scalar-indexed property, Hash or BTree. Record the column and
                 // its index type so the planner can push this predicate into the
                 // scan filter — where Lance can serve it from the index — and so
@@ -463,7 +468,8 @@ impl<'a> IndexAwareAnalyzer<'a> {
 
     /// If `expr` is an equality or IN predicate of the form
     /// `variable.prop = ...` / `variable.prop IN ...` where `(label, prop)`
-    /// has an Online `ScalarIndexType::Hash` index, return the column name.
+    /// has a Hash or BTree index that narrows lookups (`narrows_lookups`: one
+    /// being rebuilt does too), return the column name.
     fn indexed_equality_column(
         &self,
         expr: &Expr,
@@ -502,7 +508,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                     cfg.index_type,
                     ScalarIndexType::Hash | ScalarIndexType::BTree
                 )
-                && cfg.metadata.status == IndexStatus::Online
+                && cfg.narrows_lookups()
             {
                 return Some((prop, cfg.index_type.clone()));
             }
@@ -513,11 +519,11 @@ impl<'a> IndexAwareAnalyzer<'a> {
     /// The indexed column a range, prefix or null-test conjunct targets.
     ///
     /// Recognizes `variable.prop OP operand` for `<`, `<=`, `>`, `>=` and
-    /// `STARTS WITH` (operand a literal or a parameter) against an Online
-    /// `BTree` index, and `variable.prop IS [NOT] NULL` against an Online
-    /// `BTree` or `Hash` index. The operand is not inspected here; whether it
-    /// can be rendered exactly is decided after parameter substitution, by
-    /// [`indexed_range_filter`].
+    /// `STARTS WITH` (operand a literal or a parameter) against a `BTree`
+    /// index, and `variable.prop IS [NOT] NULL` against a `BTree` or `Hash`
+    /// index, each of which narrows lookups (`narrows_lookups`). The operand is
+    /// not inspected here; whether it can be rendered exactly is decided after
+    /// parameter substitution, by [`indexed_range_filter`].
     fn indexed_range_column(
         &self,
         expr: &Expr,
@@ -548,7 +554,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                 if cfg.label == *label_name
                     && cfg.properties.contains(prop)
                     && cfg.key.is_none()
-                    && cfg.metadata.status == IndexStatus::Online
+                    && cfg.narrows_lookups()
                     && match cfg.index_type {
                         ScalarIndexType::BTree => true,
                         ScalarIndexType::Hash => !ordered,
@@ -965,6 +971,19 @@ impl PredicateAnalyzer {
         }
     }
 
+    /// The form of `conjunct` a scan of `variable` can filter by, if any.
+    ///
+    /// An `OR` of equalities on one property becomes an `IN`. `None` leaves the
+    /// conjunct to a filter above the scan.
+    pub fn pushable(&self, conjunct: &Expr, variable: &str) -> Option<Expr> {
+        try_or_to_in(conjunct, variable)
+            .filter(|in_expr| self.is_pushable(in_expr, variable))
+            .or_else(|| {
+                self.is_pushable(conjunct, variable)
+                    .then(|| conjunct.clone())
+            })
+    }
+
     /// Split AND-connected predicates
     fn split_conjuncts(
         &self,
@@ -973,11 +992,8 @@ impl PredicateAnalyzer {
         pushable: &mut Vec<Expr>,
         residual: &mut Vec<Expr>,
     ) {
-        // Try OR-to-IN conversion first
-        if let Some(in_expr) = try_or_to_in(expr, variable)
-            && self.is_pushable(&in_expr, variable)
-        {
-            pushable.push(in_expr);
+        if let Some(predicate) = self.pushable(expr, variable) {
+            pushable.push(predicate);
             return;
         }
 
@@ -990,13 +1006,7 @@ impl PredicateAnalyzer {
                 self.split_conjuncts(left, variable, pushable, residual);
                 self.split_conjuncts(right, variable, pushable, residual);
             }
-            _ => {
-                if self.is_pushable(expr, variable) {
-                    pushable.push(expr.clone());
-                } else {
-                    residual.push(expr.clone());
-                }
-            }
+            _ => residual.push(expr.clone()),
         }
     }
 
@@ -1471,6 +1481,10 @@ impl LanceFilterGenerator {
                         pattern: Self::get_string_value(right)?,
                     }),
                     None => {
+                        let ordering = !matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+                        if ordering && is_carried_literal(right) {
+                            return None;
+                        }
                         let temporal = Self::may_be_temporal(&column, schema_props);
                         Some(FilterExpr::compare(
                             column,
@@ -1567,6 +1581,8 @@ impl LanceFilterGenerator {
     /// normalization of a string literal.
     fn value_to_scalar(expr: &Expr, temporal: bool) -> Option<Scalar> {
         match expr {
+            // Storage would read it as a timestamp, which cannot hold it.
+            _ if temporal && is_carried_literal(expr) => None,
             Expr::Literal(CypherLiteral::String(s)) if temporal => {
                 // Normalize datetime strings to include seconds for Arrow timestamp parsing.
                 // Our Cypher datetime formatting omits `:00` seconds (e.g. `2021-06-01T00:00Z`)
@@ -1615,6 +1631,15 @@ impl LanceFilterGenerator {
             _ => None,
         }
     }
+}
+
+/// Whether `constant` is a datetime no value can hold, which is text.
+///
+/// `<` and `>` compare it by its instant, but storage orders text by its
+/// characters, so such a bound would drop rows.
+fn is_carried_literal(constant: &Expr) -> bool {
+    matches!(constant, Expr::Literal(CypherLiteral::String(s))
+        if super::df_expr::is_carried_datetime(s))
 }
 
 /// Rewrites `constant OP var.prop` comparisons to `var.prop OP' constant`.
@@ -1794,23 +1819,12 @@ fn is_point_constructor(name: &str, args: &[Expr]) -> bool {
 }
 
 /// The canonical (upper-case) name of a temporal constructor whose value is
-/// fixed for a statement given constant arguments: `datetime`, `date`,
-/// `time`, `localtime`, `localdatetime` and their `.statement()` /
-/// `.transaction()` forms, and `btic`. Never a `.realtime()` form, which
-/// reads the wall clock at every call.
+/// fixed for a statement given constant arguments: one that reads the
+/// statement's clock, and `btic`, which reads none. Never a `.realtime()`
+/// form, which reads the wall clock at every call.
 fn foldable_temporal_function(name: &str) -> Option<String> {
-    let upper = name.to_uppercase();
-    let base = upper
-        .strip_suffix(".STATEMENT")
-        .or_else(|| upper.strip_suffix(".TRANSACTION"))
-        .unwrap_or(&upper);
-    matches!(
-        base,
-        "DATETIME" | "DATE" | "TIME" | "LOCALTIME" | "LOCALDATETIME"
-    )
-    .then_some(upper.clone())
-    // `btic(literal)` reads no clock; it has no `.statement()` form.
-    .or_else(|| (upper == "BTIC").then_some(upper))
+    (crate::functions::reads_statement_clock(name) || name.eq_ignore_ascii_case("btic"))
+        .then(|| name.to_ascii_uppercase())
 }
 
 /// The value of `expr` when it is constant for the statement: a literal, a
@@ -1827,7 +1841,7 @@ fn foldable_temporal_function(name: &str) -> Option<String> {
 #[must_use]
 pub fn fold_constant_operand(
     expr: &Expr,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     statement_time: chrono::DateTime<chrono::Utc>,
 ) -> Option<Value> {
     match expr {
@@ -2000,6 +2014,9 @@ pub fn indexed_range_filter(
             let Expr::Literal(lit) = right.as_ref() else {
                 return None;
             };
+            if is_carried_literal(right) {
+                return None;
+            }
             match (column_type?, lit) {
                 (T::Int64, CypherLiteral::Integer(i)) => {
                     Some(FilterExpr::compare(column, op, Scalar::Int(*i)))
@@ -2108,7 +2125,7 @@ fn value_to_expr(v: &Value) -> Option<Expr> {
 /// time with the resolved value sidesteps that — values come from already-
 /// authenticated query params and are emitted via the same string-escaping
 /// path as inline literals.
-pub fn substitute_params(expr: &Expr, params: &HashMap<String, Value>) -> Option<Expr> {
+pub fn substitute_params(expr: &Expr, params: &uni_common::Params) -> Option<Expr> {
     Some(match expr {
         Expr::Parameter(name) => value_to_expr(params.get(name)?)?,
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
@@ -2743,7 +2760,7 @@ mod keyed_tests {
 
     #[test]
     fn folds_constructors_on_constant_arguments() {
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let lit = call("datetime", vec![string("2026-01-01T13:00:00+01:00")]);
         assert_eq!(
             fold_constant_operand(&lit, &params, noon())
@@ -2804,7 +2821,7 @@ mod keyed_tests {
 
     #[test]
     fn bounds_render_on_the_key_column_and_refuse_other_types() {
-        let params = HashMap::from([
+        let params = uni_common::Params::from([
             (
                 "s".to_string(),
                 Value::String("2026-01-01T12:00:00Z".into()),
@@ -2901,6 +2918,7 @@ mod keyed_tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         };
         let props = schema.properties.entry("L".into()).or_default();
         props.insert("p".into(), meta(ty));
@@ -2939,7 +2957,7 @@ mod keyed_tests {
         let analyzer = IndexAwareAnalyzer::new(&schema);
         let keyed = |e: Expr| analyzer.analyze(&e, "n", 1).keyed_predicates;
         let c = || call("btic", vec![string("1985")]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         for name in [
             "btic_overlaps",
             "BTIC_CONTAINS",
@@ -3084,7 +3102,7 @@ mod keyed_tests {
         use uni_common::core::schema::DataType;
         let schema = keyed_schema(KeyKind::TimeUtc, DataType::Time);
         let analyzer = IndexAwareAnalyzer::new(&schema);
-        let params = HashMap::from([(
+        let params = uni_common::Params::from([(
             "t".to_string(),
             Value::Temporal(TemporalValue::Time {
                 nanos_since_midnight: 0,
@@ -3213,7 +3231,7 @@ mod keyed_tests {
             assert_eq!(keyed.len(), 1, "{value:?} {operand:?}");
             assert_eq!(keyed[0].property, "p.k");
             assert_eq!(
-                keyed[0].lance_bound(&HashMap::new(), noon()),
+                keyed[0].lance_bound(&uni_common::Params::new(), noon()),
                 want.map(|s| FilterExpr::Or(vec![
                     FilterExpr::compare(column.clone(), CmpOp::LtEq, s),
                     FilterExpr::IsNull(column.clone()),
@@ -3246,12 +3264,12 @@ mod keyed_tests {
             DataType::Point(PointType::Cartesian2D),
         );
         let analyzer = IndexAwareAnalyzer::new(&schema);
-        let bound = |e: Expr, params: &HashMap<String, Value>| {
+        let bound = |e: Expr, params: &uni_common::Params| {
             let found = analyzer.analyze(&e, "n", 1).keyed_predicates;
             assert!(found.len() <= 1);
             found.first().and_then(|k| k.key_bound(params, noon()))
         };
-        let none = HashMap::new();
+        let none = uni_common::Params::new();
         let bbox = call(
             "point.withinBBox",
             vec![property(), xy(0.0, -0.0), xy(2.0, 3.0)],
@@ -3264,7 +3282,7 @@ mod keyed_tests {
         ]);
         assert_eq!(bound(bbox, &none), Some(want.clone()));
         // Corners as parameters: a map, as `point()` returns it.
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         for (name, x, y) in [("ll", 0.0, 0.0), ("ur", 2.0, 3.0)] {
             params.insert(
                 name.to_string(),
@@ -3312,7 +3330,7 @@ mod keyed_tests {
             BinaryOp::Lt,
             Expr::Parameter("r".into()),
         );
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert("c".to_string(), params_point(1.0, 1.0));
         params.insert("r".to_string(), Value::Int(2));
         assert!(bound(center_param.clone(), &params).is_some());
@@ -3363,7 +3381,7 @@ mod keyed_tests {
 
     #[test]
     fn point_constructor_folds_on_constant_maps_only() {
-        let none = HashMap::new();
+        let none = uni_common::Params::new();
         let folded = fold_constant_operand(&xy(1.0, 2.0), &none, noon()).unwrap();
         assert_eq!(folded, params_point(1.0, 2.0));
         assert!(is_row_independent(&xy(1.0, 2.0)));

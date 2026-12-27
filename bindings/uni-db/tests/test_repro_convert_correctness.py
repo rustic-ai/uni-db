@@ -77,7 +77,7 @@ def test_tz_aware_time_converts():
     db = _db_with_prop()
     s = db.session()
     tx = s.tx()
-    aware_time = datetime.time(12, 30, 0, tzinfo=datetime.timezone.utc)
+    aware_time = datetime.time(12, 30, 0, tzinfo=datetime.UTC)
     tx.execute("CREATE (n:T {v: $v})", {"v": aware_time})
     tx.commit()
     back = s.query("MATCH (n:T) RETURN n.v AS v")[0]["v"]

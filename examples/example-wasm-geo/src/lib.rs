@@ -19,6 +19,12 @@ wit_bindgen::generate!({
 
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
+/// `FnError` code for a qname this plugin does not export. Codes
+/// `0..=0xFF` are reserved for the framework; plugin codes start at `0x100`.
+const ERR_UNKNOWN_QNAME: u32 = 0x100;
+/// `FnError` code for an input batch the haversine kernel cannot compute.
+const ERR_COMPUTE: u32 = 0x101;
+
 struct GeoPlugin;
 
 impl Guest for GeoPlugin {
@@ -57,13 +63,13 @@ impl Guest for GeoPlugin {
     fn invoke_scalar(qname: String, ipc_bytes: Vec<u8>) -> Result<Vec<u8>, FnError> {
         if qname != "ai.example.geo.haversine" {
             return Err(FnError {
-                code: 1,
+                code: ERR_UNKNOWN_QNAME,
                 message: format!("unknown qname: {qname}"),
                 retryable: false,
             });
         }
         compute_and_encode(&ipc_bytes).map_err(|e| FnError {
-            code: 2,
+            code: ERR_COMPUTE,
             message: e,
             retryable: false,
         })

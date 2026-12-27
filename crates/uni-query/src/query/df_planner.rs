@@ -36,6 +36,7 @@ use crate::query::df_expr::{TranslationContext, VariableKind, cypher_expr_to_df}
 use crate::query::df_graph::ReadSetRecordingExec;
 use crate::query::df_graph::bind_fixed_path::BindFixedPathExec;
 use crate::query::df_graph::bind_zero_length_path::BindZeroLengthPathExec;
+use crate::query::df_graph::common::{identified_by, is_identity_column, owner_of_engine_column};
 use crate::query::df_graph::edge_source_scan::EdgeSourceScanExec;
 use crate::query::df_graph::mutation_common::{
     MutationKind, extended_schema_for_new_vars, new_create_exec, new_merge_exec,
@@ -57,14 +58,13 @@ use crate::query::df_graph::{
 };
 use crate::query::planner::{
     COL_FWD, ImportKind, LogicalPlan, STRUCT_ONLY_SENTINEL, WITH_PASSTHROUGH_SENTINEL,
-    aggregate_column_name, collect_properties_from_plan, projection_columns,
-    reconcile_passthrough_properties,
+    collect_properties_from_plan, projection_columns, reconcile_passthrough_properties,
 };
 use anyhow::{Result, anyhow};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::JoinType;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr as DfExpr, ExprSchemable, SortExpr as DfSortExpr};
+use datafusion::logical_expr::{Expr as DfExpr, SortExpr as DfSortExpr};
 use datafusion::physical_expr::{create_physical_expr, create_physical_sort_exprs};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -83,6 +83,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uni_algo::algo::AlgorithmRegistry;
 use uni_common::core::schema::{PropertyMeta, Schema as UniSchema};
+use uni_common::semantics::{KeyDomain, key_domain};
 use uni_cypher::ast::{
     CypherLiteral, Direction as AstDirection, Expr, Pattern, PatternElement, SortItem,
 };
@@ -134,7 +135,7 @@ pub struct HybridPhysicalPlanner {
     last_flush_version: AtomicU64,
 
     /// Query parameters for expression translation.
-    params: HashMap<String, uni_common::Value>,
+    params: uni_common::Params,
 
     /// Correlated outer values from Apply input rows (for subquery correlation).
     /// These take precedence over parameters during variable resolution to prevent
@@ -169,13 +170,6 @@ pub struct HybridPhysicalPlanner {
     /// [`Self::plan_internal`]). A variable-length traversal with no bound
     /// variable reads it to choose reachability over per-path enumeration.
     multiplicity_insensitive: AtomicBool,
-
-    /// The statement clock: the instant every no-argument temporal
-    /// constructor (`datetime()`, `date()`, ...) in the statement folds to.
-    /// One value for the planner, so that the filters it translates and the
-    /// index-key bounds it folds (see `KeyedPredicate::lance_bound`) read the
-    /// same clock.
-    statement_time: chrono::DateTime<chrono::Utc>,
 }
 
 /// Whether the constant operand of an indexed point lookup can be handed to
@@ -253,7 +247,7 @@ fn is_binary_arrow(dt: &arrow_schema::DataType) -> bool {
 fn ext_id_equality(
     filter: Option<&Expr>,
     variable: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<String> {
     let filter = filter?;
     if let Expr::BinaryOp { left, op, right } = filter {
@@ -307,7 +301,7 @@ fn is_sum_aggregate(expr: &Expr) -> bool {
 
 /// `sum_column`, with NULL replaced by a zero of its type.
 ///
-/// Cypher's `sum` over no non-null value is 0 (Neo4j), like `count`;
+/// Cypher's `sum` over no non-null value is 0, like `count`;
 /// DataFusion's, following SQL, is NULL. A NULL there also spread: `sum(x) +
 /// 1` was NULL and `WHERE sum(x) < 10` dropped the group. The Cypher-value sum
 /// (`CypherSumUdaf`) and the row executor's accumulator already return 0.
@@ -335,6 +329,58 @@ fn sum_of_nothing_is_zero(
             Some(sum_column),
         )?,
     ))
+}
+
+/// The arguments of `lag` or `lead` with a default that keeps its type.
+///
+/// DataFusion casts the default to the column's type, which made 0.5 an integer
+/// 0, `true` a 1 and a text an error. Where the types differ, both become Cypher
+/// values, as the branches of a `CASE` do.
+///
+/// # Errors
+///
+/// If the default cannot be evaluated.
+fn keep_type_of_default(
+    args: &mut [Arc<dyn datafusion::physical_expr::PhysicalExpr>],
+    schema: &Schema,
+) -> Result<()> {
+    use crate::query::df_graph::expr_compiler::as_cypher_value;
+    let [column, _, default] = args else {
+        return Ok(());
+    };
+    *default = evaluated_constant(default)?;
+    let column_type = column.data_type(schema)?;
+    let default_type = default.data_type(schema)?;
+    if column_type == default_type || column_type.is_null() || default_type.is_null() {
+        return Ok(());
+    }
+    *column = as_cypher_value(Arc::clone(column), schema)?;
+    *default = evaluated_constant(&as_cypher_value(Arc::clone(default), schema)?)?;
+    Ok(())
+}
+
+/// `expr`, which reads no column, as a literal. A null has the type `Null`.
+///
+/// # Errors
+///
+/// If `expr` cannot be evaluated.
+fn evaluated_constant(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+    use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::lit;
+    let row = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let value = ScalarValue::try_from_array(&expr.evaluate(&row)?.into_array(1)?, 0)?;
+    Ok(lit(if value.is_null() {
+        ScalarValue::Null
+    } else {
+        value
+    }))
 }
 
 /// Tags each row entering an `OPTIONAL MATCH` with a unique id, when this
@@ -374,6 +420,36 @@ fn aggregate_ignores_multiplicity(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The identity column of a relationship, never a property of a node.
+///
+/// Property requirements are kept per name, so a node that shares its name with
+/// a relationship elsewhere in the statement finds that one's `_eid` among its
+/// own. Read as a property it became a NULL `n._eid` column, which relationship
+/// uniqueness and `OPTIONAL MATCH` take for an edge id.
+///
+/// A step's target list leaves out [`NODE_IDENTITY`] too: the step emits that
+/// column itself, and a second, NULL one of the same name nulled the node when
+/// an `OPTIONAL MATCH` walked back to it.
+const EDGE_IDENTITY: &str = "_eid";
+
+/// The identity column of a node, never a property of a relationship; see
+/// [`EDGE_IDENTITY`]. A NULL `r._vid` told an `OPTIONAL MATCH` that it had not
+/// matched.
+const NODE_IDENTITY: &str = "_vid";
+
+/// Whether what a statement needs of a relationship is a property to read.
+///
+/// The step emits the relationship's identity itself. Asked for as a property
+/// too, by the check that a reused `r` is the same one, it made a second and
+/// NULL `r._eid` column, and a write clause reading its rows by column name
+/// failed on it.
+fn is_edge_property(needed: &str) -> bool {
+    !matches!(
+        needed,
+        "*" | STRUCT_ONLY_SENTINEL | EDGE_IDENTITY | NODE_IDENTITY
+    )
 }
 
 /// Whether a traversal must publish [`COL_FWD`] so the edge struct can carry
@@ -416,8 +492,27 @@ impl std::fmt::Debug for HybridPhysicalPlanner {
     }
 }
 
+/// Calls `f` with every label a label test inside `predicate` names.
+fn for_each_label_checked(predicate: &Expr, f: &dyn Fn(&str)) {
+    match predicate {
+        Expr::LabelCheck { labels, .. } => labels.iter().for_each(|name| f(name)),
+        // How the planner writes the labels of a traversal's target.
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("hasLabel") => {
+            if let Some(Expr::Literal(CypherLiteral::String(label))) = args.get(1) {
+                f(label);
+            }
+        }
+        _ => {}
+    }
+    predicate.for_each_child(&mut |child| for_each_label_checked(child, f));
+}
+
 impl HybridPhysicalPlanner {
     /// Create a new hybrid physical planner.
+    ///
+    /// Takes the statement's [`PlannerEnv`](crate::query::planner::PlannerEnv)
+    /// rather than a bare schema, so every subquery the physical planner (or
+    /// an operator it builds) plans inherits the statement's configuration.
     ///
     /// # Arguments
     ///
@@ -425,19 +520,22 @@ impl HybridPhysicalPlanner {
     /// * `storage` - Storage manager for dataset access
     /// * `l0` - Current L0 buffer for MVCC
     /// * `property_manager` - Property manager for lazy loading
-    /// * `schema` - Uni schema for lookups
+    /// * `planner_env` - The statement's planning environment; its schema is
+    ///   the one labels and edge types are looked up in
     pub fn new(
         session_ctx: Arc<RwLock<SessionContext>>,
         storage: Arc<StorageManager>,
         l0: Arc<RwLock<L0Buffer>>,
         property_manager: Arc<PropertyManager>,
-        schema: Arc<UniSchema>,
-        params: HashMap<String, uni_common::Value>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+        params: uni_common::Params,
     ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
         let graph_ctx = Arc::new(GraphExecutionContext::new(
             storage.clone(),
             l0,
             property_manager,
+            planner_env,
         ));
 
         Self {
@@ -453,7 +551,6 @@ impl HybridPhysicalPlanner {
             outer_row: None,
             plugin_registry: super::df_graph::locy_fold::default_locy_plugin_registry(),
             multiplicity_insensitive: AtomicBool::new(false),
-            statement_time: chrono::Utc::now(),
         }
     }
 
@@ -590,14 +687,16 @@ impl HybridPhysicalPlanner {
         storage: Arc<StorageManager>,
         l0_context: L0Context,
         property_manager: Arc<PropertyManager>,
-        schema: Arc<UniSchema>,
-        params: HashMap<String, uni_common::Value>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+        params: uni_common::Params,
         outer_values: HashMap<String, uni_common::Value>,
     ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
         let graph_ctx = Arc::new(GraphExecutionContext::with_l0_context(
             storage.clone(),
             l0_context,
             property_manager,
+            planner_env,
         ));
 
         Self {
@@ -613,8 +712,58 @@ impl HybridPhysicalPlanner {
             outer_row: None,
             plugin_registry: super::df_graph::locy_fold::default_locy_plugin_registry(),
             multiplicity_insensitive: AtomicBool::new(false),
-            statement_time: chrono::Utc::now(),
         }
+    }
+
+    /// The planner of a plan nested in the statement of `parent`, over
+    /// `storage` and planning under `planner_env`.
+    ///
+    /// The nested plan has all of the statement's state by one handover
+    /// ([`GraphExecutionContext::nested`]) and reads the same L0 view.
+    pub(crate) fn nested(
+        session_ctx: Arc<RwLock<SessionContext>>,
+        storage: Arc<StorageManager>,
+        parent: &GraphExecutionContext,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+        params: uni_common::Params,
+        outer_values: HashMap<String, uni_common::Value>,
+    ) -> Self {
+        let schema = Arc::clone(&planner_env.schema);
+        let graph_ctx = Arc::new(parent.nested(
+            Arc::clone(&storage),
+            parent.l0_context().clone(),
+            planner_env,
+        ));
+        // The host's registry, as the statement's own planner gets it. Without
+        // one a plugin aggregate resolves among the built-in ones.
+        let plugin_registry = parent
+            .procedure_registry()
+            .and_then(|registry| registry.plugin_registry())
+            .unwrap_or_else(super::df_graph::locy_fold::default_locy_plugin_registry);
+
+        Self {
+            session_ctx,
+            storage,
+            graph_ctx,
+            schema,
+            last_flush_version: AtomicU64::new(0),
+            params,
+            outer_values,
+            mutation_ctx: None,
+            outer_entity_vars: HashSet::new(),
+            outer_row: None,
+            plugin_registry,
+            multiplicity_insensitive: AtomicBool::new(false),
+        }
+    }
+
+    /// Record the executor running the statement on the graph context, so a
+    /// procedure host can derive its inner query's executor from it.
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Option<Arc<crate::Executor>>) -> Self {
+        let ctx = self.take_graph_ctx().with_parent_executor(parent);
+        self.graph_ctx = Arc::new(ctx);
+        self
     }
 
     /// Produce an owned `GraphExecutionContext` for the consuming `with_*`
@@ -689,19 +838,6 @@ impl HybridPhysicalPlanner {
         self
     }
 
-    /// Share an enclosing query's warning collector with this sub-plan.
-    #[must_use]
-    pub(crate) fn with_inherited_warnings(mut self, parent: &GraphExecutionContext) -> Self {
-        // The transient-id stream crosses with the warnings: a sub-plan's
-        // `uni.create.vNode` must not mint ids the outer query already used.
-        let ctx = self
-            .take_graph_ctx()
-            .with_warnings_sink(parent.warnings_sink())
-            .with_transient_ids(parent.transient_ids());
-        self.graph_ctx = Arc::new(ctx);
-        self
-    }
-
     /// Attach the per-query counter set, threading it into the graph context
     /// every physical operator receives.
     #[must_use]
@@ -719,6 +855,15 @@ impl HybridPhysicalPlanner {
         pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Self {
         let ctx = self.take_graph_ctx().with_memory_pool(pool);
+        self.graph_ctx = Arc::new(ctx);
+        self
+    }
+
+    /// Hold the expression evaluators to the deadline, token and memory pool
+    /// attached so far: see [`GraphExecutionContext::with_statement_limits`].
+    #[must_use]
+    pub fn with_statement_limits(mut self, config: &uni_common::UniConfig) -> Self {
+        let ctx = self.take_graph_ctx().with_statement_limits(config);
         self.graph_ctx = Arc::new(ctx);
         self
     }
@@ -828,7 +973,7 @@ impl HybridPhysicalPlanner {
         collect_mutation_edge_hints(plan, &mut mutation_edge_hints);
         self.collect_variable_labels(plan, &mut variable_labels);
         TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             outer_values: self.outer_values.clone(),
             variable_labels,
@@ -903,25 +1048,17 @@ impl HybridPhysicalPlanner {
             // `collect_variable_kinds`: after `WITH r AS a`, `a`'s label is
             // `r`'s, not that of the node a scan bound to `a` below. Left in
             // place, `type(a)` resolved to the old node's label and compared
-            // false for every row.
+            // false for every row. A name it drops has no label above: after
+            // `MATCH ()-[r:A]->() WITH 1 AS one MATCH ()-[r]->()`, `type(r)`
+            // was `A` for every relationship.
             LogicalPlan::Project { input, projections } => {
-                self.collect_variable_labels(input, labels);
-                let below = labels.clone();
+                let mut below = HashMap::new();
+                self.collect_variable_labels(input, &mut below);
                 for (expr, alias) in projections {
-                    let Some(alias) = alias else { continue };
-                    match expr {
-                        Expr::Variable(src) if src == alias => {}
-                        Expr::Variable(src) => match below.get(src) {
-                            Some(label) => {
-                                labels.insert(alias.clone(), label.clone());
-                            }
-                            None => {
-                                labels.remove(alias);
-                            }
-                        },
-                        _ => {
-                            labels.remove(alias);
-                        }
+                    if let Expr::Variable(src) = expr
+                        && let Some(label) = below.get(src)
+                    {
+                        labels.insert(alias.as_ref().unwrap_or(src).clone(), label.clone());
                     }
                 }
             }
@@ -945,7 +1082,8 @@ impl HybridPhysicalPlanner {
             | LogicalPlan::Remove { input, .. }
             | LogicalPlan::Delete { input, .. }
             | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::SubqueryCall { input, .. } => {
+            | LogicalPlan::SubqueryCall { input, .. }
+            | LogicalPlan::SubqueryJoin { input, .. } => {
                 self.collect_variable_labels(input, labels);
             }
             LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
@@ -966,7 +1104,8 @@ impl HybridPhysicalPlanner {
             // not lost (exhaustive; no `_ => {}` so a new variant must be
             // classified here — the #131 bug class).
             LogicalPlan::FusedIndexScanWrapped { inner, .. }
-            | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+            | LogicalPlan::MultiplicityInsensitive { input: inner }
+            | LogicalPlan::DropColumns { input: inner, .. } => {
                 self.collect_variable_labels(inner, labels);
             }
             LogicalPlan::ShortestPath { input, .. }
@@ -1052,6 +1191,12 @@ impl HybridPhysicalPlanner {
     ///
     /// Returns an error if planning fails (unsupported operation, schema mismatch, etc.)
     pub fn plan(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
+        self.graph_ctx
+            .under_limits(|| self.plan_under_limits(logical))
+    }
+
+    /// [`Self::plan`], held to the statement's deadline.
+    fn plan_under_limits(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // A root `MultiplicityInsensitive` marker becomes the planner flag and
         // is stripped before the logical pre-passes below, which would
@@ -1068,24 +1213,125 @@ impl HybridPhysicalPlanner {
         // (HashJoin, VidLookupJoin, etc.) so the scan-side filters
         // survive any downstream optimization bailout. See
         // `merge_unwind_in_filters` for the rationale.
-        let logical_rewritten = merge_unwind_in_filters(logical, &self.params);
+        let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
+        // Last, so no pass above has to see through the nodes it adds.
+        let logical_rewritten = crate::query::planner::drop_unread_columns(logical_rewritten);
 
-        // Collect all properties needed anywhere in the plan tree
-        let mut all_properties = collect_properties_from_plan(&logical_rewritten);
-        // Resolve WITH-passthrough markers: narrow forwarded entities to the
-        // properties actually accessed downstream (issue #134 family).
-        apply_passthrough_reconciliation(&logical_rewritten, &mut all_properties);
-        // Record which UNWIND sources are dead so `plan_unwind` can stop
-        // carrying them past the operator that consumed them (#184).
-        crate::query::planner::mark_dead_unwind_sources(&logical_rewritten, &mut all_properties);
-        // `count(n)` needs to know a row exists, not what is in it (#184 family).
-        crate::query::planner::relax_count_only_entities(&logical_rewritten, &mut all_properties);
+        // Collect all properties needed anywhere in the plan tree. Resolves
+        // WITH-passthrough markers (issue #134 family), records which UNWIND
+        // sources are dead (#184), and relaxes count-only entities.
+        let all_properties = Self::properties_for(&logical_rewritten);
 
         // Delegate to internal planning with properties context
         let plan = self.plan_internal(&logical_rewritten, &all_properties)?;
-        let guarded = self.guard_deadlines(plan);
+        let finished = self.finish_physical(plan);
         self.count_physical_plan(started);
-        guarded
+        finished
+    }
+
+    /// The logical pre-pass that plans correlated subqueries as joins; see
+    /// [`crate::query::decorrelate`]. Its declines are recorded here.
+    fn decorrelate(&self, logical: &LogicalPlan) -> LogicalPlan {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.plugin_registry, || {
+            crate::query::decorrelate::decorrelate(logical.clone(), &mut |d| {
+                self.record_decline(&d)
+            })
+        })
+    }
+
+    /// The passes over a finished physical plan: plugin physical optimizer
+    /// rules, deadline checkpoints, then fetch pushdown
+    /// ([`crate::query::df_graph::fetch_pushdown`]), which must see the guards
+    /// so it can walk through them. The plugin rules run first, so a rewrite
+    /// cannot drop a deadline guard and fetch bounds still apply to its tree.
+    fn finish_physical(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let rewritten = self.apply_plugin_physical_rules(plan)?;
+        let guarded = self.guard_deadlines(rewritten)?;
+        Ok(crate::query::df_graph::fetch_pushdown::push_fetch_down(
+            guarded,
+            self.sort_fetch_bound(),
+        ))
+    }
+
+    /// Run the registered plugin physical optimizer rules over `plan`, in
+    /// ascending precedence (registration order among equals).
+    ///
+    /// Rules come from the host registry and the statement's session-scoped
+    /// registry. A rule may not change the plan's column names or types; when
+    /// its `schema_check()` is true it may not change the schema at all
+    /// (nullability included), the check DataFusion's own physical optimizer
+    /// applies.
+    ///
+    /// # Errors
+    /// A rule's own error, or a schema change, naming the rule.
+    fn apply_plugin_physical_rules(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut providers: Vec<Arc<dyn uni_plugin::traits::operator::OptimizerRuleProvider>> = self
+            .plugin_registry
+            .optimizer_rules()
+            .iter()
+            .cloned()
+            .collect();
+        if let Some(session) = crate::query::df_udfs_plugin::current_session_plugin_registry()
+            && !Arc::ptr_eq(&session, &self.plugin_registry)
+        {
+            providers.extend(session.optimizer_rules().iter().cloned());
+        }
+        if providers.is_empty() {
+            return Ok(plan);
+        }
+        providers.sort_by_key(|p| p.precedence());
+        let config = {
+            let ctx = self.session_ctx.read();
+            let state = ctx.state_ref();
+            state.read().config_options().as_ref().clone()
+        };
+        let mut plan = plan;
+        for provider in providers {
+            let Some(rule) = provider.physical_rule() else {
+                continue;
+            };
+            let before = plan.schema();
+            plan = rule.optimize(plan, &config).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!(
+                        "plugin physical optimizer rule '{}' failed: {e}",
+                        rule.name()
+                    ),
+                    e,
+                )
+            })?;
+            let after = plan.schema();
+            let same_columns = before.fields().len() == after.fields().len()
+                && before
+                    .fields()
+                    .iter()
+                    .zip(after.fields().iter())
+                    .all(|(b, a)| b.name() == a.name() && b.data_type() == a.data_type());
+            if !same_columns || (rule.schema_check() && before != after) {
+                return Err(anyhow!(
+                    "plugin physical optimizer rule '{}' changed the plan schema from {:?} to \
+                     {:?}; a physical rule must preserve the schema of the plan it rewrites",
+                    rule.name(),
+                    before.fields(),
+                    after.fields()
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// How large a fetch a sort may take under this query's memory pool and
+    /// batch size; see [`crate::query::df_graph::fetch_pushdown`].
+    fn sort_fetch_bound(&self) -> crate::query::df_graph::fetch_pushdown::SortFetchBound {
+        let ctx = self.session_ctx.read();
+        let batch_size = ctx.state_ref().read().config().batch_size();
+        crate::query::df_graph::fetch_pushdown::SortFetchBound::for_pool(
+            &ctx.runtime_env().memory_pool.memory_limit(),
+            batch_size,
+        )
     }
 
     /// Records one physical plan, and the time since `started`, in the query's
@@ -1124,9 +1370,19 @@ impl HybridPhysicalPlanner {
         logical: &LogicalPlan,
         extra_properties: HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.graph_ctx
+            .under_limits(|| self.plan_with_properties_under_limits(logical, extra_properties))
+    }
+
+    /// [`Self::plan_with_properties`], held to the statement's deadline.
+    fn plan_with_properties_under_limits(
+        &self,
+        logical: &LogicalPlan,
+        extra_properties: HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         // Same pre-pass as `plan()` — see commentary there.
-        let logical_rewritten = merge_unwind_in_filters(logical, &self.params);
+        let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
         let mut all_properties = collect_properties_from_plan(&logical_rewritten);
         for (var, props) in extra_properties {
             all_properties.entry(var).or_default().extend(props);
@@ -1136,9 +1392,9 @@ impl HybridPhysicalPlanner {
         // `count(n)` needs to know a row exists, not what is in it (#184 family).
         crate::query::planner::relax_count_only_entities(&logical_rewritten, &mut all_properties);
         let plan = self.plan_internal(&logical_rewritten, &all_properties)?;
-        let guarded = self.guard_deadlines(plan);
+        let finished = self.finish_physical(plan);
         self.count_physical_plan(started);
-        guarded
+        finished
     }
 
     /// Wrap a plan with optional semantics.
@@ -1186,6 +1442,8 @@ impl HybridPhysicalPlanner {
         logical: &LogicalPlan,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        uni_common::statement_limits::check()?;
+        self.warn_of_names_in_other_case(logical);
         let inherited = self.multiplicity_insensitive.load(Ordering::Relaxed);
         let here = match logical {
             LogicalPlan::MultiplicityInsensitive { .. } | LogicalPlan::Distinct { .. } => true,
@@ -1194,6 +1452,7 @@ impl HybridPhysicalPlanner {
             }
             LogicalPlan::Project { .. }
             | LogicalPlan::Filter { .. }
+            | LogicalPlan::DropColumns { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Traverse { .. }
             | LogicalPlan::TraverseMainByType { .. } => inherited,
@@ -1206,6 +1465,54 @@ impl HybridPhysicalPlanner {
         planned
     }
 
+    /// Warns of the names `logical` reads by that the catalog has only in
+    /// another case (`QueryWarning::NameInOtherCase`).
+    ///
+    /// Here rather than when the statement is planned, so that a cached plan
+    /// warns too, and only of names its caller may be shown.
+    fn warn_of_names_in_other_case(&self, logical: &LogicalPlan) {
+        let label = |name: &str| self.graph_ctx.warn_of_unknown_label(&self.schema, name);
+        let predicate = match logical {
+            // A plugin's label is known, only not to the catalog.
+            LogicalPlan::Scan {
+                label_id, filter, ..
+            } if uni_common::core::schema::is_virtual_label_id(*label_id) => filter.as_ref(),
+            LogicalPlan::ScanMainByLabels { labels, filter, .. }
+            | LogicalPlan::Scan { labels, filter, .. }
+            | LogicalPlan::FusedIndexScan { labels, filter, .. } => {
+                labels.iter().for_each(|name| label(name));
+                filter.as_ref()
+            }
+            LogicalPlan::ScanAll { filter, .. } => filter.as_ref(),
+            LogicalPlan::TraverseMainByType {
+                type_names,
+                target_filter,
+                ..
+            } => {
+                for name in type_names {
+                    self.graph_ctx.warn_of_unknown_edge_type(&self.schema, name);
+                }
+                target_filter.as_ref()
+            }
+            LogicalPlan::Traverse {
+                target_filter,
+                qpp_steps,
+                ..
+            } => {
+                for step in qpp_steps.iter().flatten() {
+                    step.source_label.iter().for_each(|name| label(name));
+                    step.target_label.iter().for_each(|name| label(name));
+                }
+                target_filter.as_ref()
+            }
+            LogicalPlan::Filter { predicate, .. } => Some(predicate),
+            _ => None,
+        };
+        if let Some(predicate) = predicate {
+            for_each_label_checked(predicate, &label);
+        }
+    }
+
     fn plan_node(
         &self,
         logical: &LogicalPlan,
@@ -1214,6 +1521,10 @@ impl HybridPhysicalPlanner {
         match logical {
             LogicalPlan::MultiplicityInsensitive { input } => {
                 self.plan_internal(input, all_properties)
+            }
+            LogicalPlan::DropColumns { input, unread } => {
+                let rows = self.plan_internal(input, all_properties)?;
+                crate::query::df_graph::common::drop_columns(rows, unread)
             }
             // === Graph Operations ===
             // Phase 5b followup: `FusedIndexScanWrapped` is a
@@ -1337,6 +1648,7 @@ impl HybridPhysicalPlanner {
                         *max_hops,
                         path_variable.as_deref(),
                         *optional,
+                        optional_pattern_vars,
                         all_properties,
                         edge_filter_expr.as_ref(),
                         path_mode,
@@ -1499,7 +1811,8 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Distinct { input } => {
                 let input_plan = self.plan_internal(input, all_properties)?;
                 // Group by all columns with no aggregates = deduplication
-                plan_equivalence_distinct(input_plan)
+                let projected = projection_columns(input).unwrap_or_default();
+                plan_equivalence_distinct(input_plan, &projected)
             }
 
             LogicalPlan::Sort { input, order_by } => {
@@ -1507,7 +1820,7 @@ impl HybridPhysicalPlanner {
             }
 
             LogicalPlan::Limit { input, skip, fetch } => {
-                self.plan_limit(input, *skip, *fetch, all_properties)
+                self.plan_limit(input, skip.as_ref(), fetch.as_ref(), all_properties)
             }
 
             LogicalPlan::Union { left, right, all } => {
@@ -1666,8 +1979,7 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Apply {
                 input,
                 subquery,
-                input_filter,
-            } => self.plan_apply(input, subquery, input_filter.as_ref(), all_properties),
+            } => self.plan_apply(input, subquery, all_properties),
 
             LogicalPlan::Unwind {
                 input,
@@ -1743,11 +2055,21 @@ impl HybridPhysicalPlanner {
             LogicalPlan::ProcedureCall {
                 procedure_name,
                 arguments,
+                judged,
                 yield_items,
-            } => self.plan_procedure_call(procedure_name, arguments, yield_items, all_properties),
+            } => self.plan_procedure_call(
+                procedure_name,
+                (arguments, judged),
+                yield_items,
+                all_properties,
+            ),
 
-            LogicalPlan::SubqueryCall { input, subquery } => {
-                self.plan_apply(input, subquery, None, all_properties)
+            LogicalPlan::SubqueryCall {
+                input, subquery, ..
+            } => self.plan_apply(input, subquery, all_properties),
+
+            LogicalPlan::SubqueryJoin { input, spec } => {
+                self.plan_subquery_join(input, spec, all_properties)
             }
 
             LogicalPlan::ExtIdLookup {
@@ -1920,13 +2242,12 @@ impl HybridPhysicalPlanner {
                 top_k_proofs,
                 semiring_kind,
                 classifier_registry,
-                classifier_cache,
                 classifier_provenance_store,
             } => {
                 let output_schema = super::df_graph::locy_program::stats_schema();
 
                 Ok(Arc::new(
-                    super::df_graph::locy_program::LocyProgramExec::new_with_semiring_classifiers_and_cache(
+                    super::df_graph::locy_program::LocyProgramExec::new_with_semiring_classifiers_and_provenance(
                         strata.clone(),
                         commands.clone(),
                         Arc::clone(derived_scan_registry),
@@ -1948,7 +2269,6 @@ impl HybridPhysicalPlanner {
                         *top_k_proofs,
                         *semiring_kind,
                         Arc::clone(classifier_registry),
-                        classifier_cache.as_ref().map(Arc::clone),
                         classifier_provenance_store.as_ref().map(Arc::clone),
                     ),
                 ))
@@ -2000,18 +2320,12 @@ impl HybridPhysicalPlanner {
                 self.plan_sort(input, order_by, all_properties, alias_map)
             }
             LogicalPlan::Limit { input, skip, fetch } => {
+                let (input, skip, fetch) =
+                    self.resolve_limit_counts(input, skip.as_ref(), fetch.as_ref())?;
                 // Propagate aliases through Limit to reach Sort
                 let input_plan =
-                    self.plan_internal_with_aliases(input, all_properties, alias_map)?;
-                if let Some(offset) = skip.filter(|&s| s > 0) {
-                    use datafusion::physical_plan::limit::GlobalLimitExec;
-                    Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, *fetch)))
-                } else {
-                    Ok(Arc::new(LocalLimitExec::new(
-                        input_plan,
-                        fetch.unwrap_or(usize::MAX),
-                    )))
-                }
+                    self.plan_internal_with_aliases(&input, all_properties, alias_map)?;
+                Ok(Self::limit_exec(input_plan, skip, fetch))
             }
             // For all other nodes, fall through to normal planning
             _ => self.plan_internal(logical, all_properties),
@@ -2036,7 +2350,7 @@ impl HybridPhysicalPlanner {
     fn extract_vid_from_cypher_filter(
         filter: Option<&Expr>,
         variable: &str,
-        params: &HashMap<String, uni_common::Value>,
+        params: &uni_common::Params,
     ) -> Option<Vec<u64>> {
         use uni_cypher::ast::BinaryOp;
         let filter = filter?;
@@ -2126,7 +2440,7 @@ impl HybridPhysicalPlanner {
         ))
     }
 
-    fn resolve_vid_value(expr: &Expr, params: &HashMap<String, uni_common::Value>) -> Option<u64> {
+    fn resolve_vid_value(expr: &Expr, params: &uni_common::Params) -> Option<u64> {
         match expr {
             Expr::Literal(CypherLiteral::Integer(v)) if *v >= 0 => Some(*v as u64),
             Expr::Parameter(name) => match params.get(name) {
@@ -2324,7 +2638,7 @@ impl HybridPhysicalPlanner {
         // outer FilterExec already handles them, so keeping the boundary
         // simple keeps the merge behaviour obvious.
         let label_name = self.schema.label_name_by_id(label_id)?;
-        let label_props = self.schema.properties.get(label_name);
+        let label_props = self.schema.label_properties(label_name);
         let column_type_of = |col: &str| label_props.and_then(|p| p.get(col)).map(|m| &m.r#type);
         let mut indexed_preds: Vec<Expr> = Vec::new();
         for pred in &strategy.lance_predicates {
@@ -2408,7 +2722,7 @@ impl HybridPhysicalPlanner {
         let mut variable_labels = HashMap::new();
         variable_labels.insert(variable.to_string(), label_name.to_string());
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_labels,
             variable_kinds,
@@ -2423,7 +2737,9 @@ impl HybridPhysicalPlanner {
         if !keyed.is_empty() {
             let mut key_parts = Vec::new();
             for predicate in keyed {
-                let Some(bound) = predicate.lance_bound(&self.params, self.statement_time) else {
+                let Some(bound) =
+                    predicate.lance_bound(&self.params, self.graph_ctx.statement_time())
+                else {
                     continue;
                 };
                 if !self.translates_to_physical(&predicate.conjunct, &ctx, scan_schema) {
@@ -2537,7 +2853,7 @@ impl HybridPhysicalPlanner {
             variable_labels.insert(variable.to_string(), label.to_string());
         }
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_labels,
             variable_kinds,
@@ -2586,7 +2902,7 @@ impl HybridPhysicalPlanner {
             variable_kinds.insert(pv.to_string(), VariableKind::Path);
         }
         let ctx = TranslationContext {
-            statement_time: self.statement_time,
+            statement_time: self.graph_ctx.statement_time(),
             parameters: self.params.clone(),
             variable_kinds,
             ..Default::default()
@@ -2717,19 +3033,237 @@ impl HybridPhysicalPlanner {
         )))
     }
 
+    /// Records a declined rewrite in the query's counters and the
+    /// process-wide metric.
+    fn record_decline(&self, decline: &crate::query::diagnostics::Decline) {
+        tracing::debug!(
+            target: "uni_query::rewrites",
+            code = decline.code,
+            detail = ?decline.detail,
+            "rewrite declined"
+        );
+        crate::query::diagnostics::emit_global_metric(decline);
+        if let Some(counters) = self.graph_ctx.counters() {
+            counters.add_rewrite_declined(decline.code);
+        }
+    }
+
+    /// Unwraps a rewrite: the applied plan, or `None` after recording the
+    /// decline.
+    fn accept<T>(&self, rewrite: crate::query::diagnostics::Rewrite<T>) -> Option<T> {
+        match rewrite {
+            crate::query::diagnostics::Rewrite::Applied(t) => Some(t),
+            crate::query::diagnostics::Rewrite::Declined(d) => {
+                self.record_decline(&d);
+                None
+            }
+        }
+    }
+
+    /// Plan a decorrelated subquery (`LogicalPlan::SubqueryJoin`).
+    ///
+    /// Builds `SubqueryJoinExec` over the planned input and the once-planned
+    /// body. When that cannot be built exactly — a key whose sides differ in
+    /// type, or a body the planner refuses — the decline is recorded and the
+    /// subquery is answered per row, as it was before the pass rewrote it.
+    fn plan_subquery_join(
+        &self,
+        input: &LogicalPlan,
+        spec: &crate::query::decorrelate::SubqueryJoinSpec,
+        all_properties: &HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use crate::query::decorrelate::SubqueryFallback;
+        let outer_plan = self.plan_internal(input, all_properties)?;
+        let rewrite = self.build_subquery_join(Arc::clone(&outer_plan), input, spec)?;
+        if let Some(plan) = self.accept(rewrite) {
+            return Ok(plan);
+        }
+        match &spec.fallback {
+            SubqueryFallback::Call(body) => self.plan_apply(input, body, all_properties),
+            SubqueryFallback::Expressions(exprs) => {
+                let schema = outer_plan.schema();
+                let ctx = self.translation_context_for_plan(input);
+                let session = self.session_ctx.read();
+                let state = session.state();
+                let compiler = self.expr_compiler(&state, Some(&ctx));
+                let mut projections: Vec<(
+                    Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                    String,
+                )> = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        (
+                            Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                f.name(),
+                                i,
+                            ))
+                                as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                            f.name().clone(),
+                        )
+                    })
+                    .collect();
+                for (column, expr) in exprs {
+                    projections.push((compiler.compile(expr, &schema)?, column.clone()));
+                }
+                Ok(Arc::new(ProjectionExec::try_new(projections, outer_plan)?))
+            }
+        }
+    }
+
+    /// The join half of [`Self::plan_subquery_join`].
+    fn build_subquery_join(
+        &self,
+        outer_plan: Arc<dyn ExecutionPlan>,
+        input: &LogicalPlan,
+        spec: &crate::query::decorrelate::SubqueryJoinSpec,
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
+        use crate::query::decorrelate::SubqueryForm;
+        use crate::query::df_graph::deep_stack_exec::DeepStackExec;
+        use crate::query::df_graph::subquery_join::{JoinOutput, SubqueryJoinExec};
+        use crate::query::diagnostics::{Decline, Rewrite};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+        let single = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            if plan.properties().output_partitioning().partition_count() > 1 {
+                Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(
+                    plan,
+                    &self.graph_ctx,
+                )))
+            } else {
+                plan
+            }
+        };
+
+        // The body, planned once, with no outer reference left in it.
+        let planner = self.graph_ctx.subquery_planner(&self.schema);
+        let body_logical = match planner.plan(spec.body.clone()) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return Ok(Rewrite::Declined(Decline::with_detail(
+                    "decorrelate.body_unplannable",
+                    e.to_string(),
+                )));
+            }
+        };
+        let body_logical = merge_unwind_in_filters(body_logical, &self.params);
+        let body_properties = Self::properties_for(&body_logical);
+        let body_plan = match self.plan_internal(&body_logical, &body_properties) {
+            Ok(plan) => single(plan),
+            Err(e) => {
+                return Ok(Rewrite::Declined(Decline::with_detail(
+                    "decorrelate.body_unplannable",
+                    e.to_string(),
+                )));
+            }
+        };
+        let body_schema = body_plan.schema();
+        let outer_plan = single(outer_plan);
+        let outer_schema = outer_plan.schema();
+
+        let column = |name: &str| body_schema.index_of(name).ok();
+        let mut body_keys = Vec::with_capacity(spec.keys.len());
+        let mut outer_keys = Vec::with_capacity(spec.keys.len());
+        {
+            let ctx = self.translation_context_for_plan(input);
+            let session = self.session_ctx.read();
+            let state = session.state();
+            let compiler = self.expr_compiler(&state, Some(&ctx));
+            for key in &spec.keys {
+                let Some(b) = column(&key.body_column) else {
+                    return Ok(Rewrite::Declined(Decline::new(
+                        "decorrelate.body_unplannable",
+                    )));
+                };
+                let outer = match compiler.compile(&key.outer, &outer_schema) {
+                    Ok(expr) => expr,
+                    Err(e) => {
+                        return Ok(Rewrite::Declined(Decline::with_detail(
+                            "decorrelate.key_type",
+                            e.to_string(),
+                        )));
+                    }
+                };
+                let outer_type = outer.data_type(&outer_schema)?;
+                let body_type = body_schema.field(b).data_type();
+                if &outer_type != body_type || key_domain(body_type).is_none() {
+                    return Ok(Rewrite::Declined(Decline::with_detail(
+                        "decorrelate.key_type",
+                        format!("{outer_type} = {body_type}"),
+                    )));
+                }
+                body_keys.push(b);
+                outer_keys.push(outer);
+            }
+        }
+        let mut outputs = Vec::with_capacity(spec.outputs.len());
+        for out in &spec.outputs {
+            let value = match &out.value_column {
+                Some(name) => match column(name) {
+                    Some(i) => Some(i),
+                    None => {
+                        return Ok(Rewrite::Declined(Decline::new(
+                            "decorrelate.body_unplannable",
+                        )));
+                    }
+                },
+                None => None,
+            };
+            outputs.push(JoinOutput {
+                column: out.column.clone(),
+                aggregate: out.aggregate,
+                value,
+            });
+        }
+        let form = match spec.form {
+            SubqueryForm::Exists => "EXISTS",
+            SubqueryForm::Count => "COUNT",
+            SubqueryForm::Collect => "COLLECT",
+            SubqueryForm::Call => "CALL",
+        };
+        Ok(Rewrite::Applied(Arc::new(SubqueryJoinExec::try_new(
+            outer_plan, body_plan, outer_keys, body_keys, outputs, form,
+        )?)))
+    }
+
+    /// Every property a logical plan reads, prepared the way [`Self::plan`]
+    /// prepares them.
+    fn properties_for(logical: &LogicalPlan) -> HashMap<String, HashSet<String>> {
+        let mut all_properties = collect_properties_from_plan(logical);
+        apply_passthrough_reconciliation(logical, &mut all_properties);
+        crate::query::planner::mark_dead_unwind_sources(logical, &mut all_properties);
+        crate::query::planner::relax_count_only_entities(logical, &mut all_properties);
+        all_properties
+    }
+
     /// Plan an Apply (correlated subquery) or SubqueryCall.
     fn plan_apply(
         &self,
         input: &LogicalPlan,
         subquery: &LogicalPlan,
-        input_filter: Option<&Expr>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        use crate::query::df_graph::common::infer_logical_plan_schema;
+        use crate::query::df_graph::common::{infer_logical_plan_schema, may_change_labels};
+        use crate::query::df_graph::mutation_common::{any_property_schema, relabeled_by};
 
         // 1. Plan input physically
         let input_exec = self.plan_internal(input, all_properties)?;
-        let input_schema = input_exec.schema();
+
+        // Once labels have changed, a body can write a property of another
+        // type than the `MATCH` typed its column with. It then runs on rows
+        // whose properties are encoded, and hands those on.
+        let relabels = may_change_labels(
+            subquery,
+            self.graph_ctx.procedure_registry().map(Arc::as_ref),
+        );
+        let encodes_properties =
+            relabels || (subquery.contains_writes() && relabeled_by(&input_exec));
+        let input_schema = if encodes_properties {
+            any_property_schema(&input_exec.schema())
+        } else {
+            input_exec.schema()
+        };
 
         // 1a. Unit-subquery unwrap: write-only `CALL { ... }` (no inner
         // RETURN) is wrapped in `Limit { fetch: Some(0), input: Set/... }` by
@@ -2743,7 +3277,7 @@ impl HybridPhysicalPlanner {
             LogicalPlan::Limit {
                 input: inner,
                 skip: None,
-                fetch: Some(0),
+                fetch: Some(crate::query::planner::CountExpr::Const(0)),
             } => inner.as_ref(),
             _ => subquery,
         };
@@ -2815,13 +3349,10 @@ impl HybridPhysicalPlanner {
             .iter()
             .map(|&i| {
                 let name = input_schema.field(i).name();
-                if let Some(dot) = name.find('.') {
-                    let base = &name[..dot];
-                    if sub_field_names.contains(base) {
-                        return Some((base.to_string(), name[dot + 1..].to_string()));
-                    }
-                }
-                None
+                let (base, field) = crate::query::df_expr::split_column(name, |base| {
+                    sub_field_names.contains(base)
+                })?;
+                Some((base.to_string(), field.to_string()))
             })
             .collect();
         let mut fields: Vec<Arc<arrow_schema::Field>> = kept_input_indices
@@ -2834,7 +3365,6 @@ impl HybridPhysicalPlanner {
         let apply = GraphApplyExec::new(
             input_exec,
             subquery_effective.clone(),
-            input_filter.cloned(),
             self.graph_ctx.clone(),
             self.session_ctx.clone(),
             self.storage.clone(),
@@ -2844,7 +3374,8 @@ impl HybridPhysicalPlanner {
             kept_input_indices,
             kept_input_overrides,
             self.mutation_ctx.clone(),
-        );
+        )
+        .with_label_changes(relabels, encodes_properties);
         Ok(Arc::new(match node_yield_properties {
             Some(extra) => apply.with_subplan_properties(extra),
             None => apply,
@@ -2891,7 +3422,7 @@ impl HybridPhysicalPlanner {
         // register a handle in this table).
         let plugin_source = self
             .schema
-            .vector_index_for_property(label_name, property)
+            .online_vector_index(label_name, property)
             .and_then(|cfg| {
                 self.plugin_registry
                     .index_handle(&cfg.name)
@@ -2945,7 +3476,7 @@ impl HybridPhysicalPlanner {
     fn plan_procedure_call(
         &self,
         procedure_name: &str,
-        arguments: &[Expr],
+        (arguments, judged): (&[Expr], &crate::authz::CallJudged),
         yield_items: &[(String, Option<String>)],
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2988,6 +3519,31 @@ impl HybridPhysicalPlanner {
             }
         }
 
+        // An argument the constant evaluator does not cover (a `CASE`, a list
+        // comprehension, `reduce`, a predicate) is compiled here as a `RETURN`
+        // expression is, and evaluated over one empty row when the call runs,
+        // so a call's arguments accept what `RETURN` accepts on this engine
+        // too. Arguments that read the input row were hoisted into a
+        // projection by the logical planner, so what is left reads no row.
+        let compiled_arguments = {
+            let session = self.session_ctx.read();
+            let state = session.state();
+            let ctx = self.translation_context_for_plan(&LogicalPlan::Empty);
+            let compiler = self.expr_compiler(&state, Some(&ctx));
+            let empty = arrow_schema::Schema::empty();
+            arguments
+                .iter()
+                .map(|arg| {
+                    if matches!(arg, Expr::Variable(_))
+                        || crate::query::df_graph::common::is_simple_evaluable(arg)
+                    {
+                        Ok(None)
+                    } else {
+                        compiler.compile(arg, &empty).map(Some)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let exec = GraphProcedureCallExec::new(
             self.graph_ctx.clone(),
             procedure_name.to_string(),
@@ -2996,7 +3552,9 @@ impl HybridPhysicalPlanner {
             self.params.clone(),
             self.outer_values.clone(),
             target_properties.clone(),
-        );
+        )
+        .with_compiled_arguments(compiled_arguments)
+        .with_judged(judged.clone());
 
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         for output_name in structural_yields {
@@ -3105,7 +3663,7 @@ impl HybridPhysicalPlanner {
             let pushdown_filters: Vec<datafusion::logical_expr::Expr> = filter
                 .map(|f| -> Result<Vec<_>> {
                     let ctx = crate::query::df_expr::TranslationContext {
-                        statement_time: self.statement_time,
+                        statement_time: self.graph_ctx.statement_time(),
                         parameters: self.params.clone(),
                         outer_values: self.outer_values.clone(),
                         ..Default::default()
@@ -3148,7 +3706,7 @@ impl HybridPhysicalPlanner {
         let mut properties = self.resolve_properties(variable, label_name, all_properties);
 
         // Check if any projected property is NOT in the schema (needs overflow_json)
-        let label_props = self.schema.properties.get(label_name);
+        let label_props = self.schema.label_properties(label_name);
         let has_projection_overflow = properties.iter().any(|p| {
             p != "overflow_json"
                 && !uni_common::core::schema::is_reserved_property_name(p)
@@ -3271,7 +3829,7 @@ impl HybridPhysicalPlanner {
                     uni_store::backend::types::Scalar::Str(ext_id),
                 )
                 .to_sql()
-                .map_err(|e| anyhow!("ext_id pushdown: {e}"))
+                .map_err(|e| crate::typed_error::anyhow_with(format!("ext_id pushdown: {e}"), e))
             })
             .transpose()?;
         match (indexed, ext_id_lance) {
@@ -3409,7 +3967,7 @@ impl HybridPhysicalPlanner {
             .get(variable)
             .map(|s| {
                 s.iter()
-                    .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL)
+                    .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL && *p != EDGE_IDENTITY)
                     .cloned()
                     .collect()
             })
@@ -3456,8 +4014,7 @@ impl HybridPhysicalPlanner {
                 let name = f.name();
                 if exclude_col.is_some_and(|exc| name == exc) {
                     None
-                } else if name.ends_with("._eid") {
-                    let var_name = name.trim_end_matches("._eid");
+                } else if let Some(var_name) = name.strip_suffix("._eid") {
                     scope_match_variables
                         .contains(var_name)
                         .then(|| name.clone())
@@ -3742,7 +4299,7 @@ impl HybridPhysicalPlanner {
         let pushdown_filters: Vec<DfExpr> = filter
             .map(|f| -> Result<Vec<_>> {
                 let ctx = crate::query::df_expr::TranslationContext {
-                    statement_time: self.statement_time,
+                    statement_time: self.graph_ctx.statement_time(),
                     parameters: self.params.clone(),
                     outer_values: self.outer_values.clone(),
                     ..Default::default()
@@ -3781,7 +4338,9 @@ impl HybridPhysicalPlanner {
         if scans.len() == 1 {
             Ok(scans.pop().expect("len == 1 implies non-empty"))
         } else {
-            UnionExec::try_new(scans).map_err(|e| anyhow!("UnionExec construction failed: {e}"))
+            UnionExec::try_new(scans).map_err(|e| {
+                crate::typed_error::anyhow_with(format!("UnionExec construction failed: {e}"), e)
+            })
         }
     }
 
@@ -3799,14 +4358,18 @@ impl HybridPhysicalPlanner {
         use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 
         let vid_col = format!("{variable}._vid");
-        let left_idx = left
-            .schema()
-            .index_of(&vid_col)
-            .map_err(|e| anyhow!("virtual scan output missing `{vid_col}`: {e}"))?;
-        let right_idx = right
-            .schema()
-            .index_of(&vid_col)
-            .map_err(|e| anyhow!("native scan output missing `{vid_col}`: {e}"))?;
+        let left_idx = left.schema().index_of(&vid_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("virtual scan output missing `{vid_col}`: {e}"),
+                e,
+            )
+        })?;
+        let right_idx = right.schema().index_of(&vid_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("native scan output missing `{vid_col}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -3888,11 +4451,18 @@ impl HybridPhysicalPlanner {
         let left_idx = traverse_plan
             .schema()
             .index_of(&vid_col_name)
-            .map_err(|e| anyhow!("traverse plan missing `{vid_col_name}` for hydration: {e}"))?;
-        let right_idx = catalog_plan
-            .schema()
-            .index_of(&vid_col_name)
-            .map_err(|e| anyhow!("catalog scan missing `{vid_col_name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("traverse plan missing `{vid_col_name}` for hydration: {e}"),
+                    e,
+                )
+            })?;
+        let right_idx = catalog_plan.schema().index_of(&vid_col_name).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("catalog scan missing `{vid_col_name}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -3940,12 +4510,20 @@ impl HybridPhysicalPlanner {
                 }
                 seen_vid = true;
             }
-            let expr = col_expr(field.name(), &join_schema)
-                .map_err(|e| anyhow!("hydrate_virtual_target_from_catalog projection: {e}"))?;
+            let expr = col_expr(field.name(), &join_schema).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("hydrate_virtual_target_from_catalog projection: {e}"),
+                    e,
+                )
+            })?;
             projection_exprs.push((expr, field.name().clone()));
         }
-        let projected = ProjectionExec::try_new(projection_exprs, join_plan)
-            .map_err(|e| anyhow!("hydrate_virtual_target_from_catalog projection: {e}"))?;
+        let projected = ProjectionExec::try_new(projection_exprs, join_plan).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("hydrate_virtual_target_from_catalog projection: {e}"),
+                e,
+            )
+        })?;
         Ok(Arc::new(projected))
     }
 
@@ -4034,14 +4612,18 @@ impl HybridPhysicalPlanner {
             AstDirection::Both => (edge_src_col.clone(), edge_dst_col.clone()),
         };
 
-        let left_idx = input_plan
-            .schema()
-            .index_of(&source_col)
-            .map_err(|e| anyhow!("input plan missing source vid column `{source_col}`: {e}"))?;
-        let right_idx = catalog_plan
-            .schema()
-            .index_of(&right_key)
-            .map_err(|e| anyhow!("CatalogEdgeScanExec missing `{right_key}`: {e}"))?;
+        let left_idx = input_plan.schema().index_of(&source_col).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("input plan missing source vid column `{source_col}`: {e}"),
+                e,
+            )
+        })?;
+        let right_idx = catalog_plan.schema().index_of(&right_key).map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("CatalogEdgeScanExec missing `{right_key}`: {e}"),
+                e,
+            )
+        })?;
         let on: Vec<(
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
             Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -4071,8 +4653,12 @@ impl HybridPhysicalPlanner {
             if name == &right_key {
                 continue;
             }
-            let expr = col_expr(name, &join_schema)
-                .map_err(|e| anyhow!("plan_traverse_virtual_edge projection: {e}"))?;
+            let expr = col_expr(name, &join_schema).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("plan_traverse_virtual_edge projection: {e}"),
+                    e,
+                )
+            })?;
             let out_name = if name == &target_src_col {
                 target_vid_name.clone()
             } else {
@@ -4081,8 +4667,12 @@ impl HybridPhysicalPlanner {
             projection_exprs.push((expr, out_name));
         }
         let projected: Arc<dyn ExecutionPlan> = Arc::new(
-            ProjectionExec::try_new(projection_exprs, join_plan)
-                .map_err(|e| anyhow!("plan_traverse_virtual_edge projection: {e}"))?,
+            ProjectionExec::try_new(projection_exprs, join_plan).map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("plan_traverse_virtual_edge projection: {e}"),
+                    e,
+                )
+            })?,
         );
 
         let mut plan = if uni_common::core::schema::is_virtual_label_id(target_label_id) {
@@ -4116,7 +4706,7 @@ impl HybridPhysicalPlanner {
                 variable_kinds.insert(sv.to_string(), VariableKind::edge_for(false));
             }
             let ctx = TranslationContext {
-                statement_time: self.statement_time,
+                statement_time: self.graph_ctx.statement_time(),
                 parameters: self.params.clone(),
                 variable_kinds,
                 ..Default::default()
@@ -4199,7 +4789,7 @@ impl HybridPhysicalPlanner {
                 uni_store::backend::types::Scalar::Str(ext_id),
             )
             .to_sql()
-            .map_err(|e| anyhow!("ext_id pushdown: {e}"))?;
+            .map_err(|e| crate::typed_error::anyhow_with(format!("ext_id pushdown: {e}"), e))?;
             scan_exec = scan_exec.with_extra_lance_filter(lance);
         }
         let mut scan_plan: Arc<dyn ExecutionPlan> = Arc::new(scan_exec);
@@ -4223,7 +4813,9 @@ impl HybridPhysicalPlanner {
 
     /// The traversal's source planned as an all-vertex scan restricted to the
     /// vertices with an edge of `edge_type_ids` along `direction`, when that
-    /// cannot change the traversal's rows; `None` when it can.
+    /// cannot change the traversal's rows; declined (`edge_source.*`) when it
+    /// can, and `None` when the input is not the traversal's own unfiltered
+    /// `ScanAll` (not a candidate).
     ///
     /// Restricting is sound exactly when the source is an unfiltered,
     /// non-optional `ScanAll` of `source_variable` and the traversal drops a
@@ -4244,7 +4836,7 @@ impl HybridPhysicalPlanner {
         is_variable_length: bool,
         optional: bool,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<Option<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>>> {
         let LogicalPlan::ScanAll {
             variable,
             filter: None,
@@ -4261,7 +4853,13 @@ impl HybridPhysicalPlanner {
                 .iter()
                 .any(|&t| uni_common::core::edge_type::is_virtual_edge_type(t))
         {
-            return Ok(None);
+            // Not the traversal's own source scan: not a candidate.
+            if variable != source_variable {
+                return Ok(None);
+            }
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("edge_source.traversal_shape"),
+            )));
         }
         self.plan_scan_all_restricted(
             variable,
@@ -4270,7 +4868,7 @@ impl HybridPhysicalPlanner {
             all_properties,
             Some((edge_type_ids, direction)),
         )
-        .map(Some)
+        .map(|plan| Some(crate::query::diagnostics::Rewrite::Applied(plan)))
     }
 
     /// Plan a graph traversal.
@@ -4302,19 +4900,23 @@ impl HybridPhysicalPlanner {
         qpp_inner_source: Option<&str>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let adj_direction = convert_direction(direction.clone());
-        let input_plan = match self.plan_edge_driven_source(
-            input,
-            source_variable,
-            edge_type_ids,
-            adj_direction,
-            is_variable_length,
-            optional,
-            all_properties,
-        )? {
+        let input_plan = match self
+            .plan_edge_driven_source(
+                input,
+                source_variable,
+                edge_type_ids,
+                adj_direction,
+                is_variable_length,
+                optional,
+                all_properties,
+            )?
+            .and_then(|rewrite| self.accept(rewrite))
+        {
             Some(plan) => plan,
-            None => self.plan_internal(input, all_properties)?,
+            None => {
+                self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?
+            }
         };
-        let input_plan = tag_optional_source(input_plan, optional, optional_pattern_vars);
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
 
         // M5b.3 — virtual edge-type dispatch. When the relationship type
@@ -4395,7 +4997,13 @@ impl HybridPhysicalPlanner {
                 } else {
                     all_properties
                         .get(edge_var)
-                        .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+                        .map(|props| {
+                            props
+                                .iter()
+                                .filter(|p| is_edge_property(p))
+                                .cloned()
+                                .collect()
+                        })
                         .unwrap_or_default()
                 }
             } else {
@@ -4486,7 +5094,7 @@ impl HybridPhysicalPlanner {
             // For the traverse path, always use _all_props (not overflow_json) as
             // the CypherValue source since get_property_value handles _all_props directly.
             let target_label_props = if !target_label_name_str.is_empty() {
-                self.schema.properties.get(target_label_name_str)
+                self.schema.label_properties(target_label_name_str)
             } else {
                 None
             };
@@ -4628,6 +5236,8 @@ impl HybridPhysicalPlanner {
             ))
         } else {
             // Variable-length traversal
+            let max_hops =
+                Self::supported_hops(min_hops, max_hops, qpp_steps.map_or(1, <[_]>::len))?;
             if edge_type_ids.is_empty() {
                 // No edge types - for min_hops=0, we can still emit zero-length paths
                 // Use BindZeroLengthPath to create path with just the source node
@@ -4897,7 +5507,7 @@ impl HybridPhysicalPlanner {
                 );
             }
             let ctx = TranslationContext {
-                statement_time: self.statement_time,
+                statement_time: self.graph_ctx.statement_time(),
                 parameters: self.params.clone(),
                 variable_labels,
                 variable_kinds,
@@ -4944,8 +5554,8 @@ impl HybridPhysicalPlanner {
         all_properties: &HashMap<String, HashSet<String>>,
         scope_match_variables: &HashSet<String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
-        let input_plan = tag_optional_source(input_plan, optional, optional_pattern_vars);
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction.clone());
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
@@ -4964,7 +5574,7 @@ impl HybridPhysicalPlanner {
                 .map(|props| {
                     props
                         .iter()
-                        .filter(|p| *p != "*" && *p != STRUCT_ONLY_SENTINEL)
+                        .filter(|p| is_edge_property(p))
                         .cloned()
                         .collect()
                 })
@@ -5011,7 +5621,13 @@ impl HybridPhysicalPlanner {
         // Extract target vertex properties
         let mut target_properties: Vec<String> = all_properties
             .get(target_variable)
-            .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+            .map(|props| {
+                props
+                    .iter()
+                    .filter(|p| *p != "*" && *p != EDGE_IDENTITY && *p != NODE_IDENTITY)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         // Always include _all_props so post-traverse filters can rewrite
@@ -5078,6 +5694,35 @@ impl HybridPhysicalPlanner {
         Ok(result_plan)
     }
 
+    /// The upper hop bound the path automaton can hold, given the pattern's.
+    ///
+    /// A bound past the limit is lowered to it, by whole repetitions of
+    /// `hops_per_iteration`; the search reports it if that cut anything off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `min_hops` is past the limit: every path asked for
+    /// is then longer than any the search can list, so an empty answer would
+    /// claim something it did not check.
+    fn supported_hops(
+        min_hops: usize,
+        max_hops: usize,
+        hops_per_iteration: usize,
+    ) -> Result<usize> {
+        use crate::query::df_graph::nfa::MAX_NFA_HOPS;
+        if max_hops <= MAX_NFA_HOPS || min_hops > max_hops {
+            return Ok(max_hops.min(MAX_NFA_HOPS));
+        }
+        let limit = MAX_NFA_HOPS - MAX_NFA_HOPS % hops_per_iteration.max(1);
+        if min_hops > limit {
+            anyhow::bail!(
+                "Variable-length pattern asks for at least {min_hops} hops; \
+                 the most a path can have is {limit}"
+            );
+        }
+        Ok(limit)
+    }
+
     /// Plan a schemaless edge traversal with variable-length paths (TraverseMainByType VLP).
     ///
     /// This is used for VLP patterns on edges without a schema-defined type that must query the main edges table.
@@ -5095,12 +5740,14 @@ impl HybridPhysicalPlanner {
         max_hops: usize,
         path_variable: Option<&str>,
         optional: bool,
+        optional_pattern_vars: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
         edge_filter_expr: Option<&Expr>,
         path_mode: &crate::query::df_graph::nfa::PathMode,
         scope_match_variables: &HashSet<String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction);
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
@@ -5111,7 +5758,13 @@ impl HybridPhysicalPlanner {
         // Extract target vertex properties
         let mut target_properties: Vec<String> = all_properties
             .get(target_variable)
-            .map(|props| props.iter().filter(|p| *p != "*").cloned().collect())
+            .map(|props| {
+                props
+                    .iter()
+                    .filter(|p| *p != "*" && *p != EDGE_IDENTITY && *p != NODE_IDENTITY)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         // Always include _all_props so post-traverse filters can rewrite
@@ -5193,11 +5846,8 @@ impl HybridPhysicalPlanner {
         optional_pattern_vars: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = if optional {
-            self.plan_tagging_optional_entry(input, optional_pattern_vars, all_properties)?
-        } else {
-            self.plan_internal(input, all_properties)?
-        };
+        let input_plan =
+            self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
         let adj_direction = convert_direction(direction);
         let source_col = format!("{}._vid", source_variable);
@@ -5246,16 +5896,32 @@ impl HybridPhysicalPlanner {
         )))
     }
 
-    /// Plan the input of an OPTIONAL `shortestPath`, tagging the rows that
-    /// enter the clause.
+    /// Plans the input of a step, tagging the rows entering its clause when the
+    /// clause is an `OPTIONAL MATCH`.
+    fn plan_optional_input(
+        &self,
+        input: &LogicalPlan,
+        optional: bool,
+        clause_vars: &HashSet<String>,
+        all_properties: &HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if optional {
+            self.plan_tagging_optional_entry(input, clause_vars, all_properties)
+        } else {
+            self.plan_internal(input, all_properties)
+        }
+    }
+
+    /// Plan the input of a step of an `OPTIONAL MATCH`, or of the filter that
+    /// closes it, tagging the rows that enter the clause.
     ///
-    /// An endpoint the clause scans for itself is cross-joined onto the
-    /// entering rows, so one entering row reaches the operator as one row per
-    /// candidate. The closing `OptionalFilterExec` must decide per *entering*
-    /// row, which only a tag applied before those cross joins identifies:
-    /// grouping by the bound node ids instead merges entering rows that bind
-    /// the same node (`UNWIND [1, 1] AS x MATCH (a) OPTIONAL MATCH …` would keep
-    /// one NULL row of two). Walks the left spine of cross joins past each
+    /// A node the clause scans for itself is cross-joined onto the entering
+    /// rows, so one entering row reaches the operator as one row per candidate.
+    /// The closing `OptionalFilterExec` must decide per *entering* row, which
+    /// only a tag applied before those cross joins identifies: grouping by the
+    /// bound node ids instead merges entering rows that bind the same nodes, or
+    /// none (`UNWIND [1, 1] AS x OPTIONAL MATCH (b:B) WHERE b.v > x` kept one
+    /// NULL row of two). Walks the left spine of cross joins past each
     /// right side that binds one of `clause_vars`, tags what is left, and
     /// rebuilds the joins as `plan_internal` would. `tag_optional_source`
     /// declines to tag a subtree that still binds a clause variable, so an
@@ -5298,21 +5964,23 @@ impl HybridPhysicalPlanner {
         // OPTIONAL MATCH (LeftOuter/RightOuter HashJoin) when the predicate is
         // a pure equi-join — see try_plan_cross_join_as_hash_join for the
         // safety conditions.
-        if let Some(plan) =
+        if let Some(rewrite) =
             self.try_plan_exists_as_join(input, predicate, optional_variables, all_properties)?
+            && let Some(plan) = self.accept(rewrite)
         {
             return Ok(plan);
         }
-        if let LogicalPlan::CrossJoin { left, right } = input
-            && let Some(plan) = self.try_plan_cross_join_as_hash_join(
+        if let LogicalPlan::CrossJoin { left, right } = input {
+            let rewrite = self.try_plan_cross_join_as_hash_join(
                 left,
                 right,
                 predicate,
                 optional_variables,
                 all_properties,
-            )?
-        {
-            return Ok(plan);
+            )?;
+            if let Some(plan) = self.accept(rewrite) {
+                return Ok(plan);
+            }
         }
 
         // `ANY(x IN n.p WHERE x IN …)` and a `CONTAINS` on a JSON path stay
@@ -5348,7 +6016,12 @@ impl HybridPhysicalPlanner {
                 hint,
                 Some(predicate),
             )?,
-            None => self.plan_internal(input, all_properties)?,
+            None => self.plan_optional_input(
+                input,
+                !optional_variables.is_empty(),
+                optional_variables,
+                all_properties,
+            )?,
         };
         let input_width = input_plan.schema().fields().len();
         // An unresolved `startNode(r)` in the predicate reads `r`'s endpoint
@@ -5408,8 +6081,9 @@ impl HybridPhysicalPlanner {
 
     /// Issue #53 optimization: try to convert Filter(CrossJoin(L, R), pred) into
     /// HashJoinExec when `pred` contains an equi-join condition across the two
-    /// sides. Returns `Ok(None)` (fall through to FilterExec) when the pattern
-    /// doesn't apply or when join key types can't be unified.
+    /// sides. Declines (and the caller falls through to `FilterExec`) when
+    /// the pattern doesn't apply or when join key types can't be unified; the
+    /// decline carries the reason (`hash_join.*`).
     ///
     /// Left/right-only conjuncts are pushed into a wrapper `Filter` over each
     /// subtree before planning, so nested CrossJoins re-trigger the same
@@ -5421,7 +6095,7 @@ impl HybridPhysicalPlanner {
         predicate: &Expr,
         optional_variables: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 
@@ -5430,7 +6104,9 @@ impl HybridPhysicalPlanner {
         let cls = classify_join_predicate(predicate, &left_vars, &right_vars);
 
         if cls.equi_pairs.is_empty() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("hash_join.no_equi_predicate"),
+            ));
         }
 
         // Determine join type from optional_variables.
@@ -5457,7 +6133,11 @@ impl HybridPhysicalPlanner {
             (true, true) => JoinType::Inner,
             (true, false) => JoinType::Left,
             (false, true) => JoinType::Right,
-            (false, false) => return Ok(None), // optional vars on both sides — bail
+            (false, false) => {
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("hash_join.optional_both_sides"),
+                ));
+            } // optional vars on both sides — bail
         };
 
         // For outer joins: only safe when the predicate is purely equi-joins
@@ -5465,7 +6145,9 @@ impl HybridPhysicalPlanner {
         if !matches!(join_type, JoinType::Inner)
             && (!cls.left_only.is_empty() || !cls.right_only.is_empty() || cls.residual.is_some())
         {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("hash_join.outer_non_equi"),
+            ));
         }
 
         // UNWIND IN-list scan pushdown (issue #54 part 3) is now handled
@@ -5564,7 +6246,9 @@ impl HybridPhysicalPlanner {
                 let r_phys = right_compiler.compile(r_expr, &right_schema)?;
                 let Some(key) = unify_join_key_types(l_phys, r_phys, &left_schema, &right_schema)
                 else {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("hash_join.key_types"),
+                    ));
                 };
                 if key.needs_recheck {
                     rechecks.push(Expr::BinaryOp {
@@ -5586,21 +6270,23 @@ impl HybridPhysicalPlanner {
         // through to HashJoinExec for RIGHT outer, non-Scan probes, or
         // computed (non-Column) join keys.
         // `VidLookupJoinExec` compares non-anchor pairs by exact `ScalarValue`
-        // equality, which is only Cypher equality on a same-dtype exact key —
-        // a pair that needs re-checking needs `HashJoinExec`'s join filter.
+        // equality, which is only Cypher equality on a type that has a key
+        // domain — a pair that needs re-checking needs `HashJoinExec`'s join filter.
         if matches!(join_type, JoinType::Inner | JoinType::Left)
             && cls.residual.is_none()
             && rechecks.is_empty()
-            && let Some(plan) = self.try_emit_vid_lookup_join(
+        {
+            let rewrite = self.try_emit_vid_lookup_join(
                 &cls.equi_pairs,
                 join_type,
                 &left_plan,
                 &right_plan,
                 &left_with_filter,
                 &right_with_filter,
-            )?
-        {
-            return Ok(Some(plan));
+            )?;
+            if let Some(plan) = self.accept(rewrite) {
+                return Ok(crate::query::diagnostics::Rewrite::Applied(plan));
+            }
         }
 
         // A7: sideways information passing. When one side is a scan joined on
@@ -5611,14 +6297,15 @@ impl HybridPhysicalPlanner {
         // INNER join can carry one (outer joins bailed earlier).
         let lookup = if matches!(join_type, JoinType::Inner | JoinType::Left) && rechecks.is_empty()
         {
-            self.try_emit_property_lookup_join(
+            let rewrite = self.try_emit_property_lookup_join(
                 &cls.equi_pairs,
                 join_type,
                 &left_plan,
                 &right_plan,
                 &left_with_filter,
                 &right_with_filter,
-            )?
+            )?;
+            self.accept(rewrite)
         } else {
             None
         };
@@ -5664,13 +6351,12 @@ impl HybridPhysicalPlanner {
             let state = session.state();
             let compiler = self.expr_compiler(&state, Some(&merged_ctx));
             let physical_residual = compiler.compile_predicate(&residual, &join_schema)?;
-            return Ok(Some(Arc::new(FilterExec::try_new(
-                physical_residual,
-                join,
-            )?)));
+            return Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+                FilterExec::try_new(physical_residual, join)?,
+            )));
         }
 
-        Ok(Some(join))
+        Ok(crate::query::diagnostics::Rewrite::Applied(join))
     }
 
     /// Plans a filter holding `[NOT] EXISTS { MATCH pattern WHERE p }` as a
@@ -5691,7 +6377,8 @@ impl HybridPhysicalPlanner {
     /// conjunct reading no body variable, are declined: the first needs the
     /// per-row machinery, the second would be evaluated per pair where it
     /// must decide the row once. Everything declined keeps the per-row path,
-    /// so `Ok(None)` is never an error.
+    /// so a decline (`exists_join.*`) is never an error. `None` means the
+    /// filter has no `[NOT] EXISTS` conjunct and so is not a candidate.
     ///
     /// Semantics held: `EXISTS` is never NULL. A NULL join key matches
     /// nothing (`NullEqualsNothing`) and a join condition that is not `true`
@@ -5711,13 +6398,27 @@ impl HybridPhysicalPlanner {
         predicate: &Expr,
         optional_variables: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        use crate::query::planner::{QueryPlanner, WhereScope};
+    ) -> Result<Option<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>>> {
+        use crate::query::planner::WhereScope;
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 
-        if !optional_variables.is_empty() || !exists_join_enabled() {
+        // Not a candidate at all without a `[NOT] EXISTS { … }` conjunct.
+        if !split_and_conjuncts(predicate)
+            .iter()
+            .any(is_exists_subquery_conjunct)
+        {
             return Ok(None);
+        }
+        if !exists_join_enabled() {
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.disabled"),
+            )));
+        }
+        if !optional_variables.is_empty() {
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.optional_filter"),
+            )));
         }
         let conjuncts = split_and_conjuncts(predicate);
         let outer_vars = collect_plan_variables(input);
@@ -5726,29 +6427,39 @@ impl HybridPhysicalPlanner {
             .enumerate()
             .find_map(|(i, c)| exists_join_shape(c, &outer_vars).map(|s| (i, s)))
         else {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.shape"),
+            )));
         };
 
         // The body: its pattern, filtered by the conjuncts that read it alone.
-        let planner = QueryPlanner::new(Arc::clone(&self.schema));
+        let planner = self.graph_ctx.subquery_planner(&self.schema);
         let mut body_scope = Vec::new();
         let Ok(body) =
             planner.plan_pattern_scoped(shape.pattern, &[], &mut body_scope, &HashMap::new())
         else {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.body_unplannable"),
+            )));
         };
         let body = match and_combine(shape.body_only.clone()) {
             Some(own) => {
                 match planner.plan_where_clause(&own, body, &body_scope, WhereScope::Mandatory) {
                     Ok(filtered) => filtered,
-                    Err(_) => return Ok(None),
+                    Err(_) => {
+                        return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                            crate::query::diagnostics::Decline::new("exists_join.body_unplannable"),
+                        )));
+                    }
                 }
             }
             None => body,
         };
         let body_vars = collect_plan_variables(&body);
         if !body_vars.is_disjoint(&outer_vars) {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.name_clash"),
+            )));
         }
         let condition = and_combine(shape.condition.clone()).expect("a join condition");
 
@@ -5790,7 +6501,9 @@ impl HybridPhysicalPlanner {
             .iter()
             .any(|f| outer_schema.field_with_name(f.name()).is_ok())
         {
-            return Ok(None);
+            return Ok(Some(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("exists_join.name_clash"),
+            )));
         }
 
         // Hash keys from the cross-side equalities; the rest of the condition,
@@ -5872,7 +6585,7 @@ impl HybridPhysicalPlanner {
                 false,
             )?)
         };
-        Ok(Some(join))
+        Ok(Some(crate::query::diagnostics::Rewrite::Applied(join)))
     }
 
     /// Build the join filter that re-checks equi-pairs keyed by a bucket key.
@@ -5936,7 +6649,7 @@ impl HybridPhysicalPlanner {
 
     /// Issue #55 PR #5+#6: detect the cross-MATCH dynamic VID-filter pushdown
     /// pattern and emit `VidLookupJoinExec` instead of `HashJoinExec`.
-    /// Returns `Ok(None)` for any pattern that doesn't match — the caller
+    /// Declines (`vid_lookup.*`) any pattern that doesn't match — the caller
     /// falls through to the standard HashJoin emission.
     ///
     /// Pattern recognised:
@@ -5957,14 +6670,16 @@ impl HybridPhysicalPlanner {
         right_plan: &Arc<dyn ExecutionPlan>,
         left_logical: &LogicalPlan,
         right_logical: &LogicalPlan,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::df_graph::vid_lookup_join::{
             EquiPair, ProbeSide, VidJoinKind, VidLookupJoinExec,
         };
         use datafusion::physical_expr::expressions::Column;
 
         if equi_pairs.is_empty() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.no_equi_pairs"),
+            ));
         }
 
         // 1. Find the anchor pair: the one where the probe side is
@@ -5984,7 +6699,9 @@ impl HybridPhysicalPlanner {
             }
         }
         let Some((anchor_pair_idx, probe_side)) = anchor_idx else {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.no_vid_anchor"),
+            ));
         };
 
         let probe_plan = match probe_side {
@@ -6033,7 +6750,9 @@ impl HybridPhysicalPlanner {
         // introduced it.
         let probe_plan = Self::unwrap_optional_scan(probe_plan);
         if crate::query::df_graph::vid_lookup_join::probe_scan(&probe_plan).is_none() {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.probe_not_scan"),
+            ));
         }
 
         // 3. Compile every equi-pair's expressions against their respective
@@ -6059,7 +6778,9 @@ impl HybridPhysicalPlanner {
                 r_phys.downcast_ref::<Column>(),
             ) else {
                 // Computed expression on either side → bail to HashJoinExec.
-                return Ok(None);
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("vid_lookup.computed_key"),
+                ));
             };
             compiled.push(EquiPair {
                 left_col_idx: l_col.index(),
@@ -6085,7 +6806,9 @@ impl HybridPhysicalPlanner {
             datafusion::arrow::datatypes::DataType::UInt64
                 | datafusion::arrow::datatypes::DataType::Int64
         ) {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("vid_lookup.anchor_type"),
+            ));
         }
 
         // 5. Reorder so the anchor pair is at index 0 (operator's invariant).
@@ -6104,7 +6827,11 @@ impl HybridPhysicalPlanner {
         let join_kind = match (join_type, probe_side) {
             (JoinType::Inner, _) => VidJoinKind::Inner,
             (JoinType::Left, ProbeSide::Right) => VidJoinKind::Left,
-            _ => return Ok(None),
+            _ => {
+                return Ok(crate::query::diagnostics::Rewrite::Declined(
+                    crate::query::diagnostics::Decline::new("vid_lookup.join_type"),
+                ));
+            }
         };
 
         drop(session);
@@ -6117,18 +6844,14 @@ impl HybridPhysicalPlanner {
             ProbeSide::Right => (left_plan.clone(), probe_plan.clone()),
         };
 
-        Ok(Some(Arc::new(VidLookupJoinExec::try_new(
-            final_left,
-            final_right,
-            probe_side,
-            compiled,
-            join_kind,
-        )?)))
+        Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+            VidLookupJoinExec::try_new(final_left, final_right, probe_side, compiled, join_kind)?,
+        )))
     }
 
     /// A7: emit `PropertyLookupJoinExec` for an equi-join whose probe side is
-    /// a scan keyed on an indexed property. Returns `Ok(None)` for any shape it
-    /// does not take; the caller then emits the hash join.
+    /// a scan keyed on an indexed property. Declines (`property_lookup.*`) any
+    /// shape it does not take; the caller then emits the hash join.
     ///
     /// Conditions, each of which keeps the rewrite exact (see the module docs
     /// of `property_lookup_join`):
@@ -6156,7 +6879,7 @@ impl HybridPhysicalPlanner {
         right_plan: &Arc<dyn ExecutionPlan>,
         left_logical: &LogicalPlan,
         right_logical: &LogicalPlan,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    ) -> Result<crate::query::diagnostics::Rewrite<Arc<dyn ExecutionPlan>>> {
         use crate::query::df_graph::property_lookup_join::{
             LookupKeyType, ProbeKey, PropertyLookupJoinExec, probe_scan,
         };
@@ -6172,7 +6895,9 @@ impl HybridPhysicalPlanner {
             .iter()
             .any(|(l, r)| is_property_key(l) || is_property_key(r))
         {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("property_lookup.no_property_key"),
+            ));
         }
 
         // Compile every pair to (left column, right column); any computed key
@@ -6202,12 +6927,16 @@ impl HybridPhysicalPlanner {
                     l_phys.downcast_ref::<Column>(),
                     r_phys.downcast_ref::<Column>(),
                 ) else {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("property_lookup.computed_key"),
+                    ));
                 };
                 if left_schema.field(l_col.index()).data_type()
                     != right_schema.field(r_col.index()).data_type()
                 {
-                    return Ok(None);
+                    return Ok(crate::query::diagnostics::Rewrite::Declined(
+                        crate::query::diagnostics::Decline::new("property_lookup.key_types"),
+                    ));
                 }
                 compiled.push(EquiPair {
                     left_col_idx: l_col.index(),
@@ -6303,7 +7032,9 @@ impl HybridPhysicalPlanner {
         let Some((anchor_idx, probe_side, probe_plan, join_kind, probe_key, _)) =
             candidates.into_iter().next()
         else {
-            return Ok(None);
+            return Ok(crate::query::diagnostics::Rewrite::Declined(
+                crate::query::diagnostics::Decline::new("property_lookup.no_probe_scan"),
+            ));
         };
 
         let mut pairs = compiled;
@@ -6312,9 +7043,9 @@ impl HybridPhysicalPlanner {
             ProbeSide::Left => (probe_plan, right_plan.clone()),
             ProbeSide::Right => (left_plan.clone(), probe_plan),
         };
-        Ok(Some(Arc::new(PropertyLookupJoinExec::try_new(
-            left, right, probe_side, pairs, join_kind, probe_key,
-        )?)))
+        Ok(crate::query::diagnostics::Rewrite::Applied(Arc::new(
+            PropertyLookupJoinExec::try_new(left, right, probe_side, pairs, join_kind, probe_key)?,
+        )))
     }
 
     /// Peels the `wrap_optional` wrapper off a probe plan, if that is exactly what
@@ -6510,10 +7241,7 @@ impl HybridPhysicalPlanner {
                     for (_, field_name) in &expanded_fields {
                         let prop_name = &field_name[prefix.len()..];
                         struct_args.push(lit(prop_name.to_string()));
-                        // Use Column::from_name to avoid dot-parsing (b._vid != table b, col _vid)
-                        struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                            field_name.as_str(),
-                        )));
+                        struct_args.push(Self::entity_property_column(&schema, field_name));
                     }
 
                     let struct_expr = match ["_vid", "_eid"].iter().find(|id| {
@@ -6529,18 +7257,15 @@ impl HybridPhysicalPlanner {
                     };
                     let df_schema =
                         datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
-                    let session = self.session_ctx.read();
-                    let state_ref = session.state();
-                    let resolved_expr = Self::resolve_udfs(&struct_expr, &state_ref)?;
+                    // `state`, from the guard taken above: locking the session
+                    // again here would deadlock behind a queued writer.
+                    let resolved_expr = Self::resolve_udfs(&struct_expr, &state)?;
 
                     use datafusion::physical_planner::PhysicalPlanner;
                     let phys_planner =
                         datafusion::physical_planner::DefaultPhysicalPlanner::default();
-                    let physical_struct_expr = phys_planner.create_physical_expr(
-                        &resolved_expr,
-                        &df_schema,
-                        &state_ref,
-                    )?;
+                    let physical_struct_expr =
+                        phys_planner.create_physical_expr(&resolved_expr, &df_schema, &state)?;
 
                     let name = alias.clone().unwrap_or_else(|| var_name.clone());
                     exprs.push((physical_struct_expr, name.clone()));
@@ -6578,7 +7303,7 @@ impl HybridPhysicalPlanner {
                 );
             }
 
-            let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+            let name = alias.clone().unwrap_or_else(|| expr.column_name());
             exprs.push((physical_expr, name));
         }
 
@@ -6591,6 +7316,12 @@ impl HybridPhysicalPlanner {
     /// A bare name is an exact column of the input (the Locy planner reads a
     /// node through its `._vid` column, a relationship through its `._eid`).
     /// Other expressions are compiled normally, then CAST to target type if needed.
+    ///
+    /// Raw `Bytes` are encoded here, so a `LargeBinary` column of a rule body
+    /// always holds encoded values. A marker could not say it: the clauses of
+    /// one rule can fill a column with a declared `Bytes` property and with a
+    /// stored Cypher value, and the facts have the one schema the rule
+    /// declares.
     fn plan_locy_project(
         &self,
         input: &LogicalPlan,
@@ -6627,7 +7358,9 @@ impl HybridPhysicalPlanner {
                 // A column declared as a Cypher value (a generator output,
                 // say) is encoded, so the rule's facts carry the declared
                 // type.
-                let col_expr = if target_type == Some(&DataType::LargeBinary)
+                let col_expr = if uni_common::arrow_value::is_raw_bytes(field) {
+                    encode_raw_bytes(col_expr)
+                } else if target_type == Some(&DataType::LargeBinary)
                     && field.data_type() != &DataType::LargeBinary
                 {
                     crate::query::df_graph::expr_compiler::to_cypher_value_expr(col_expr)
@@ -6677,7 +7410,7 @@ impl HybridPhysicalPlanner {
 
             // Generic expression compilation (property access, literals, etc.)
             let compiler = self.expr_compiler(&state, Some(&ctx));
-            let physical_expr = compiler.compile(expr, &schema)?;
+            let physical_expr = compile_with_encoded_bytes(&compiler, expr, &schema)?;
 
             // CAST if the compiled expression's output type doesn't match target.
             // Skip coercion when actual is a string type but target is numeric
@@ -6726,7 +7459,7 @@ impl HybridPhysicalPlanner {
                 physical_expr
             };
 
-            let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+            let name = alias.clone().unwrap_or_else(|| expr.column_name());
             exprs.push((physical_expr, name));
         }
 
@@ -6749,22 +7482,18 @@ impl HybridPhysicalPlanner {
         outputs: &[String],
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let entry = uni_plugin::QName::candidate_splits(name)
-            .find_map(|q| {
-                self.plugin_registry.locy_generator(&q).or_else(|| {
-                    crate::query::df_udfs_plugin::current_session_plugin_registry()
-                        .and_then(|r| r.locy_generator(&q))
-                })
-            })
-            .ok_or_else(|| anyhow!("generator '{name}' is not registered"))?;
+        let entry = crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
+            uni_plugin::QName::candidate_splits(name).find_map(|q| r.locy_generator(&q))
+        })
+        .ok_or_else(|| anyhow!("generator '{name}' is not registered"))?;
         let signature = entry.generator.signature();
-        if signature.args.len() != args.len() || signature.outputs.len() != outputs.len() {
+        let callee =
+            uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Generator, name);
+        uni_plugin::call::check_type_count(&callee, &signature.args, args.len())?;
+        if signature.outputs.len() != outputs.len() {
             return Err(anyhow!(
-                "generator '{name}' takes {} argument(s) and binds {} output(s), \
-                 but is called with {} and binds {}",
-                signature.args.len(),
+                "generator '{name}' binds {} output(s), but the call names {}",
                 signature.outputs.len(),
-                args.len(),
                 outputs.len()
             ));
         }
@@ -6777,9 +7506,17 @@ impl HybridPhysicalPlanner {
         let compiler = self.expr_compiler(&state, Some(&ctx));
         let physical_args = args
             .iter()
-            .zip(&signature.args)
-            .map(|(arg, declared)| {
-                let expr = compiler.compile(arg, &schema)?;
+            .enumerate()
+            .map(|(arg_index, arg)| {
+                // The count was checked, so every argument has a declaration.
+                let declared = uni_plugin::convert::declared_arg_type(&signature.args, arg_index)
+                    .unwrap_or(&uni_plugin::traits::scalar::ArgType::CypherValue);
+                let expr = match declared {
+                    uni_plugin::traits::scalar::ArgType::CypherValue => {
+                        compile_with_encoded_bytes(&compiler, arg, &schema)?
+                    }
+                    _ => compiler.compile(arg, &schema)?,
+                };
                 let actual = expr.data_type(schema.as_ref())?;
                 Ok(match declared {
                     uni_plugin::traits::scalar::ArgType::CypherValue
@@ -6787,8 +7524,21 @@ impl HybridPhysicalPlanner {
                     {
                         crate::query::df_graph::expr_compiler::to_cypher_value_expr(expr)
                     }
-                    uni_plugin::traits::scalar::ArgType::Primitive(dt) if actual != *dt => {
-                        coerce_physical_expr(expr, &actual, dt, schema.as_ref())
+                    // Converted when the batch arrives, under the
+                    // plugin-boundary contract (`LocyGenerateExec`); a type
+                    // that never converts is refused here.
+                    uni_plugin::traits::scalar::ArgType::Primitive(dt)
+                        if uni_plugin::convert::conversion(dt, &actual)
+                            == uni_plugin::convert::Conversion::Refused =>
+                    {
+                        return Err(anyhow::Error::new(uni_plugin::convert::refusal(
+                            uni_plugin::convert::inconvertible_arg_message(
+                                &callee,
+                                uni_plugin::convert::Slot::Arg(arg_index),
+                                dt,
+                                &actual,
+                            ),
+                        )));
                     }
                     _ => expr,
                 })
@@ -6799,7 +7549,9 @@ impl HybridPhysicalPlanner {
             .zip(&signature.outputs)
             .map(|(output, declared)| {
                 let dt = match declared {
-                    uni_plugin::traits::scalar::ArgType::Primitive(dt) => dt.clone(),
+                    uni_plugin::traits::scalar::ArgType::Primitive(dt) => {
+                        uni_plugin::convert::engine_type(dt)
+                    }
                     uni_plugin::traits::scalar::ArgType::CypherValue => DataType::LargeBinary,
                     other => {
                         return Err(anyhow!(
@@ -6840,13 +7592,11 @@ impl HybridPhysicalPlanner {
 
         // Translate group by expressions
         use crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler;
-        let mut group_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
-            Vec::new();
-        // `(group position, aggregate)` for each key emitted through
-        // `_cypher_first_seen` rather than as its canonical key.
-        let mut first_seen_keys: Vec<(usize, Arc<AggregateFunctionExpr>)> = Vec::new();
+        let mut groups = EquivalenceGroups::default();
         for expr in group_by {
-            let name = expr.to_string_repr();
+            let name = expr.column_name();
+            let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &schema);
+            let expr = expr.as_ref();
 
             // Entity variables (Node/Edge) from traversals may not have a direct
             // column — only expanded property columns like "other._vid",
@@ -6871,44 +7621,25 @@ impl HybridPhysicalPlanner {
                 let compiler = self.expr_compiler(&state, Some(&ctx));
                 compiler.compile(expr, &schema)?
             } else {
-                // DateTime/Time struct grouping: group by UTC-normalized values
-                // Two DateTimes with same UTC instant but different offsets should group together
                 let df_schema_ref =
                     datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
                 let df_expr = cypher_expr_to_df(expr, Some(&ctx))?;
                 let df_expr = Self::resolve_udfs(&df_expr, &state)?;
                 let df_expr = crate::query::df_expr::apply_type_coercion(&df_expr, &df_schema_ref)?;
-                let mut df_expr = Self::resolve_udfs(&df_expr, &state)?;
-                if let Ok(expr_type) = df_expr.get_type(&df_schema_ref) {
-                    if uni_common::core::schema::is_datetime_struct(&expr_type) {
-                        // Group by UTC instant (nanos_since_epoch)
-                        df_expr = crate::query::df_expr::extract_datetime_nanos(df_expr);
-                    } else if uni_common::core::schema::is_time_struct(&expr_type) {
-                        // Group by UTC-normalized time
-                        // extract_time_nanos does: nanos_since_midnight - (offset_seconds * 1e9)
-                        df_expr = crate::query::df_expr::extract_time_nanos(df_expr);
-                    }
-                }
+                let df_expr = Self::resolve_udfs(&df_expr, &state)?;
 
                 // Convert logical expression to physical
                 create_physical_expr(&df_expr, &df_schema_ref, state.execution_props())?
             };
-            let (key, first_seen) = equivalence_group_key(
-                physical_expr,
-                &format!("__cypher_first_seen_{}", group_exprs.len()),
-                &schema,
-            )?;
-            if let Some(first_seen) = first_seen {
-                first_seen_keys.push((group_exprs.len(), first_seen));
-            }
-            group_exprs.push((key, name));
+            groups.push(physical_expr, name, &schema)?;
         }
 
-        // For entity variables (Node/Edge) in group_by, also include their
-        // property columns. Properties are functionally dependent on the entity,
-        // so grouping by them is semantically correct and ensures they survive
-        // the aggregation for downstream property access (e.g. RETURN a.name
-        // after WITH a, min(...) AS m).
+        // For entity variables (Node/Edge) in group_by, also carry their
+        // property columns, so that they survive the aggregation for downstream
+        // property access (e.g. RETURN a.name after WITH a, min(...) AS m). An
+        // entity is its id: the other columns are read from the group's first
+        // row. As keys they split an entity whose rows were read with different
+        // properties, or before and after an update.
         for expr in group_by {
             if let Expr::Variable(var_name) = expr
                 && matches!(
@@ -6917,18 +7648,29 @@ impl HybridPhysicalPlanner {
                 )
             {
                 let prefix = format!("{}.", var_name);
+                let walked = format!("{prefix}{COL_FWD}");
+                let ids = [format!("{prefix}_vid"), format!("{prefix}_eid")];
+                let has_id = ids.iter().any(|id| schema.index_of(id).is_ok());
                 for (idx, field) in schema.fields().iter().enumerate() {
-                    if field.name().starts_with(&prefix) {
+                    // Which way the row walked an undirected relationship is
+                    // not the relationship's: `MATCH ()-[r]-() WITH r,
+                    // count(*)` made two groups of each.
+                    if field.name().starts_with(&prefix) && *field.name() != walked {
                         let prop_col: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
                             datafusion::physical_expr::expressions::Column::new(field.name(), idx),
                         );
-                        group_exprs.push((prop_col, field.name().clone()));
+                        let name = field.name().clone();
+                        if has_id && !ids.contains(&name) {
+                            groups.push_dependent(prop_col, name, &schema)?;
+                        } else {
+                            groups.push(prop_col, name, &schema)?;
+                        }
                     }
                 }
             }
         }
 
-        let physical_group_by = PhysicalGroupBy::new_single(group_exprs);
+        let physical_group_by = PhysicalGroupBy::new_single(std::mem::take(&mut groups.keys));
 
         // Pre-compute pattern comprehensions in aggregate arguments
         let (input_plan, schema, rewritten_aggregates) =
@@ -6941,16 +7683,13 @@ impl HybridPhysicalPlanner {
             .into_iter()
             .unzip();
         let num_aggregates = aggr_exprs.len();
-        // First-seen values of CypherValue keys go after the user's
-        // aggregates; the projection below puts each in its key's place.
-        let num_first_seen = first_seen_keys.len();
-        let mut first_seen_slot: HashMap<usize, usize> = HashMap::new();
-        for (j, (group_pos, agg)) in first_seen_keys.into_iter().enumerate() {
-            first_seen_slot.insert(group_pos, num_aggregates + j);
-            aggr_exprs.push(agg);
-            filter_exprs.push(None);
-        }
+        // First-seen values go after the user's aggregates; the projection
+        // below puts each in its column's place.
+        filter_exprs.resize(num_aggregates + groups.first_seen.len(), None);
+        aggr_exprs.append(&mut groups.first_seen);
 
+        // Counted after the entity columns were added, not by `group_by`.
+        let num_group_by = physical_group_by.expr().len();
         let agg_exec = Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             physical_group_by,
@@ -6962,59 +7701,21 @@ impl HybridPhysicalPlanner {
 
         // DataFusion's AggregateExec auto-generates column names from physical
         // expressions (e.g. `count(Int32(1))`), but the logical plan's projection
-        // expects names like `COUNT(n)`. Add a renaming projection to bridge this.
+        // expects `Expr::column_name`. Add a renaming projection to bridge this.
         let agg_schema = agg_exec.schema();
-        // Use actual expanded group-by count (includes entity property columns)
-        // rather than logical group_by.len() which doesn't account for expansion.
-        let num_group_by = agg_schema.fields().len() - num_aggregates - num_first_seen;
-        let mut proj_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
-            Vec::new();
-
-        for (i, field) in agg_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .take(num_group_by + num_aggregates)
-        {
-            // A CypherValue key reads its group's first-seen value.
-            let src = first_seen_slot
-                .get(&i)
-                .map_or(i, |&slot| num_group_by + slot);
-            let mut col_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::Column::new(
-                    agg_schema.field(src).name(),
-                    src,
-                ));
-            if i >= num_group_by && is_sum_aggregate(&aggregates[i - num_group_by]) {
+        let mut proj_exprs = groups.outputs(&agg_schema, num_group_by + num_aggregates);
+        for (aggregate, i) in aggregates.iter().zip(num_group_by..) {
+            let field = agg_schema.field(i);
+            let mut col_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
+                datafusion::physical_expr::expressions::Column::new(field.name(), i),
+            );
+            if is_sum_aggregate(aggregate) {
                 col_expr = sum_of_nothing_is_zero(col_expr, field.data_type())?;
             }
-            let name = if i >= num_group_by {
-                // Rename aggregate column to expected Cypher name
-                aggregate_column_name(&aggregates[i - num_group_by])
-            } else {
-                field.name().clone()
-            };
-            proj_exprs.push((col_expr, name));
+            proj_exprs.push((col_expr, aggregate.column_name()));
         }
 
         Ok(Arc::new(ProjectionExec::try_new(proj_exprs, agg_exec)?))
-    }
-
-    /// Whether `arg` is a DateTime or Time struct, which `min` / `max` must
-    /// read as a whole: reduced to its nanoseconds, the aggregate lost the
-    /// offset and zone, and failed outright ("expected Timestamp(ns) but found
-    /// LargeBinary").
-    fn is_temporal_struct(
-        arg: &datafusion::logical_expr::Expr,
-        schema: &SchemaRef,
-    ) -> Result<bool> {
-        let arg_type = arg.get_type(&datafusion::common::DFSchema::try_from(
-            schema.as_ref().clone(),
-        )?);
-        Ok(arg_type.is_ok_and(|t| {
-            uni_common::core::schema::is_datetime_struct(&t)
-                || uni_common::core::schema::is_time_struct(&t)
-        }))
     }
 
     /// Translate Cypher aggregate expressions to DataFusion.
@@ -7043,6 +7744,13 @@ impl HybridPhysicalPlanner {
             };
 
             let name_lower = name.to_lowercase();
+            let args: Vec<Expr> = args
+                .iter()
+                .map(|arg| {
+                    crate::query::df_graph::raw_bytes_marker::encoded_input(arg, schema)
+                        .into_owned()
+                })
+                .collect();
 
             // Helper to get required first argument
             let get_arg = || -> Result<DfExpr> {
@@ -7093,7 +7801,7 @@ impl HybridPhysicalPlanner {
                 // reject the rest. A string column used to be cast to Int64,
                 // so `sum` over '12' answered 12. An integer column went to
                 // DataFusion's `sum`, which wraps: `i64::MAX + 1` summed to
-                // `i64::MIN`. Cypher's (Neo4j's) stays an exact integer and
+                // `i64::MIN`. Cypher's stays an exact integer and
                 // continues as a float past the 64-bit range.
                 "sum" => {
                     let arg = get_arg()?;
@@ -7120,7 +7828,7 @@ impl HybridPhysicalPlanner {
                     }
                 }
                 // Numerically-stable standard-deviation / variance aggregates
-                // (Neo4j naming `stDev`/`stDevP`; openCypher `stdev`/`stdevp`).
+                // (`stDev`/`stDevP` spelling; openCypher `stdev`/`stdevp`).
                 // DataFusion's implementations use Welford's online algorithm,
                 // so they avoid the catastrophic cancellation of the
                 // `sqrt(avg(x*x) - avg(x)^2)` identity for large means. Inputs
@@ -7143,14 +7851,8 @@ impl HybridPhysicalPlanner {
                     var_pop(Self::coerce_numeric_for_stat(arg, schema))
                 }
                 "min" => {
-                    // Cypher-aware min for LargeBinary columns (mixed types) and
-                    // for a DateTime / Time struct, which it orders by instant
-                    // and returns whole, offset and zone included.
                     let arg = get_arg()?;
-
-                    if self.is_large_binary_col(&arg, schema)
-                        || Self::is_temporal_struct(&arg, schema)?
-                    {
+                    if Self::extreme_needs_values(&arg, schema) {
                         let udaf = Arc::new(crate::query::df_udfs::create_cypher_min_udaf());
                         udaf.call(vec![arg])
                     } else {
@@ -7158,14 +7860,8 @@ impl HybridPhysicalPlanner {
                     }
                 }
                 "max" => {
-                    // Cypher-aware max for LargeBinary columns (mixed types) and
-                    // for a DateTime / Time struct, which it orders by instant
-                    // and returns whole, offset and zone included.
                     let arg = get_arg()?;
-
-                    if self.is_large_binary_col(&arg, schema)
-                        || Self::is_temporal_struct(&arg, schema)?
-                    {
+                    if Self::extreme_needs_values(&arg, schema) {
                         let udaf = Arc::new(crate::query::df_udfs::create_cypher_max_udaf());
                         udaf.call(vec![arg])
                     } else {
@@ -7246,37 +7942,34 @@ impl HybridPhysicalPlanner {
                     // ids that themselves contain dots (e.g. `ai.example`)
                     // resolve as well as single-segment ids. See
                     // `QName::candidate_splits`.
-                    // Resolve against the instance/host registry first, then the
-                    // session-local registry — session-scoped aggregates (e.g.
-                    // registered via `session.finalize_plugin`) live only there,
-                    // mirroring the scalar wiring in `read.rs`. The matched
-                    // registry is threaded into `PluginAggregateUdaf` because its
-                    // accumulator re-fetches the plugin fn from that registry at
-                    // execution time (not from the task-local scope).
-                    let session_registry = crate::current_session_plugin_registry();
-                    let resolved = uni_plugin::QName::candidate_splits(&name_lower).find_map(|q| {
-                        if let Some(e) = self.plugin_registry.aggregate(&q) {
-                            return Some((q, e, Arc::clone(&self.plugin_registry)));
-                        }
-                        if let Some(sr) = session_registry.as_ref()
-                            && let Some(e) = sr.aggregate(&q)
-                        {
-                            return Some((q, e, Arc::clone(sr)));
-                        }
-                        None
-                    });
+                    // Resolved as every plugin surface is
+                    // (`resolve_plugin_in_scope`): the session-local registry
+                    // first — session-scoped aggregates (e.g. registered via
+                    // `session.finalize_plugin`) live only there — then the
+                    // instance registry. The matched registry is threaded into
+                    // `PluginAggregateUdaf` because its accumulator re-fetches
+                    // the plugin fn from that registry at execution time (not
+                    // from the task-local scope).
+                    let resolved = crate::query::df_udfs_plugin::find_plugin_aggregate(
+                        Some(&self.plugin_registry),
+                        name,
+                    );
                     if let Some((qname, entry, registry)) = resolved {
                         let arg_exprs: Vec<DfExpr> = args
                             .iter()
                             .map(|a| cypher_expr_to_df(a, Some(ctx)))
                             .collect::<Result<Vec<_>>>()?;
-                        let udaf = Arc::new(datafusion::logical_expr::AggregateUDF::from(
-                            crate::query::df_udaf_plugin::PluginAggregateUdaf::new(
-                                qname,
-                                registry,
-                                entry.signature.clone(),
-                            ),
-                        ));
+                        let adapter = crate::query::df_udaf_plugin::PluginAggregateUdaf::new(
+                            qname,
+                            registry,
+                            entry.signature.clone(),
+                        );
+                        // A zero-argument aggregate gets a row marker, so its
+                        // accumulator sees each batch's row count.
+                        let arg_exprs = adapter
+                            .call_args(arg_exprs)
+                            .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+                        let udaf = Arc::new(datafusion::logical_expr::AggregateUDF::from(adapter));
                         udaf.call(arg_exprs)
                     } else {
                         return Err(anyhow!("Unsupported aggregate function: {}", name));
@@ -7303,7 +7996,10 @@ impl HybridPhysicalPlanner {
                 }
                 df_agg => {
                     use datafusion::prelude::ExprFunctionExt;
-                    df_agg.distinct().build().map_err(|e| anyhow!("{}", e))?
+                    df_agg
+                        .distinct()
+                        .build()
+                        .map_err(|e| crate::typed_error::anyhow_with(format!("{}", e), e))?
                 }
             };
 
@@ -7547,142 +8243,76 @@ impl HybridPhysicalPlanner {
     }
 
     /// Plan a limit operation.
+    /// Resolve a `Limit`'s counts against this execution's parameters.
+    ///
+    /// A count is a [`CountExpr::Param`] only in a statement planned before
+    /// its parameters existed (`prepare`). Such a plan also left any KNN below
+    /// the limit unsized, so it is sized here, by the planner's own rule, now
+    /// that the counts are known.
+    ///
+    /// [`CountExpr::Param`]: crate::query::planner::CountExpr::Param
+    fn resolve_limit_counts<'p>(
+        &self,
+        input: &'p LogicalPlan,
+        skip: Option<&crate::query::planner::CountExpr>,
+        fetch: Option<&crate::query::planner::CountExpr>,
+    ) -> Result<(
+        std::borrow::Cow<'p, LogicalPlan>,
+        Option<usize>,
+        Option<usize>,
+    )> {
+        use crate::query::planner::{QueryPlanner, resolve_count};
+        let deferred = skip.is_some_and(|c| c.as_const().is_none())
+            || fetch.is_some_and(|c| c.as_const().is_none());
+        let skip = resolve_count(skip, "SKIP", &self.params)?;
+        let fetch = resolve_count(fetch, "LIMIT", &self.params)?;
+        let input = if deferred {
+            std::borrow::Cow::Owned(QueryPlanner::size_knn_from_limit(
+                input.clone(),
+                skip,
+                fetch,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(input)
+        };
+        Ok((input, skip, fetch))
+    }
+
     fn plan_limit(
         &self,
         input: &LogicalPlan,
-        skip: Option<usize>,
-        fetch: Option<usize>,
+        skip: Option<&crate::query::planner::CountExpr>,
+        fetch: Option<&crate::query::planner::CountExpr>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input_plan = self.plan_internal(input, all_properties)?;
-
-        // Handle SKIP via GlobalLimitExec (LocalLimitExec doesn't support offset)
-        if let Some(offset) = skip.filter(|&s| s > 0) {
-            use datafusion::physical_plan::limit::GlobalLimitExec;
-            return Ok(Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)));
-        }
-
-        if let Some(limit) = fetch {
-            // Push the fetch into a sort directly beneath the limit, so
-            // `ORDER BY … LIMIT n` keeps n rows rather than sorting the whole
-            // input and discarding the rest (#213).
-            //
-            // This was tried during the #202 work and **measured as a
-            // regression**: setting the fetch swaps `ExternalSorter`, which
-            // spills, for `TopK`, which does not, and LDBC IC2 failed at
-            // `TopK[0]` with 977.4 MB already allocated.
-            //
-            // Re-measured at SF1 after the scan and both traversals were made
-            // to emit bounded batches (#202, #214, #241). That failure does not
-            // reproduce: 977 MB was a single giant input batch, not `k` rows —
-            // `TopK` holds `k`. IC2 and IC9 complete with the fetch set at a
-            // 1 GiB budget and at 256 MB, ~10% faster warm (min-of-4:
-            // IC2 5046 -> 4535 ms, IC9 41631 -> 37306 ms).
-            //
-            // `TopK` still cannot spill, and that is the standing risk. What is
-            // measured: a large `k` over a large input — 400 000 rows out of
-            // 3M at 512 MB — passes with the fetch and at the same speed
-            // without it, so the gain is a small-`k` effect and the large-`k`
-            // case is no worse. Below ~64 MB the binding constraint on these
-            // queries is the traversal, not the sort.
-            //
-            // Restricted to a `SortExec` immediately below the limit: a fetch
-            // pushed past an operator that changes cardinality would be wrong,
-            // and this is the one shape where it provably is not.
-            let input_plan = Self::push_fetch_into_sort(input_plan, limit);
-            // Offered after the sort pusher, never instead of it: if a
-            // `SortExec` took the fetch, the scan beneath it must still produce
-            // every row for the sort to be correct — and the scan pusher stops
-            // at the sort rather than descending past it, so both can be tried.
-            let input_plan = Self::push_fetch_into_scan(input_plan, limit);
-            Ok(Arc::new(LocalLimitExec::new(input_plan, limit)))
-        } else {
-            // No limit, return input as-is
-            Ok(input_plan)
-        }
+        let (input, skip, fetch) = self.resolve_limit_counts(input, skip, fetch)?;
+        let input_plan = self.plan_internal(&input, all_properties)?;
+        Ok(Self::limit_exec(input_plan, skip, fetch))
     }
 
-    /// Push `limit` into a `SortExec` beneath `plan`, descending through
-    /// projections.
+    /// The limit operator for resolved counts.
     ///
-    /// The sort is rarely the limit's direct child: `RETURN … ORDER BY … LIMIT`
-    /// plans as `Limit -> Projection -> Sort`, so a downcast on the immediate
-    /// input matches nothing. That is not a hypothetical — an earlier version
-    /// of this checked only the direct child, silently pushed no fetch, and the
-    /// SF1 measurements taken to justify it were measuring unmodified code.
+    /// The fetch is pushed into the sort or scan beneath it afterwards, by
+    /// [`crate::query::df_graph::fetch_pushdown`], over the finished plan: a
+    /// push done here, while planning the limit, missed `SKIP` (#361) and the
+    /// alias-propagating copy of this function.
     ///
-    /// Descends only through `ProjectionExec`, which preserves both row count
-    /// and ordering. Anything that changes cardinality would make the pushed
-    /// fetch wrong.
-    /// Offer a `LIMIT` to a bare labelled scan underneath it (#239).
-    ///
-    /// The mirror of [`Self::push_fetch_into_sort`], and guarded the same way:
-    /// it descends through `ProjectionExec` and nothing else, so anything that
-    /// changes how many input rows are needed to produce one output row —
-    /// a filter, a sort, a traversal, a join, an aggregate, a `DISTINCT` — sits
-    /// between the limit and the scan and stops the push. Reaching a
-    /// `GraphScanExec` through projections alone is exactly the case #239 calls
-    /// "a bare labelled scan with a limit and no ordering".
-    ///
-    /// Note this is *not* a `ScanRequest::limit` pushdown, which is unsound:
-    /// that truncates raw rows below MVCC dedup and can return a superseded
-    /// value (see `ScanRequest::with_limit`). `GraphScanExec::with_fetch`
-    /// narrows the `_vid` range walk instead, above the dedup and the L0 merge.
-    fn push_fetch_into_scan(plan: Arc<dyn ExecutionPlan>, limit: usize) -> Arc<dyn ExecutionPlan> {
-        use datafusion::physical_plan::projection::ProjectionExec;
-
-        // Same reasoning as the sort pusher: a zero limit yields nothing above,
-        // so there is no read to save.
-        if limit == 0 {
-            return plan;
+    /// `TopK` cannot spill, which was measured as the standing risk of the
+    /// push when it landed (#213): a large `k` over a large input — 400 000
+    /// rows out of 3M at 512 MB — passed and at the same speed, and LDBC IC2
+    /// and IC9 completed with the fetch set at a 1 GiB budget and at 256 MB.
+    fn limit_exec(
+        input_plan: Arc<dyn ExecutionPlan>,
+        skip: Option<usize>,
+        fetch: Option<usize>,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        match (skip.filter(|&s| s > 0), fetch) {
+            // `LocalLimitExec` does not take an offset.
+            (Some(offset), fetch) => Arc::new(GlobalLimitExec::new(input_plan, offset, fetch)),
+            (None, Some(limit)) => Arc::new(LocalLimitExec::new(input_plan, limit)),
+            (None, None) => input_plan,
         }
-
-        if plan
-            .downcast_ref::<crate::query::df_graph::scan::GraphScanExec>()
-            .is_some()
-        {
-            return plan.with_fetch(Some(limit)).unwrap_or(plan);
-        }
-        if plan.downcast_ref::<ProjectionExec>().is_some()
-            && let [child] = plan.children().as_slice()
-        {
-            let pushed = Self::push_fetch_into_scan(Arc::clone(child), limit);
-            if let Ok(rebuilt) = Arc::clone(&plan).with_new_children(vec![pushed]) {
-                return rebuilt;
-            }
-        }
-        plan
-    }
-
-    fn push_fetch_into_sort(plan: Arc<dyn ExecutionPlan>, limit: usize) -> Arc<dyn ExecutionPlan> {
-        use datafusion::physical_plan::projection::ProjectionExec;
-        use datafusion::physical_plan::sorts::sort::SortExec;
-
-        // `LIMIT 0` must not be pushed. A `SortExec` with `fetch = Some(0)`
-        // builds a `TopK` with `k = 0`, and DataFusion asserts `k > 0`
-        // (`datafusion-physical-plan-53.1.0/src/topk/mod.rs:678`) -- so the
-        // query panics instead of returning an empty result. The
-        // `LocalLimitExec` above already yields nothing for a zero limit, so
-        // there is no work to save by pushing it.
-        //
-        // Caught by the openCypher TCK: `ReturnSkipLimit2[5] ORDER BY with
-        // LIMIT 0 should not generate errors`.
-        if limit == 0 {
-            return plan;
-        }
-
-        if plan.downcast_ref::<SortExec>().is_some() {
-            return plan.with_fetch(Some(limit)).unwrap_or(plan);
-        }
-        if plan.downcast_ref::<ProjectionExec>().is_some()
-            && let [child] = plan.children().as_slice()
-        {
-            let pushed = Self::push_fetch_into_sort(Arc::clone(child), limit);
-            if let Ok(rebuilt) = Arc::clone(&plan).with_new_children(vec![pushed]) {
-                return rebuilt;
-            }
-        }
-        plan
     }
 
     /// Project `plan` down to `cols`, in that order.
@@ -7824,17 +8454,17 @@ impl HybridPhysicalPlanner {
         // Narrowing here rather than teaching the union to reconcile widths
         // also stops the helpers escaping above the union, which is the leak
         // that let a result's columns be named `b._labels` (#190).
-        let (left_plan, right_plan) =
-            match projection_columns(left).or_else(|| projection_columns(right)) {
-                Some(cols) => (
-                    Self::narrow_to_columns(left_plan, &cols)?,
-                    Self::narrow_to_columns(right_plan, &cols)?,
-                ),
-                // No projection to narrow to. Leave both branches alone; the
-                // width/type check below still guards DataFusion's panicking
-                // `union_schema`.
-                None => (left_plan, right_plan),
-            };
+        let projected = projection_columns(left).or_else(|| projection_columns(right));
+        let (left_plan, right_plan) = match &projected {
+            Some(cols) => (
+                Self::narrow_to_columns(left_plan, cols)?,
+                Self::narrow_to_columns(right_plan, cols)?,
+            ),
+            // No projection to narrow to. Leave both branches alone; the
+            // width/type check below still guards DataFusion's panicking
+            // `union_schema`.
+            None => (left_plan, right_plan),
+        };
 
         // Two branches can return the same Cypher type as different Arrow
         // types — most obviously two different labels, whose node structs
@@ -7887,13 +8517,17 @@ impl HybridPhysicalPlanner {
 
         // UNION (without ALL) requires deduplication
         if !all {
+            use crate::query::df_graph::deep_stack_exec::DeepStackExec;
             use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
             // First, coalesce all partitions into one to ensure global deduplication
-            let coalesced = Arc::new(CoalescePartitionsExec::new(union_plan));
+            let coalesced = Arc::new(CoalescePartitionsExec::new(DeepStackExec::if_needed(
+                union_plan,
+                &self.graph_ctx,
+            )));
 
             // Group by all columns to deduplicate
-            plan_equivalence_distinct(coalesced)
+            plan_equivalence_distinct(coalesced, &projected.unwrap_or_default())
         } else {
             // UNION ALL - just return the union
             Ok(union_plan)
@@ -7928,13 +8562,17 @@ impl HybridPhysicalPlanner {
         use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
 
         let input_schema = input.schema();
-        let df_schema = datafusion::common::DFSchema::try_from(input_schema.as_ref().clone())?;
-
         let session = self.session_ctx.read();
         let state = session.state();
 
         // Build translation context with variable kinds if we have a logical plan
         let tx_ctx = context_plan.map(|p| self.translation_context_for_plan(p));
+        // Every expression of a window is compiled as one of a `RETURN` is.
+        let compiler = self.expr_compiler(&state, tx_ctx.as_ref());
+        let compile = |expr: &Expr| {
+            let expr = crate::query::df_graph::raw_bytes_marker::encoded_input(expr, &input_schema);
+            compiler.compile(&expr, &input_schema)
+        };
         // Each window with its OWN required input ordering. Two windows with
         // conflicting ORDER BY (e.g. one ASC, one DESC) cannot share a single
         // SortExec — evaluating the second over the first's ordering silently
@@ -7945,6 +8583,8 @@ impl HybridPhysicalPlanner {
         )> = Vec::new();
         // Output names of the `sum` windows, whose NULL becomes 0 below.
         let mut sum_columns: HashSet<String> = HashSet::new();
+        // Those of the windows that number rows, whose `UInt64` becomes `Int64`.
+        let mut number_columns: HashSet<String> = HashSet::new();
 
         for expr in window_exprs {
             let Expr::FunctionCall {
@@ -8001,19 +8641,12 @@ impl HybridPhysicalPlanner {
                     // Fall through to a registered plugin window function.
                     // Resolve the (possibly dotted) name against the registry via
                     // every namespace/local split, mirroring the aggregate path —
-                    // instance/host registry first, then the session-local one.
-                    let session_registry = crate::current_session_plugin_registry();
-                    let resolved = uni_plugin::QName::candidate_splits(other).find_map(|q| {
-                        if let Some(e) = self.plugin_registry.window(&q) {
-                            return Some((q, e));
-                        }
-                        if let Some(sr) = session_registry.as_ref()
-                            && let Some(e) = sr.window(&q)
-                        {
-                            return Some((q, e));
-                        }
-                        None
-                    });
+                    // the session-local registry first, then the instance one.
+                    let resolved =
+                        crate::resolve_plugin_in_scope(Some(&self.plugin_registry), |r| {
+                            uni_plugin::QName::candidate_splits(other)
+                                .find_map(|q| r.window(&q).map(|e| (q, e)))
+                        });
                     match resolved {
                         Some((qname, entry)) => {
                             let udwf = datafusion::logical_expr::WindowUDF::from(
@@ -8029,32 +8662,24 @@ impl HybridPhysicalPlanner {
                 }
             };
 
+            let row_args: &[Expr] = if matches!(args.as_slice(), [Expr::Wildcard]) {
+                &[]
+            } else {
+                args.as_slice()
+            };
+            let compiled_args = row_args.iter().map(compile).collect::<Result<Vec<_>>>()?;
+
             // `sum` over anything but a float column, and `avg` over anything
             // but a numeric one, fold by Cypher's rules, as the grouped
             // aggregates do: DataFusion's cast below summed the strings '12'
             // and '3' to 15, failed on durations and on every schemaless
             // (encoded) property, and wrapped an integer sum on overflow.
-            let cypher_sum = match (name_lower.as_str(), args.as_slice()) {
-                ("sum" | "avg", [arg]) if !matches!(arg, Expr::Wildcard) => {
-                    use datafusion::arrow::datatypes::DataType as D;
-                    let arg_type = cypher_expr_to_df(arg, tx_ctx.as_ref())?.get_type(&df_schema);
-                    let float = matches!(arg_type, Ok(D::Float16 | D::Float32 | D::Float64));
-                    let integer = matches!(
-                        arg_type,
-                        Ok(D::Int8
-                            | D::Int16
-                            | D::Int32
-                            | D::Int64
-                            | D::UInt8
-                            | D::UInt16
-                            | D::UInt32
-                            | D::UInt64)
-                    );
-                    if name_lower == "sum" {
-                        !float
-                    } else {
-                        !float && !integer
-                    }
+            let cypher_sum = match (name_lower.as_str(), compiled_args.as_slice()) {
+                ("sum" | "avg", [arg]) => {
+                    let arg_type = arg.data_type(&input_schema)?;
+                    let native =
+                        arg_type.is_floating() || (name_lower == "avg" && arg_type.is_integer());
+                    !native
                 }
                 _ => false,
             };
@@ -8075,62 +8700,59 @@ impl HybridPhysicalPlanner {
                 window_fn_def = WindowFunctionDefinition::AggregateUDF(Arc::new(udaf));
             }
 
-            // Translate argument expressions to physical expressions
-            let physical_args: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
-                if args.is_empty() || matches!(args.as_slice(), [Expr::Wildcard]) {
-                    // COUNT(*) or zero-arg functions (row_number, rank, dense_rank)
-                    if is_aggregate {
-                        vec![create_physical_expr(
-                            &datafusion::logical_expr::lit(1),
-                            &df_schema,
-                            state.execution_props(),
-                        )?]
-                    } else {
-                        // Manual window functions with no args (row_number, rank, dense_rank)
-                        vec![]
-                    }
+            let mut physical_args = if compiled_args.is_empty() && is_aggregate {
+                // `count(*)` counts rows.
+                vec![datafusion::physical_expr::expressions::lit(1_i64)]
+            } else {
+                compiled_args
+                    .into_iter()
+                    .map(|arg| match name_lower.as_str() {
+                        // Only a float SUM and a numeric AVG reach DataFusion's
+                        // own, and both take Float64. (An integer SUM is Cypher's,
+                        // above: DataFusion's wraps on overflow.)
+                        "sum" | "avg" if !cypher_sum => {
+                            Ok(datafusion::physical_expr::expressions::cast(
+                                arg,
+                                &input_schema,
+                                datafusion::arrow::datatypes::DataType::Float64,
+                            )?)
+                        }
+                        // `count` reads no value, only which are equal, so
+                        // it counts keys, as the grouped `count` does.
+                        "count" if window_distinct => float_equivalence_key(arg, &input_schema),
+                        _ => Ok(arg),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+
+            if matches!(name_lower.as_str(), "lag" | "lead") {
+                keep_type_of_default(&mut physical_args, &input_schema)?;
+            }
+
+            // Over a column of any value, `min` and `max` order the values, where
+            // DataFusion's own order their encodings.
+            if let ("min" | "max", [arg]) = (name_lower.as_str(), physical_args.as_slice())
+                && !orders_natively(&arg.data_type(&input_schema)?)
+            {
+                let udaf = if name_lower == "min" {
+                    crate::query::df_udfs::create_cypher_min_udaf()
                 } else {
-                    args.iter()
-                        .map(|arg| {
-                            let mut df_expr = cypher_expr_to_df(arg, tx_ctx.as_ref())?;
-
-                            // Cast numeric types only for SUM/AVG aggregate functions:
-                            // only a float SUM and a numeric AVG reach DataFusion's
-                            // own, and both take Float64. (An integer SUM is Cypher's,
-                            // above: DataFusion's wraps on overflow. Casting every
-                            // argument to Int64 also truncated each float before it
-                            // was added: `sum(0.5, 1.25) OVER ()` returned 1.)
-                            if is_aggregate && !cypher_sum {
-                                let cast_type = match name_lower.as_str() {
-                                    "sum" | "avg" => {
-                                        Some(datafusion::arrow::datatypes::DataType::Float64)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(target_type) = cast_type {
-                                    df_expr = DfExpr::Cast(datafusion::logical_expr::Cast::new(
-                                        Box::new(df_expr),
-                                        target_type,
-                                    ));
-                                }
-                            }
-
-                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| anyhow!("Failed to create physical expr: {}", e))
-                        })
-                        .collect::<Result<Vec<_>>>()?
+                    crate::query::df_udfs::create_cypher_max_udaf()
                 };
+                // The extreme of the distinct values is that of all of them.
+                window_distinct = false;
+                window_fn_def = WindowFunctionDefinition::AggregateUDF(Arc::new(udaf));
+            }
 
             // Translate PARTITION BY expressions to physical expressions
             let partition_by_physical: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
                 window_spec
                     .partition_by
                     .iter()
-                    .map(|e| {
-                        let df_expr = cypher_expr_to_df(e, tx_ctx.as_ref())?;
-                        create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                            .map_err(|e| anyhow!("Failed to create physical expr: {}", e))
-                    })
+                    // Partitions are groups, so they are keyed as groups
+                    // are: a partition compares encoded bytes, in which
+                    // equal values may differ.
+                    .map(|e| float_equivalence_key(compile(e)?, &input_schema))
                     .collect::<Result<Vec<_>>>()?;
 
             // Translate ORDER BY expressions to physical sort expressions
@@ -8139,12 +8761,9 @@ impl HybridPhysicalPlanner {
                     .order_by
                     .iter()
                     .map(|sort_item| {
-                        let df_expr = cypher_expr_to_df(&sort_item.expr, tx_ctx.as_ref())?;
-                        let physical_expr =
-                            create_physical_expr(&df_expr, &df_schema, state.execution_props())
-                                .map_err(|e| anyhow!("Failed to create physical expr: {}", e))?;
                         Ok(datafusion::physical_expr::PhysicalSortExpr {
-                            expr: physical_expr,
+                            // Peers are the rows whose keys are the same.
+                            expr: window_order_key(compile(&sort_item.expr)?, &input_schema)?,
                             options: datafusion::arrow::compute::SortOptions {
                                 descending: !sort_item.ascending,
                                 nulls_first: !sort_item.ascending, // SQL standard: nulls last for ASC
@@ -8195,7 +8814,7 @@ impl HybridPhysicalPlanner {
             };
 
             // Get the output name
-            let alias = expr.to_string_repr();
+            let alias = expr.column_name();
 
             // Create the window expression using DataFusion's create_window_expr
             let window_expr = create_window_expr(
@@ -8234,8 +8853,14 @@ impl HybridPhysicalPlanner {
                 }
             }
 
-            if name_lower == "sum" {
-                sum_columns.insert(window_expr.name().to_string());
+            match name_lower.as_str() {
+                "sum" => {
+                    sum_columns.insert(window_expr.name().to_string());
+                }
+                "row_number" | "rank" | "dense_rank" | "ntile" => {
+                    number_columns.insert(window_expr.name().to_string());
+                }
+                _ => {}
             }
             window_specs.push((window_expr, required_ordering));
         }
@@ -8264,8 +8889,10 @@ impl HybridPhysicalPlanner {
         }
 
         // A `sum` window over a frame with no non-null value is 0, as the grouped
-        // `sum` is (see `sum_of_nothing_is_zero`), not SQL's NULL.
-        if sum_columns.is_empty() {
+        // `sum` is (see `sum_of_nothing_is_zero`), not SQL's NULL. And Cypher has
+        // one integer type: beside a `UInt64`, the engine's type of ids, `-1` was
+        // cast to it and failed.
+        if sum_columns.is_empty() && number_columns.is_empty() {
             return Ok(plan);
         }
         let schema = plan.schema();
@@ -8277,6 +8904,9 @@ impl HybridPhysicalPlanner {
             );
             if sum_columns.contains(field.name()) {
                 column = sum_of_nothing_is_zero(column, field.data_type())?;
+            } else if number_columns.contains(field.name()) {
+                column =
+                    datafusion::physical_expr::expressions::cast(column, &schema, DataType::Int64)?;
             }
             proj_exprs.push((column, field.name().clone()));
         }
@@ -8521,33 +9151,10 @@ impl HybridPhysicalPlanner {
         Ok(physical)
     }
 
-    /// Resolve DummyUdf placeholders to actual registered UDFs from SessionState.
-    ///
-    /// Uses DataFusion's TreeNode API to traverse the entire expression tree,
-    /// replacing any ScalarFunction nodes whose UDF name matches a registered UDF.
+    /// `expr` with the functions of the statement's session: see
+    /// [`resolve_placeholders`](crate::query::df_expr::resolve_placeholders).
     fn resolve_udfs(expr: &DfExpr, state: &datafusion::execution::SessionState) -> Result<DfExpr> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
-        use datafusion::logical_expr::Expr as DfExpr;
-
-        let result = expr
-            .clone()
-            .transform_up(|node| {
-                if let DfExpr::ScalarFunction(ref func) = node {
-                    let udf_name = func.func.name();
-                    if let Some(registered_udf) = state.scalar_functions().get(udf_name) {
-                        return Ok(Transformed::yes(DfExpr::ScalarFunction(
-                            datafusion::logical_expr::expr::ScalarFunction {
-                                func: registered_udf.clone(),
-                                args: func.args.clone(),
-                            },
-                        )));
-                    }
-                }
-                Ok(Transformed::no(node))
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to resolve UDFs: {}", e))?;
-
-        Ok(result.data)
+        crate::query::df_expr::resolve_placeholders(expr.clone(), state.scalar_functions())
     }
 
     /// Add a structural projection on top of an execution plan to create a Struct column
@@ -8564,6 +9171,25 @@ impl HybridPhysicalPlanner {
         datafusion::logical_expr::when(id.is_not_null(), entity.clone())
             .end()
             .unwrap_or(entity)
+    }
+
+    /// The column `name` of `schema` as a field of an entity struct.
+    ///
+    /// `named_struct` keeps its arguments' types and drops their metadata, so
+    /// the raw-bytes marker of a declared `Bytes` property would be lost: read
+    /// back through the entity, bytes that spell a tagged value came out as
+    /// that value. Such a column goes in tagged instead.
+    fn entity_property_column(schema: &SchemaRef, name: &str) -> DfExpr {
+        use uni_store::runtime::columnar_scan::BlobEncoding;
+
+        // `from_name` does not parse the dot (`b._vid` is not table `b`).
+        let column = DfExpr::Column(datafusion::common::Column::from_name(name));
+        match schema.field_with_name(name) {
+            Ok(field) if BlobEncoding::of_field(field) == BlobEncoding::Raw => {
+                crate::query::df_expr::scalar_to_large_binary_expr(column)
+            }
+            _ => column,
+        }
     }
 
     fn add_structural_projection(
@@ -8606,9 +9232,10 @@ impl HybridPhysicalPlanner {
 
         for prop in properties {
             struct_args.push(lit(prop.clone()));
-            struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                format!("{}.{}", variable, prop),
-            )));
+            struct_args.push(Self::entity_property_column(
+                &input_schema,
+                &format!("{variable}.{prop}"),
+            ));
         }
 
         // If no properties, still create an empty struct to represent the entity
@@ -8702,8 +9329,22 @@ impl HybridPhysicalPlanner {
         };
         let src_col_name = resolve_vid_col(source_variable);
         let dst_col_name = resolve_vid_col(target_variable);
-        let src_col = DfExpr::Column(datafusion::common::Column::from_name(src_col_name));
-        let dst_col = DfExpr::Column(datafusion::common::Column::from_name(dst_col_name));
+        // The column of a variable that is null in every row (`WITH null AS a`)
+        // has the type `Null`. As one branch of the `CASE` below it made a
+        // field of another type than the struct declares, which panicked.
+        let vid_column = |name: String| {
+            let untyped = input_schema
+                .column_with_name(&name)
+                .is_some_and(|(_, field)| *field.data_type() == DataType::Null);
+            let column = DfExpr::Column(datafusion::common::Column::from_name(name));
+            if untyped {
+                datafusion::logical_expr::cast(column, DataType::UInt64)
+            } else {
+                column
+            }
+        };
+        let src_col = vid_column(src_col_name);
+        let dst_col = vid_column(dst_col_name);
 
         // For an undirected hop the traversal's source is whichever end this row
         // matched from, so using it directly reports the edge reversed on every
@@ -8757,9 +9398,10 @@ impl HybridPhysicalPlanner {
 
         for prop in properties {
             struct_args.push(lit(prop.clone()));
-            struct_args.push(DfExpr::Column(datafusion::common::Column::from_name(
-                format!("{}.{}", variable, prop),
-            )));
+            struct_args.push(Self::entity_property_column(
+                &input_schema,
+                &format!("{variable}.{prop}"),
+            ));
         }
 
         let struct_expr =
@@ -8849,6 +9491,17 @@ impl HybridPhysicalPlanner {
         {
             let enriched = Self::extract_struct_identity_columns(input_plan, source_variable)?;
             return Ok((enriched, format!("{}._vid", source_variable)));
+        }
+        // A column of numbers holds a value of the user's: only an id column
+        // the engine made (`UInt64`) stands for the nodes themselves.
+        if let Ok(field) = input_plan.schema().field_with_name(source_variable)
+            && field.data_type().is_numeric()
+            && *field.data_type() != datafusion::arrow::datatypes::DataType::UInt64
+        {
+            return Err(anyhow!(
+                "SyntaxError: VariableTypeConflict - Variable '{source_variable}' holds a \
+                 number, cannot use as Node"
+            ));
         }
         Ok((input_plan, source_variable.to_string()))
     }
@@ -9029,18 +9682,18 @@ impl HybridPhysicalPlanner {
         }
     }
 
-    fn is_large_binary_col(&self, expr: &DfExpr, schema: &SchemaRef) -> bool {
-        if let DfExpr::Column(col) = expr
-            && let Ok(field) = schema.field_with_name(&col.name)
-        {
-            return matches!(
-                field.data_type(),
-                datafusion::arrow::datatypes::DataType::LargeBinary
-            );
+    /// Whether `min` / `max` over `arg` must order the values themselves, as
+    /// a column of any value, a list or a zoned instant is ordered.
+    ///
+    /// An expression that is not a column is assumed to: a schemaless property
+    /// may be any value.
+    fn extreme_needs_values(arg: &DfExpr, schema: &SchemaRef) -> bool {
+        match arg {
+            DfExpr::Column(col) => schema
+                .field_with_name(&col.name)
+                .map_or(true, |field| !orders_natively(field.data_type())),
+            _ => true,
         }
-        // For any other expression type, conservatively return true
-        // since schemaless properties are stored as LargeBinary
-        true
     }
 
     /// Coerce an aggregate argument to `Float64` for numeric statistical
@@ -9206,7 +9859,7 @@ fn resolve_best_by_criteria(
                 Expr::Variable(name) => {
                     let short = name.rsplit('.').next().unwrap_or(name).to_string();
                     if short != *name {
-                        vec![short, name.clone()]
+                        vec![name.clone(), short]
                     } else {
                         vec![name.clone()]
                     }
@@ -9366,14 +10019,45 @@ fn apply_passthrough_reconciliation(
     plan: &LogicalPlan,
     properties: &mut HashMap<String, HashSet<String>>,
 ) {
-    let mut kinds = HashMap::new();
-    collect_variable_kinds(plan, &mut kinds);
-    let narrowable: HashSet<String> = kinds
+    let narrowable: HashSet<String> = variable_kinds_anywhere(plan)
         .into_iter()
         .filter(|(_, k)| matches!(k, VariableKind::Node | VariableKind::Edge))
         .map(|(v, _)| v)
         .collect();
     reconcile_passthrough_properties(plan, properties, &narrowable);
+}
+
+/// The kind of every variable bound anywhere in `plan`, names a projection
+/// drops included; the outermost binding of a name wins.
+///
+/// For the passes that keep one entry per name for the whole statement (property
+/// requirements). [`collect_variable_kinds`] answers for one point of the plan:
+/// the names visible above it.
+pub(crate) fn variable_kinds_anywhere(plan: &LogicalPlan) -> HashMap<String, VariableKind> {
+    let mut kinds = HashMap::new();
+    collect_variable_kinds(plan, &mut kinds);
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        // Each projection is walked to its end. A statement out of time gets
+        // the names found so far, and planning refuses it at its first node.
+        if uni_common::statement_limits::check().is_err() {
+            break;
+        }
+        match plan {
+            LogicalPlan::Project { input, .. } => {
+                let mut below = HashMap::new();
+                collect_variable_kinds(input, &mut below);
+                for (name, kind) in below {
+                    kinds.entry(name).or_insert(kind);
+                }
+                pending.push(input);
+            }
+            // The body is planned on its own, with a map of its own.
+            LogicalPlan::SubqueryCall { input, .. } => pending.push(input),
+            other => pending.extend(other.children()),
+        }
+    }
+    kinds
 }
 
 /// Recursively collect variable kinds (node, edge, path) from a LogicalPlan.
@@ -9503,7 +10187,8 @@ pub(crate) fn collect_variable_kinds(
         // Phase 5b followup: recurse into the wrapped node so the
         // wrapped operator's variable still gets collected.
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
-        | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+        | LogicalPlan::MultiplicityInsensitive { input: inner }
+        | LogicalPlan::DropColumns { input: inner, .. } => {
             collect_variable_kinds(inner, kinds);
         }
         // An unbound import is a single parameter value, as an aliased
@@ -9659,26 +10344,50 @@ pub(crate) fn collect_variable_kinds(
         // A projection rebinds its aliases, as UNWIND does (below): after
         // `WITH b AS a`, `a` is whatever `b` was, and after `WITH r.w AS a` it is
         // a plain value — not the node a scan bound to `a` further down. Read
-        // from a snapshot, so a swap (`WITH b AS a, a AS b`) reads each source
-        // before either is overwritten.
+        // from the input's own bindings, so a swap (`WITH b AS a, a AS b`) reads
+        // each source before either is overwritten, and a name it drops is not
+        // taken for the entity it was when a later clause binds it again.
         LogicalPlan::Project { input, projections } => {
-            collect_variable_kinds(input, kinds);
-            let below = kinds.clone();
+            let mut below = HashMap::new();
+            collect_variable_kinds(input, &mut below);
             for (expr, alias) in projections {
-                let Some(alias) = alias else { continue };
-                match expr {
-                    Expr::Variable(src) if src == alias => {}
-                    Expr::Variable(src) => match below.get(src) {
-                        Some(kind) => {
-                            kinds.insert(alias.clone(), *kind);
+                match (expr, alias) {
+                    (Expr::Variable(src), alias) => {
+                        if let Some(kind) = below.get(src) {
+                            kinds.insert(alias.as_ref().unwrap_or(src).clone(), *kind);
                         }
-                        None => {
-                            kinds.remove(alias);
-                        }
-                    },
-                    _ => {
+                    }
+                    (_, Some(alias)) => {
                         kinds.insert(alias.clone(), VariableKind::Opaque);
                     }
+                    (_, None) => {}
+                }
+            }
+            // A projection of single columns (`n.g AS "n.g"`, below a window)
+            // passes on that property of `n` though not `n` itself. Above a
+            // grouping it names the column `n.g`, not the property.
+            for (expr, alias) in projections {
+                let entity = match expr {
+                    Expr::Property(base, _) => match base.as_ref() {
+                        Expr::Variable(entity) => entity.as_str(),
+                        _ => continue,
+                    },
+                    Expr::Variable(column) if !below.contains_key(column) => {
+                        let is_entity = |name: &str| below.contains_key(name);
+                        match crate::query::df_expr::split_column(column, is_entity) {
+                            Some((entity, _)) => entity,
+                            None => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if alias.as_ref().is_none_or(|a| *a == expr.column_name())
+                    && let Some(kind) = below.get(entity)
+                    && !projections
+                        .iter()
+                        .any(|(_, a)| a.as_deref() == Some(entity))
+                {
+                    kinds.entry(entity.to_owned()).or_insert(*kind);
                 }
             }
         }
@@ -9697,6 +10406,13 @@ pub(crate) fn collect_variable_kinds(
         | LogicalPlan::Foreach { input, .. }
         | LogicalPlan::SubqueryCall { input, .. } => {
             collect_variable_kinds(input, kinds);
+        }
+        // The appended columns are scalars: a flag, a count or a list.
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            collect_variable_kinds(input, kinds);
+            for out in &spec.outputs {
+                kinds.insert(out.column.clone(), VariableKind::Opaque);
+            }
         }
         // UNWIND *rebinds* its variable; it is not a pass-through for that name.
         // The element it binds is a single CypherValue column, with none of the
@@ -9816,6 +10532,7 @@ fn collect_mutation_node_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         LogicalPlan::Traverse { input, .. }
         | LogicalPlan::TraverseMainByType { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
@@ -9829,6 +10546,7 @@ fn collect_mutation_node_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         | LogicalPlan::Delete { input, .. }
         | LogicalPlan::Foreach { input, .. }
         | LogicalPlan::SubqueryCall { input, .. }
+        | LogicalPlan::SubqueryJoin { input, .. }
         | LogicalPlan::ShortestPath { input, .. }
         | LogicalPlan::AllShortestPaths { input, .. }
         | LogicalPlan::QuantifiedPattern { input, .. }
@@ -9947,6 +10665,7 @@ fn collect_mutation_edge_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         LogicalPlan::Traverse { input, .. }
         | LogicalPlan::TraverseMainByType { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
@@ -9960,6 +10679,7 @@ fn collect_mutation_edge_hints(plan: &LogicalPlan, hints: &mut Vec<String>) {
         | LogicalPlan::Delete { input, .. }
         | LogicalPlan::Foreach { input, .. }
         | LogicalPlan::SubqueryCall { input, .. }
+        | LogicalPlan::SubqueryJoin { input, .. }
         | LogicalPlan::ShortestPath { input, .. }
         | LogicalPlan::AllShortestPaths { input, .. }
         | LogicalPlan::QuantifiedPattern { input, .. }
@@ -10152,6 +10872,10 @@ fn insert_node_var(variable: &str, out: &mut HashSet<String>) {
 
 /// Collect the output variable/column names a plan exposes.
 ///
+/// Only names visible above the plan: a `Project` hides what it does not pass
+/// on. `MATCH (c:C), (a:A) WITH a MATCH (c:X) WHERE c.x = c.y` read `c` as a
+/// variable of both sides of its join while the dropped one was listed.
+///
 /// This MUST stay in lockstep with [`collect_variable_kinds`]: every variant
 /// that binds a name there must bind it here, or an equi-join over that
 /// operator silently degrades to a quadratic `CrossJoinExec` because
@@ -10165,6 +10889,13 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
         | LogicalPlan::MultiplicityInsensitive { input: inner } => {
             collect_plan_variables_into(inner, out);
+        }
+        LogicalPlan::DropColumns { input, unread } => {
+            out.extend(
+                collect_plan_variables(input)
+                    .into_iter()
+                    .filter(|name| !unread.drops_variable(name)),
+            );
         }
         // Leaf node scans — each binds one node variable (+ `_vid`).
         LogicalPlan::Scan { variable, .. }
@@ -10279,7 +11010,6 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         }
         // Wrapper nodes — pass their input's variables through.
         LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Aggregate { input, .. }
@@ -10291,9 +11021,32 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
         | LogicalPlan::Set { input, .. }
         | LogicalPlan::Remove { input, .. }
         | LogicalPlan::Delete { input, .. }
-        | LogicalPlan::Foreach { input, .. }
-        | LogicalPlan::SubqueryCall { input, .. } => {
+        | LogicalPlan::Foreach { input, .. } => {
             collect_plan_variables_into(input, out);
+        }
+        LogicalPlan::Project { input, projections } => {
+            let below = collect_plan_variables(input);
+            for (expr, alias) in projections {
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
+                if matches!(expr, Expr::Variable(v) if below.contains(&format!("{v}._vid"))) {
+                    insert_node_var(&name, out);
+                } else {
+                    out.insert(name);
+                }
+            }
+        }
+        // The body's own variables stay inside it; what it returns does not.
+        LogicalPlan::SubqueryCall {
+            input, subquery, ..
+        } => {
+            collect_plan_variables_into(input, out);
+            out.extend(crate::query::planner::projection_columns(subquery).unwrap_or_default());
+        }
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            collect_plan_variables_into(input, out);
+            for output in &spec.outputs {
+                out.insert(output.column.clone());
+            }
         }
         LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
             collect_plan_variables_into(left, out);
@@ -10386,85 +11139,14 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
     }
 }
 
-/// Recursively collect variable names referenced in an expression.
-fn collect_expr_variables_set(expr: &Expr) -> HashSet<String> {
-    let mut out = HashSet::new();
-    collect_expr_variables_into(expr, &mut out);
-    out
-}
-
-fn collect_expr_variables_into(expr: &Expr, out: &mut HashSet<String>) {
-    use uni_cypher::ast::Expr as E;
-    match expr {
-        E::Variable(v) => {
-            out.insert(v.clone());
-        }
-        E::Property(base, _) => collect_expr_variables_into(base, out),
-        E::BinaryOp { left, right, .. } => {
-            collect_expr_variables_into(left, out);
-            collect_expr_variables_into(right, out);
-        }
-        E::UnaryOp { expr, .. } | E::IsNull(expr) | E::IsNotNull(expr) | E::IsUnique(expr) => {
-            collect_expr_variables_into(expr, out)
-        }
-        E::FunctionCall { args, .. } => {
-            for a in args {
-                collect_expr_variables_into(a, out);
-            }
-        }
-        E::List(items) => {
-            for it in items {
-                collect_expr_variables_into(it, out);
-            }
-        }
-        E::In { expr, list } => {
-            collect_expr_variables_into(expr, out);
-            collect_expr_variables_into(list, out);
-        }
-        E::Case {
-            expr,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(e) = expr {
-                collect_expr_variables_into(e, out);
-            }
-            for (w, t) in when_then {
-                collect_expr_variables_into(w, out);
-                collect_expr_variables_into(t, out);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_variables_into(e, out);
-            }
-        }
-        E::Map(entries) => {
-            for (_, v) in entries {
-                collect_expr_variables_into(v, out);
-            }
-        }
-        E::LabelCheck { expr, .. } => collect_expr_variables_into(expr, out),
-        E::ArrayIndex { array, index } => {
-            collect_expr_variables_into(array, out);
-            collect_expr_variables_into(index, out);
-        }
-        E::ArraySlice { array, start, end } => {
-            collect_expr_variables_into(array, out);
-            if let Some(s) = start {
-                collect_expr_variables_into(s, out);
-            }
-            if let Some(e) = end {
-                collect_expr_variables_into(e, out);
-            }
-        }
-        // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-        // they introduce local bindings not in outer scope.
-        _ => {}
-    }
+/// The variables `expr` reads, as a set.
+fn variable_set(expr: &Expr) -> HashSet<String> {
+    expr.free_variables().names.into_iter().collect()
 }
 
 /// The variables a join conjunct reads, pattern predicates included.
 ///
-/// [`collect_expr_variables_set`] does not look inside a pattern predicate, so
+/// [`Expr::free_variables`] does not look inside a pattern predicate, so
 /// `NOT (m)-[:R]->()` used to read no variable at all, was classified as a
 /// constant and stayed in the filter above the join, evaluated once per joined
 /// pair although it depends on `m` alone (#330). Here a pattern predicate
@@ -10485,13 +11167,33 @@ fn conjunct_variables(conjunct: &Expr) -> Option<HashSet<String>> {
                 walk(left, out)?;
                 walk(right, out)?;
             }
-            other => collect_expr_variables_into(other, out),
+            other => out.extend(other.free_variables().names),
         }
         Some(())
     }
     let mut out = HashSet::new();
     walk(conjunct, &mut out)?;
     Some(out)
+}
+
+/// Whether `conjunct` is `[NOT] EXISTS { … }` written as a subquery (not a
+/// bare pattern predicate): the only conjunct `try_plan_exists_as_join` can
+/// rewrite, so a filter without one is not a candidate.
+fn is_exists_subquery_conjunct(conjunct: &Expr) -> bool {
+    let inner = match conjunct {
+        Expr::UnaryOp {
+            op: uni_cypher::ast::UnaryOp::Not,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(
+        inner,
+        Expr::Exists {
+            from_pattern_predicate: false,
+            ..
+        }
+    )
 }
 
 /// Whether `[NOT] EXISTS` may be planned as a join
@@ -10698,8 +11400,8 @@ fn classify_join_predicate(
             right,
         } = &conjunct
         {
-            let lv = collect_expr_variables_set(left);
-            let rv = collect_expr_variables_set(right);
+            let lv = variable_set(left);
+            let rv = variable_set(right);
             let l_in_left = !lv.is_empty() && lv.is_subset(left_vars);
             let r_in_right = !rv.is_empty() && rv.is_subset(right_vars);
             let l_in_right = !lv.is_empty() && lv.is_subset(right_vars);
@@ -10720,13 +11422,15 @@ fn classify_join_predicate(
             residual_parts.push(conjunct);
             continue;
         };
-        let touches_left = vars.iter().any(|v| left_vars.contains(v));
-        let touches_right = vars.iter().any(|v| right_vars.contains(v));
-        match (touches_left, touches_right) {
-            (true, false) => left_only.push(conjunct),
-            (false, true) => right_only.push(conjunct),
-            // Both sides (mixed-non-equi) or neither (constant) → residual.
-            _ => residual_parts.push(conjunct),
+        // All of them, on that side alone: a side cannot evaluate a conjunct
+        // that also reads a name neither side is known to bind.
+        if !vars.is_empty() && vars.is_subset(left_vars) && vars.is_disjoint(right_vars) {
+            left_only.push(conjunct);
+        } else if !vars.is_empty() && vars.is_subset(right_vars) && vars.is_disjoint(left_vars) {
+            right_only.push(conjunct);
+        } else {
+            // Both sides (mixed-non-equi), neither (constant) or unknown.
+            residual_parts.push(conjunct);
         }
     }
 
@@ -10814,13 +11518,18 @@ where
             input,
             expr,
             variable,
-        } if variable == target_var => {
-            extract(expr).or_else(|| walk_static_unwind_chain(input, target_var, extract))
-        }
+        } if variable == target_var => extract(expr),
         // Single-input plan nodes: recurse into the input.
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Unwind { input, .. } => walk_static_unwind_chain(input, target_var, extract),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Unwind { input, .. } => {
+            walk_static_unwind_chain(input, target_var, extract)
+        }
+        // Only for a name the projection passes on: after `WITH x + 1 AS x` the
+        // list below holds the values of another variable.
+        LogicalPlan::Project { input, projections }
+            if crate::query::planner::passes_on(projections, target_var) =>
+        {
+            walk_static_unwind_chain(input, target_var, extract)
+        }
         // CrossJoin: search both subtrees. The UNWIND of `target_var` lives in
         // exactly one side; the other returns None.
         LogicalPlan::CrossJoin { left, right } => {
@@ -10834,7 +11543,7 @@ where
 fn extract_static_unwind_values(
     plan: &LogicalPlan,
     target_var: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Vec<Expr>> {
     walk_static_unwind_chain(plan, target_var, &mut |expr| {
         materialize_unwind_source(expr, params)
@@ -10847,7 +11556,7 @@ fn extract_static_unwind_field_values(
     plan: &LogicalPlan,
     target_var: &str,
     field: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Vec<Expr>> {
     walk_static_unwind_chain(plan, target_var, &mut |expr| {
         materialize_unwind_source_field(expr, params, field)
@@ -10855,10 +11564,7 @@ fn extract_static_unwind_field_values(
 }
 
 /// Materialize a UNWIND source `Expr` into a vec of literal `Expr`s if possible.
-fn materialize_unwind_source(
-    expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
-) -> Option<Vec<Expr>> {
+fn materialize_unwind_source(expr: &Expr, params: &uni_common::Params) -> Option<Vec<Expr>> {
     match expr {
         Expr::List(items) => {
             if items.len() > MAX_UNWIND_IN_PUSHDOWN_VALUES {
@@ -10901,7 +11607,7 @@ fn materialize_unwind_source(
 /// See issue #55 (PR #4).
 fn materialize_unwind_source_field(
     expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
     field: &str,
 ) -> Option<Vec<Expr>> {
     match expr {
@@ -10983,7 +11689,7 @@ fn build_in_pushdown(
     unwind_side_expr: &Expr,
     scan_side_expr: &Expr,
     unwind_subplan: &LogicalPlan,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Option<Expr> {
     // Identify the UNWIND variable (and optional field) on the unwind side.
     let (unwind_var, field) = match unwind_side_expr {
@@ -11107,26 +11813,16 @@ fn expr_is_vid_property(expr: &Expr) -> bool {
 /// Applies a join side's own conjuncts beneath the join.
 ///
 /// Those a scan can take are merged into it by [`wrap_with_filter`]. A
-/// conjunct holding a subquery (a pattern predicate, `EXISTS`, `COUNT {}`)
-/// cannot be: a scan's filter goes through the DataFusion expression
-/// translator, which has no subqueries. It becomes a `Filter` over the side,
+/// conjunct holding a subquery (a pattern predicate, `EXISTS`, `COUNT {}`), a
+/// comprehension or a quantifier cannot be: a scan's filter goes through the
+/// DataFusion expression translator, which has none of them. It becomes a `Filter` over the side,
 /// which `plan_filter` compiles with the physical expression compiler.
 fn filter_join_side(plan: LogicalPlan, filters: &[Expr]) -> LogicalPlan {
-    fn has_subquery(expr: &Expr) -> bool {
-        if matches!(
-            expr,
-            Expr::Exists { .. } | Expr::CountSubquery(_) | Expr::CollectSubquery(_)
-        ) {
-            return true;
-        }
-        let mut found = false;
-        expr.for_each_child(&mut |child| found = found || has_subquery(child));
-        found
-    }
-    let (subqueries, plain): (Vec<Expr>, Vec<Expr>) =
-        filters.iter().cloned().partition(has_subquery);
+    let (custom, plain): (Vec<Expr>, Vec<Expr>) = filters.iter().cloned().partition(
+        crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler::contains_custom_expr,
+    );
     let plan = wrap_with_filter(plan, &plain);
-    match and_combine(subqueries) {
+    match and_combine(custom) {
         Some(predicate) => LogicalPlan::Filter {
             input: Box::new(plan),
             predicate,
@@ -11237,18 +11933,14 @@ fn merge_filter(existing: Option<Expr>, predicate: Expr) -> Option<Expr> {
 ///    handled by `classify_join_predicate` + the residual logic inside
 ///    `try_plan_cross_join_as_hash_join`. Decomposition is part of
 ///    HashJoin emission and conceptually belongs with it.
-///  - It does not touch non-CrossJoin nodes. Filters on other inputs
-///    (Scan, Traverse, Apply, etc.) already merge correctly via
-///    `wrap_with_filter` when needed.
+///  - It does not change a node other than a filter over a cross join. It
+///    descends through all of them, whatever their kind.
 ///
 /// **Idempotence**: running the pass twice produces the same result.
 /// The IN-list filters merged on the first pass are not equi-join
 /// predicates against the (now-already-filtered) subtree's UNWIND, so
 /// the second pass extracts nothing new.
-fn merge_unwind_in_filters(
-    plan: &LogicalPlan,
-    params: &HashMap<String, uni_common::Value>,
-) -> LogicalPlan {
+fn merge_unwind_in_filters(plan: LogicalPlan, params: &uni_common::Params) -> LogicalPlan {
     match plan {
         // Target shape: Filter wrapping a CrossJoin — try IN-list pushdown.
         LogicalPlan::Filter {
@@ -11257,17 +11949,17 @@ fn merge_unwind_in_filters(
             optional_variables,
         } if matches!(input.as_ref(), LogicalPlan::CrossJoin { .. }) => {
             // Safe: matches! above guarantees this destructure succeeds.
-            let LogicalPlan::CrossJoin { left, right } = input.as_ref() else {
+            let LogicalPlan::CrossJoin { left, right } = *input else {
                 unreachable!("matches! above guarantees CrossJoin")
             };
 
             // Recurse into the subtrees first to catch nested CrossJoins.
-            let left_rewritten = merge_unwind_in_filters(left, params);
-            let right_rewritten = merge_unwind_in_filters(right, params);
+            let left_rewritten = merge_unwind_in_filters(*left, params);
+            let right_rewritten = merge_unwind_in_filters(*right, params);
 
             let left_vars = collect_plan_variables(&left_rewritten);
             let right_vars = collect_plan_variables(&right_rewritten);
-            let cls = classify_join_predicate(predicate, &left_vars, &right_vars);
+            let cls = classify_join_predicate(&predicate, &left_vars, &right_vars);
 
             let rebuild_unmodified = |l: LogicalPlan, r: LogicalPlan| LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::CrossJoin {
@@ -11324,215 +12016,67 @@ fn merge_unwind_in_filters(
             let right_merged = wrap_with_filter(right_rewritten, &right_extra_in);
             rebuild_unmodified(left_merged, right_merged)
         }
-        // Pass through Filter wrapping non-CrossJoin.
-        LogicalPlan::Filter {
-            input,
-            predicate,
-            optional_variables,
-        } => LogicalPlan::Filter {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            predicate: predicate.clone(),
-            optional_variables: optional_variables.clone(),
-        },
-        // Single-input wrappers: recurse on `input`.
-        LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            projections: projections.clone(),
-        },
-        LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            order_by: order_by.clone(),
-        },
-        LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            skip: *skip,
-            fetch: *fetch,
-        },
-        LogicalPlan::Distinct { input } => LogicalPlan::Distinct {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-        },
-        LogicalPlan::Unwind {
-            input,
-            expr,
-            variable,
-        } => LogicalPlan::Unwind {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            expr: expr.clone(),
-            variable: variable.clone(),
-        },
-        // Mutation nodes wrap a MATCH-side input — recurse so that
-        // `UNWIND $list AS u MATCH (n:Label) WHERE n.k = u.k SET ...` /
-        // REMOVE / DELETE / CREATE-with-MATCH / MERGE all benefit from
-        // the rewrite. The mutation operation itself isn't touched.
-        LogicalPlan::Set { input, items } => LogicalPlan::Set {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-        },
-        LogicalPlan::Remove { input, items } => LogicalPlan::Remove {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-        },
-        LogicalPlan::Delete {
-            input,
-            items,
-            detach,
-        } => LogicalPlan::Delete {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            items: items.clone(),
-            detach: *detach,
-        },
-        LogicalPlan::Create { input, pattern } => LogicalPlan::Create {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            pattern: pattern.clone(),
-        },
-        LogicalPlan::CreateBatch { input, patterns } => LogicalPlan::CreateBatch {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            patterns: patterns.clone(),
-        },
-        LogicalPlan::Merge {
-            input,
-            pattern,
-            on_match,
-            on_create,
-        } => LogicalPlan::Merge {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            pattern: pattern.clone(),
-            on_match: on_match.clone(),
-            on_create: on_create.clone(),
-        },
-        LogicalPlan::Foreach {
-            input,
-            variable,
-            list,
-            body,
-        } => LogicalPlan::Foreach {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            variable: variable.clone(),
-            list: list.clone(),
-            body: body
-                .iter()
-                .map(|b| merge_unwind_in_filters(b, params))
-                .collect(),
-        },
-        // Aggregation and windowing nodes wrap an input — recurse.
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalPlan::Aggregate {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            group_by: group_by.clone(),
-            aggregates: aggregates.clone(),
-        },
-        LogicalPlan::Window {
-            input,
-            window_exprs,
-        } => LogicalPlan::Window {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            window_exprs: window_exprs.clone(),
-        },
-        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            subquery: Box::new(merge_unwind_in_filters(subquery, params)),
-        },
-        // Two-input nodes: recurse on both.
-        LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-            left: Box::new(merge_unwind_in_filters(left, params)),
-            right: Box::new(merge_unwind_in_filters(right, params)),
-        },
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(merge_unwind_in_filters(left, params)),
-            right: Box::new(merge_unwind_in_filters(right, params)),
-            all: *all,
-        },
-        // Apply has input + correlated subquery; recurse on both.
-        LogicalPlan::Apply {
-            input,
-            subquery,
-            input_filter,
-        } => LogicalPlan::Apply {
-            input: Box::new(merge_unwind_in_filters(input, params)),
-            subquery: Box::new(merge_unwind_in_filters(subquery, params)),
-            input_filter: input_filter.clone(),
-        },
-        // Leaf / unsupported / nodes whose internals don't currently
-        // benefit from this rewrite: pass through unchanged. Adding
-        // recursion for other variants (Aggregate, Window, Traverse,
-        // mutation nodes, etc.) is safe but unnecessary — the
-        // CrossJoin shape only appears under inputs we already recurse
-        // into above.
-        _ => plan.clone(),
+        // Every other node: rewrite its inputs. A subtree is replaced by one
+        // with the same rows, which is right below any parent. This was a list
+        // of nodes, and a traversal was not on it, so an id looked up before a
+        // hop read the whole label.
+        other => other.map_children(|child| merge_unwind_in_filters(child, params)),
     }
 }
 
-/// Returns `true` if Arrow's native equality on `dt` is exactly Cypher equality.
+/// Whether an `=` between a `left` and a `right` column can be keyed through
+/// `_cypher_join_key`.
 ///
-/// When both join keys share such a dtype the hash join can compare them as
-/// they are. Floats are excluded (Arrow's total order says `NaN = NaN` and
-/// `-0.0 <> 0.0`), and so are binary columns: a `LargeBinary` column holds
-/// `CypherValue` bytes, where `1` and `1.0` encode differently but are equal.
-fn is_exact_native_key_dtype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Date32
-            | DataType::Date64
-    )
-}
-
-/// Returns `true` for the Arrow integer types.
-fn is_integer_dtype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-    )
-}
-
-/// The dtype classes a mixed-type equi-join may key through `_cypher_join_key`.
-///
-/// Every pair the key admits is compared, in the residual it re-checks, by
-/// Cypher equality or by Arrow numeric equality — the two semantics the key is
-/// complete for. Mixed pairs outside this set (a temporal column against a
-/// string, say) can be compared by an Arrow coercion the key does not model,
-/// so they keep the cross-join fallback.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JoinKeyDomain {
-    /// `LargeBinary`: a `CypherValue`, any kind at run time.
-    Dynamic,
-    /// Integer or float.
-    Numeric,
-    /// `Utf8` / `LargeUtf8`.
-    String,
-    /// `Boolean`.
-    Bool,
-}
-
-fn join_key_domain(dt: &DataType) -> Option<JoinKeyDomain> {
-    match dt {
-        DataType::LargeBinary => Some(JoinKeyDomain::Dynamic),
-        DataType::Float32 | DataType::Float64 => Some(JoinKeyDomain::Numeric),
-        dt if is_integer_dtype(dt) => Some(JoinKeyDomain::Numeric),
-        DataType::Utf8 | DataType::LargeUtf8 => Some(JoinKeyDomain::String),
-        DataType::Boolean => Some(JoinKeyDomain::Bool),
-        _ => None,
+/// Every pair the key admits is compared again by the original equality, so
+/// what matters is that the key is the same for all equal values, which it is
+/// for the values themselves, and that some values of the two types are equal:
+/// a string never equals a number, and such a pair keeps the cross-join
+/// fallback.
+fn bucketable(left: &DataType, right: &DataType) -> bool {
+    let number = |t: &DataType| {
+        matches!(t, DataType::Float32 | DataType::Float64)
+            || key_domain(t) == Some(KeyDomain::Integer)
+    };
+    let zoned = |t: &DataType| {
+        uni_common::core::schema::is_datetime_struct(t)
+            || uni_common::core::schema::is_time_struct(t)
+    };
+    let any_value = |t: &DataType| *t == DataType::LargeBinary;
+    let keyed = |t: &DataType| any_value(t) || number(t) || zoned(t) || key_domain(t).is_some();
+    if any_value(left) || any_value(right) {
+        return keyed(left) && keyed(right);
     }
+    (number(left) && number(right)) || (zoned(left) && left == right)
+}
+
+/// Whether Arrow orders a column of type `dt` as Cypher orders its values.
+fn orders_natively(dt: &DataType) -> bool {
+    key_domain(dt).is_some() || matches!(dt, DataType::Float32 | DataType::Float64 | DataType::Null)
+}
+
+/// The key a window orders `expr` by: rows are peers exactly when their keys
+/// are the same.
+///
+/// # Errors
+///
+/// Returns an error if the expression's type cannot be determined.
+fn window_order_key(
+    expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    let dt = expr.data_type(schema)?;
+    Ok(match dt {
+        // One bit pattern for each zero and for NaN, which Arrow puts last.
+        DataType::Float32 | DataType::Float64 => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_float_key_udf());
+            wrap_with_unary_udf(expr, udf, dt)
+        }
+        dt if orders_natively(&dt) => expr,
+        _ => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_sort_key_udf());
+            wrap_with_unary_udf(expr, udf, DataType::LargeBinary)
+        }
+    })
 }
 
 /// Wrap `expr` with a 1-arg scalar UDF that returns `return_dt`.
@@ -11553,6 +12097,35 @@ fn wrap_with_unary_udf(
     ))
 }
 
+/// Encodes `column`, a column marked as raw `Bytes`, as Cypher values.
+fn encode_raw_bytes(
+    column: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+) -> Arc<dyn datafusion::physical_plan::PhysicalExpr> {
+    let udf = Arc::new(crate::query::df_udfs::create_cypher_scalar_to_cv_udf());
+    wrap_with_unary_udf(column, udf, DataType::LargeBinary)
+}
+
+/// Compiles `expr` with a raw `Bytes` result encoded as a Cypher value.
+///
+/// For a place that keeps no raw-bytes marker.
+///
+/// # Errors
+///
+/// When `expr` does not compile against `schema`.
+fn compile_with_encoded_bytes(
+    compiler: &crate::query::df_graph::expr_compiler::CypherPhysicalExprCompiler<'_>,
+    expr: &Expr,
+    schema: &Schema,
+) -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    use crate::query::df_graph::raw_bytes_marker::{encoded_if_raw, is_raw_scalar};
+
+    if is_raw_scalar(expr, schema) {
+        compiler.compile(&encoded_if_raw(expr, schema), schema)
+    } else {
+        compiler.compile(expr, schema)
+    }
+}
+
 /// Key a float grouping expression on its Cypher equivalence class.
 ///
 /// `AggregateExec` hashes and compares a float key bit-exactly (IEEE total
@@ -11562,8 +12135,14 @@ fn wrap_with_unary_udf(
 /// `_cypher_float_key` maps each class to one bit pattern and keeps the type,
 /// so the group's output column is unchanged apart from showing `0.0` for a
 /// group of zeros. A `CypherValue` column has the same defect through its
-/// encoded bytes and is keyed by `_cypher_value_key`. Other expressions are
-/// returned as they are.
+/// encoded bytes, among which a long `collect()` is a reference that differs
+/// between equal lists (#372), and is keyed by `_cypher_value_key`; so is a
+/// native list or map that holds floats or CypherValues, a zoned datetime or
+/// time, which is grouped by its instant, and a node, a relationship or a path,
+/// which is grouped by its ids (`nested_value_needs_key`). Those keys are a
+/// `LargeBinary` that is not the value: emit the value itself, never the key
+/// ([`EquivalenceGroups`]).
+/// Other expressions are returned as they are.
 ///
 /// # Errors
 ///
@@ -11585,95 +12164,216 @@ fn float_equivalence_key(
             let udf = Arc::new(crate::query::df_udfs::create_cypher_value_key_udf());
             Ok(wrap_with_unary_udf(expr, udf, dt))
         }
+        // A list or map of such values holds their bytes.
+        _ if crate::query::df_udfs::nested_value_needs_key(&dt) => {
+            let udf = Arc::new(crate::query::df_udfs::create_cypher_value_key_udf());
+            Ok(wrap_with_unary_udf(expr, udf, DataType::LargeBinary))
+        }
         _ => Ok(expr),
     }
 }
 
-/// A group key and, when the key is not the value, the aggregate that emits
-/// the group's value ([`equivalence_group_key`]).
-type EquivalenceGroupKey = (
-    Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    Option<Arc<AggregateFunctionExpr>>,
-);
-
-/// The group key for `expr` under Cypher equivalence, and the aggregate that
-/// emits the group's value when the key is not that value.
+/// The groups of an aggregation under Cypher equivalence, and where each output
+/// column comes from.
 ///
 /// A float key is its canonical float ([`float_equivalence_key`]), which is
-/// the value up to the sign of a zero. A `CypherValue` key is its canonical
-/// encoding, in which `1.0` is `1`: grouping on it makes `1` and `1.0` one
-/// group, as openCypher equality requires, but emitting it would replace the
-/// value the query produced. Such a key is returned with a
-/// `_cypher_first_seen` aggregate over `expr`, named `name`, which emits the
-/// first value of the group, as Neo4j does.
-///
-/// # Errors
-///
-/// Returns an error if the expression's type cannot be determined or the
-/// aggregate cannot be built.
-fn equivalence_group_key(
-    expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    name: &str,
-    schema: &Schema,
-) -> Result<EquivalenceGroupKey> {
-    let field = expr.return_field(schema)?;
-    let key = float_equivalence_key(Arc::clone(&expr), schema)?;
-    if field.data_type() != &DataType::LargeBinary || field.metadata().contains_key("uni_raw_bytes")
-    {
-        return Ok((key, None));
+/// the value up to the sign of a zero, and is emitted as it is. The key of a
+/// `CypherValue` is that of its equivalence class, in which `1.0` is `1`:
+/// grouping on it makes `1` and `1.0` one group, as openCypher equality
+/// requires, but emitting it would replace the value the query produced. Such a
+/// column is emitted through `_cypher_first_seen`, the first value of the group.
+#[derive(Default)]
+struct EquivalenceGroups {
+    /// The group keys, each under the name of its column of the aggregation.
+    keys: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)>,
+    /// The `_cypher_first_seen` aggregates.
+    first_seen: Vec<Arc<AggregateFunctionExpr>>,
+    /// The output columns in order, by name.
+    columns: Vec<(String, GroupColumn)>,
+}
+
+/// Where an output column of [`EquivalenceGroups`] is read from.
+#[derive(Clone, Copy)]
+enum GroupColumn {
+    /// The group key at this position.
+    Key(usize),
+    /// The first-seen aggregate at this position.
+    FirstSeen(usize),
+}
+
+impl EquivalenceGroups {
+    /// Groups on `expr` and emits its value as column `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the expression's type cannot be determined or the
+    /// aggregate cannot be built.
+    fn push(
+        &mut self,
+        expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        name: String,
+        schema: &Schema,
+    ) -> Result<()> {
+        let field = expr.return_field(schema)?;
+        let value_is_its_key = match field.data_type() {
+            DataType::LargeBinary => field.metadata().contains_key("uni_raw_bytes"),
+            nested => !crate::query::df_udfs::nested_value_needs_key(nested),
+        };
+        let key = float_equivalence_key(Arc::clone(&expr), schema)?;
+        let position = self.keys.len();
+        if value_is_its_key {
+            self.keys.push((key, name.clone()));
+            self.columns.push((name, GroupColumn::Key(position)));
+            return Ok(());
+        }
+        self.keys
+            .push((key, format!("__cypher_group_key_{position}")));
+        self.push_dependent(expr, name, schema)
     }
-    let first_seen = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
-        Arc::new(crate::query::df_udfs::create_cypher_first_seen_udaf()),
-        vec![expr],
-    )
-    .schema(Arc::new(schema.clone()))
-    .alias(name)
-    .build()?;
-    Ok((key, Some(Arc::new(first_seen))))
+
+    /// Emits `expr` of the group's first row as column `name`, without grouping
+    /// on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the aggregate cannot be built.
+    fn push_dependent(
+        &mut self,
+        expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        name: String,
+        schema: &Schema,
+    ) -> Result<()> {
+        let position = self.first_seen.len();
+        let first_seen = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+            Arc::new(crate::query::df_udfs::create_cypher_first_seen_udaf()),
+            vec![expr],
+        )
+        .schema(Arc::new(schema.clone()))
+        .alias(format!("__cypher_first_seen_{position}"))
+        .build()?;
+        self.first_seen.push(Arc::new(first_seen));
+        self.columns.push((name, GroupColumn::FirstSeen(position)));
+        Ok(())
+    }
+
+    /// The output columns over `aggregated`, the schema of the aggregation,
+    /// whose first-seen aggregates start at `first_seen_at`.
+    fn outputs(
+        &self,
+        aggregated: &Schema,
+        first_seen_at: usize,
+    ) -> Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> {
+        self.columns
+            .iter()
+            .map(|(name, column)| {
+                let i = match *column {
+                    GroupColumn::Key(i) => i,
+                    GroupColumn::FirstSeen(i) => first_seen_at + i,
+                };
+                let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                        aggregated.field(i).name(),
+                        i,
+                    ));
+                (column, name.clone())
+            })
+            .collect()
+    }
+}
+
+/// The columns of `schema` that only accompany an entity: `n.age` beside the id
+/// `n._vid`.
+///
+/// Such a column is a property read along with the entity, not a value of the
+/// row, unless the statement asked for it by name (`projected`).
+fn entity_companions(schema: &Schema, projected: &[String]) -> HashSet<usize> {
+    let entities: Vec<&str> = schema
+        .fields()
+        .iter()
+        .filter_map(|f| identified_by(f))
+        .collect();
+    let accompanies = |name: &str| {
+        entities.iter().any(|entity| {
+            name.strip_prefix(entity)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            !is_identity_column(f) && !projected.contains(f.name()) && accompanies(f.name())
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Deduplicate the rows of `input` under Cypher equivalence: one row per
 /// group of equivalent rows, every column kept in place under its name.
 ///
 /// Float columns group on their canonical float and are emitted as it.
-/// CypherValue columns group on their canonical encoding and are emitted as
-/// the group's first-seen value ([`equivalence_group_key`]), so
+/// CypherValue columns group on their equivalence class and are emitted as
+/// the group's first-seen value ([`EquivalenceGroups`]), so
 /// `UNWIND [1.0, 1] AS x RETURN DISTINCT x` is one row, `1.0`.
+///
+/// A node or a relationship is its id. The columns that carry its properties
+/// beside it ([`entity_companions`]) decide nothing, or two rows that read one
+/// node with different properties would both stay; `projected` names the columns
+/// the statement returns, which all count.
+///
+/// Which way a row walked an undirected relationship ([`COL_FWD`]) is not part
+/// of its value: the relationship's struct already reads the stored direction.
+/// The column is dropped, or `MATCH ()-[r]-() WITH DISTINCT r` kept both walks.
 ///
 /// # Errors
 ///
 /// Returns an error if a key or the aggregate cannot be planned.
-fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+fn plan_equivalence_distinct(
+    input: Arc<dyn ExecutionPlan>,
+    projected: &[String],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let walked =
+        |f: &arrow_schema::Field| owner_of_engine_column(f, COL_FWD, &DataType::Boolean).is_some();
+    let input: Arc<dyn ExecutionPlan> = if input.schema().fields().iter().any(|f| walked(f)) {
+        let schema = input.schema();
+        let kept = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !walked(f))
+            .map(|(i, f)| {
+                let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
+                    datafusion::physical_expr::expressions::Column::new(f.name(), i),
+                );
+                (column, f.name().clone())
+            })
+            .collect::<Vec<_>>();
+        Arc::new(ProjectionExec::try_new(kept, input)?)
+    } else {
+        input
+    };
     let schema = input.schema();
-    let mut groups: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> = Vec::new();
-    let mut aggs: Vec<Arc<AggregateFunctionExpr>> = Vec::new();
-    // Per input column: `Ok(group index)` or `Err(aggregate index)`.
-    let mut slots: Vec<std::result::Result<usize, usize>> = Vec::new();
+    let companions = entity_companions(&schema, projected);
+    let mut groups = EquivalenceGroups::default();
     for (i, f) in schema.fields().iter().enumerate() {
         let column: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
             datafusion::physical_expr::expressions::Column::new(f.name(), i),
         );
-        let (key, first_seen) = equivalence_group_key(column, f.name(), &schema)?;
-        match first_seen {
-            Some(agg) => {
-                // The key is internal; the aggregate carries the column name.
-                groups.push((key, format!("__cypher_group_key_{i}")));
-                slots.push(Err(aggs.len()));
-                aggs.push(agg);
-            }
-            None => {
-                slots.push(Ok(groups.len()));
-                groups.push((key, f.name().clone()));
-            }
+        if companions.contains(&i) {
+            groups.push_dependent(column, f.name().clone(), &schema)?;
+        } else {
+            groups.push(column, f.name().clone(), &schema)?;
         }
     }
-    let num_groups = groups.len();
-    let has_first_seen = !aggs.is_empty();
-    let filters = vec![None; aggs.len()];
+    let num_groups = groups.keys.len();
+    let first_seen = std::mem::take(&mut groups.first_seen);
+    let filters = vec![None; first_seen.len()];
+    let has_first_seen = !first_seen.is_empty();
     let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
         AggregateMode::Single,
-        PhysicalGroupBy::new_single(groups),
-        aggs,
+        PhysicalGroupBy::new_single(std::mem::take(&mut groups.keys)),
+        first_seen,
         filters,
         input,
         Arc::clone(&schema),
@@ -11681,22 +12381,8 @@ fn plan_equivalence_distinct(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
     if !has_first_seen {
         return Ok(agg);
     }
-    let out = agg.schema();
-    let exprs = slots
-        .iter()
-        .zip(schema.fields().iter())
-        .map(|(slot, f)| {
-            let idx = match *slot {
-                Ok(g) => g,
-                Err(a) => num_groups + a,
-            };
-            let col: Arc<dyn datafusion::physical_plan::PhysicalExpr> = Arc::new(
-                datafusion::physical_expr::expressions::Column::new(out.field(idx).name(), idx),
-            );
-            (col, f.name().clone())
-        })
-        .collect::<Vec<_>>();
-    Ok(Arc::new(ProjectionExec::try_new(exprs, agg)?))
+    let outputs = groups.outputs(&agg.schema(), num_groups);
+    Ok(Arc::new(ProjectionExec::try_new(outputs, agg)?))
 }
 
 /// One equi-pair lowered to hash-join keys.
@@ -11711,26 +12397,25 @@ struct JoinKeyPair {
 
 /// Bilateral type unification for a HashJoin equi-pair.
 ///
-/// 1. Same dtype, and Arrow equality on it is exactly Cypher equality
-///    (integers, strings, booleans, dates) → keys used as they are.
+/// 1. One dtype that has a [`key_domain`] → keys used as they are: its cells
+///    are the same exactly when the values are equal.
 /// 2. Two integer dtypes → both cast to `Int64`. Exact: a `UInt64` above
 ///    `i64::MAX` becomes a null key, and no `Int64` can equal it.
-/// 3. `Utf8` against `LargeUtf8` → both cast to `LargeUtf8`. Exact.
-/// 4. Any other pairing of `CypherValue`, numeric, string and boolean
-///    dtypes that can compare equal → both wrapped in `_cypher_join_key`, a
-///    bucket key under which equal values always collide, with
-///    `needs_recheck` set so the caller re-applies the original equality.
-///    This covers a `CypherValue` against a string (a correlated
-///    `MATCH (n {uid: row.uid})`), against a number, or against another
-///    `CypherValue`, and a float against a float or an integer.
+/// 3. Two string dtypes → both cast to `LargeUtf8`. Exact.
+/// 4. Any other pairing whose values can be equal ([`bucketable`]) → both
+///    wrapped in `_cypher_join_key`, a bucket key under which equal values
+///    always collide, with `needs_recheck` set so the caller re-applies the
+///    original equality. This covers a `CypherValue` against a string (a
+///    correlated `MATCH (n {uid: row.uid})`), a number, a date or another
+///    `CypherValue`, a float against a number, and two zoned instants.
 /// 5. Anything else → `None`, and the caller falls back to FilterExec over a
 ///    CrossJoin, which compares with Cypher-aware UDFs. A pairing whose values
 ///    can never compare equal (a string against a number) also lands here.
 ///
 /// The numeric bucket key is coarse above 2^53 (an integer is keyed through
-/// the float it rounds to), while `cypher_eq` compares an integer with a
-/// float exactly. Bucket-then-recheck is what makes the join answer identical
-/// to the filter answer.
+/// the float it rounds to), while `=` compares an integer with a float
+/// exactly. Bucket-then-recheck is what makes the join answer identical to
+/// the filter answer.
 fn unify_join_key_types(
     left: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
     right: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
@@ -11752,27 +12437,20 @@ fn unify_join_key_types(
         Arc::new(CastExpr::new(expr, dt, None))
     };
 
-    if l_dt == r_dt && is_exact_native_key_dtype(&l_dt) {
-        return exact(left, right);
+    match (key_domain(&l_dt), key_domain(&r_dt)) {
+        (Some(_), Some(_)) if l_dt == r_dt => return exact(left, right),
+        (Some(KeyDomain::Integer), Some(KeyDomain::Integer)) => {
+            return exact(cast(left, DataType::Int64), cast(right, DataType::Int64));
+        }
+        (Some(KeyDomain::Text), Some(KeyDomain::Text)) => {
+            return exact(
+                cast(left, DataType::LargeUtf8),
+                cast(right, DataType::LargeUtf8),
+            );
+        }
+        _ => {}
     }
-    if is_integer_dtype(&l_dt) && is_integer_dtype(&r_dt) {
-        return exact(cast(left, DataType::Int64), cast(right, DataType::Int64));
-    }
-    if matches!(
-        (&l_dt, &r_dt),
-        (DataType::Utf8, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8)
-    ) {
-        return exact(
-            cast(left, DataType::LargeUtf8),
-            cast(right, DataType::LargeUtf8),
-        );
-    }
-
-    let l_dom = join_key_domain(&l_dt)?;
-    let r_dom = join_key_domain(&r_dt)?;
-    let comparable =
-        l_dom == r_dom || l_dom == JoinKeyDomain::Dynamic || r_dom == JoinKeyDomain::Dynamic;
-    if !comparable {
+    if !bucketable(&l_dt, &r_dt) {
         return None;
     }
     let udf = Arc::new(crate::query::df_udfs::create_cypher_join_key_udf());
@@ -11939,7 +12617,7 @@ mod tests {
                 map_entry("x", int_lit(2)),
             ]),
         ]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         let values = result.expect("literal-map UNWIND should produce an IN-list");
         assert_eq!(values.len(), 2);
@@ -11961,7 +12639,7 @@ mod tests {
             Expr::Map(vec![map_entry("k", str_lit("a"))]),
             Expr::Map(vec![map_entry("k", str_lit("b"))]),
         ]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let values = materialize_unwind_source_field(&unwind_expr, &params, "k")
             .expect("literal-map UNWIND should produce an IN-list");
         assert_eq!(values.len(), 2);
@@ -11976,7 +12654,7 @@ mod tests {
             "nid",
             Expr::Parameter("p".to_string()),
         )])]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(result.is_none(), "non-literal value at field should bail");
     }
@@ -11985,7 +12663,7 @@ mod tests {
     fn materialize_unwind_field_rejects_when_target_field_missing() {
         // `UNWIND [{other: 64}, ...] ... = u.nid` — no `nid` entry.
         let unwind_expr = Expr::List(vec![Expr::Map(vec![map_entry("other", int_lit(64))])]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(
             result.is_none(),
@@ -11998,7 +12676,7 @@ mod tests {
         // `UNWIND [64, 65] AS u ... = u.nid` — items are bare ints, not
         // maps. We're projecting `.nid` from a non-map.
         let unwind_expr = Expr::List(vec![int_lit(64), int_lit(65)]);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(
             result.is_none(),
@@ -12014,7 +12692,7 @@ mod tests {
             .map(|i| Expr::Map(vec![map_entry("nid", int_lit(i as i64))]))
             .collect();
         let unwind_expr = Expr::List(items);
-        let params = HashMap::new();
+        let params = uni_common::Params::new();
         let result = materialize_unwind_source_field(&unwind_expr, &params, "nid");
         assert!(result.is_none(), "oversized list should bail");
     }
@@ -12023,7 +12701,7 @@ mod tests {
     fn materialize_unwind_field_param_form_still_works() {
         // Regression guard: the param branch must still work after the
         // literal branch change.
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert(
             "updates".to_string(),
             uni_common::Value::List(vec![
@@ -12142,8 +12820,8 @@ mod tests {
             "n",
             eq_property_predicate("n", "name", "u"),
         );
-        let params = HashMap::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let params = uni_common::Params::new();
+        let rewritten = merge_unwind_in_filters(plan, &params);
         assert_scan_filter_is_in_list(&rewritten, "Item");
     }
 
@@ -12161,9 +12839,9 @@ mod tests {
             "n",
             eq_property_predicate("n", "name", "u"),
         );
-        let params = HashMap::new();
-        let pass1 = merge_unwind_in_filters(&plan, &params);
-        let pass2 = merge_unwind_in_filters(&pass1, &params);
+        let params = uni_common::Params::new();
+        let pass1 = merge_unwind_in_filters(plan, &params);
+        let pass2 = merge_unwind_in_filters(pass1, &params);
 
         // The second pass should leave the merged filter as-is (its
         // walker doesn't recurse into Scan.filter, so the IN-list is
@@ -12201,8 +12879,8 @@ mod tests {
             right: Box::new(str_lit("x")),
         };
         let plan = make_filter_crossjoin_scan(unwind_source, "u", 1, "Item", "n", starts_with);
-        let params = HashMap::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let params = uni_common::Params::new();
+        let rewritten = merge_unwind_in_filters(plan, &params);
 
         // The Scan's filter should remain None (no equi-pair → no
         // IN-list lifted).
@@ -12273,8 +12951,8 @@ mod tests {
             predicate: eq_property_predicate("n", "name", "u"),
             optional_variables: HashSet::new(),
         };
-        let params = HashMap::new();
-        let rewritten = merge_unwind_in_filters(&plan, &params);
+        let params = uni_common::Params::new();
+        let rewritten = merge_unwind_in_filters(plan, &params);
 
         // Navigate to the Item scan (via outer Filter → CrossJoin.right
         // → CrossJoin (or Filter wrapping it) → leftmost Scan). The

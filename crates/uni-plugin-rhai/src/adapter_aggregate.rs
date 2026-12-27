@@ -20,15 +20,17 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, BinaryArray, LargeBinaryArray};
 use arrow_schema::{DataType, Field};
 use datafusion::scalar::ScalarValue;
-use rhai::{Dynamic, Scope};
+use rhai::Dynamic;
 use smol_str::SmolStr;
+
+use uni_common::Value;
 
 use uni_plugin::errors::FnError;
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 use uni_plugin::traits::scalar::ArgType;
 
 use crate::dynamic_bridge::array_row_to_dynamic;
-use crate::runtime::RhaiPluginRuntime;
+use crate::runtime::{RhaiPluginRuntime, output_bytes};
 
 /// Aggregate fn adapter — implements `AggregatePluginFn` by dispatching
 /// to four Rhai callables.
@@ -68,22 +70,18 @@ impl AggregatePluginFn for RhaiAggregateFn {
         // for any init failure (missing function, panic, type error) and
         // then corrupted every downstream call. We now capture the init
         // error and surface it on the first call to any trait method.
-        let mut scope = Scope::new();
         let init_fn = format!("{}_init", self.name);
-        let (state, init_error) = match self.runtime.engine.call_fn::<Dynamic>(
-            &mut scope,
-            &self.runtime.ast,
-            &init_fn,
-            (),
-        ) {
-            Ok(s) => (s, None),
-            Err(e) => (
-                Dynamic::UNIT,
-                Some(FnError::new(
+        let init = self.runtime.limits.begin().and_then(|guest| {
+            self.runtime.call(&guest, &init_fn, (), |e| {
+                FnError::new(
                     0x723,
                     format!("Rhai aggregate `{}` init failed: {e}", self.name),
-                )),
-            ),
+                )
+            })
+        });
+        let (state, init_error) = match init {
+            Ok(s) => (s, None),
+            Err(e) => (Dynamic::UNIT, Some(e)),
         };
         Box::new(RhaiAccumulator {
             runtime: Arc::clone(&self.runtime),
@@ -135,11 +133,18 @@ impl RhaiAccumulator {
 
 impl PluginAccumulator for RhaiAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    /// Calls `${name}_accumulate(state, args...)` once per row; a
+    /// zero-argument aggregate is called with the state alone, `rows` times.
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         self.check_init()?;
         let accumulate_fn = format!("{}_accumulate", self.name);
-        let n = values.first().map_or(0, |a| a.len());
+        let guest = self.runtime.limits.begin()?;
 
-        for row in 0..n {
+        for row in 0..rows {
             let mut dyn_args: Vec<Dynamic> = Vec::with_capacity(values.len() + 1);
             dyn_args.push(self.state.clone());
             for (i, arr) in values.iter().enumerate() {
@@ -148,12 +153,9 @@ impl PluginAccumulator for RhaiAccumulator {
                     .map_err(|e| FnError::new(0x12, e.to_string()))?;
                 dyn_args.push(d);
             }
-            let mut scope = Scope::new();
-            let new_state = self
-                .runtime
-                .engine
-                .call_fn::<Dynamic>(&mut scope, &self.runtime.ast, &accumulate_fn, dyn_args)
-                .map_err(|e| FnError::new(0x720, format!("Rhai accumulate: {e}")))?;
+            let new_state = self.runtime.call(&guest, &accumulate_fn, dyn_args, |e| {
+                FnError::new(0x720, format!("Rhai accumulate: {e}"))
+            })?;
             self.state = new_state;
         }
         Ok(())
@@ -166,22 +168,17 @@ impl PluginAccumulator for RhaiAccumulator {
             return Ok(());
         };
         let n = state_arr.len();
+        let guest = self.runtime.limits.begin()?;
 
         for row in 0..n {
             // Decode peer state bytes from a Binary/LargeBinary column.
             let bytes = peer_state_bytes(state_arr, row)?;
             let peer_state = decode_state(&bytes)?;
-            let mut scope = Scope::new();
-            let new_state = self
-                .runtime
-                .engine
-                .call_fn::<Dynamic>(
-                    &mut scope,
-                    &self.runtime.ast,
-                    &merge_fn,
-                    (self.state.clone(), peer_state),
-                )
-                .map_err(|e| FnError::new(0x721, format!("Rhai merge: {e}")))?;
+            let new_state =
+                self.runtime
+                    .call(&guest, &merge_fn, (self.state.clone(), peer_state), |e| {
+                        FnError::new(0x721, format!("Rhai merge: {e}"))
+                    })?;
             self.state = new_state;
         }
         Ok(())
@@ -196,18 +193,14 @@ impl PluginAccumulator for RhaiAccumulator {
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         self.check_init()?;
         let finalize_fn = format!("{}_finalize", self.name);
-        let mut scope = Scope::new();
+        let guest = self.runtime.limits.begin()?;
         let result = self
             .runtime
-            .engine
-            .call_fn::<Dynamic>(
-                &mut scope,
-                &self.runtime.ast,
-                &finalize_fn,
-                (self.state.clone(),),
-            )
-            .map_err(|e| FnError::new(0x722, format!("Rhai finalize: {e}")))?;
-        dynamic_to_scalar_typed(result, &self.return_type)
+            .call(&guest, &finalize_fn, (self.state.clone(),), |e| {
+                FnError::new(0x722, format!("Rhai finalize: {e}"))
+            })?;
+        guest.add_output(output_bytes(&result))?;
+        dynamic_to_scalar_typed(self.name.as_str(), result, &self.return_type)
     }
 
     fn size(&self) -> usize {
@@ -322,9 +315,83 @@ fn dynamic_to_scalar_loose(d: Dynamic) -> Result<ScalarValue, FnError> {
     if let Ok(s) = d.clone().into_string() {
         return Ok(ScalarValue::Utf8(Some(s)));
     }
-    // Fallback: encode as JSON LargeUtf8 for unsupported composite types.
-    let bytes = serde_json::to_string(&d).map_err(|e| FnError::new(0x13, e.to_string()))?;
-    Ok(ScalarValue::LargeUtf8(Some(bytes)))
+    tagged_scalar(&d)
+}
+
+/// `d` in the tagged value encoding, the engine's form of a dynamic value.
+///
+/// A composite result was JSON *text*, which was a map or a list only to the
+/// functions that parsed JSON-looking text, and a string everywhere else.
+///
+/// # Errors
+/// Returns [`FnError`] if `d` holds a value with no Cypher counterpart.
+fn tagged_scalar(d: &Dynamic) -> Result<ScalarValue, FnError> {
+    let value = dynamic_to_value(d)?;
+    Ok(ScalarValue::LargeBinary(
+        (!value.is_null()).then(|| uni_common::cypher_value_codec::encode(&value)),
+    ))
+}
+
+/// Convert a Rhai `Dynamic` to the Cypher value it denotes.
+///
+/// # Errors
+/// Returns [`FnError`] for a value with no Cypher counterpart (a function
+/// pointer, a timestamp, a host object), or one nested deeper than a value may be.
+fn dynamic_to_value(d: &Dynamic) -> Result<Value, FnError> {
+    dynamic_within(d, uni_common::MAX_VALUE_DEPTH)
+}
+
+fn dynamic_within(d: &Dynamic, levels: usize) -> Result<Value, FnError> {
+    let inside = || {
+        levels.checked_sub(1).ok_or_else(|| {
+            let e = uni_common::value_too_deep();
+            FnError::new(0x13, e.to_string()).with_cause(e)
+        })
+    };
+    if d.is_unit() {
+        return Ok(Value::Null);
+    }
+    if let Ok(b) = d.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    if let Ok(i) = d.as_int() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = d.as_float() {
+        return Ok(Value::Float(f));
+    }
+    if let Ok(c) = d.as_char() {
+        return Ok(Value::String(c.to_string()));
+    }
+    if let Ok(s) = d.as_immutable_string_ref() {
+        return Ok(Value::String(s.to_string()));
+    }
+    if let Ok(items) = d.as_array_ref() {
+        let levels = inside()?;
+        return items
+            .iter()
+            .map(|item| dynamic_within(item, levels))
+            .collect::<Result<_, _>>()
+            .map(Value::List);
+    }
+    if let Ok(entries) = d.as_map_ref() {
+        let levels = inside()?;
+        return entries
+            .iter()
+            .map(|(k, v)| Ok((k.to_string(), dynamic_within(v, levels)?)))
+            .collect::<Result<_, FnError>>()
+            .map(Value::Map);
+    }
+    if let Ok(blob) = d.as_blob_ref() {
+        return Ok(Value::Bytes(blob.to_vec()));
+    }
+    Err(FnError::new(
+        0x13,
+        format!(
+            "Rhai aggregate finalize: a {} has no Cypher value",
+            d.type_name()
+        ),
+    ))
 }
 
 /// Coerce a finalize result to the aggregate's declared return type.
@@ -334,16 +401,16 @@ fn dynamic_to_scalar_loose(d: Dynamic) -> Result<ScalarValue, FnError> {
 /// via `return_type()`. A unit result becomes a typed null of the declared
 /// type (not an untyped `ScalarValue::Null`), and numeric results are
 /// widened/narrowed to the target primitive (e.g. an `INT` finalize under a
-/// `Float64` return becomes `Float64`). A non-primitive declared return
-/// falls back to the value-directed [`dynamic_to_scalar_loose`].
+/// `Float64` return becomes `Float64`). A `CypherValue` return (`"map"`,
+/// `"object"`, `"any"`) is encoded by [`tagged_scalar`], whatever the value.
 ///
 /// # Errors
 /// Returns [`FnError`] if the value cannot be coerced to the declared type.
-fn dynamic_to_scalar_typed(d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnError> {
+fn dynamic_to_scalar_typed(name: &str, d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnError> {
     let ArgType::Primitive(dt) = ret else {
-        return dynamic_to_scalar_loose(d);
+        return tagged_scalar(&d);
     };
-    coerce_dynamic_to_datatype(d, dt)
+    coerce_dynamic_to_datatype(name, d, dt)
 }
 
 /// Build a `ScalarValue` of Arrow type `dt` from a Rhai `Dynamic`.
@@ -351,7 +418,11 @@ fn dynamic_to_scalar_typed(d: Dynamic, ret: &ArgType) -> Result<ScalarValue, FnE
 /// # Errors
 /// Returns [`FnError`] when a typed null cannot be constructed or the value
 /// cannot be coerced into the requested primitive type.
-fn coerce_dynamic_to_datatype(d: Dynamic, dt: &DataType) -> Result<ScalarValue, FnError> {
+fn coerce_dynamic_to_datatype(
+    name: &str,
+    d: Dynamic,
+    dt: &DataType,
+) -> Result<ScalarValue, FnError> {
     // A unit finalize maps to a typed null of the declared type rather than
     // an untyped ScalarValue::Null (whose DataType is DataType::Null).
     if d.is_unit() {
@@ -372,46 +443,39 @@ fn coerce_dynamic_to_datatype(d: Dynamic, dt: &DataType) -> Result<ScalarValue, 
             .as_bool()
             .map(|b| ScalarValue::Boolean(Some(b)))
             .map_err(|_| type_err("bool")),
-        DataType::Int64 => {
-            if let Ok(i) = d.as_int() {
-                Ok(ScalarValue::Int64(Some(i)))
+        // A number converts under the plugin-boundary contract
+        // (`uni_plugin::convert`): an integral float to a declared integer, an
+        // integer of at most 53 bits to a declared float; any other value
+        // (2.5, NaN, an infinity or an out-of-range float for an integer) is a
+        // `TypeError`, never truncated or turned into NULL.
+        DataType::Int64 | DataType::Float64 => {
+            let natural = if let Ok(i) = d.as_int() {
+                ScalarValue::Int64(Some(i))
             } else if let Ok(f) = d.as_float() {
-                // Truncate a finite, in-range float; a non-finite or
-                // out-of-range float becomes a typed null rather than a
-                // silently-saturated `as i64` cast.
-                if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-                    Ok(ScalarValue::Int64(Some(f as i64)))
+                ScalarValue::Float64(Some(f))
+            } else {
+                return Err(type_err(if *dt == DataType::Int64 {
+                    "int"
                 } else {
-                    Ok(ScalarValue::Int64(None))
-                }
-            } else {
-                Err(type_err("int"))
-            }
-        }
-        DataType::Float64 => {
-            if let Ok(f) = d.as_float() {
-                Ok(ScalarValue::Float64(Some(f)))
-            } else if let Ok(i) = d.as_int() {
-                Ok(ScalarValue::Float64(Some(i as f64)))
-            } else {
-                Err(type_err("float"))
-            }
+                    "float"
+                }));
+            };
+            uni_plugin::convert::scalar_to_declared(
+                natural,
+                dt,
+                &uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Aggregate, name),
+                uni_plugin::convert::Slot::Result,
+            )
+            .map_err(|e| FnError::new(0x13, e.to_string()).with_cause(e))
         }
         DataType::Utf8 => d
             .into_string()
             .map(|s| ScalarValue::Utf8(Some(s)))
             .map_err(|_| type_err("string")),
-        DataType::LargeUtf8 => match d.clone().into_string() {
-            // A plain string returns verbatim; a composite value (map/array)
-            // is JSON-encoded, matching the aggregate "map"/"object"/"any"
-            // return convention in `build_agg_signature`.
-            Ok(s) => Ok(ScalarValue::LargeUtf8(Some(s))),
-            Err(_) => {
-                let bytes =
-                    serde_json::to_string(&d).map_err(|e| FnError::new(0x13, e.to_string()))?;
-                Ok(ScalarValue::LargeUtf8(Some(bytes)))
-            }
-        },
+        DataType::LargeUtf8 => d
+            .into_string()
+            .map(|s| ScalarValue::LargeUtf8(Some(s)))
+            .map_err(|_| type_err("string")),
         DataType::Null => Ok(ScalarValue::Null),
         // Other declared types: best-effort value-directed conversion.
         _ => dynamic_to_scalar_loose(d),
@@ -431,25 +495,25 @@ pub fn build_agg_signature(
     args: &[String],
     returns: &str,
     determinism: &str,
+    null_handling: uni_plugin::traits::scalar::NullHandling,
 ) -> Result<AggSignature, crate::error::RhaiError> {
     use crate::wire_translate::{determinism_to_volatility, type_name_to_argtype};
     let arg_types: Vec<ArgType> = args
         .iter()
         .map(|s| type_name_to_argtype(s))
         .collect::<Result<_, _>>()?;
-    // Return type for aggregates: aggregates often return a map; fall
-    // back to LargeUtf8 when the wire-name maps to nothing we can encode
-    // as a primitive (e.g. "map").
+    // An aggregate may return a map or a list, which is no Arrow primitive.
     let return_type = match returns.trim().to_ascii_lowercase().as_str() {
-        "map" | "object" | "any" => ArgType::Primitive(DataType::LargeUtf8),
+        "map" | "object" | "any" => ArgType::CypherValue,
         _ => type_name_to_argtype(returns)?,
     };
     Ok(AggSignature {
         args: arg_types,
         returns: return_type,
         state_fields: rhai_state_fields(),
-        volatility: determinism_to_volatility(determinism),
+        volatility: determinism_to_volatility(determinism)?,
         supports_partial: true,
+        null_handling,
     })
 }
 
@@ -496,6 +560,7 @@ mod tests {
             state_fields: rhai_state_fields(),
             volatility: Volatility::Immutable,
             supports_partial: true,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         };
         let agg = RhaiAggregateFn::new(runtime, "stats", sig);
         let mut acc = agg.create_accumulator();
@@ -523,6 +588,7 @@ mod tests {
             state_fields: rhai_state_fields(),
             volatility: Volatility::Immutable,
             supports_partial: true,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         };
         let agg = RhaiAggregateFn::new(runtime, "sum", sig);
 

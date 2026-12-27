@@ -96,7 +96,7 @@ async fn python_guest_ppr_via_call() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     let outcome = Python::attach(|py| {
@@ -187,7 +187,7 @@ async fn pyo3_deadline_honored() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         // 500ms deadline so the spin loop is interrupted fast, not after 30s.
         Capability::WallClockMillisPerCall(500),
@@ -268,7 +268,7 @@ async fn python_guest_emits_two_declared_columns() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     Python::attach(|py| {
@@ -366,7 +366,7 @@ async fn pyo3_guest_reads_a_named_scope() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
     Python::attach(|py| {
@@ -433,7 +433,7 @@ async fn pyo3_string_yield_is_rejected_at_load() -> anyhow::Result<()> {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ]);
 

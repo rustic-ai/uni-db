@@ -30,12 +30,14 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream,
 };
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
+use uni_plugin::metered::OperatorMeter;
 
 use super::DeadlineClock;
 use super::common::check_deadline;
@@ -50,6 +52,7 @@ pub(crate) struct DeadlineGuardExec {
     deadline: DeadlineClock,
     token: Option<CancellationToken>,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl DeadlineGuardExec {
@@ -73,6 +76,7 @@ impl DeadlineGuardExec {
             deadline,
             token,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -115,11 +119,17 @@ impl ExecutionPlan for DeadlineGuardExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        Ok(Box::pin(DeadlineGuardStream {
-            input: self.input.execute(partition, context)?,
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let stream = Box::pin(DeadlineGuardStream {
+            input: meter.input(self.input.execute(partition, context)?),
             deadline: self.deadline.clone(),
             token: self.token.clone(),
-        }))
+        });
+        Ok(meter.output(stream))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 
@@ -134,7 +144,7 @@ impl Stream for DeadlineGuardStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Err(e) = check_deadline(self.token.as_ref(), self.deadline.effective()) {
-            return Poll::Ready(Some(Err(DataFusionError::Execution(e.to_string()))));
+            return Poll::Ready(Some(Err(crate::typed_error::df_error(e))));
         }
         Pin::new(&mut self.input).poll_next(cx)
     }
@@ -174,7 +184,8 @@ fn is_stock_datafusion(name: &str) -> bool {
     )
 }
 
-/// Whether a node may be wrapped, judged over its whole subtree.
+/// Whether a node may be wrapped, as far as it alone can tell: it may be when
+/// this also holds for everything below it.
 ///
 /// Wrapping is only safe where nothing below reasons about plan shape. This
 /// project's operators do: UNWIND source pruning inspects what feeds it, and
@@ -186,14 +197,16 @@ fn is_stock_datafusion(name: &str) -> bool {
 /// A scan is the exception: it is a leaf, so it has no child relationship to
 /// disturb, and the plans that need a checkpoint most are scans joined and
 /// aggregated by stock operators.
-fn subtree_is_insertable(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let name = plan.name();
+fn node_is_insertable(name: &str) -> bool {
     let ours_and_safe = matches!(
         name,
         // A leaf: no child relationship to disturb.
         "GraphScanExec"
             // Idempotent.
             | "DeadlineGuardExec"
+            // A pass-through with its child's properties, as this one is.
+            | "DeepStackExec"
+            | "StatementScopeExec"
             // Holds column *indices* resolved against its input schema and
             // clones them verbatim on rebuild. The guard is a pass-through that
             // inherits its child's properties exactly, so those indices stay
@@ -202,10 +215,7 @@ fn subtree_is_insertable(plan: &Arc<dyn ExecutionPlan>) -> bool {
             // read-set recorder sits over every clause body under SSI.
             | "ReadSetRecordingExec"
     );
-    if !(is_stock_datafusion(name) || ours_and_safe) {
-        return false;
-    }
-    plan.children().iter().all(|c| subtree_is_insertable(c))
+    is_stock_datafusion(name) || ours_and_safe
 }
 
 /// Inserts a [`DeadlineGuardExec`] beneath every pipeline-breaking operator.
@@ -238,7 +248,7 @@ pub(crate) fn insert_deadline_guards(
     // behaviour they had, which is a deadline noticed late rather than never.
     let original_schema = plan.schema();
     match insert_inner(Arc::clone(&plan), deadline, token) {
-        Ok(rewritten) if rewritten.schema() == original_schema => Ok(rewritten),
+        Ok((rewritten, _)) if rewritten.schema() == original_schema => Ok(rewritten),
         Ok(_) => {
             tracing::debug!("deadline guards skipped: rewriting changed the output schema");
             Ok(plan)
@@ -253,16 +263,21 @@ pub(crate) fn insert_deadline_guards(
     }
 }
 
+/// Rewrites `plan` and says whether the result may itself be wrapped.
+///
+/// The answer covers the whole subtree. It is built on the way up, since asking
+/// every subtree again at each level takes quadratic time on a deep plan.
 fn insert_inner(
     plan: Arc<dyn ExecutionPlan>,
     deadline: &DeadlineClock,
     token: Option<&CancellationToken>,
-) -> DFResult<Arc<dyn ExecutionPlan>> {
+) -> DFResult<(Arc<dyn ExecutionPlan>, bool)> {
     use datafusion::physical_plan::execution_plan::EmissionType;
 
+    let mut is_insertable = node_is_insertable(plan.name());
     let children = plan.children();
     if children.is_empty() {
-        return Ok(plan);
+        return Ok((plan, is_insertable));
     }
 
     // `EmissionType` propagates upward, so this is true of a pipeline breaker
@@ -279,7 +294,8 @@ fn insert_inner(
     let mut new_children = Vec::with_capacity(children.len());
     let mut changed = false;
     for child in children {
-        let rewritten = insert_inner(Arc::clone(child), deadline, token)?;
+        let (rewritten, child_is_insertable) = insert_inner(Arc::clone(child), deadline, token)?;
+        is_insertable &= child_is_insertable;
         // DF 54 dropped `as_any` from `ExecutionPlan`, so identify by name.
         let already_guarded = rewritten.name() == "DeadlineGuardExec";
         // Only above a leaf or a stock DataFusion operator.
@@ -291,7 +307,6 @@ fn insert_inner(
         // projection resolve a column against the wrong name. Stock DataFusion
         // operators make no such assumption about their children, and a leaf has
         // no relationship to disturb.
-        let child_is_insertable = subtree_is_insertable(&rewritten);
         let guarded = if breaks_pipeline && child_is_insertable && !already_guarded {
             changed = true;
             Arc::new(DeadlineGuardExec::new(
@@ -308,9 +323,10 @@ fn insert_inner(
         new_children.push(guarded);
     }
 
-    if changed {
-        plan.with_new_children(new_children)
+    let plan = if changed {
+        plan.with_new_children(new_children)?
     } else {
-        Ok(plan)
-    }
+        plan
+    };
+    Ok((plan, is_insertable))
 }

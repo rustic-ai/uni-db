@@ -46,6 +46,12 @@ pub enum PyPluginError {
     #[error("arrow <-> pyarrow conversion failure: {0}")]
     ArrowConversion(String),
 
+    /// A limit of the load is refused, or the module went over one as it ran;
+    /// the API reports the wrapped error itself.
+    #[cfg(feature = "pyo3")]
+    #[error(transparent)]
+    Limits(#[from] uni_common::UniError),
+
     /// Internal / unexpected error.
     #[error("uni-plugin-pyo3 internal error: {0}")]
     Internal(String),

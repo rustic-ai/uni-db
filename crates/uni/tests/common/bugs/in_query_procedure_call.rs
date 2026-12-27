@@ -8,7 +8,7 @@
 //! * `MATCH … CALL p(x)` without `YIELD` was dropped from the plan: the
 //!   procedure never ran, so its effect and its argument errors were lost.
 //!   A void procedure now runs once per row; a procedure with results must
-//!   name them with `YIELD`, as openCypher and Neo4j require.
+//!   name them with `YIELD`, as openCypher requires.
 //! * A yield's type came from a built-in table that knew a handful of
 //!   `uni.schema.*` procedures, so every other plugin yield was `Utf8`:
 //!   `parseInt(s) YIELD result` gave the string `"1"`, and `result + 1` was
@@ -72,7 +72,10 @@ async fn procedure_inner_queries_share_scan_counters() -> Result<()> {
         assert_eq!(direct.rows().len(), 12);
         assert_eq!(direct.metrics().rows_scanned, 12);
         for (query, calls) in [
-            ("CALL t.scan_counters() YIELD i RETURN i", 1),
+            // A declared procedure yields `row_json` (its body's rows as
+            // JSON); `YIELD i` named no output and read NULL, and is now
+            // refused at compile time.
+            ("CALL t.scan_counters() YIELD row_json RETURN row_json", 1),
             ("CALL t.nested_counters() YIELD row_json RETURN row_json", 1),
             (
                 "UNWIND [1, 2, 3] AS k CALL t.scan_counters() YIELD row_json RETURN k, row_json",
@@ -292,8 +295,6 @@ async fn markers(db: &Uni) -> Result<i64> {
     Ok(res.rows()[0].get::<i64>("n")?)
 }
 
-/// Requires the multi-thread runtime: the declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_query_procedure_call_writes_once_per_row() -> Result<()> {
     let (db, session) = with_marker_procedure().await?;
@@ -377,5 +378,37 @@ async fn in_query_procedure_call_node_yield_after_match() -> Result<()> {
         }
     }
     assert_eq!(ids.len(), 2, "each row's call mints its own node");
+    Ok(())
+}
+
+/// `YIELD x AS y` names the column `y` in a per-row call, as in a standalone
+/// one; the column kept its own name there, and `y` was NULL.
+#[tokio::test]
+async fn in_query_procedure_call_yields_under_the_alias() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("P")
+        .done()
+        .edge_type("E", &["P"], &["P"])
+        .apply()
+        .await?;
+    for (yields, returns) in [
+        ("type AS t", "t"),
+        ("type AS t, propertyCount AS n", "t"),
+        ("type, propertyCount AS n", "type"),
+        // The alias of one yield is the name of another.
+        (
+            "type AS propertyCount, propertyCount AS type",
+            "propertyCount",
+        ),
+    ] {
+        for prefix in ["", "UNWIND [1, 2] AS i "] {
+            let q =
+                format!("{prefix}CALL uni.schema.edgeTypes() YIELD {yields} RETURN {returns} AS r");
+            let rows = bag(&db, &q).await?;
+            let want = vec!["[String(\"E\")]"; if prefix.is_empty() { 1 } else { 2 }];
+            assert_eq!(rows, want, "{q}");
+        }
+    }
     Ok(())
 }

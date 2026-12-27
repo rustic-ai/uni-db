@@ -1,8 +1,8 @@
 //! Cypher procedure plugins — `CALL ... YIELD ...`.
 //!
 //! Procedures differ from scalar functions in three ways: they can perform
-//! writes, they return streams of rows (`YIELD a, b, c`), and they may
-//! take optional input streams (`CALL ... { } IN TRANSACTIONS OF N`).
+//! writes, they return streams of rows (`YIELD a, b, c`), and their trailing
+//! arguments may have defaults.
 
 use std::any::Any;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use smol_str::SmolStr;
 use crate::capability::SideEffects;
 use crate::errors::FnError;
 use crate::traits::connector::Principal;
-use crate::traits::scalar::ArgType;
+use crate::traits::scalar::{ArgType, NullHandling};
 
 /// A Cypher procedure plugin — `CALL uni.foo.bar(args) YIELD ...`.
 ///
@@ -42,6 +42,18 @@ pub trait ProcedurePlugin: Send + Sync {
         ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError>;
+
+    /// Whether the procedure checks the number of its arguments by itself.
+    ///
+    /// The host otherwise refuses a call [`ProcedureSignature::args`] excludes
+    /// while it plans the statement, and fills in the defaults of omitted
+    /// arguments. A procedure that can be called in two forms, one of which
+    /// its signature does not describe (`uni.algo.*` with a `graphRef` map),
+    /// answers `true`, gets the arguments as written, and refuses a wrong
+    /// number itself.
+    fn checks_argument_count(&self) -> bool {
+        false
+    }
 }
 
 /// Static signature of a procedure.
@@ -53,14 +65,71 @@ pub struct ProcedureSignature {
     pub yields: Vec<Field>,
     /// Mode declaration — drives capability requirements.
     pub mode: ProcedureMode,
-    /// Declared side-effects.
+    /// What stored graph data a call reads, for the policies that keep a
+    /// principal from a label or an edge type (see [`GraphReads`]).
+    pub reads: GraphReads,
+    /// Declared side-effects. `Writes` requires a writing mode (refused at
+    /// registration with `Read`); `ExternalIo` refuses the procedure in
+    /// `ASSUME` bodies and session-level Locy programs (see [`SideEffects`]).
     pub side_effects: SideEffects,
-    /// Optional retry contract for atomic / CAS-style procedures.
-    pub retry_contract: Option<RetryContract>,
-    /// Optional batch-input shape for `CALL { } IN TRANSACTIONS OF N`.
-    pub batch_input: Option<BatchInputShape>,
+    /// What a `NULL` argument does: under [`NullHandling::PropagateNulls`] the
+    /// call yields no rows and the procedure is not invoked. An omitted
+    /// argument whose default is `NULL` counts as one.
+    pub null_handling: NullHandling,
     /// Markdown docs surfaced via `uni.plugin.help`.
     pub docs: String,
+}
+
+/// What stored graph data a procedure reads by itself.
+///
+/// The host asks an `AuthzPolicy` about the labels and edge types a statement
+/// touches. It sees those of a pattern; those a procedure reads it knows only
+/// from this declaration and from [`NamedArgType::names`]. There is no
+/// default: a procedure that reads the graph and declares [`Self::Nothing`]
+/// lets a principal read labels a policy keeps from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphReads {
+    /// No stored vertex or edge: a function of the arguments.
+    Nothing,
+    /// Stored data this signature does not list: the procedure runs Cypher the
+    /// host judges as statements of their own, or reads in a way the host
+    /// cannot see. A call asks a policy nothing by itself; what is kept of its
+    /// result (a stored projection) counts as read from every label and every
+    /// edge type.
+    Unlisted,
+    /// Only what the arguments declared with [`ArgNames`] name. An omitted,
+    /// `null` or empty one means every label (or edge type).
+    Named,
+    /// Any vertex or edge, whatever the arguments: judged as every label and
+    /// every edge type.
+    Everything,
+}
+
+/// What the value of a procedure argument names, for authorization.
+///
+/// A value known when the statement is parsed joins the statement's own
+/// request; any other is judged when the call runs, before the procedure is
+/// invoked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgNames {
+    /// Nothing: plain data.
+    Nothing,
+    /// A vertex label or a list of them. A map is a projection
+    /// ([`Self::GraphRef`]).
+    Labels,
+    /// An edge type or a list of them.
+    EdgeTypes,
+    /// An index, and through it the label or edge type it covers.
+    Index,
+    /// A constraint, and through it the label or edge type it covers.
+    Constraint,
+    /// A projection map: `nodeLabels`, `edgeTypes` / `relationshipTypes`,
+    /// `name`, `scopes`. Its `nodeQuery` / `edgeQuery` are statements of the
+    /// caller's, judged when they run.
+    GraphRef,
+    /// The name of a stored projection, and through it what it was built
+    /// from.
+    Projection,
 }
 
 /// Named procedure argument.
@@ -70,6 +139,8 @@ pub struct NamedArgType {
     pub name: SmolStr,
     /// Argument type.
     pub ty: ArgType,
+    /// What the argument's value names in the catalog (see [`ArgNames`]).
+    pub names: ArgNames,
     /// Default value if omitted at call site.
     pub default: Option<ScalarValue>,
     /// Human-readable description.
@@ -93,6 +164,7 @@ impl NamedArgType {
         Self {
             name: "config".into(),
             ty: ArgType::CypherValue,
+            names: ArgNames::GraphRef,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes, projectAll, ...} projection config.".to_owned(),
         }
@@ -113,24 +185,42 @@ pub enum ProcedureMode {
     Dbms,
 }
 
-/// Retry contract for procedures with optimistic-CAS semantics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RetryContract {
-    /// Host will re-run the procedure on retryable conflict up to
-    /// `max_retries` times.
-    Atomic {
-        /// Maximum retry count before giving up.
-        max_retries: u32,
-    },
-}
+impl ProcedureMode {
+    /// The mode a manifest or declaration names, in any case.
+    ///
+    /// `None` for an unknown name. Refuse it: taken for [`Self::Read`], a
+    /// misspelled `write` would need less than it asked for.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::traits::procedure::ProcedureMode;
+    ///
+    /// assert_eq!(ProcedureMode::from_name("WRITE"), Some(ProcedureMode::Write));
+    /// assert_eq!(ProcedureMode::from_name("wirte"), None);
+    /// ```
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "schema" => Some(Self::Schema),
+            "dbms" => Some(Self::Dbms),
+            _ => None,
+        }
+    }
 
-/// Shape of an optional input stream for `CALL { } IN TRANSACTIONS OF N`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum BatchInputShape {
-    /// Plain rows; the host batches them into N-row groups.
-    Rows,
+    /// The capability this mode needs on top of
+    /// [`Capability::Procedure`](crate::Capability::Procedure).
+    #[must_use]
+    pub fn required_capability(self) -> Option<crate::Capability> {
+        match self {
+            Self::Read => None,
+            Self::Write => Some(crate::Capability::ProcedureWrites),
+            Self::Schema => Some(crate::Capability::ProcedureSchema),
+            Self::Dbms => Some(crate::Capability::ProcedureDbms),
+        }
+    }
 }
 
 /// Marker trait for the host's procedure execution facilities.
@@ -166,6 +256,11 @@ pub struct ProcedureContext<'a> {
     pub deadline: Option<Duration>,
     /// Authenticated principal, if any.
     pub principal: Option<&'a Principal>,
+    /// The calling session's own plugin registry (its session-scoped
+    /// plugins), if any. A procedure that runs Cypher on the caller's behalf
+    /// passes it on, with the principal and the deadline, so that Cypher
+    /// resolves the same plugins the caller's statement does.
+    pub session_registry: Option<std::sync::Arc<crate::PluginRegistry>>,
     /// Lifetime marker. The plugin ABI keeps `'a` exposed so future
     /// fields (session / transaction) can borrow without a breaking
     /// change.
@@ -199,6 +294,16 @@ impl<'a> ProcedureContext<'a> {
         self.principal = Some(principal);
         self
     }
+
+    /// Attach the calling session's own plugin registry.
+    #[must_use]
+    pub fn with_session_registry(
+        mut self,
+        registry: std::sync::Arc<crate::PluginRegistry>,
+    ) -> Self {
+        self.session_registry = Some(registry);
+        self
+    }
 }
 
 impl std::fmt::Debug for ProcedureContext<'_> {
@@ -207,6 +312,44 @@ impl std::fmt::Debug for ProcedureContext<'_> {
             .field("host", &self.host.map(|_| "<host>"))
             .field("deadline", &self.deadline)
             .field("principal", &self.principal)
+            .field(
+                "session_registry",
+                &self.session_registry.as_ref().map(|_| "<registry>"),
+            )
             .finish()
+    }
+}
+
+/// Checks one row a script procedure returned as a key-to-value map.
+///
+/// `absent` names the declared yields row `row` has no key for, `undeclared` a
+/// key of it that no yield declares. Leaving a yield out means NULL; a row
+/// that does so while carrying an undeclared key has misspelled a yield, and
+/// reading it as NULL would drop the value the procedure returned.
+///
+/// # Errors
+///
+/// [`FnError::CODE_TYPE_COERCION`] naming the procedure, the row, the absent
+/// yields and the undeclared key.
+pub fn check_yield_row(
+    procedure: &str,
+    row: usize,
+    absent: &[&str],
+    undeclared: Option<&str>,
+) -> Result<(), FnError> {
+    match undeclared {
+        Some(key) if !absent.is_empty() => Err(FnError::new(
+            FnError::CODE_TYPE_COERCION,
+            format!(
+                "procedure `{procedure}`: row {row} has no value for the declared yield(s) {} \
+                 but a key `{key}` that no yield declares",
+                absent
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+        _ => Ok(()),
     }
 }

@@ -5,11 +5,16 @@
 
 use crate::algo::algorithms::{Algorithm, LabelPropagation, LabelPropagationConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, arg_bool, arg_str, arg_u64, vid_pair_rows,
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, req_u64, vid_pair_rows,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
+
+/// Why `write` / `writeProperty` are refused, and what to do instead.
+const WRITE_REFUSAL: &str = "algorithms are read-only and write nothing back; persist the \
+    result with CALL uni.algo.labelPropagation(...) YIELD nodeId, communityId \
+    MATCH (n) WHERE id(n) = nodeId SET n.<prop> = communityId";
 
 pub struct LabelPropagationAdapter;
 
@@ -20,8 +25,6 @@ impl GraphAlgoAdapter for LabelPropagationAdapter {
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
         vec![
             ("maxIterations", ValueType::Int, Some(json!(10))),
-            ("write", ValueType::Bool, Some(json!(false))),
-            ("writeProperty", ValueType::String, Some(json!("community"))),
             // Optional RNG seed; null => deterministic default seed.
             ("seed", ValueType::Int, Some(Value::Null)),
         ]
@@ -33,12 +36,13 @@ impl GraphAlgoAdapter for LabelPropagationAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<LabelPropagationConfig> {
         Ok(LabelPropagationConfig {
-            max_iterations: arg_u64(&args, 0, "maxIterations")? as usize,
-            write: arg_bool(&args, 1, "write")?,
-            write_property: arg_str(&args, 2, "writeProperty")?.to_string(),
-            seed_property: None,
-            seed: args.get(3).and_then(Value::as_u64),
+            max_iterations: req_u64(&args, 0, Self::NAME, "maxIterations")? as usize,
+            seed: opt_u64(&args, 1, Self::NAME, "seed")?,
         })
+    }
+
+    fn refused_keys() -> &'static [(&'static str, &'static str)] {
+        &[("write", WRITE_REFUSAL), ("writeProperty", WRITE_REFUSAL)]
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {

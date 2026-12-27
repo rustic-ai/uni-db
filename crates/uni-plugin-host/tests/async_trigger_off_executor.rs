@@ -85,8 +85,13 @@ fn slow_router(
 
     let queue = DeferralQueue::new();
     let ec_queue = EcQueue::new(Some(Arc::clone(&queue)), Duration::from_secs(1), 10_000);
-    let mut router =
-        TriggerRouter::from_registry_with_queue(&registry, Some(queue), ec_queue).unwrap();
+    let mut router = TriggerRouter::from_registry_with_queue(
+        &registry,
+        &uni_query::CustomFunctionRegistry::new(),
+        Some(queue),
+        ec_queue,
+    )
+    .unwrap();
     if let Some(tracker) = tracker {
         router = router.with_task_tracker(tracker);
     }

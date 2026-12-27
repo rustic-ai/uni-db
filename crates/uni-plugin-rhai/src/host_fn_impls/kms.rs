@@ -22,7 +22,7 @@ use crate::loader::RhaiLoader;
 pub fn register(loader: &mut RhaiLoader) {
     let kms = loader.kms();
     let placeholder = Capability::Kms {
-        key_ids: vec!["*".into()],
+        key_ids: uni_plugin::AllowList::everything(),
     };
     let sign_kms = kms.clone();
     loader.host_fns_mut().register(RhaiHostFnSpec::gated(

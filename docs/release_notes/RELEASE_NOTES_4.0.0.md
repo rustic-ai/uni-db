@@ -16,7 +16,7 @@ Nine in total. Two groups change the result of queries that look correct today; 
 types, rename a Python class, or reshape a Rust API. Read the two "returns an error now" sections
 even if you use none of the Rust APIs.
 
-### APOC procedures match Neo4j
+### APOC procedures match the reference APOC behaviour
 
 All five land under one `feat!`. Two of them change the result of queries that look correct today
 (`text.indexOf`, and the four-function string→number family), so re-check any code that pinned the
@@ -25,7 +25,7 @@ old values.
 **`apoc.convert.toString` no longer returns NULL for lists, maps and other non-primitives.** The
 argument is declared `ArgType::CypherValue`, so anything that is not a `Bool`/`Int`/`Float`/`String`
 arrives as an opaque `LargeBinary` envelope; it used to fall through a catch-all and yield NULL.
-It now decodes the envelope and renders the value the way Neo4j does — `apoc.convert.toString([1,2,3])`
+It now decodes the envelope and renders the value the way APOC does — `apoc.convert.toString([1,2,3])`
 is the string `"[1, 2, 3]"`, a map is `{k: v}`, and NULL stays NULL. Both live envelope encoders are
 accepted (the procedure dispatcher's `serde_json` bytes and the scalar-function adapter's tagged
 `cypher_value_codec`); they are unambiguous at the first byte.
@@ -38,7 +38,7 @@ unchanged; exceeding it is now a `CODE_RESOURCE_LIMIT` error that names the cap.
 `support::reject_over_cap` helper serves both, so the two siblings cannot drift apart again.
 
 **`apoc.text.indexOf` returns a character index, not a UTF-8 byte offset.**
-`apoc.text.indexOf('cafés','s')` was 5 and is now 4, matching Neo4j. It also matches this module's
+`apoc.text.indexOf('cafés','s')` was 5 and is now 4, matching APOC. It also matches this module's
 own `text.length`, which always counted characters — the two units disagreed, and three doc sites
 described the byte offset as intended.
 

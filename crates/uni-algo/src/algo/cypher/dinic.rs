@@ -4,7 +4,9 @@
 //! uni.algo.maxFlow procedure implementation (using Dinic).
 
 use crate::algo::algorithms::{Algorithm, Dinic, DinicConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, parse_vid_arg,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -35,6 +37,7 @@ impl GraphAlgoAdapter for DinicAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_weight::<Self>(&e))?;
         Ok(vec![AlgoResultRow {
             values: vec![json!(result.max_flow), json!(result.flow_edges)],
         }])

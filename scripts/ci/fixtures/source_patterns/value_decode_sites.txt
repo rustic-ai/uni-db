@@ -1,0 +1,3 @@
+crates/demo/src/cells.rs | Value::Float | 2 | B3 | one of the two is gone
+crates/demo/src/cells.rs | fn value_to_array | 1 | stays | listed with its count
+crates/demo/src/cells.rs | fn gone_to_value | 1 | stays | no longer in source

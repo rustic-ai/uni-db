@@ -3,8 +3,8 @@
 
 //! `CREATE p = (a)-[:R]->(b)` binds `p` to the path it created.
 //!
-//! openCypher allows a path variable on a CREATE pattern part, and Neo4j
-//! returns the created path from it. Parsing and the mutation output schema
+//! openCypher allows a path variable on a CREATE pattern part, which
+//! returns the created path. Parsing and the mutation output schema
 //! already carried `p`, but the planner's CREATE arm never put it in scope —
 //! so `RETURN p` failed with `UndefinedVariable` — and no CREATE executor
 //! assembled the path. MERGE had the path binding, but it named only the
@@ -293,7 +293,7 @@ async fn create_path_inside_foreach() -> Result<()> {
 }
 
 /// A path variable may not rebind a name already in scope, nor share a name
-/// with an element of its own pattern (Neo4j: `VariableAlreadyBound`).
+/// with an element of its own pattern (`VariableAlreadyBound`).
 #[tokio::test]
 async fn create_path_variable_must_be_new() -> Result<()> {
     let db = db().await?;

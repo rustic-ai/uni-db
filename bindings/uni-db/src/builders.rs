@@ -5,6 +5,7 @@
 
 use crate::convert;
 use crate::core::{self, OpenMode};
+use crate::shared::Shared;
 use crate::types::BulkStats;
 use ::uni_db::Uni;
 use pyo3::prelude::*;
@@ -12,48 +13,30 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use uni_common::core::schema::{DataType, IndexDefinition};
 
-/// M8 F2 helper: convert a list of grant strings into a
-/// [`uni_plugin::CapabilitySet`]. Empty / `None` → default decorator set.
+/// Converts a list of grant strings into a [`uni_plugin::CapabilitySet`].
 ///
-/// Grant strings are parsed by [`uni_plugin::Capability::parse_grant`] — the
-/// single source of truth shared with the strict loader path and the CLI. On this
-/// best-effort decorator surface, unrecognized / non-grantable strings are
-/// silently dropped (stricter validation lives in the Python source-load path).
-pub(crate) fn build_capability_set(grants: Option<Vec<String>>) -> uni_plugin::CapabilitySet {
-    use uni_plugin::Capability;
-    let mut cap_set = uni_plugin::CapabilitySet::new();
-    if let Some(list) = grants {
-        for g in list {
-            // Best-effort: ignore anything not grantable from a bare string.
-            if let Ok(cap) = Capability::parse_grant(&g) {
-                cap_set.insert(cap);
-            }
-        }
-    } else {
-        // Default for decorator surface: enable scalar / aggregate /
-        // procedure registration. Users opt into network / fs /
-        // host-query grants explicitly.
-        cap_set.insert(Capability::ScalarFn);
-        cap_set.insert(Capability::AggregateFn);
-        cap_set.insert(Capability::Procedure);
-    }
-    cap_set
-}
-
-/// Like [`build_capability_set`] but rejects unknown grant names.
-///
-/// Used by the Rhai loader (sync and async), which validates grants strictly.
-/// Grants default to `ScalarFn` / `AggregateFn` / `Procedure` when `None`.
-/// Grant strings are parsed by [`uni_plugin::Capability::parse_grant`] — the
-/// single source of truth shared with the lenient path and the CLI — so any
-/// grantable capability (buckets A + B), including `Algorithm` / `GraphCompute`,
-/// is accepted with its broadest attenuation; tightening is host-side work.
+/// Used by every Python plugin loader (Python source, decorators, WASM,
+/// Extism, Rhai; sync and async). `None` grants the default decorator set:
+/// `ScalarFn`, `AggregateFn` and `Procedure`. Grant strings are parsed by
+/// [`uni_plugin::Capability::parse_grant`], the single source of truth shared
+/// with the CLI, so any grantable capability (buckets A + B), including
+/// `Algorithm` / `GraphCompute`, is accepted with its broadest attenuation.
 ///
 /// # Errors
-/// Returns a `ValueError` if `grants` contains a name that is unknown, a resource
-/// quota (needs a value in the manifest), or an internal / first-party capability.
-pub(crate) fn build_capability_set_strict(
+/// Returns a `ValueError` naming the grant when `grants` contains a name that
+/// is unknown, a quota the runtime has no default for (its value goes into
+/// `limits`), or an internal / first-party capability. Such a name used to be
+/// dropped on every path but Rhai, which loaded the plugin without the
+/// capability the caller asked for.
+///
+/// `limits` are what the host allows each call of the plugin, a dict of the
+/// `plugin_limits` keys. A quota named in `grants` stands for the default of
+/// `runtime`, which holds without it as well.
+pub(crate) fn build_capability_set(
+    py: Python<'_>,
+    runtime: uni_plugin::limits::GuestRuntime,
     grants: Option<Vec<String>>,
+    limits: Option<&Py<PyAny>>,
 ) -> PyResult<uni_plugin::CapabilitySet> {
     use uni_plugin::Capability;
     let mut cap_set = uni_plugin::CapabilitySet::new();
@@ -65,9 +48,22 @@ pub(crate) fn build_capability_set_strict(
         ]
     });
     for g in &grants {
-        let cap = Capability::parse_grant(g)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        cap_set.insert(cap);
+        match Capability::parse_grant(g) {
+            Ok(cap) => {
+                cap_set.insert(cap);
+            }
+            Err(_) if runtime.has_default_quota(g) => {}
+            Err(e) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "plugin grant '{g}': {e}"
+                )));
+            }
+        }
+    }
+    if let Some(value) = limits {
+        let mut asked = uni_common::PluginLimits::default();
+        crate::convert::apply_plugin_limits(py, "limits", value, &mut asked)?;
+        uni_plugin::limits::grant_limits(&mut cap_set, &asked);
     }
     Ok(cap_set)
 }
@@ -101,6 +97,10 @@ pub(crate) fn load_outcome_to_pydict(
         .map(|c| format!("{c:?}"))
         .collect();
     dict.set_item("denied_capabilities", denied)?;
+    dict.set_item(
+        "limits",
+        crate::convert::plugin_limits_to_py(py, &outcome.runtime.limits.in_force())?,
+    )?;
     Ok(dict.into())
 }
 
@@ -519,6 +519,7 @@ pub struct SchemaBuilder {
     pub(crate) pending_edge_types: Vec<crate::core::PendingEdgeType>,
     pub(crate) pending_properties: Vec<crate::core::PendingProperty>,
     pub(crate) pending_indexes: Vec<IndexDefinition>,
+    pub(crate) pending_constraints: Vec<crate::core::PendingUnique>,
 }
 
 #[pymethods]
@@ -563,6 +564,7 @@ impl SchemaBuilder {
             parent_edge_types: self.pending_edge_types.clone(),
             parent_properties: self.pending_properties.clone(),
             parent_indexes: self.pending_indexes.clone(),
+            parent_constraints: self.pending_constraints.clone(),
             name: name.to_string(),
             description,
             properties: Vec::new(),
@@ -585,6 +587,7 @@ impl SchemaBuilder {
             parent_edge_types: self.pending_edge_types.clone(),
             parent_properties: self.pending_properties.clone(),
             parent_indexes: self.pending_indexes.clone(),
+            parent_constraints: self.pending_constraints.clone(),
             name: name.to_string(),
             description,
             from_labels,
@@ -602,6 +605,7 @@ impl SchemaBuilder {
                 &self.pending_edge_types,
                 &self.pending_properties,
                 &self.pending_indexes,
+                &self.pending_constraints,
             ))
         })
         .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -622,11 +626,7 @@ pub(crate) fn parse_index_config(
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
     } else if bound.is_instance_of::<pyo3::types::PyDict>() {
         let dict: HashMap<String, Py<PyAny>> = bound.extract()?;
-        let mut config = std::collections::HashMap::new();
-        for (k, v) in &dict {
-            let val = crate::convert::py_object_to_json(py, v)?;
-            config.insert(k.clone(), val);
-        }
+        let config = crate::convert::convert_params_ref(py, &dict)?;
         core::create_index_definition_from_config(label, property, &config)
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
     } else {
@@ -645,6 +645,7 @@ pub struct LabelBuilder {
     parent_edge_types: Vec<crate::core::PendingEdgeType>,
     parent_properties: Vec<crate::core::PendingProperty>,
     parent_indexes: Vec<IndexDefinition>,
+    parent_constraints: Vec<crate::core::PendingUnique>,
     name: String,
     description: Option<String>,
     properties: Vec<(String, DataType, bool, Option<String>)>,
@@ -688,6 +689,25 @@ impl LabelBuilder {
                 .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?
         };
         slf.properties.push((name, dt, true, description));
+        Ok(slf)
+    }
+
+    /// Declare a UNIQUE constraint over one property or a list of properties.
+    ///
+    /// No two vertices of the label may hold the same values for all of
+    /// them. Recorded in the same schema change as the rest of the batch and
+    /// named `{label}_{properties}_unique`; applying it again is a no-op.
+    /// `apply()` raises `UniConstraintError` (recording nothing) when
+    /// existing vertices already break it, and `UniSchemaError` when a
+    /// property is not declared.
+    fn unique<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        properties: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let properties = crate::core::unique_properties(properties)?;
+        let target = uni_common::core::schema::ConstraintTarget::Label(slf.name.clone());
+        slf.parent_constraints
+            .push(crate::core::PendingUnique { target, properties });
         Ok(slf)
     }
 
@@ -776,6 +796,7 @@ impl LabelBuilder {
             pending_edge_types: self.parent_edge_types.clone(),
             pending_properties: properties,
             pending_indexes: indexes,
+            pending_constraints: self.parent_constraints.clone(),
         })
     }
 
@@ -794,6 +815,7 @@ pub struct EdgeTypeBuilder {
     parent_edge_types: Vec<crate::core::PendingEdgeType>,
     parent_properties: Vec<crate::core::PendingProperty>,
     parent_indexes: Vec<IndexDefinition>,
+    parent_constraints: Vec<crate::core::PendingUnique>,
     name: String,
     description: Option<String>,
     from_labels: Vec<String>,
@@ -841,6 +863,25 @@ impl EdgeTypeBuilder {
         Ok(slf)
     }
 
+    /// Declare a UNIQUE constraint over one property or a list of properties.
+    ///
+    /// No two edges of the type may hold the same values for all of them.
+    /// Recorded in the same schema change as the rest of the batch and named
+    /// `{edge_type}_{properties}_unique`; applying it again is a no-op.
+    /// `apply()` raises `UniConstraintError` (recording nothing) when
+    /// existing edges already break it, and `UniSchemaError` when a property
+    /// is not declared.
+    fn unique<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        properties: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let properties = crate::core::unique_properties(properties)?;
+        let target = uni_common::core::schema::ConstraintTarget::EdgeType(slf.name.clone());
+        slf.parent_constraints
+            .push(crate::core::PendingUnique { target, properties });
+        Ok(slf)
+    }
+
     /// Finish this edge type and return to SchemaBuilder.
     fn done(&self) -> PyResult<SchemaBuilder> {
         let mut edge_types = self.parent_edge_types.clone();
@@ -868,6 +909,7 @@ impl EdgeTypeBuilder {
             pending_edge_types: edge_types,
             pending_properties: properties,
             pending_indexes: self.parent_indexes.clone(),
+            pending_constraints: self.parent_constraints.clone(),
         })
     }
 
@@ -1086,6 +1128,7 @@ impl Session {
             registry: self.inner.rules().clone_registry_arc(),
             // Session-scoped rules are ephemeral.
             persister: None,
+            plugins: self.inner.rules().clone_plugin_context(),
         }
     }
 
@@ -1171,11 +1214,7 @@ impl Session {
 
     /// Pin this session to a specific timestamp (seconds since epoch).
     fn pin_to_timestamp(&mut self, py: Python<'_>, epoch_secs: f64) -> PyResult<()> {
-        let ts = chrono::DateTime::from_timestamp(
-            epoch_secs as i64,
-            ((epoch_secs.fract()) * 1_000_000_000.0) as u32,
-        )
-        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>("Invalid timestamp"))?;
+        let ts = crate::temporal::instant_from_seconds(epoch_secs)?;
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.pin_to_timestamp(ts))
         })
@@ -1197,13 +1236,14 @@ impl Session {
     // commits the accumulated entries into the session's local
     // plugin registry (proposal §5.4.2 default scope).
 
-    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure")`
+    /// `@session.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism="pure", null_handling="propagate")`
     ///
     /// Returns a Python decorator that, when applied to a function,
     /// captures it as a session-scoped scalar UDF. Call
     /// `session.finalize_plugin("plugin.id")` to commit accumulated
     /// decorations.
-    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure"))]
+    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="pure", null_handling="propagate"))]
+    #[allow(clippy::too_many_arguments)]
     fn scalar_fn(
         &self,
         py: Python<'_>,
@@ -1212,6 +1252,7 @@ impl Session {
         returns: String,
         vectorized: bool,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_scalar_trampoline(
             py,
@@ -1221,15 +1262,16 @@ impl Session {
             returns,
             vectorized,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure")`
+    /// `@session.aggregate_fn(name, args=[...], returns=..., determinism="pure", null_handling="propagate")`
     ///
     /// The wrapped target must be a dict with `init` / `accumulate` /
     /// `merge` / `finalize` callables (or a class exposing those as
     /// methods).
-    #[pyo3(signature = (name, args, returns, determinism="pure"))]
+    #[pyo3(signature = (name, args, returns, determinism="pure", null_handling="propagate"))]
     fn aggregate_fn(
         &self,
         py: Python<'_>,
@@ -1237,6 +1279,7 @@ impl Session {
         args: Bound<'_, PyAny>,
         returns: String,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_aggregate_trampoline(
             py,
@@ -1245,15 +1288,16 @@ impl Session {
             args,
             returns,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@session.procedure(name, args=[...], yields=[...], mode="read")`
+    /// `@session.procedure(name, args=[...], yields=[...], mode="read", null_handling="user_handled")`
     ///
     /// The wrapped callable receives the procedure args and must
     /// return an iterable of dicts mapping the yield column names to
     /// values. (M8.7 contract.)
-    #[pyo3(signature = (name, args, yields, mode="read"))]
+    #[pyo3(signature = (name, args, yields, mode="read", null_handling="user_handled"))]
     fn procedure(
         &self,
         py: Python<'_>,
@@ -1261,6 +1305,7 @@ impl Session {
         args: Bound<'_, PyAny>,
         yields: Bound<'_, PyAny>,
         mode: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         uni_plugin_pyo3::make_procedure_trampoline(
             py,
@@ -1269,6 +1314,7 @@ impl Session {
             args,
             yields,
             mode,
+            null_handling,
         )
     }
 
@@ -1284,18 +1330,19 @@ impl Session {
         self.pending_plugin_builder.set_version(version);
     }
 
-    /// `session.finalize_plugin(plugin_id, version=None, grants=None)`
+    /// `session.finalize_plugin(plugin_id, version=None, grants=None, limits=None)`
     /// — drain accumulated decorator entries and register them into
     /// this session's local plugin registry. Returns a metadata dict
     /// (`plugin_id`, `version`, `scalars_registered`, etc.) mirroring
     /// the shape of `load_rhai_plugin`'s return value.
-    #[pyo3(signature = (plugin_id, version=None, grants=None))]
+    #[pyo3(signature = (plugin_id, version=None, grants=None, limits=None))]
     fn finalize_plugin(
         &self,
         py: Python<'_>,
         plugin_id: &str,
         version: Option<&str>,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if self.pending_plugin_builder.entry_count() == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1307,7 +1354,12 @@ impl Session {
         if let Some(v) = version {
             self.pending_plugin_builder.set_version(v);
         }
-        let caps = build_capability_set(grants);
+        let caps = build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(plugin_id);
         let outcome = self
             .inner
@@ -1316,20 +1368,26 @@ impl Session {
         load_outcome_to_pydict(py, &outcome)
     }
 
-    /// `session.load_python_plugin(module_src, module_name, grants=None)`
+    /// `session.load_python_plugin(module_src, module_name, grants=None, limits=None)`
     /// — load a Python plugin from a source string. The module body
     /// uses `@db.scalar_fn(...)` etc. on the host-injected `db`
     /// global, identical to the source-load form used by
     /// `Uni::load_python_plugin`. Registers session-scoped.
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin(
         &self,
         py: Python<'_>,
         module_src: &str,
         module_name: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = build_capability_set(grants);
+        let caps = build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner
@@ -1344,7 +1402,7 @@ impl Session {
             session: slf,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -1356,7 +1414,7 @@ impl Session {
             session: slf,
             program: program.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_iterations: None,
             locy_config: None,
             cancellation_token: None,
@@ -1407,7 +1465,7 @@ impl Session {
     fn tx_with(slf: Py<Self>) -> PyTransactionBuilder {
         PyTransactionBuilder {
             session: slf,
-            timeout_secs: None,
+            timeout: None,
             isolation_level: None,
         }
     }
@@ -1492,7 +1550,7 @@ pub struct SessionQueryBuilder {
     pub(crate) session: Py<Session>,
     pub(crate) cypher: String,
     pub(crate) params: HashMap<String, Py<PyAny>>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) max_memory: Option<usize>,
     pub(crate) cancellation_token: Option<crate::types::PyCancellationToken>,
 }
@@ -1515,9 +1573,9 @@ impl SessionQueryBuilder {
     }
 
     /// Set query timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum memory in bytes.
@@ -1543,8 +1601,8 @@ impl SessionQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1572,8 +1630,8 @@ impl SessionQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1593,9 +1651,34 @@ impl SessionQueryBuilder {
     }
 
     /// Explain the query plan without executing it.
+    ///
+    /// Every builder input reaches the Rust builder, as for `fetch_all`: the
+    /// params (planning folds `LIMIT $n` and hooks see them), the timeout and
+    /// the cancellation token (they bound planning). It used to drop them all.
     fn explain(&self, py: Python) -> PyResult<crate::types::PyExplainOutput> {
-        let session = self.session.borrow(py);
-        let builder = session.inner.query_with(&self.cypher);
+        let SessionQueryBuilder {
+            session,
+            cypher,
+            params,
+            timeout,
+            max_memory,
+            cancellation_token,
+        } = self;
+        let session = session.borrow(py);
+        let mut builder = session.inner.query_with(cypher);
+        for (k, v) in params {
+            let val = convert::py_object_to_value(py, v)?;
+            builder = builder.param(k, val);
+        }
+        if let Some(t) = timeout {
+            builder = builder.timeout(*t);
+        }
+        if let Some(m) = max_memory {
+            builder = builder.max_memory(*m);
+        }
+        if let Some(ct) = cancellation_token {
+            builder = builder.cancellation_token(ct.inner.clone());
+        }
         let output = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.explain()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1616,8 +1699,8 @@ impl SessionQueryBuilder {
         // Forwarded, not dropped: `profile()` accepting `.timeout(..)` /
         // `.max_memory(..)` and ignoring them is a setter that writes a field
         // nothing reads, which is what #284 was about.
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1640,7 +1723,7 @@ pub struct SessionLocyBuilder {
     pub(crate) session: Py<Session>,
     pub(crate) program: String,
     pub(crate) params: HashMap<String, Py<PyAny>>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) max_iterations: Option<usize>,
     pub(crate) locy_config: Option<::uni_locy::LocyConfig>,
     pub(crate) cancellation_token: Option<crate::types::PyCancellationToken>,
@@ -1665,9 +1748,9 @@ impl SessionLocyBuilder {
     }
 
     /// Set evaluation timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum fixpoint iterations.
@@ -1722,8 +1805,8 @@ impl SessionLocyBuilder {
         if let Some(ref config) = self.locy_config {
             builder = builder.with_config(config.clone());
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(n) = self.max_iterations {
             builder = builder.max_iterations(n);
@@ -1744,9 +1827,43 @@ impl SessionLocyBuilder {
     }
 
     /// Explain the Locy program without executing it.
+    ///
+    /// Compiles under the same inputs `run()` would: the params and the
+    /// config (compilation reads `neural_predicates_preview`), with the
+    /// individual setters on top of the config. It used to drop them, so
+    /// `explain()` could accept a program `run()` refuses.
     fn explain(&self, py: Python) -> PyResult<crate::types::PyLocyExplainOutput> {
-        let session = self.session.borrow(py);
-        let builder = session.inner.locy_with(&self.program);
+        let SessionLocyBuilder {
+            session,
+            program,
+            params,
+            timeout,
+            max_iterations,
+            locy_config,
+            cancellation_token,
+            max_memory,
+        } = self;
+        let session = session.borrow(py);
+        let mut builder = session.inner.locy_with(program);
+        for (k, v) in params {
+            let val = convert::py_object_to_value(py, v)?;
+            builder = builder.param(k, val);
+        }
+        if let Some(config) = locy_config {
+            builder = builder.with_config(config.clone());
+        }
+        if let Some(t) = timeout {
+            builder = builder.timeout(*t);
+        }
+        if let Some(n) = max_iterations {
+            builder = builder.max_iterations(*n);
+        }
+        if let Some(ct) = cancellation_token {
+            builder = builder.cancellation_token(ct.inner.clone());
+        }
+        if let Some(m) = max_memory {
+            builder = builder.max_memory(*m);
+        }
         let result = builder
             .explain()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1774,8 +1891,8 @@ impl SessionLocyBuilder {
         if let Some(ref config) = self.locy_config {
             builder = builder.with_config(config.clone());
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(n) = self.max_iterations {
             builder = builder.max_iterations(n);
@@ -1802,16 +1919,16 @@ impl SessionLocyBuilder {
 #[pyclass(name = "TransactionBuilder")]
 pub struct PyTransactionBuilder {
     pub(crate) session: Py<Session>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) isolation_level: Option<String>,
 }
 
 #[pymethods]
 impl PyTransactionBuilder {
     /// Set transaction timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set isolation level (currently only "serialized" is supported).
@@ -1824,8 +1941,8 @@ impl PyTransactionBuilder {
     fn start(&self, py: Python) -> PyResult<super::sync_api::Transaction> {
         let session = self.session.borrow(py);
         let mut builder = session.inner.tx_with();
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(ref level) = self.isolation_level {
             match level.to_lowercase().as_str() {
@@ -1857,7 +1974,7 @@ pub struct PyTxQueryBuilder {
     pub(crate) tx: Py<super::sync_api::Transaction>,
     pub(crate) cypher: String,
     pub(crate) params: HashMap<String, Py<PyAny>>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) max_memory: Option<usize>,
     /// Mirrors `SessionQueryBuilder`. Its absence made the whole transaction
     /// surface uncancellable from Python even though the Rust builder this
@@ -1874,9 +1991,9 @@ impl PyTxQueryBuilder {
     }
 
     /// Set query timeout in seconds.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Cap the memory this query may use, in bytes.
@@ -1908,8 +2025,8 @@ impl PyTxQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1936,8 +2053,8 @@ impl PyTxQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1971,8 +2088,8 @@ impl PyTxQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -1997,8 +2114,8 @@ impl PyTxQueryBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -2024,7 +2141,7 @@ pub struct PyTxExecuteBuilder {
     pub(crate) tx: Py<super::sync_api::Transaction>,
     pub(crate) cypher: String,
     pub(crate) params: HashMap<String, Py<PyAny>>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) max_memory: Option<usize>,
     pub(crate) cancellation_token: Option<crate::types::PyCancellationToken>,
 }
@@ -2041,8 +2158,8 @@ impl PyTxExecuteBuilder {
             let val = convert::py_object_to_value(py, v)?;
             builder = builder.param(k, val);
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(m) = self.max_memory {
             builder = builder.max_memory(m);
@@ -2063,9 +2180,9 @@ impl PyTxExecuteBuilder {
     }
 
     /// Set execution timeout.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Cap the memory this mutation may reserve, in bytes.
@@ -2132,7 +2249,7 @@ pub struct PyTxLocyBuilder {
     pub(crate) tx: Py<super::sync_api::Transaction>,
     pub(crate) program: String,
     pub(crate) params: HashMap<String, Py<PyAny>>,
-    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) max_iterations: Option<usize>,
     pub(crate) locy_config: Option<::uni_locy::LocyConfig>,
     pub(crate) cancellation_token: Option<crate::types::PyCancellationToken>,
@@ -2148,9 +2265,9 @@ impl PyTxLocyBuilder {
     }
 
     /// Set evaluation timeout.
-    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyRefMut<'_, Self> {
-        slf.timeout_secs = Some(seconds);
-        slf
+    fn timeout(mut slf: PyRefMut<'_, Self>, seconds: f64) -> PyResult<PyRefMut<'_, Self>> {
+        slf.timeout = Some(convert::duration_from_seconds(seconds)?);
+        Ok(slf)
     }
 
     /// Set maximum fixpoint iterations.
@@ -2208,8 +2325,8 @@ impl PyTxLocyBuilder {
         if let Some(ref config) = self.locy_config {
             builder = builder.with_config(config.clone());
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(n) = self.max_iterations {
             builder = builder.max_iterations(n);
@@ -2251,8 +2368,8 @@ impl PyTxLocyBuilder {
         if let Some(ref config) = self.locy_config {
             builder = builder.with_config(config.clone());
         }
-        if let Some(t) = self.timeout_secs {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(t));
+        if let Some(t) = self.timeout {
+            builder = builder.timeout(t);
         }
         if let Some(n) = self.max_iterations {
             builder = builder.max_iterations(n);
@@ -2337,10 +2454,7 @@ impl PyApplyBuilder {
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(crate::types::PyApplyResult {
-            facts_applied: result.facts_applied,
-            version_gap: result.version_gap,
-        })
+        Ok(convert::apply_result_to_py(result))
     }
 }
 
@@ -2357,6 +2471,45 @@ pub(crate) struct PySessionHook {
 // All access to the Python object goes through `Python::attach`.
 unsafe impl Send for PySessionHook {}
 unsafe impl Sync for PySessionHook {}
+
+impl PySessionHook {
+    /// Calls the hook's method `name`, if it has one, once: with a context
+    /// `fill` fills in and the detail it returns, or with the context alone
+    /// when the method takes one argument.
+    ///
+    /// What the method raises cannot stop anything any more: it goes to
+    /// `sys.unraisablehook`.
+    fn call_after(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        fill: impl FnOnce(&Bound<'_, pyo3::types::PyDict>) -> PyResult<Py<PyAny>>,
+    ) {
+        let Ok(method) = self.py_obj.bind(py).getattr(name) else {
+            return;
+        };
+        let call = || -> PyResult<()> {
+            let ctx = pyo3::types::PyDict::new(py);
+            let detail = fill(&ctx)?;
+            // A callable without a signature is given both.
+            let signature = py
+                .import("inspect")?
+                .call_method1("signature", (&method,))
+                .ok();
+            let takes_both =
+                signature.is_none_or(|s| s.call_method1("bind", (&ctx, &detail)).is_ok());
+            if takes_both {
+                method.call1((ctx, detail))?;
+            } else {
+                method.call1((ctx,))?;
+            }
+            Ok(())
+        };
+        if let Err(e) = call() {
+            e.write_unraisable(py, Some(&method));
+        }
+    }
+}
 
 impl ::uni_db::SessionHook for PySessionHook {
     fn before_query(&self, ctx: &::uni_db::HookContext) -> uni_common::Result<()> {
@@ -2386,28 +2539,28 @@ impl ::uni_db::SessionHook for PySessionHook {
         })
     }
 
-    fn after_query(&self, ctx: &::uni_db::HookContext, metrics: &::uni_db::QueryMetrics) {
+    fn after_query_outcome(
+        &self,
+        ctx: &::uni_db::HookContext,
+        metrics: &::uni_db::QueryMetrics,
+        outcome: ::uni_db::StatementOutcome,
+    ) {
+        use ::uni_db::StatementOutcome;
+
+        let outcome = match outcome {
+            StatementOutcome::Completed => "completed",
+            StatementOutcome::Failed => "failed",
+            StatementOutcome::Cancelled => "cancelled",
+            _ => "unknown",
+        };
         Python::attach(|py| {
-            if let Ok(method) = self.py_obj.getattr(py, "after_query") {
-                let py_ctx = pyo3::types::PyDict::new(py);
-                py_ctx.set_item("session_id", &ctx.session_id).ok();
-                py_ctx.set_item("query_text", &ctx.query_text).ok();
-                // Enrich: pass metrics as second argument (with fallback to 1-arg)
-                if let Ok(py_metrics) = convert::query_metrics_to_py_class(py, metrics) {
-                    if method
-                        .call1(py, (py_ctx.as_any(), py_metrics.bind(py).as_any()))
-                        .is_err()
-                    {
-                        // Fallback: try 1-arg call for backward compat
-                        let py_ctx2 = pyo3::types::PyDict::new(py);
-                        py_ctx2.set_item("session_id", &ctx.session_id).ok();
-                        py_ctx2.set_item("query_text", &ctx.query_text).ok();
-                        let _ = method.call1(py, (py_ctx2,));
-                    }
-                } else {
-                    let _ = method.call1(py, (py_ctx,));
-                }
-            }
+            self.call_after(py, "after_query", |py_ctx| {
+                py_ctx.set_item("session_id", &ctx.session_id)?;
+                py_ctx.set_item("query_text", &ctx.query_text)?;
+                py_ctx.set_item("query_type", format!("{:?}", ctx.query_type))?;
+                py_ctx.set_item("outcome", outcome)?;
+                Ok(convert::query_metrics_to_py_class(py, metrics)?.into_any())
+            });
         });
     }
 
@@ -2430,13 +2583,11 @@ impl ::uni_db::SessionHook for PySessionHook {
 
     fn after_commit(&self, ctx: &::uni_db::CommitHookContext, result: &::uni_db::CommitResult) {
         Python::attach(|py| {
-            if let Ok(method) = self.py_obj.getattr(py, "after_commit") {
-                let py_ctx = pyo3::types::PyDict::new(py);
-                py_ctx.set_item("session_id", &ctx.session_id).ok();
-                py_ctx.set_item("tx_id", &ctx.tx_id).ok();
-                py_ctx.set_item("mutation_count", ctx.mutation_count).ok();
-                // Enrich: pass commit result as second argument (with fallback)
-                let py_result = crate::types::PyCommitResult {
+            self.call_after(py, "after_commit", |py_ctx| {
+                py_ctx.set_item("session_id", &ctx.session_id)?;
+                py_ctx.set_item("tx_id", &ctx.tx_id)?;
+                py_ctx.set_item("mutation_count", ctx.mutation_count)?;
+                let result = crate::types::PyCommitResult {
                     mutations_committed: result.mutations_committed,
                     rules_promoted: result.rules_promoted,
                     version: result.version,
@@ -2452,21 +2603,8 @@ impl ::uni_db::SessionHook for PySessionHook {
                         })
                         .collect(),
                 };
-                if let Ok(bound) = Py::new(py, py_result) {
-                    if method
-                        .call1(py, (py_ctx.as_any(), bound.bind(py).as_any()))
-                        .is_err()
-                    {
-                        let py_ctx2 = pyo3::types::PyDict::new(py);
-                        py_ctx2.set_item("session_id", &ctx.session_id).ok();
-                        py_ctx2.set_item("tx_id", &ctx.tx_id).ok();
-                        py_ctx2.set_item("mutation_count", ctx.mutation_count).ok();
-                        let _ = method.call1(py, (py_ctx2,));
-                    }
-                } else {
-                    let _ = method.call1(py, (py_ctx,));
-                }
-            }
+                Ok(Py::new(py, result)?.into_any())
+            });
         });
     }
 }
@@ -2549,47 +2687,63 @@ pub(crate) fn record_batch_from_pyarrow(
 /// ```
 #[pyclass]
 pub struct StreamingAppender {
-    pub(crate) inner: std::sync::Mutex<Option<::uni_db::StreamingAppender>>,
+    pub(crate) inner: Shared<Option<::uni_db::StreamingAppender>>,
+}
+
+/// The error of a call on an appender that `finish` or `abort` has ended.
+fn appender_finished() -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
+}
+
+/// The live appender in `slot`, or an error once it has ended.
+pub(crate) fn active_appender(
+    slot: &mut Option<::uni_db::StreamingAppender>,
+) -> PyResult<&mut ::uni_db::StreamingAppender> {
+    slot.as_mut().ok_or_else(appender_finished)
+}
+
+/// Takes the appender out of `slot` for `finish`, or an error once it has ended.
+pub(crate) fn take_appender(
+    slot: &mut Option<::uni_db::StreamingAppender>,
+) -> PyResult<::uni_db::StreamingAppender> {
+    slot.take().ok_or_else(appender_finished)
 }
 
 #[pymethods]
 impl StreamingAppender {
     /// Append a single row of properties.
     fn append(&self, py: Python, properties: HashMap<String, Py<PyAny>>) -> PyResult<()> {
-        let mut guard = self.inner.lock().unwrap();
-        let appender = guard.as_mut().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-        })?;
         let mut rust_props = HashMap::new();
         for (k, v) in properties {
             rust_props.insert(k, convert::py_object_to_value(py, &v)?);
         }
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(appender.append(rust_props))
+        self.inner.with(py, |slot| {
+            let appender = active_appender(slot)?;
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(appender.append(rust_props))
+                .map_err(crate::exceptions::uni_error_to_pyerr)
         })
-        .map_err(crate::exceptions::uni_error_to_pyerr)
     }
 
     /// Flush remaining rows and commit.
     fn finish(&self, py: Python<'_>) -> PyResult<BulkStats> {
-        let mut guard = self.inner.lock().unwrap();
-        let appender = guard.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
+        let stats = self.inner.with(py, |slot| {
+            let appender = take_appender(slot)?;
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(appender.finish())
+                .map_err(crate::exceptions::uni_error_to_pyerr)
         })?;
-        let stats = py
-            .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(appender.finish()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
         Ok(BulkStats::from(&stats))
     }
 
     /// Abort without committing.
     fn abort(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(appender) = guard.take() {
-            py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(appender.abort()))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        }
-        Ok(())
+        self.inner.with(py, |slot| match slot.take() {
+            Some(appender) => pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(appender.abort())
+                .map_err(crate::exceptions::uni_error_to_pyerr),
+            None => Ok(()),
+        })
     }
 
     /// Write an Arrow RecordBatch of rows.
@@ -2598,22 +2752,20 @@ impl StreamingAppender {
     /// (`__arrow_c_array__`) for zero-copy transfer.
     fn write_batch(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<()> {
         let record_batch = record_batch_from_pyarrow(batch)?;
-        let mut guard = self.inner.lock().unwrap();
-        let appender = guard.as_mut().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-        })?;
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(appender.write_batch(&record_batch))
+        self.inner.with(py, |slot| {
+            let appender = active_appender(slot)?;
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(appender.write_batch(&record_batch))
+                .map_err(crate::exceptions::uni_error_to_pyerr)
         })
-        .map_err(crate::exceptions::uni_error_to_pyerr)
     }
 
     /// Number of rows currently buffered.
-    fn buffered_count(&self) -> PyResult<usize> {
-        let guard = self.inner.lock().unwrap();
-        guard.as_ref().map(|a| a.buffered_count()).ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Appender already finished")
-        })
+    ///
+    /// Waits for an operation another thread is running on this appender.
+    fn buffered_count(&self, py: Python<'_>) -> PyResult<usize> {
+        self.inner
+            .with(py, |slot| Ok(active_appender(slot)?.buffered_count()))
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2628,11 +2780,8 @@ impl StreamingAppender {
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
-        let guard = self.inner.lock().unwrap();
-        if guard.is_some() {
-            drop(guard);
-            self.abort(py)?;
-        }
+        // A no-op once the appender has finished or been aborted.
+        self.abort(py)?;
         Ok(false)
     }
 }
@@ -2695,10 +2844,12 @@ impl SessionTemplateBuilder {
         mut slf: PyRefMut<'py, Self>,
         seconds: f64,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let timeout = convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Builder already consumed")
         })?;
-        slf.inner = Some(builder.query_timeout(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.query_timeout(timeout));
         Ok(slf)
     }
 
@@ -2707,10 +2858,12 @@ impl SessionTemplateBuilder {
         mut slf: PyRefMut<'py, Self>,
         seconds: f64,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let timeout = convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Builder already consumed")
         })?;
-        slf.inner = Some(builder.transaction_timeout(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.transaction_timeout(timeout));
         Ok(slf)
     }
 
@@ -2797,13 +2950,6 @@ impl BulkWriterState {
         }
     }
 
-    pub(crate) fn active_ref(&self, op: &str) -> PyResult<&::uni_db::api::bulk::BulkWriter> {
-        match self {
-            Self::Active(w) => Ok(w),
-            _ => Err(Self::completed_err(op)),
-        }
-    }
-
     /// Take the writer for a commit. Committing twice, or after an abort, is an
     /// error -- unchanged from the `Option` behaviour.
     pub(crate) fn take_for_commit(&mut self) -> PyResult<::uni_db::api::bulk::BulkWriter> {
@@ -2832,34 +2978,40 @@ impl BulkWriterState {
         }
     }
 
-    /// Whether a context-manager exit should auto-abort.
-    pub(crate) fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_))
+    /// Take the writer for a context manager's exit, which aborts a load that
+    /// is still open and leaves a finished one alone.
+    pub(crate) fn take_if_active(&mut self) -> Option<::uni_db::api::bulk::BulkWriter> {
+        match std::mem::replace(self, Self::Aborted) {
+            Self::Active(w) => Some(*w),
+            finished => {
+                *self = finished;
+                None
+            }
+        }
     }
 }
 
 /// Bulk writer for high-throughput data ingestion.
 ///
-/// Wraps the real Rust `BulkWriter` via a `Mutex<BulkWriterState>`.
+/// Threads may share one writer: their calls run one after the other. A call
+/// made from the writer's own `on_progress` callback raises `RuntimeError`.
 #[pyclass]
 pub struct BulkWriter {
-    pub(crate) inner: std::sync::Mutex<BulkWriterState>,
+    pub(crate) inner: Shared<BulkWriterState>,
     /// The load's id, kept here so it outlives the writer: after a failed or
     /// ambiguous commit it is what `bulk_load_applied` is asked about.
     pub(crate) load_id: String,
 }
 
 impl BulkWriter {
-    fn with_writer<F, R>(&self, op: &str, f: F) -> PyResult<R>
-    where
-        F: FnOnce(&mut ::uni_db::api::bulk::BulkWriter) -> PyResult<R>,
-    {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let writer = guard.active_mut(op)?;
-        f(writer)
+    /// Runs `f` on the live writer without the interpreter lock.
+    fn with_writer<R: Send>(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        f: impl FnOnce(&mut ::uni_db::api::bulk::BulkWriter) -> PyResult<R> + Send,
+    ) -> PyResult<R> {
+        self.inner.with(py, |state| f(state.active_mut(op)?))
     }
 }
 
@@ -2889,12 +3041,9 @@ impl BulkWriter {
             }
             rust_props.push(map);
         }
-        self.with_writer("insert_vertices", |writer| {
-            let vids = py
-                .detach(|| {
-                    pyo3_async_runtimes::tokio::get_runtime()
-                        .block_on(writer.insert_vertices(label, rust_props))
-                })
+        self.with_writer(py, "insert_vertices", |writer| {
+            let vids = pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(writer.insert_vertices(label, rust_props))
                 .map_err(crate::exceptions::anyhow_to_pyerr)?;
             Ok(vids.into_iter().map(|v| v.as_u64()).collect())
         })
@@ -2919,60 +3068,53 @@ impl BulkWriter {
                 map,
             ));
         }
-        self.with_writer("insert_edges", |writer| {
-            py.detach(|| {
-                pyo3_async_runtimes::tokio::get_runtime()
-                    .block_on(writer.insert_edges(edge_type, rust_edges))
-            })
-            .map_err(crate::exceptions::anyhow_to_pyerr)?;
+        self.with_writer(py, "insert_edges", |writer| {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(writer.insert_edges(edge_type, rust_edges))
+                .map_err(crate::exceptions::anyhow_to_pyerr)?;
             Ok(())
         })
     }
 
     /// Get current bulk load statistics.
-    fn stats(&self) -> PyResult<BulkStats> {
-        self.with_writer("stats", |writer| {
-            let s = writer.stats();
-            Ok(BulkStats::from(s))
-        })
+    ///
+    /// This and the two getters below wait for an operation another thread is
+    /// running on this writer.
+    fn stats(&self, py: Python<'_>) -> PyResult<BulkStats> {
+        self.with_writer(py, "stats", |writer| Ok(BulkStats::from(writer.stats())))
     }
 
     /// Get labels that have been written to.
-    fn touched_labels(&self) -> PyResult<Vec<String>> {
-        self.with_writer("touched_labels", |writer| Ok(writer.touched_labels()))
+    fn touched_labels(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_writer(py, "touched_labels", |writer| Ok(writer.touched_labels()))
     }
 
     /// Get edge types that have been written to.
-    fn touched_edge_types(&self) -> PyResult<Vec<String>> {
-        self.with_writer("touched_edge_types", |writer| {
+    fn touched_edge_types(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_writer(py, "touched_edge_types", |writer| {
             Ok(writer.touched_edge_types())
         })
     }
 
     /// Commit all pending data and rebuild indexes.
     fn commit(&self, py: Python<'_>) -> PyResult<BulkStats> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let writer = guard.take_for_commit()?;
-        let stats = py
-            .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(writer.commit()))
-            .map_err(crate::exceptions::anyhow_to_pyerr)?;
+        let stats = self.inner.with(py, |state| {
+            let writer = state.take_for_commit()?;
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(writer.commit())
+                .map_err(crate::exceptions::anyhow_to_pyerr)
+        })?;
         Ok(BulkStats::from(&stats))
     }
 
     /// Abort bulk loading and discard uncommitted changes.
     fn abort(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        if let Some(writer) = guard.take_for_abort()? {
-            py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(writer.abort()))
-                .map_err(crate::exceptions::anyhow_to_pyerr)?;
-        }
-        Ok(())
+        self.inner.with(py, |state| match state.take_for_abort()? {
+            Some(writer) => pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(writer.abort())
+                .map_err(crate::exceptions::anyhow_to_pyerr),
+            None => Ok(()),
+        })
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2988,11 +3130,12 @@ impl BulkWriter {
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
-        let guard = self.inner.lock().unwrap();
-        if guard.is_active() {
-            drop(guard);
-            self.abort(py)?;
-        }
+        self.inner.with(py, |state| match state.take_if_active() {
+            Some(writer) => pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(writer.abort())
+                .map_err(crate::exceptions::anyhow_to_pyerr),
+            None => Ok(()),
+        })?;
         Ok(false)
     }
 }

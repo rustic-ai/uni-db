@@ -12,7 +12,7 @@ use datafusion::logical_expr::Volatility;
 use datafusion::scalar::ScalarValue;
 
 use crate::errors::FnError;
-use crate::traits::scalar::ArgType;
+use crate::traits::scalar::{ArgType, NullHandling};
 
 /// A Cypher aggregate function plugin.
 pub trait AggregatePluginFn: Send + Sync {
@@ -26,7 +26,7 @@ pub trait AggregatePluginFn: Send + Sync {
 /// Per-group state machine for an aggregate function.
 ///
 /// One `PluginAccumulator` instance is created per group. The host calls
-/// `update_batch` repeatedly with the group's rows, then `evaluate` for the
+/// `update_rows` repeatedly with the group's rows, then `evaluate` for the
 /// final value. For distributed aggregation, the host calls `state` on
 /// partial accumulators and `merge_batch` on the final accumulator.
 pub trait PluginAccumulator: Send {
@@ -39,6 +39,37 @@ pub trait PluginAccumulator: Send {
     /// Returns [`FnError`] if the input cannot be accumulated (type
     /// mismatch, resource exhaustion).
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError>;
+
+    /// Ingest `rows` input rows whose argument columns are `values`.
+    ///
+    /// The host calls this, not [`Self::update_batch`]: an aggregate declared
+    /// without arguments gets an empty `values` and can learn how many rows
+    /// its group holds only from `rows`. Every `values[i]` has `rows`
+    /// elements.
+    ///
+    /// The default forwards to [`Self::update_batch`] when there is at least
+    /// one argument column, and refuses a non-empty batch without columns: an
+    /// accumulator that implements only `update_batch` cannot count rows it
+    /// is not shown, and folding none of them would return a wrong answer
+    /// silently. An accumulator for a zero-argument aggregate overrides this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FnError`] if the input cannot be accumulated, or (default)
+    /// [`FnError::CODE_TYPE_COERCION`] for a non-empty batch without columns.
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
+        if values.is_empty() && rows > 0 {
+            return Err(FnError::new(
+                FnError::CODE_TYPE_COERCION,
+                format!(
+                    "a zero-argument aggregate received {rows} row(s), but its accumulator \
+                     implements only `update_batch`, which cannot see a row count; implement \
+                     `PluginAccumulator::update_rows`"
+                ),
+            ));
+        }
+        self.update_batch(values)
+    }
 
     /// Merge per-partition partial states into this accumulator.
     ///
@@ -80,13 +111,21 @@ pub struct AggSignature {
     pub state_fields: Vec<Field>,
     /// DataFusion volatility.
     pub volatility: Volatility,
-    /// `true` if this aggregate supports partial aggregation (the common
-    /// case). `false` aggregates only run in a single physical pass.
+    /// `true` if [`PluginAccumulator::state`] and
+    /// [`PluginAccumulator::merge_batch`] work (the common case). A `false`
+    /// aggregate cannot be spilled to disk: a query whose groups pass its
+    /// memory limit fails with the memory limit error, which names the
+    /// aggregate.
     pub supports_partial: bool,
+    /// What a `NULL` argument does: under [`NullHandling::PropagateNulls`] the
+    /// accumulator is not shown the row, as Cypher's own aggregates ignore
+    /// `NULL`.
+    pub null_handling: NullHandling,
 }
 
 impl AggSignature {
-    /// Convenience constructor for partial-aggregation-capable signatures.
+    /// Convenience constructor for partial-aggregation-capable signatures
+    /// that skip rows with a `NULL` argument.
     #[must_use]
     pub fn new(
         args: Vec<ArgType>,
@@ -100,6 +139,7 @@ impl AggSignature {
             state_fields,
             volatility,
             supports_partial: true,
+            null_handling: NullHandling::PropagateNulls,
         }
     }
 }

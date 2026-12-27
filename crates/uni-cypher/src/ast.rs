@@ -233,6 +233,11 @@ pub struct CreateConstraint {
     /// executor builds a `ConstraintTarget::EdgeType`.
     #[serde(default)]
     pub on_relationship: bool,
+    /// `CREATE CONSTRAINT IF NOT EXISTS`: a constraint with this name, or one
+    /// stating the same rule, makes the statement a no-op instead of an
+    /// error.
+    #[serde(default)]
+    pub if_not_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -623,6 +628,15 @@ pub enum CypherLiteral {
 }
 
 impl CypherLiteral {
+    /// The literal that evaluates to exactly `value`, whatever its type.
+    ///
+    /// For values Cypher has no literal syntax for: temporals, bytes, vectors
+    /// and entities.
+    #[must_use]
+    pub fn tagged(value: &Value) -> Self {
+        Self::Bytes(uni_common::cypher_value_codec::encode(value))
+    }
+
     /// Convert to `uni_common::Value` for the executor.
     pub fn to_value(&self) -> Value {
         match self {
@@ -687,6 +701,16 @@ impl From<&str> for CypherLiteral {
     fn from(v: &str) -> Self {
         Self::String(v.to_string())
     }
+}
+
+/// What an expression reads from its scope; see [`Expr::free_variables`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeVariables {
+    /// Each name once, in reading order.
+    pub names: Vec<String>,
+    /// `false` when the expression holds a subquery or a pattern
+    /// comprehension, whose reads are not in `names`.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1109,6 +1133,33 @@ fn join_exprs(exprs: &[Expr], sep: &str) -> String {
         .join(sep)
 }
 
+/// Whether `name` (case-insensitive) is one of Cypher's built-in aggregate
+/// functions.
+///
+/// Plugin aggregates are not in this list: whether a plugin function is an
+/// aggregate depends on the registries a statement resolves names against,
+/// so [`Expr::is_aggregate`] takes that answer from its caller.
+#[must_use]
+pub fn is_builtin_aggregate_name(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "collect"
+            | "stdev"
+            | "stddev"
+            | "stdevp"
+            | "stddevp"
+            | "variance"
+            | "variancep"
+            | "percentiledisc"
+            | "percentilecont"
+    )
+}
+
 impl Expr {
     /// Sentinel expression representing a literal `true`.
     ///
@@ -1127,6 +1178,95 @@ impl Expr {
             Expr::Variable(v) => Some(v.clone()),
             _ => None,
         }
+    }
+
+    /// The variables this expression reads from the scope it stands in.
+    ///
+    /// A name bound inside (a comprehension's, quantifier's or `reduce`'s own
+    /// variable) is not read from outside; a name its body reads is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_cypher::parse_expression;
+    ///
+    /// let free = parse_expression("[x IN xs WHERE x > a.k | x + b]").unwrap().free_variables();
+    /// assert_eq!(free.names, ["xs", "a", "b"]);
+    /// assert!(free.complete);
+    /// ```
+    #[must_use]
+    pub fn free_variables(&self) -> FreeVariables {
+        fn add(name: &str, bound: &[&str], out: &mut FreeVariables) {
+            if !bound.contains(&name) && !out.names.iter().any(|n| n == name) {
+                out.names.push(name.to_string());
+            }
+        }
+        /// Walks `exprs` with `names` bound as well.
+        fn within<'e>(
+            names: &[&'e str],
+            exprs: impl IntoIterator<Item = &'e Expr>,
+            bound: &[&str],
+            out: &mut FreeVariables,
+        ) {
+            let bound: Vec<&str> = bound.iter().chain(names).copied().collect();
+            for expr in exprs {
+                walk(expr, &bound, out);
+            }
+        }
+        fn walk(expr: &Expr, bound: &[&str], out: &mut FreeVariables) {
+            match expr {
+                Expr::Variable(name) => return add(name, bound, out),
+                // Which of the pattern's names are fresh is not told by the
+                // expression alone, and a subquery hides whole clauses.
+                Expr::PatternComprehension { .. }
+                | Expr::Exists { .. }
+                | Expr::CountSubquery(_)
+                | Expr::CollectSubquery(_) => {
+                    out.complete = false;
+                    return;
+                }
+                Expr::MapProjection { items, .. } => {
+                    for item in items {
+                        if let MapProjectionItem::Variable(name) = item {
+                            add(name, bound, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            expr.for_each_child_in_scope(&mut |child| walk(child, bound, out));
+            match expr {
+                Expr::ListComprehension {
+                    variable,
+                    where_clause,
+                    map_expr,
+                    ..
+                } => within(
+                    &[variable],
+                    where_clause.iter().chain([map_expr]).map(|e| &**e),
+                    bound,
+                    out,
+                ),
+                Expr::Quantifier {
+                    variable,
+                    predicate,
+                    ..
+                } => within(&[variable], [&**predicate], bound, out),
+                Expr::Reduce {
+                    accumulator,
+                    variable,
+                    expr,
+                    ..
+                } => within(&[accumulator, variable], [&**expr], bound, out),
+                _ => {}
+            }
+        }
+        let mut out = FreeVariables {
+            names: Vec::new(),
+            complete: true,
+        };
+        walk(self, &[], &mut out);
+        out
     }
 
     /// Substitute all occurrences of a variable with a new variable name.
@@ -1240,30 +1380,33 @@ impl Expr {
         }
     }
 
-    /// Check if this expression contains an aggregate function
-    pub fn is_aggregate(&self) -> bool {
+    /// Whether this expression is, or contains outside a subquery, an
+    /// aggregate function call.
+    ///
+    /// A call is an aggregate when it has no `OVER` clause and its name is a
+    /// built-in aggregate ([`is_builtin_aggregate_name`]) or
+    /// `is_plugin_aggregate` claims it. The caller answers the second
+    /// question from the plugin registries its statement resolves names
+    /// against (the session's, then the instance's), so a plugin aggregate is
+    /// an aggregate exactly where it is callable. A function call that is not
+    /// an aggregate answers for its own name only; it is not looked into.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let expr = uni_cypher::parse_expression("count(x) + 1").unwrap();
+    /// assert!(expr.is_aggregate(&|_| false));
+    /// let call = uni_cypher::parse_expression("ns.f(x)").unwrap();
+    /// assert!(!call.is_aggregate(&|_| false));
+    /// assert!(call.is_aggregate(&|name| name == "ns.f"));
+    /// ```
+    pub fn is_aggregate(&self, is_plugin_aggregate: &dyn Fn(&str) -> bool) -> bool {
         match self {
             Expr::FunctionCall {
                 name, window_spec, ..
             } => {
                 window_spec.is_none()
-                    && (matches!(
-                        name.to_lowercase().as_str(),
-                        "count"
-                            | "sum"
-                            | "avg"
-                            | "min"
-                            | "max"
-                            | "collect"
-                            | "stdev"
-                            | "stddev"
-                            | "stdevp"
-                            | "stddevp"
-                            | "variance"
-                            | "variancep"
-                            | "percentiledisc"
-                            | "percentilecont"
-                    ) || crate::plugin_aggregates::is_known_plugin_aggregate(name))
+                    && (is_builtin_aggregate_name(name) || is_plugin_aggregate(name))
             }
             // `COUNT { … }` and `COLLECT { … }` are **scalar subqueries**, not
             // aggregating functions: each is evaluated once per outer row and
@@ -1281,7 +1424,7 @@ impl Expr {
             _ => {
                 let mut found = false;
                 self.for_each_child(&mut |c| {
-                    if !found && c.is_aggregate() {
+                    if !found && c.is_aggregate(is_plugin_aggregate) {
                         found = true;
                     }
                 });
@@ -1290,7 +1433,14 @@ impl Expr {
         }
     }
 
-    /// Generate a string representation of this expression for debugging/display
+    /// The text of this expression in a message, a name shown or an `EXPLAIN`.
+    ///
+    /// Different expressions can have one such text: `(a + b) * c` is
+    /// `a + b * c`. To tell expressions apart use [`identity`], and to name
+    /// the column of a plan [`column_name`].
+    ///
+    /// [`identity`]: Self::identity
+    /// [`column_name`]: Self::column_name
     pub fn to_string_repr(&self) -> String {
         match self {
             Expr::Literal(v) => v.to_string(),
@@ -1511,9 +1661,19 @@ impl Expr {
                     f(expr);
                 }
             }
-            Expr::FunctionCall { args, .. } => {
+            Expr::FunctionCall {
+                args, window_spec, ..
+            } => {
                 for arg in args {
                     f(arg);
+                }
+                if let Some(window) = window_spec {
+                    for key in &window.partition_by {
+                        f(key);
+                    }
+                    for item in &window.order_by {
+                        f(&item.expr);
+                    }
                 }
             }
             Expr::BinaryOp { left, right, .. } => {
@@ -1660,7 +1820,17 @@ impl Expr {
                 name,
                 args: args.into_iter().map(&mut *f).collect(),
                 distinct,
-                window_spec,
+                window_spec: window_spec.map(|window| WindowSpec {
+                    partition_by: window.partition_by.into_iter().map(&mut *f).collect(),
+                    order_by: window
+                        .order_by
+                        .into_iter()
+                        .map(|item| SortItem {
+                            expr: f(item.expr),
+                            ascending: item.ascending,
+                        })
+                        .collect(),
+                }),
             },
             Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
                 left: Box::new(f(*left)),

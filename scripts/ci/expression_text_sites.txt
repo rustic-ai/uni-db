@@ -1,0 +1,15 @@
+# Uses of `Expr::to_string_repr`, the text an expression is shown as
+# (check_source_patterns.py, rule expression-text):
+#
+#   file | spelling | count | owner | reason
+#
+# The owner is `shown`, and the reason says where. Different expressions can
+# have one such text, so nothing is compared, looked up or named by it.
+
+crates/uni-locy/src/compiler/typecheck.rs | to_string_repr | 2 | shown | errors about rules whose clauses differ
+crates/uni-query/src/query/df_graph/locy_program.rs | to_string_repr | 1 | shown | the argument of a FOLD, which no caller reads
+crates/uni-query/src/query/df_graph/unwind.rs | to_string_repr | 1 | shown | the operator's line in EXPLAIN
+crates/uni-query/src/query/df_planner.rs | to_string_repr | 1 | shown | an error about a declared column type
+crates/uni-query/src/query/executor/write.rs | to_string_repr | 2 | shown | an error about a DEFAULT; the CHECK text its evaluator reads
+crates/uni-query/src/query/planner.rs | to_string_repr | 4 | shown | result column names, which the caller sees; two DDL errors
+crates/uni-query/src/query/planner/windows.rs | to_string_repr | 1 | shown | an error about a constant argument

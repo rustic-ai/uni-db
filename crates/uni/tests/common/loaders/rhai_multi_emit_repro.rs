@@ -75,7 +75,7 @@ fn gc_caps() -> CapabilitySet {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ])
 }

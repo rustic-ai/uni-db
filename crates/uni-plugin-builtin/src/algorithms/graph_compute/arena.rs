@@ -99,6 +99,14 @@ impl GraphArena {
         })
     }
 
+    /// Bytes [`Self::new`] allocates for these bounds.
+    #[must_use]
+    pub fn bytes_for(capacity: u32, branching: u32) -> usize {
+        // `child`, then `child_len` and `parent`.
+        let cells = capacity as usize * (branching as usize + 2);
+        cells.saturating_mul(size_of::<u32>())
+    }
+
     /// Adds a zero-filled `[capacity]` state column, returning its index.
     ///
     /// The caller is responsible for charging [`GraphArena::column_bytes`]

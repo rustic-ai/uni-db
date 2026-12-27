@@ -23,13 +23,18 @@
 //!     procedures: [
 //!       #{ name: "rows", args: [], yields: ["int","string"] },
 //!     ],
+//!     limits:      #{ call_timeout_ms: 500, fuel_per_call: 100000 },
 //!   }
 //! }
 //! ```
 
 #![cfg(feature = "rhai-runtime")]
 
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use std::time::Duration;
+
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, Scope};
+use uni_common::PluginLimits;
+use uni_plugin::traits::scalar::NullHandling;
 
 use crate::error::RhaiError;
 
@@ -50,6 +55,8 @@ pub struct RhaiManifest {
     pub procedures: Vec<ProcedureEntry>,
     /// Declared GraphCompute algorithms.
     pub algorithms: Vec<AlgorithmEntry>,
+    /// Limits the plugin asks for, at or below the host's.
+    pub limits: PluginLimits,
 }
 
 /// One GraphCompute algorithm entry.
@@ -57,7 +64,8 @@ pub struct RhaiManifest {
 /// Mirrors [`ProcedureEntry`] but its guest function receives a `GcSession`
 /// handle as its first argument and drives the coarse kernels, emitting its
 /// result via `session.emit(...)` rather than returning row maps (proposal
-/// §4.6). The declared `yields` become the `AlgorithmSignature::output_fields`.
+/// §4.6). One whose yields are all `string` emits nothing and returns its one
+/// row: a string, or a map keyed by the yields. The declared `yields` become the `AlgorithmSignature::output_fields`.
 #[derive(Debug, Clone)]
 pub struct AlgorithmEntry {
     /// Algorithm name (also the Rhai callable driven per invocation).
@@ -80,6 +88,9 @@ pub struct ScalarEntry {
     /// Opt-in vectorised mode — the function takes column userdata.
     /// Defaults to `false` (row mode).
     pub vectorized: bool,
+    /// What a null argument does, `"propagate"` (the default) or
+    /// `"user_handled"`.
+    pub null_handling: NullHandling,
 }
 
 /// One aggregate fn entry.
@@ -96,6 +107,9 @@ pub struct AggregateEntry {
     /// State type — informational; v1 always wraps as JSON-blob
     /// `LargeBinary` regardless.
     pub state: String,
+    /// What a row with a null argument does: skipped (`"propagate"`, the
+    /// default) or accumulated (`"user_handled"`).
+    pub null_handling: NullHandling,
 }
 
 /// One declared procedure yield column.
@@ -125,6 +139,9 @@ pub struct ProcedureEntry {
     /// Mode: `"read"`, `"write"`, `"schema"`, or `"dbms"`. Default
     /// `"read"`.
     pub mode: String,
+    /// What a call with a null argument does: run (`"user_handled"`, the
+    /// default) or yield nothing (`"propagate"`).
+    pub null_handling: NullHandling,
 }
 
 /// Compile a Rhai script into an AST.
@@ -140,15 +157,41 @@ pub fn compile(engine: &Engine, script: &str) -> Result<AST, RhaiError> {
 /// Call the script's `uni_manifest()` function and parse the returned
 /// map into a [`RhaiManifest`].
 pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiError> {
+    parse_manifest_or(engine, ast, |_| None)
+}
+
+/// [`parse_manifest`], where `limit` recognizes a script stopped by a limit.
+pub(crate) fn parse_manifest_or(
+    engine: &Engine,
+    ast: &AST,
+    limit: impl FnOnce(&EvalAltResult) -> Option<RhaiError>,
+) -> Result<RhaiManifest, RhaiError> {
     let mut scope = Scope::new();
     let dynamic: Dynamic = engine
         .call_fn(&mut scope, ast, "uni_manifest", ())
-        .map_err(|e| RhaiError::ManifestInvalid(format!("calling uni_manifest: {e}")))?;
+        .map_err(|e| {
+            limit(&e)
+                .unwrap_or_else(|| RhaiError::ManifestInvalid(format!("calling uni_manifest: {e}")))
+        })?;
 
     let map: Map = dynamic
         .try_cast::<Map>()
         .ok_or_else(|| RhaiError::ManifestInvalid("uni_manifest() must return a map".into()))?;
 
+    only_keys(
+        &map,
+        "uni_manifest()",
+        &[
+            "id",
+            "version",
+            "determinism",
+            "scalar_fns",
+            "aggregate_fns",
+            "procedures",
+            "algorithms",
+            "limits",
+        ],
+    )?;
     let id = required_string(&map, "id")?;
     let version = required_string(&map, "version")?;
     // An ABSENT `determinism` keeps the documented default of `"pure"`, which
@@ -162,6 +205,7 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
     let aggregate_fns = parse_aggregate_entries(&map)?;
     let procedures = parse_procedure_entries(&map)?;
     let algorithms = parse_algorithm_entries(&map)?;
+    let limits = parse_limits(&map)?;
 
     Ok(RhaiManifest {
         id,
@@ -171,7 +215,51 @@ pub fn parse_manifest(engine: &Engine, ast: &AST) -> Result<RhaiManifest, RhaiEr
         aggregate_fns,
         procedures,
         algorithms,
+        limits,
     })
+}
+
+/// Parses the optional `limits` map: every key known, every number positive.
+fn parse_limits(map: &Map) -> Result<PluginLimits, RhaiError> {
+    let mut limits = PluginLimits::default();
+    let Some(declared) = map.get("limits") else {
+        return Ok(limits);
+    };
+    let declared = declared
+        .as_map_ref()
+        .map_err(|t| RhaiError::ManifestInvalid(format!("`limits` must be a map (got {t})")))?;
+    for (key, value) in declared.iter() {
+        let n = value
+            .as_int()
+            .ok()
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                RhaiError::ManifestInvalid(format!(
+                    "`limits.{key}` must be a positive integer, got {value}"
+                ))
+            })?;
+        let small = || {
+            u32::try_from(n).map_err(|_| {
+                RhaiError::ManifestInvalid(format!("`limits.{key}` = {n} is too large"))
+            })
+        };
+        match key.as_str() {
+            "call_timeout_ms" => limits.call_timeout = Some(Duration::from_millis(n)),
+            "fuel_per_call" => limits.fuel_per_call = Some(n),
+            "max_memory_bytes" => limits.max_memory_bytes = Some(n),
+            "max_output_bytes" => limits.max_output_bytes = Some(n),
+            "max_call_depth" => limits.max_call_depth = Some(small()?),
+            "max_concurrent_calls" => limits.max_concurrent_calls = Some(small()?),
+            other => {
+                return Err(RhaiError::ManifestInvalid(format!(
+                    "unknown limit `{other}`; supported: call_timeout_ms, fuel_per_call, \
+                     max_memory_bytes, max_output_bytes, max_call_depth, max_concurrent_calls"
+                )));
+            }
+        }
+    }
+    Ok(limits)
 }
 
 /// Parse the array under `key` into a `Vec<T>`, building each entry from
@@ -204,39 +292,58 @@ fn parse_entry_array<T>(
 
 fn parse_scalar_entries(map: &Map) -> Result<Vec<ScalarEntry>, RhaiError> {
     parse_entry_array(map, "scalar_fns", |m| {
+        only_keys(
+            m,
+            "scalar_fns entry",
+            &["name", "args", "returns", "vectorized", "null_handling"],
+        )?;
         Ok(ScalarEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             returns: required_string(m, "returns")?,
             vectorized: optional_bool(m, "vectorized")?.unwrap_or(false),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::PropagateNulls),
         })
     })
 }
 
 fn parse_aggregate_entries(map: &Map) -> Result<Vec<AggregateEntry>, RhaiError> {
     parse_entry_array(map, "aggregate_fns", |m| {
+        only_keys(
+            m,
+            "aggregate_fns entry",
+            &["name", "args", "returns", "state", "null_handling"],
+        )?;
         Ok(AggregateEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             returns: required_string(m, "returns")?,
             state: optional_string(m, "state")?.unwrap_or_else(|| "map".into()),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::PropagateNulls),
         })
     })
 }
 
 fn parse_procedure_entries(map: &Map) -> Result<Vec<ProcedureEntry>, RhaiError> {
     parse_entry_array(map, "procedures", |m| {
+        only_keys(
+            m,
+            "procedures entry",
+            &["name", "args", "yields", "mode", "null_handling"],
+        )?;
         Ok(ProcedureEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
             yields: parse_yield_fields(m)?,
             mode: optional_string(m, "mode")?.unwrap_or_else(|| "read".into()),
+            null_handling: optional_null_handling(m)?.unwrap_or(NullHandling::UserHandled),
         })
     })
 }
 
 fn parse_algorithm_entries(map: &Map) -> Result<Vec<AlgorithmEntry>, RhaiError> {
     parse_entry_array(map, "algorithms", |m| {
+        only_keys(m, "algorithms entry", &["name", "args", "yields"])?;
         Ok(AlgorithmEntry {
             name: required_string(m, "name")?,
             args: required_string_array(m, "args")?,
@@ -313,6 +420,39 @@ fn optional_string(map: &Map, key: &str) -> Result<Option<String>, RhaiError> {
     })
 }
 
+/// Refuses a key of `map` that nothing reads, such as a misspelled one.
+///
+/// # Errors
+///
+/// Returns [`RhaiError::ManifestInvalid`] naming the key and the ones `what`
+/// may have.
+fn only_keys(map: &Map, what: &str, known: &[&str]) -> Result<(), RhaiError> {
+    match map.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(RhaiError::ManifestInvalid(format!(
+            "{what} has the unknown field `{key}`; it may have {}",
+            known.join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Reads the optional `null_handling` of an entry.
+///
+/// # Errors
+///
+/// Returns [`RhaiError::ManifestInvalid`] for anything but the two policies.
+fn optional_null_handling(map: &Map) -> Result<Option<NullHandling>, RhaiError> {
+    optional_string(map, "null_handling")?
+        .map(|name| {
+            NullHandling::from_name(&name).ok_or_else(|| {
+                RhaiError::ManifestInvalid(format!(
+                    "unknown null_handling `{name}`; expected propagate or user_handled"
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// Read an optional boolean field, rejecting a present-but-wrong-typed value.
 ///
 /// # Errors
@@ -358,6 +498,60 @@ mod tests {
 
     fn engine() -> Engine {
         build_engine(&CapabilitySet::new(), &RhaiHostFnRegistry::new())
+    }
+
+    /// The manifest of a script that declares `limits`.
+    fn with_limits(limits: &str) -> Result<RhaiManifest, RhaiError> {
+        let script = format!(
+            "fn uni_manifest() {{ #{{ id: \"ai.test\", version: \"0.1.0\", \
+             scalar_fns: [#{{ name: \"f\", args: [], returns: \"int\" }}], \
+             limits: {limits} }} }} fn f() {{ 1 }}"
+        );
+        let eng = engine();
+        let ast = compile(&eng, &script).expect("compiles");
+        parse_manifest(&eng, &ast)
+    }
+
+    #[test]
+    fn a_script_declares_every_limit() {
+        let manifest = with_limits(
+            "#{ call_timeout_ms: 500, fuel_per_call: 1, max_memory_bytes: 2, \
+             max_output_bytes: 3, max_call_depth: 4, max_concurrent_calls: 5 }",
+        )
+        .expect("parses");
+        assert_eq!(
+            manifest.limits,
+            PluginLimits {
+                call_timeout: Some(Duration::from_millis(500)),
+                fuel_per_call: Some(1),
+                max_memory_bytes: Some(2),
+                max_output_bytes: Some(3),
+                max_call_depth: Some(4),
+                max_concurrent_calls: Some(5),
+            }
+        );
+        assert_eq!(
+            with_limits("#{}").expect("parses").limits,
+            PluginLimits::default()
+        );
+    }
+
+    #[test]
+    fn a_declared_limit_that_means_nothing_is_refused() {
+        for (limits, named) in [
+            ("#{ fuel: 1 }", "fuel"),
+            ("#{ fuel_per_call: 0 }", "fuel_per_call"),
+            ("#{ fuel_per_call: -1 }", "fuel_per_call"),
+            ("#{ fuel_per_call: 1.5 }", "fuel_per_call"),
+            ("#{ fuel_per_call: \"1\" }", "fuel_per_call"),
+            ("#{ max_call_depth: 4294967296 }", "max_call_depth"),
+            ("[]", "limits"),
+        ] {
+            match with_limits(limits) {
+                Err(RhaiError::ManifestInvalid(m)) => assert!(m.contains(named), "{limits}: {m}"),
+                other => panic!("{limits} is accepted: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -422,6 +616,48 @@ mod tests {
             msg.contains("determinism"),
             "the error should name the offending field, got: {msg}"
         );
+    }
+
+    /// What an entry says about nulls is read; a policy that does not exist,
+    /// and a field that nothing reads, are refused.
+    #[test]
+    fn null_handling_is_read_and_unknown_fields_are_refused() {
+        let parse = |entry: &str| {
+            let eng = engine();
+            let script = format!(
+                r#"fn uni_manifest() {{ #{{ id: "ai.test.nulls", version: "0.1.0",
+                    scalar_fns: [#{{ name: "f", args: ["int"], returns: "int" {entry} }}],
+                    aggregate_fns: [#{{ name: "a", args: ["int"], returns: "int" {entry} }}],
+                    procedures: [#{{ name: "p", args: ["int"], yields: ["int"] {entry} }}] }} }}"#
+            );
+            let ast = compile(&eng, &script).expect("compiles");
+            parse_manifest(&eng, &ast)
+        };
+        let policies = |entry: &str| {
+            let m = parse(entry).expect("parses");
+            [
+                m.scalar_fns[0].null_handling,
+                m.aggregate_fns[0].null_handling,
+                m.procedures[0].null_handling,
+            ]
+        };
+        use NullHandling::{PropagateNulls, UserHandled};
+        assert_eq!(policies(""), [PropagateNulls, PropagateNulls, UserHandled]);
+        assert_eq!(
+            policies(r#", null_handling: "user_handled""#),
+            [UserHandled; 3]
+        );
+        assert_eq!(
+            policies(r#", null_handling: "propagate""#),
+            [PropagateNulls; 3]
+        );
+        for (entry, named) in [
+            (r#", null_handling: "skip""#, "`skip`"),
+            (r#", null_handeling: "propagate""#, "`null_handeling`"),
+        ] {
+            let err = parse(entry).expect_err(entry).to_string();
+            assert!(err.contains(named), "{err}");
+        }
     }
 
     /// The same guard on the other optional fields.

@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, Louvain, LouvainConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, arg_f64, arg_u64, vid_pair_rows,
+    GenericAlgoProcedure, GraphAlgoAdapter, arg_f64, req_u64, vid_pair_rows,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
@@ -32,7 +32,7 @@ impl GraphAlgoAdapter for LouvainAdapter {
     fn to_config(args: Vec<Value>) -> Result<LouvainConfig> {
         Ok(LouvainConfig {
             resolution: arg_f64(&args, 0, "resolution")?,
-            max_iterations: arg_u64(&args, 1, "maxIterations")? as usize,
+            max_iterations: req_u64(&args, 1, Self::NAME, "maxIterations")? as usize,
             min_modularity_gain: arg_f64(&args, 2, "minModularityGain")?,
         })
     }

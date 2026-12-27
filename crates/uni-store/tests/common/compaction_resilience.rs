@@ -106,11 +106,11 @@ async fn knows(g: &Graph, src: Vid, dst: Vid) -> Result<Eid> {
 async fn neighbors_after_reopen(g: &Graph, vid: Vid, direction: Direction) -> Result<Vec<Vid>> {
     let storage = Arc::new(StorageManager::new(&g.path, g.schema_manager.clone()).await?);
     let am = storage.adjacency_manager();
-    am.warm(&storage, g.edge_type_id, direction, None).await?;
+    let lease = am.warm(&storage, g.edge_type_id, direction, None).await?;
     // `get_neighbors` yields (neighbour, edge id); the edge set is what matters
     // here, and the eid is reallocated on re-insert.
     let mut out: Vec<Vid> = am
-        .get_neighbors(vid, g.edge_type_id, direction)
+        .get_neighbors(vid, g.edge_type_id, direction, &lease)
         .into_iter()
         .map(|(neighbour, _eid)| neighbour)
         .collect();
@@ -365,10 +365,11 @@ async fn compact_all_with_multi_src_label_edge_type() -> Result<()> {
 
     let reopened = Arc::new(StorageManager::new(&path, schema_manager.clone()).await?);
     let am = reopened.adjacency_manager();
-    am.warm(&reopened, edge_type_id, Direction::Outgoing, None)
+    let lease = am
+        .warm(&reopened, edge_type_id, Direction::Outgoing, None)
         .await?;
     let neighbours: Vec<Vid> = am
-        .get_neighbors(a, edge_type_id, Direction::Outgoing)
+        .get_neighbors(a, edge_type_id, Direction::Outgoing, &lease)
         .into_iter()
         .map(|(neighbour, _eid)| neighbour)
         .collect();

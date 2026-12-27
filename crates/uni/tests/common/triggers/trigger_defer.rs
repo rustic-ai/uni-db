@@ -37,13 +37,22 @@ struct DeferringTrigger {
 
 impl DeferringTrigger {
     fn new(defers_remaining: u64, phase: TriggerPhase) -> (Self, Arc<AtomicU64>, Arc<AtomicU64>) {
+        Self::for_label(defers_remaining, phase, "_AuditMe")
+    }
+
+    /// As [`DeferringTrigger::new`], subscribed to `label` instead of `_AuditMe`.
+    fn for_label(
+        defers_remaining: u64,
+        phase: TriggerPhase,
+        label: &str,
+    ) -> (Self, Arc<AtomicU64>, Arc<AtomicU64>) {
         let initial_fires = Arc::new(AtomicU64::new(0));
         let final_fires = Arc::new(AtomicU64::new(0));
         let defers_remaining = Arc::new(AtomicU64::new(defers_remaining));
         let sub = TriggerSubscription {
             phase,
             events: TriggerEventMask::NODE_CREATE.union(TriggerEventMask::NODE_UPDATE),
-            labels: Some(vec![SmolStr::new("_AuditMe")]),
+            labels: Some(vec![SmolStr::new(label)]),
             edge_types: None,
             properties: None,
             predicate_source: None,
@@ -156,34 +165,63 @@ async fn defer_with_short_delay_fires_eventually() -> Result<()> {
 #[tokio::test]
 async fn defer_retry_cap_drops_after_n() -> Result<()> {
     let db = db_with_audit_schema().await?;
-    // Defer u64::MAX times — exceeds DEFER_MAX_ATTEMPTS. The queue
-    // tick must drop the item after the cap with a warn (we can't
-    // assert on the log, but we can assert the trigger stops getting
-    // re-fired).
-    let (trigger, initial, _final) = DeferringTrigger::new(u64::MAX, TriggerPhase::BeforeCommit);
+    db.schema()
+        .label("_Sentinel")
+        .property("x", DataType::Int64)
+        .apply()
+        .await?;
+    // Defer u64::MAX times — exceeds DEFER_MAX_ATTEMPTS. The queue must drop
+    // the item at the cap: the commit's fire plus one re-fire per attempt.
+    const DEFER_MAX_ATTEMPTS: u64 = 10;
+    const CAPPED_FIRES: u64 = 1 + DEFER_MAX_ATTEMPTS;
+    let (trigger, fires, _final) = DeferringTrigger::new(u64::MAX, TriggerPhase::BeforeCommit);
     register_trigger(&db, "test-defer-cap", Arc::new(trigger))?;
 
     let tx = db.session().tx().await?;
     tx.execute("CREATE (:_AuditMe {x: 1})").await?;
     tx.commit().await?;
 
-    // Give the queue time to fire its cap-many retries (50ms tick *
-    // 10 attempts = 500ms; double for safety margin).
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let stable_initial = initial.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let after_stable = initial.load(Ordering::SeqCst);
+    // Wait for the cap to be reached. The deadline only bounds a broken run;
+    // nothing below depends on how long the ticks take.
+    let fires_clone = Arc::clone(&fires);
+    let reached = wait_for(
+        move || fires_clone.load(Ordering::SeqCst) >= CAPPED_FIRES,
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        reached,
+        "deferred trigger re-fired only {} times before the deadline",
+        fires.load(Ordering::SeqCst)
+    );
+
+    // Prove that later ticks ran, without sleeping for them: a sentinel that
+    // defers twice is re-fired by two successive ticks, and its final fire
+    // (in the second) happens only after the first tick has finished. Had the
+    // capped item been re-queued at its last fire, it would be due no later
+    // than the sentinel's first deferral, so the first of those ticks (or an
+    // earlier one) would already have fired it a twelfth time.
+    let (sentinel, _sentinel_defers, sentinel_refired) =
+        DeferringTrigger::for_label(2, TriggerPhase::BeforeCommit, "_Sentinel");
+    register_trigger(&db, "test-defer-cap-sentinel", Arc::new(sentinel))?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:_Sentinel {x: 1})").await?;
+    tx.commit().await?;
+    let refired = Arc::clone(&sentinel_refired);
+    assert!(
+        wait_for(
+            move || refired.load(Ordering::SeqCst) >= 1,
+            Duration::from_secs(60)
+        )
+        .await,
+        "the sentinel's deferred fire never ran"
+    );
 
     assert_eq!(
-        stable_initial, after_stable,
-        "deferred trigger must stop re-firing after the cap (DEFER_MAX_ATTEMPTS); \
-         got {stable_initial} then {after_stable}"
-    );
-    // The cap is DEFER_MAX_ATTEMPTS = 10, plus the initial fire that
-    // saw the first Defer = 11. Allow some slack for tick alignment.
-    assert!(
-        stable_initial <= 20,
-        "fire count should be bounded by the cap; got {stable_initial}"
+        fires.load(Ordering::SeqCst),
+        CAPPED_FIRES,
+        "a deferred trigger fires once at commit and once per retry up to \
+         DEFER_MAX_ATTEMPTS, then is dropped"
     );
     Ok(())
 }

@@ -423,6 +423,17 @@ async fn point_differential_geographic() -> Result<()> {
 // Other CRS
 // ---------------------------------------------------------------------------
 
+/// Asserts that both databases refuse `stmt` for the type of its property.
+async fn refused(diff: &Differential, stmt: &str) {
+    for db in [&diff.indexed, &diff.plain] {
+        let err = super::harness::run(db, stmt)
+            .await
+            .expect_err("the column cannot hold the point");
+        let err = format!("{err:#}");
+        assert!(err.contains("InvalidPropertyType"), "{stmt}: {err}");
+    }
+}
+
 /// A constant of another CRS is not served: `distance` and `withinBBox`
 /// raise, with the same error, with and without the index, at every stage.
 #[tokio::test]
@@ -477,10 +488,12 @@ async fn point_differential_other_crs_constants_raise_alike() -> Result<()> {
     Ok(())
 }
 
-/// A point of another CRS written into the column is stored NULL (a known
-/// engine bug) or, a 3-D point in a 2-D column, with its own CRS name. Its
-/// key is NULL, so it always reaches the predicate, which raises as it does
-/// without the index.
+/// A point of another CRS is refused with or without the index: its column
+/// cannot hold it. Up to 6.0.0 it was accepted, and the flush dropped the `z`
+/// of a 3-D point in a 2-D column and stored a cartesian point in a geographic
+/// column as NULL. What such a flush left behind is written here as it was
+/// stored: its key is NULL, so it always reaches the predicate, which answers
+/// as it does without the index.
 #[tokio::test]
 async fn point_differential_other_crs_rows_raise_alike() -> Result<()> {
     let xy = Differential::open(XY_SCHEMA, XY_INDEX, "Spot", "loc").await?;
@@ -488,8 +501,15 @@ async fn point_differential_other_crs_rows_raise_alike() -> Result<()> {
         xy.write(stmt).await?;
     }
     xy.flush().await?;
-    xy.write("CREATE (:Spot {id: 40, loc: point({x: 900.0, y: 900.0, z: 1.0})})")
-        .await?;
+    refused(
+        &xy,
+        "CREATE (:Spot {id: 40, loc: point({x: 900.0, y: 900.0, z: 1.0})})",
+    )
+    .await;
+    xy.write(
+        "CREATE (:Spot {id: 40, loc: {type: 'Point', crs: 'cartesian-3d', x: 900.0, y: 900.0}})",
+    )
+    .await?;
     let cases = vec![
         Case::unserved(q("Spot", "distance(p.loc, point({x: 0.0, y: 0.0})) < 5.0")),
         Case::unserved(q(
@@ -520,8 +540,12 @@ async fn point_differential_other_crs_rows_raise_alike() -> Result<()> {
         geo.write(stmt).await?;
     }
     geo.flush().await?;
-    geo.write("CREATE (:Place {id: 40, loc: point({x: 1.0, y: 2.0})})")
-        .await?;
+    refused(
+        &geo,
+        "CREATE (:Place {id: 40, loc: point({x: 1.0, y: 2.0})})",
+    )
+    .await;
+    geo.write("CREATE (:Place {id: 40, loc: null})").await?;
     geo.flush().await?;
     let london = geo_point(51.5074, -0.1278);
     for case in [
@@ -541,7 +565,7 @@ async fn point_differential_other_crs_rows_raise_alike() -> Result<()> {
             .map_err(|e| format!("{e:#}"));
         assert_eq!(
             indexed, plain,
-            "a cartesian row in a geographic column: {case:?}"
+            "what a cartesian point left in a geographic column: {case:?}"
         );
     }
     Ok(())

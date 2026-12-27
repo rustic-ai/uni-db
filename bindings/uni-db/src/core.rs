@@ -7,7 +7,7 @@
 //! making them callable from both `block_on()` (sync) and
 //! `future_into_py()` (async) contexts.
 
-use ::uni_db::{Uni, Value, Vid};
+use ::uni_db::{Uni, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 use uni_common::UniError;
@@ -45,7 +45,7 @@ pub async fn query_builder_core(
     db: &Uni,
     cypher: &str,
     params: HashMap<String, Value>,
-    timeout_secs: Option<f64>,
+    timeout: Option<Duration>,
     max_memory: Option<usize>,
 ) -> Result<QueryResult, UniError> {
     let session = db.session();
@@ -53,8 +53,8 @@ pub async fn query_builder_core(
     for (k, v) in params {
         builder = builder.param(&k, v);
     }
-    if let Some(t) = timeout_secs {
-        builder = builder.timeout(Duration::from_secs_f64(t));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
     }
     if let Some(m) = max_memory {
         builder = builder.max_memory(m);
@@ -67,7 +67,7 @@ pub async fn query_cursor_core(
     db: &Uni,
     cypher: &str,
     params: HashMap<String, Value>,
-    timeout_secs: Option<f64>,
+    timeout: Option<Duration>,
     max_memory: Option<usize>,
 ) -> Result<QueryCursor, UniError> {
     let session = db.session();
@@ -75,8 +75,8 @@ pub async fn query_cursor_core(
     for (k, v) in params {
         builder = builder.param(&k, v);
     }
-    if let Some(t) = timeout_secs {
-        builder = builder.timeout(Duration::from_secs_f64(t));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
     }
     if let Some(m) = max_memory {
         builder = builder.max_memory(m);
@@ -133,6 +133,36 @@ pub(crate) struct PendingEdgeType {
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub description: Option<String>,
+}
+
+/// A UNIQUE constraint staged by `LabelBuilder.unique` /
+/// `EdgeTypeBuilder.unique`.
+#[derive(Clone)]
+pub(crate) struct PendingUnique {
+    pub target: uni_common::core::schema::ConstraintTarget,
+    pub properties: Vec<String>,
+}
+
+/// The property list a Python `unique(...)` call names: one name or a
+/// sequence of names, at least one.
+pub(crate) fn unique_properties(
+    properties: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> pyo3::PyResult<Vec<String>> {
+    use pyo3::types::PyAnyMethods;
+    let names: Vec<String> = match properties.extract::<String>() {
+        Ok(one) => vec![one],
+        Err(_) => properties.extract::<Vec<String>>().map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err(
+                "unique() takes a property name or a list of property names",
+            )
+        })?,
+    };
+    if names.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unique() needs at least one property name",
+        ));
+    }
+    Ok(names)
 }
 
 #[derive(Clone)]
@@ -202,6 +232,7 @@ pub(crate) async fn apply_schema_core(
     pending_edge_types: &[PendingEdgeType],
     pending_properties: &[PendingProperty],
     pending_indexes: &[IndexDefinition],
+    pending_constraints: &[PendingUnique],
 ) -> Result<(), UniError> {
     use ::uni_db::api::schema::SchemaChange;
 
@@ -237,50 +268,19 @@ pub(crate) async fn apply_schema_core(
         changes.push(SchemaChange::AddIndex(idx.clone()));
     }
 
+    for unique in pending_constraints {
+        changes.push(SchemaChange::AddUniqueConstraint {
+            target: unique.target.clone(),
+            properties: unique.properties.clone(),
+        });
+    }
+
     db.schema().with_changes(changes).apply().await
 }
 
 // ============================================================================
 // Index Core
 // ============================================================================
-
-// ============================================================================
-// Bulk Loading Core
-// ============================================================================
-
-/// Bulk insert vertices.
-pub async fn bulk_insert_vertices_core(
-    db: &Uni,
-    label: &str,
-    rust_props: Vec<HashMap<String, serde_json::Value>>,
-) -> Result<Vec<Vid>, UniError> {
-    let uni_props: Vec<uni_common::Properties> = rust_props
-        .into_iter()
-        .map(|m| m.into_iter().map(|(k, v)| (k, v.into())).collect())
-        .collect();
-    let session = db.session();
-    let tx = session.tx().await?;
-    let vids = tx.bulk_insert_vertices(label, uni_props).await?;
-    tx.commit().await?;
-    Ok(vids)
-}
-
-/// Bulk insert edges.
-pub async fn bulk_insert_edges_core(
-    db: &Uni,
-    edge_type: &str,
-    edges: Vec<(Vid, Vid, HashMap<String, serde_json::Value>)>,
-) -> Result<(), UniError> {
-    let uni_edges: Vec<(Vid, Vid, uni_common::Properties)> = edges
-        .into_iter()
-        .map(|(s, d, m)| (s, d, m.into_iter().map(|(k, v)| (k, v.into())).collect()))
-        .collect();
-    let session = db.session();
-    let tx = session.tx().await?;
-    tx.bulk_insert_edges(edge_type, uni_edges).await?;
-    tx.commit().await?;
-    Ok(())
-}
 
 // ============================================================================
 // Xervo Core
@@ -716,7 +716,12 @@ const CRDT_TYPES: &[uni_common::CrdtType] = &[
 ///
 /// The inverse of [`uni_common::DataType::type_spec`]; the two are pinned
 /// together by `data_type_specs_round_trip`.
+///
+/// # Errors
+///
+/// Why `data_type` names no type.
 pub fn parse_data_type(data_type: &str) -> Result<DataType, String> {
+    uni_common::core::schema::check_type_nesting(data_type).map_err(|e| e.to_string())?;
     // Checked before `vector:` — `sparse_vector:N` does not start with `vector:`,
     // but ordering it first keeps the learned-sparse case unambiguous.
     // `binary_vector:` and `sparse_vector:` are both checked before `vector:`:
@@ -843,7 +848,8 @@ pub fn create_index_definition(
             property: property.to_string(),
             index_type: uni_common::vector_index_opts::build_vector_index_type(
                 &uni_common::vector_index_opts::VectorIndexOpts::default(),
-            ),
+            )
+            .map_err(|e| e.to_string())?,
             metric: uni_common::vector_index_opts::parse_vector_metric(None)
                 .unwrap_or(DistanceMetric::Cosine),
             embedding_config: None,
@@ -990,66 +996,93 @@ fn parse_embedding_config(value: &serde_json::Value) -> Result<EmbeddingConfig, 
 ///
 /// The config dict must have a `"type"` key. Supported types:
 /// - `"vector"`: optional `algorithm` (`flat`, `ivf_flat`, `ivf_pq` (default),
-///   `ivf_sq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq`, `hnsw_pq`, `muvera`), `metric`
-///   (`cosine` (default), `l2`, `dot`), `partitions`, `m`, `ef_construction`,
-///   `sub_vectors`, `embedding` (auto-embed: see [`parse_embedding_config`]). For
-///   `algorithm: "muvera"` (ColBERT/MaxSim FDE over a
-///   multi-vector column): also `k_sim`, `reps`, `d_proj`, `seed`, `inner`. The MUVERA
-///   defaults (`k_sim=4, reps=20, d_proj=16`) are starting points, not corpus-validated;
-///   recall is corpus-dependent, so tune per corpus (the exact MaxSim re-rank keeps results
-///   precise — a weak FDE only costs recall).
-/// - `"fulltext"`: optional `tokenizer`, `ngram_min`, `ngram_max`
-/// - `"inverted"`: no extra options
-/// - `"btree"`, `"hash"`, `"scalar"`: no extra options
+///   `ivf_sq`, `ivf_rq`, `hnsw` / `hnsw_sq`, `hnsw_flat`, `hnsw_pq`, `muvera`),
+///   `metric` (`cosine` (default), `l2`, `dot`, `l1`, `hamming`, `jaccard`), the
+///   algorithm's own parameters (`partitions`, `m`, `ef_construction`,
+///   `sub_vectors`, `num_bits` (alias `bits_per_subvector`)), and `embedding`
+///   (auto-embed: see [`parse_embedding_config`]). For `algorithm: "muvera"`
+///   (ColBERT/MaxSim FDE over a multi-vector column): also `k_sim`, `reps`,
+///   `d_proj`, `seed`, `inner`. The options are read by the same parser as the
+///   Cypher `CREATE VECTOR INDEX … OPTIONS` and `uni.schema.createIndex`. The
+///   MUVERA defaults (`k_sim=4, reps=20, d_proj=16`) are starting points, not
+///   corpus-validated; tune per corpus.
+/// - `"fulltext"`: optional `tokenizer` (`standard` (default), `whitespace`,
+///   `ngram`, `custom`), `ngram_min` / `ngram_max` (ngram only; default 3 and
+///   `max(ngram_min, 3)`), `custom_name` (custom only), `with_positions`. A
+///   tokenizer name builds the same index as Cypher's
+///   `OPTIONS {tokenizer: ...}` with no other option.
+/// - `"sparse"`: optional `dimensions`, `quantize` (default true), `idf`.
+/// - `"btree"`, `"scalar"`, `"hash"`, `"bitmap"`, `"label_list"`,
+///   `"inverted"`: no other key.
+///
+/// # Errors
+///
+/// Every key the chosen type does not read is refused, naming the key and
+/// listing the accepted ones, as is an unknown value (`algorithm: "hsnw"`,
+/// `tokenizer: "standrad"`) or a value of the wrong type. They used to be
+/// dropped: an unknown algorithm built an IVF_PQ index, an unknown tokenizer a
+/// standard one.
 pub fn create_index_definition_from_config(
     label: &str,
     property: &str,
-    config: &HashMap<String, serde_json::Value>,
+    config: &HashMap<String, Value>,
 ) -> Result<IndexDefinition, String> {
-    let idx_type = config
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Index config must contain a 'type' key".to_string())?;
+    let config = normalize_index_config_aliases(config)?;
+    let mut opts = uni_common::options::OptionMap::from_map("index config", &config);
+    let def =
+        index_definition_from_options(label, property, &mut opts).map_err(|e| e.to_string())?;
+    opts.finish().map_err(|e| e.to_string())?;
+    Ok(def)
+}
 
-    match idx_type.to_lowercase().as_str() {
-        "btree" | "scalar" => create_index_definition(label, property, "btree"),
-        "hash" => create_index_definition(label, property, "hash"),
-        "bitmap" => create_index_definition(label, property, "bitmap"),
-        "label_list" | "labellist" => create_index_definition(label, property, "label_list"),
-        "inverted" => create_index_definition(label, property, "inverted"),
+/// `config` with the Python-only spelling `bits_per_subvector` renamed to
+/// `num_bits`, the name the shared vector parser reads.
+fn normalize_index_config_aliases(
+    config: &HashMap<String, Value>,
+) -> Result<std::borrow::Cow<'_, HashMap<String, Value>>, String> {
+    let Some(bits) = config.get("bits_per_subvector") else {
+        return Ok(std::borrow::Cow::Borrowed(config));
+    };
+    if config.contains_key("num_bits") {
+        return Err(
+            "index config has both 'num_bits' and 'bits_per_subvector'; they are \
+                    the same setting, give one"
+                .to_string(),
+        );
+    }
+    let mut renamed = config.clone();
+    renamed.remove("bits_per_subvector");
+    renamed.insert("num_bits".to_string(), bits.clone());
+    Ok(std::borrow::Cow::Owned(renamed))
+}
 
+/// The index `opts` describe on `label.property`; the caller checks with
+/// `finish()` that every key was read.
+fn index_definition_from_options(
+    label: &str,
+    property: &str,
+    opts: &mut uni_common::options::OptionMap<'_>,
+) -> Result<IndexDefinition, uni_common::options::OptionError> {
+    use uni_common::vector_index_opts::{take_vector_index_type, take_vector_metric};
+    let idx_type: String = opts.require("type")?;
+    let lowered = idx_type.to_lowercase();
+    opts.set_mode(format!("type '{lowered}'"));
+    let def = match lowered.as_str() {
+        "btree" | "scalar" | "hash" | "bitmap" | "label_list" | "labellist" | "inverted" => {
+            create_index_definition(label, property, &lowered)
+                .map_err(|e| opts.invalid("type", e))?
+        }
         "vector" => {
-            // Parsed via the SAME uni-common helpers as the Cypher DDL / procedure paths
-            // so dense / native-multivector / MUVERA behave identically across surfaces
-            // (incl. the canonical default ANN = IVF_PQ and `algorithm: "muvera"`).
-            let cfg_u32 = |k: &str| config.get(k).and_then(|v| v.as_u64()).map(|n| n as u32);
-            let cfg_u8 = |k: &str| config.get(k).and_then(|v| v.as_u64()).map(|n| n as u8);
-            let metric = uni_common::vector_index_opts::parse_vector_metric(
-                config.get("metric").and_then(|v| v.as_str()),
-            )
-            .map_err(|e| e.to_string())?;
-            let index_type = uni_common::vector_index_opts::build_vector_index_type(
-                &uni_common::vector_index_opts::VectorIndexOpts {
-                    type_name: config.get("algorithm").and_then(|v| v.as_str()),
-                    partitions: cfg_u32("partitions"),
-                    m: cfg_u32("m"),
-                    ef_construction: cfg_u32("ef_construction"),
-                    sub_vectors: cfg_u32("sub_vectors"),
-                    num_bits: cfg_u8("num_bits").or_else(|| cfg_u8("bits_per_subvector")),
-                    k_sim: cfg_u32("k_sim"),
-                    reps: cfg_u32("reps"),
-                    d_proj: cfg_u32("d_proj"),
-                    seed: config.get("seed").and_then(|v| v.as_u64()),
-                    inner: config.get("inner").and_then(|v| v.as_str()),
-                },
-            );
-
-            let embedding_config = config
-                .get("embedding")
-                .map(parse_embedding_config)
-                .transpose()?;
-
-            Ok(IndexDefinition::Vector(VectorIndexConfig {
+            let index_type = take_vector_index_type(opts, "algorithm")?;
+            let metric = take_vector_metric(opts)?;
+            let embedding_config = match opts.take_value("embedding") {
+                None => None,
+                Some(v) => {
+                    let json: serde_json::Value = v.into_owned().into();
+                    Some(parse_embedding_config(&json).map_err(|e| opts.invalid("embedding", e))?)
+                }
+            };
+            IndexDefinition::Vector(VectorIndexConfig {
                 name: format!("idx_{}_{}_vec", label, property),
                 label: label.to_string(),
                 property: property.to_string(),
@@ -1058,80 +1091,119 @@ pub fn create_index_definition_from_config(
                 embedding_config,
                 metadata: Default::default(),
                 default_refine_factor: None,
-            }))
+            })
         }
-
         "fulltext" => {
-            let tokenizer = match config
-                .get("tokenizer")
-                .and_then(|v| v.as_str())
-                .unwrap_or("standard")
-                .to_lowercase()
-                .as_str()
-            {
+            let tokenizer_name = opts
+                .take::<String>("tokenizer")?
+                .map_or_else(|| "standard".to_string(), |t| t.to_lowercase());
+            let tokenizer = match tokenizer_name.as_str() {
+                "standard" => TokenizerConfig::Standard,
                 "whitespace" => TokenizerConfig::Whitespace,
                 "ngram" => {
-                    let min = config
-                        .get("ngram_min")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(2) as u8;
-                    let max = config
-                        .get("ngram_max")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(4) as u8;
+                    // The same defaults as Cypher's `OPTIONS {tokenizer: 'ngram'}`
+                    // (and the storage default): 3-grams, a lone `ngram_min`
+                    // above 3 widening `ngram_max` to it.
+                    let min = opts.take_in::<u8, _>("ngram_min", 1..)?.unwrap_or(3);
+                    let max = opts
+                        .take_in::<u8, _>("ngram_max", 1..)?
+                        .unwrap_or_else(|| min.max(3));
+                    if min > max {
+                        return Err(opts.invalid(
+                            "ngram_min",
+                            format!("({min}) must not exceed ngram_max ({max})"),
+                        ));
+                    }
                     TokenizerConfig::Ngram { min, max }
                 }
-                "custom" => {
-                    let name = config
-                        .get("custom_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("default")
-                        .to_string();
-                    TokenizerConfig::Custom { name }
+                "custom" => TokenizerConfig::Custom {
+                    name: opts.take_or("custom_name", "default".to_string())?,
+                },
+                other => {
+                    return Err(opts.invalid(
+                        "tokenizer",
+                        format!(
+                            "must be one of 'standard', 'whitespace', 'ngram', 'custom', got '{other}'"
+                        ),
+                    ));
                 }
-                _ => TokenizerConfig::Standard,
             };
-
-            Ok(IndexDefinition::FullText(FullTextIndexConfig {
+            opts.note_other_mode_key("ngram_min", "tokenizer 'ngram'");
+            opts.note_other_mode_key("ngram_max", "tokenizer 'ngram'");
+            opts.note_other_mode_key("custom_name", "tokenizer 'custom'");
+            IndexDefinition::FullText(FullTextIndexConfig {
                 name: format!("idx_{}_{}_ft", label, property),
                 label: label.to_string(),
                 properties: vec![property.to_string()],
                 tokenizer,
-                with_positions: config
-                    .get("with_positions")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
+                with_positions: opts.take_or("with_positions", true)?,
                 metadata: Default::default(),
-            }))
+            })
         }
-
         "sparse" => {
             // Vocabulary size is metadata (the engine reads term ids from the
             // data, not this bound); callers that know it — e.g. the OGM, which
             // has the declared `sparse_vector:N` column — pass it through.
-            let dimensions = config
-                .get("dimensions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            Ok(IndexDefinition::Sparse(
-                uni_common::core::schema::SparseVectorIndexConfig {
-                    name: format!("idx_{}_{}_sparse", label, property),
-                    label: label.to_string(),
-                    property: property.to_string(),
-                    dimensions,
-                    quantize: true,
-                    // IDF query-weight modifier, off unless the config asks for
-                    // it — same default as the Rust surface (#120).
-                    idf_modifier: config.get("idf").and_then(|v| v.as_bool()).unwrap_or(false),
-                    // OGM auto-embed is out of scope (no modality exposes it via OGM yet).
-                    embedding_config: None,
-                    metadata: Default::default(),
-                },
-            ))
+            let dimensions = opts.take_or::<usize>("dimensions", 0)?;
+            IndexDefinition::Sparse(uni_common::core::schema::SparseVectorIndexConfig {
+                name: format!("idx_{}_{}_sparse", label, property),
+                label: label.to_string(),
+                property: property.to_string(),
+                dimensions,
+                // 8-bit weight quantization, on unless the config turns it off
+                // (same default as the Cypher and procedure surfaces).
+                quantize: opts.take_or("quantize", true)?,
+                // IDF query-weight modifier, off unless the config asks for
+                // it — same default as the Rust surface (#120).
+                idf_modifier: opts.take_or("idf", false)?,
+                embedding_config: None,
+                metadata: Default::default(),
+            })
         }
+        other => {
+            return Err(opts.invalid(
+                "type",
+                format!(
+                    "is not an index type: '{other}'; use one of btree, hash, bitmap, \
+                     label_list, inverted, vector, fulltext, sparse"
+                ),
+            ));
+        }
+    };
+    Ok(def)
+}
 
-        _ => Err(format!("Unknown index type in config: {}", idx_type)),
-    }
+/// The plugins installed on `db`, in install order, as
+/// `(plugin_id, generation, state)` with the state in lower case.
+pub fn plugins_core(db: &Uni) -> Vec<(String, u64, String)> {
+    db.plugins()
+        .into_iter()
+        .map(|(id, handle, state)| {
+            (
+                id.to_string(),
+                handle.generation,
+                format!("{state:?}").to_lowercase(),
+            )
+        })
+        .collect()
+}
+
+/// Remove the installed plugin `plugin_id` (native or guest-loaded).
+///
+/// # Errors
+/// [`UniError::PluginRefused`] (`NotInstalled`) when no plugin has that id,
+/// or (`InUse`) while another installed plugin depends on it.
+pub fn remove_plugin_core(db: &Uni, plugin_id: &str) -> Result<(), UniError> {
+    let id = uni_plugin::PluginId::parse(plugin_id).map_err(|e| UniError::InvalidArgument {
+        arg: "plugin_id".to_owned(),
+        message: e.to_string(),
+    })?;
+    let handle = db.plugin(&id).ok_or_else(|| UniError::PluginRefused {
+        plugin: plugin_id.to_owned(),
+        reason: uni_db::PluginRefusal::NotInstalled,
+        message: "no plugin with this id is installed; see plugins()".to_owned(),
+    })?;
+    db.remove_plugin(&handle)
 }
 
 #[cfg(test)]

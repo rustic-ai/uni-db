@@ -195,3 +195,41 @@ fn bounded_loop_without_fuel_succeeds() {
     };
     assert_eq!(scalar, 1000, "bounded loop should count to 1000");
 }
+
+/// More calls of one plugin at once than the host allows: all of them answer.
+#[test]
+fn calls_over_the_concurrency_limit_wait_their_turn() {
+    let script = r#"
+        fn uni_manifest() {
+            #{ id: "ai.test.calls", version: "0.1.0",
+               scalar_fns: [#{ name: "work", args: [], returns: "int" }] }
+        }
+        fn work() { let i = 0; while i < 1000 { i += 1; } i }
+    "#;
+    let registry = PluginRegistry::new();
+    let caps =
+        CapabilitySet::from_iter_of([Capability::ScalarFn, Capability::ConcurrentInstances(2)]);
+    let mut r = PluginRegistrar::new(PluginId::new("rhai.loading"), &caps, &registry);
+    RhaiLoader::new()
+        .load(script, &mut r, &caps)
+        .expect("loads");
+    r.commit_to_registry().expect("commits");
+    let entry = registry
+        .scalar_fn(&QName::new("ai.test.calls", "work"))
+        .expect("scalar registered");
+
+    let start = std::sync::Barrier::new(64);
+    thread::scope(|scope| {
+        for _ in 0..64 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..4 {
+                    entry
+                        .function
+                        .invoke(&[], 1)
+                        .expect("waits for the calls before it");
+                }
+            });
+        }
+    });
+}

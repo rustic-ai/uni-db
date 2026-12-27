@@ -1,0 +1,6 @@
+jobs:
+  fault-model:
+    steps:
+      - run: |
+          cargo nextest run -p demo --features failpoints \
+            --run-ignored ignored-only -E 'test(/nightly_model::/)'

@@ -116,12 +116,14 @@ async fn test_bulk_sync_sets_metadata() -> Result<()> {
     db.schema_manager().add_index(idx)?;
     db.schema_manager().save().await?;
 
-    // Bulk load some data with sync index rebuild
+    // Bulk load some data with sync index rebuild: scalar indexes are not
+    // deferred (`defer_scalar_indexes(true)` would schedule them on the
+    // background worker instead).
     let s = db.session();
     let tx = s.tx().await?;
     let mut bulk = tx
         .bulk_writer()
-        .defer_scalar_indexes(true)
+        .defer_scalar_indexes(false)
         .async_indexes(false)
         .build()?;
 

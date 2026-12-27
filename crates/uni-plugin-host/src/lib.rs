@@ -21,6 +21,7 @@
 
 pub mod cdc_runtime;
 pub mod commit_result;
+pub mod declaration_authority;
 pub mod hooks;
 pub mod host;
 pub mod http_egress;

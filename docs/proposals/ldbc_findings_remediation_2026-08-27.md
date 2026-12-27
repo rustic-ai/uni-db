@@ -41,14 +41,14 @@ and Wave 5.2–5.5, unblocked only now.
 
 **Track E's E3 stages 3–4.** Every silent wrong answer in this session was found
 by hand: the adjacency-direction bug, `IN` over entities, `ORDER BY`
-non-determinism, the comprehension fail-open. A differential oracle against Neo4j
+non-determinism, the comprehension fail-open. A differential oracle against a reference engine
 finds that class automatically, on every run, for all queries that execute.
 
 It does not need all 14 to run — 9 do today, and comparing 9 is worth more than
 comparing 0. Its value compounds with every later wave, which is why it should not
 wait for them.
 
-Deliverables: Neo4j oracle harness, per-query result comparison, SF1 percentiles
+Deliverables: reference-engine oracle harness, per-query result comparison, SF1 percentiles
 document.
 
 ---
@@ -292,7 +292,7 @@ other would hide the discrepancy.
 
 | item | state |
 |---|---|
-| Track 0 — differential oracle | **not started** — needs a Neo4j instance |
+| Track 0 — differential oracle | **not started** — needs a reference-engine instance |
 | 1.1 `ORDER BY` (#186) | fixed |
 | 1.2 `extract_vid` verify | verified **not reachable**; left as the plan directs, then folded into 1.3 |
 | 1.3 canonical extractor | done — five implementations to two |
@@ -1028,7 +1028,7 @@ would have found most of the fifteen closed items without anyone
 probing for them. Four of them were found only because someone went
 back to something this document had already recorded as harmless,
 absent, or out of scope. That is not a repeatable process. It is
-still blocked on a Neo4j instance rather than on code, which is the
+still blocked on a reference-engine instance rather than on code, which is the
 only reason it is not first.
 
 ## Step 0 executed — 2026-08-29
@@ -1342,7 +1342,7 @@ still not recurring.
 
 **9. Track 0 — unchanged.** Still the one thing that would have found
 most of this document's closed items without anyone probing; still
-blocked on a Neo4j instance, not on code.
+blocked on a reference-engine instance, not on code.
 
 ---
 

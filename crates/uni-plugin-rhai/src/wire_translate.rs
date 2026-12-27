@@ -44,33 +44,39 @@ pub fn type_name_to_argtype(name: &str) -> Result<ArgType, RhaiError> {
 }
 
 /// Build an `FnSignature` from wire-level `args` + `returns` type names
-/// and a determinism string from the manifest.
+/// and the determinism and null policy from the manifest.
 pub fn build_fn_signature(
     args: &[String],
     returns: &str,
     determinism: &str,
+    null_handling: NullHandling,
 ) -> Result<FnSignature, RhaiError> {
     let arg_types: Vec<ArgType> = args
         .iter()
         .map(|s| type_name_to_argtype(s))
         .collect::<Result<_, _>>()?;
     let return_type = type_name_to_argtype(returns)?;
-    let volatility = determinism_to_volatility(determinism);
+    let volatility = determinism_to_volatility(determinism)?;
     Ok(FnSignature {
         args: arg_types,
         returns: return_type,
         volatility,
-        null_handling: NullHandling::PropagateNulls,
+        null_handling,
     })
 }
 
 /// Map a manifest determinism string to a DataFusion volatility.
-pub fn determinism_to_volatility(determinism: &str) -> Volatility {
-    match determinism.trim().to_ascii_lowercase().as_str() {
-        "pure" | "immutable" => Volatility::Immutable,
-        "session-scoped" | "session" | "stable" => Volatility::Stable,
-        _ => Volatility::Volatile,
-    }
+///
+/// # Errors
+///
+/// Returns [`RhaiError::ManifestInvalid`] for a name that is none of
+/// [`volatility_from_determinism`](uni_plugin::adapter_common::volatility_from_determinism)'s.
+pub fn determinism_to_volatility(determinism: &str) -> Result<Volatility, RhaiError> {
+    uni_plugin::adapter_common::volatility_from_determinism(determinism).ok_or_else(|| {
+        RhaiError::ManifestInvalid(format!(
+            "unknown determinism `{determinism}`; expected pure, session or nondeterministic"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -105,16 +111,17 @@ mod tests {
     #[test]
     fn determinism_maps_to_volatility() {
         assert!(matches!(
-            determinism_to_volatility("pure"),
+            determinism_to_volatility("pure").unwrap(),
             Volatility::Immutable
         ));
         assert!(matches!(
-            determinism_to_volatility("session"),
+            determinism_to_volatility("session").unwrap(),
             Volatility::Stable
         ));
         assert!(matches!(
-            determinism_to_volatility("nondeterministic"),
+            determinism_to_volatility("nondeterministic").unwrap(),
             Volatility::Volatile
         ));
+        assert!(determinism_to_volatility("prue").is_err());
     }
 }

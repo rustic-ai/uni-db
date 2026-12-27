@@ -161,21 +161,27 @@ def recommend() -> str:
     """Suggest the best uni-db wheel for this host.
 
     Pure host-level reasoning — does not depend on which variant is
-    currently installed.
+    currently installed. Only wheels the release publishes are suggested
+    (`.github/workflows/release-wheels.yml`):
+
+    - ``uni-db-metal``: macOS on Apple Silicon.
+    - ``uni-db-cuda``: Linux x86_64 with an NVIDIA driver. No CUDA wheel is
+      built for Windows or for Linux aarch64.
+    - ``uni-db``: everywhere else. It has wheels for Linux x86_64 and
+      aarch64, macOS arm64 and Windows x86_64; other hosts (an Intel Mac,
+      say) install it from its source distribution.
     """
     sys_name = platform.system()
     machine = platform.machine().lower()
-    has_nvidia = _detect_nvidia_driver()["status"] == "ok"
 
     if sys_name == "Darwin" and machine in ("arm64", "aarch64"):
         return "uni-db-metal"
-    if sys_name == "Darwin":
-        # Intel Macs are not a wheel-matrix target for the GPU variants.
-        return "uni-db"
-    if sys_name in ("Linux", "Windows") and has_nvidia:
+    if (
+        sys_name == "Linux"
+        and machine in ("x86_64", "amd64")
+        and _detect_nvidia_driver()["status"] == "ok"
+    ):
         return "uni-db-cuda"
-    if sys_name in ("Linux", "Windows"):
-        return "uni-db"
     return "uni-db"
 
 

@@ -77,14 +77,15 @@ async fn inlined_unwind_map_literals_push_to_scan_filter() -> Result<()> {
         .iter()
         .find(|op| op.operator == "GraphScanExec")
         .expect("plan should contain a GraphScanExec");
+    let scan_rows = scan_op.actual_rows.expect("GraphScanExec rows measured");
 
     assert!(
-        scan_op.actual_rows <= 10,
+        scan_rows <= 10,
         "expected GraphScanExec to emit at most 10 rows after pushdown, \
          got {} rows out of {N} — the IN-list pushdown for inlined \
          UNWIND of map literals is broken (see df_planner.rs \
          `materialize_unwind_source_field`'s Expr::List branch)",
-        scan_op.actual_rows
+        scan_rows
     );
 
     // Sanity-check that the SET actually applied to the 3 targeted rows.
@@ -98,5 +99,127 @@ async fn inlined_unwind_map_literals_push_to_scan_filter() -> Result<()> {
     assert_eq!(r.rows().len(), 3);
     assert_eq!(r.rows()[0].get::<i64>("f")?, 7);
 
+    Ok(())
+}
+
+/// A vertex looked up by an unwound id is looked up whatever follows it.
+///
+/// The ids reached the scan only when no pattern came after: with a hop from
+/// the vertex, each statement read every vertex of the graph.
+#[tokio::test]
+async fn ids_reach_the_scan_below_a_later_pattern() -> Result<()> {
+    const N: usize = 200;
+    let db = Uni::in_memory().build().await?;
+    db.schema()
+        .label("Entity")
+        .property("k", DataType::Int64)
+        .done()
+        .edge_type("NEXT", &["Entity"], &["Entity"])
+        .property_nullable("w", DataType::Int64)
+        .done()
+        .apply()
+        .await?;
+    // A ring of a declared and of an undeclared type.
+    let tx = db.session().tx().await?;
+    tx.execute(&format!(
+        "UNWIND range(0, {}) AS k CREATE (:Entity {{k: k}})",
+        N - 1
+    ))
+    .await?;
+    for edge_type in ["NEXT", "UNDECLARED"] {
+        tx.execute(&format!(
+            "MATCH (a:Entity), (b:Entity) WHERE b.k = (a.k + 1) % {N} \
+             CREATE (a)-[:{edge_type} {{w: a.k}}]->(b)"
+        ))
+        .await?;
+    }
+    tx.commit().await?;
+
+    // (statement after the UNWIND, what it returns for the vertex `k`)
+    let start = "MATCH (n) WHERE id(n) = u.nid";
+    let optional = "OPTIONAL MATCH (n) WHERE id(n) = u.nid";
+    let next = |k: i64| k + 1;
+    let shapes: Vec<(String, fn(i64) -> i64)> = vec![
+        (format!("{start} RETURN u.k AS k, n.k AS v"), |k| k),
+        (
+            format!("{start} MATCH (n)-[:NEXT]->(m) RETURN u.k AS k, m.k AS v"),
+            next,
+        ),
+        (
+            format!("{optional} OPTIONAL MATCH (n)-[r:NEXT]->() RETURN u.k AS k, r.w AS v"),
+            |k| k,
+        ),
+        (
+            format!(
+                "{optional} OPTIONAL MATCH (n)-[r:NEXT]->() WHERE id(r) = u.eid \
+                 WITH u, r RETURN u.k AS k, r.w AS v"
+            ),
+            |k| k,
+        ),
+        (
+            format!("{start} MATCH (n)-[:UNDECLARED]->(m) RETURN u.k AS k, m.k AS v"),
+            next,
+        ),
+        (
+            format!("{start} MATCH (n)-[:NEXT*2..2]->(m) RETURN u.k AS k, m.k AS v"),
+            |k| k + 2,
+        ),
+        (
+            format!("{start} MATCH p = (n)-[:NEXT]->(m) RETURN u.k AS k, nodes(p)[1].k AS v"),
+            next,
+        ),
+        (
+            format!("{start} MATCH (n)-[:NEXT]->()-[:NEXT]->(m) RETURN u.k AS k, m.k AS v"),
+            |k| k + 2,
+        ),
+    ];
+    let mut whole = Vec::new();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().await?;
+        }
+        let session = db.session();
+        let found = session
+            .query("MATCH (n:Entity)-[r:NEXT]->() WHERE n.k IN [10, 100, 150] RETURN n.k AS k, id(n) AS nid, id(r) AS eid")
+            .await?;
+        let rows: Vec<Value> = found
+            .rows()
+            .iter()
+            .map(|row| {
+                let columns = found.columns().iter().cloned();
+                Value::Map(columns.zip(row.values().iter().cloned()).collect())
+            })
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (shape, expected) in &shapes {
+            let (result, profile) = session
+                .query_with(&format!("UNWIND $rows AS u {shape}"))
+                .param("rows", Value::List(rows.clone()))
+                .profile()
+                .await?;
+            let mut got: Vec<(i64, i64)> = result
+                .rows()
+                .iter()
+                .map(|row| Ok((row.get("k")?, row.get("v")?)))
+                .collect::<uni_common::Result<_>>()?;
+            got.sort_unstable();
+            let want: Vec<(i64, i64)> = [10, 100, 150].map(|k| (k, expected(k))).to_vec();
+            assert_eq!(got, want, "{shape} (flushed: {flushed})");
+            let scanned: usize = profile
+                .runtime_stats
+                .iter()
+                .filter(|op| op.operator == "GraphScanExec")
+                .map(|op| op.actual_rows.expect("GraphScanExec rows measured"))
+                .sum();
+            if scanned > 10 {
+                whole.push(format!("{shape} (flushed: {flushed}): {scanned}"));
+            }
+        }
+    }
+    assert!(
+        whole.is_empty(),
+        "read more than 10 of {N} vertices for 3 ids:\n{}",
+        whole.join("\n")
+    );
     Ok(())
 }

@@ -8,12 +8,15 @@
 //! passed through unchanged (FOREACH does not modify the caller-visible result).
 
 use super::common::compute_plan_properties;
-use super::mutation_common::{MutationContext, batches_to_rows};
+use super::mutation_common::{
+    MutationContext, WriteMark, any_property_schema, batches_to_rows, in_any_property_schema,
+    relabeled_by,
+};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -23,6 +26,7 @@ use std::fmt;
 use std::sync::Arc;
 use uni_common::Value;
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
 use crate::query::planner::LogicalPlan;
@@ -52,7 +56,11 @@ pub struct ForeachExec {
     /// Shared mutation context with executor and writer.
     mutation_ctx: Arc<MutationContext>,
 
-    /// Output schema (same as input — FOREACH is pass-through).
+    /// Whether the body can change the labels of a node.
+    relabels: bool,
+
+    /// Output schema: the input's, as FOREACH is pass-through, with its
+    /// properties encoded where the body can write one of any type.
     schema: SchemaRef,
 
     /// Plan properties for DataFusion optimizer.
@@ -71,7 +79,13 @@ impl ForeachExec {
         body: Vec<LogicalPlan>,
         mutation_ctx: Arc<MutationContext>,
     ) -> Self {
-        let schema = input.schema();
+        // A body holds no procedure call.
+        let relabels = body.iter().any(|plan| plan.may_change_labels(&|_| false));
+        let schema = if relabels || relabeled_by(&input) {
+            any_property_schema(&input.schema())
+        } else {
+            input.schema()
+        };
         let properties = compute_plan_properties(schema.clone());
         Self {
             input,
@@ -79,10 +93,16 @@ impl ForeachExec {
             list_expr,
             body,
             mutation_ctx,
+            relabels,
             schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Whether the body can change the labels of a node.
+    pub(crate) fn relabels(&self) -> bool {
+        self.relabels
     }
 }
 
@@ -138,7 +158,7 @@ impl ExecutionPlan for ForeachExec {
         let list_expr = self.list_expr.clone();
         let body = self.body.clone();
         let mutation_ctx = self.mutation_ctx.clone();
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         let stream = futures::stream::once(execute_foreach_inner(
             input,
@@ -146,13 +166,14 @@ impl ExecutionPlan for ForeachExec {
             list_expr,
             body,
             mutation_ctx,
+            Arc::clone(&schema),
             partition,
             context,
-            baseline,
+            meter.clone(),
         ))
         .try_flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(schema, stream))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -168,17 +189,16 @@ async fn execute_foreach_inner(
     list_expr: Expr,
     body: Vec<LogicalPlan>,
     mutation_ctx: Arc<MutationContext>,
+    output_schema: SchemaRef,
     partition: usize,
     task_ctx: Arc<TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<futures::stream::Iter<std::vec::IntoIter<DFResult<RecordBatch>>>> {
-    // Time the whole eager-barrier body. Timer records on Drop.
-    let _timer = baseline.elapsed_compute().timer();
     // 1. Collect all input batches (eager barrier)
     // #261. An eager barrier, and one whose row-oriented copy downstream is
     // larger than the Arrow original it is built from.
     let mut reservation = operator_reservation("ForeachExec", partition, &task_ctx);
-    let input_stream = input.execute(partition, task_ctx)?;
+    let input_stream = meter.input(input.execute(partition, task_ctx)?);
     let input_batches = collect_accounted(input_stream, &mut reservation).await?;
 
     let input_row_count: usize = input_batches.iter().map(|b| b.num_rows()).sum();
@@ -188,13 +208,16 @@ async fn execute_foreach_inner(
         "Executing FOREACH"
     );
 
-    let df_err = |msg: &str, e: &dyn std::fmt::Display| {
-        datafusion::error::DataFusionError::Execution(format!("FOREACH: {msg}: {e}"))
-    };
+    fn df_err<E>(msg: &str, e: E) -> datafusion::error::DataFusionError
+    where
+        E: std::fmt::Display + Send + Sync + 'static,
+    {
+        crate::typed_error::df_error_with(format!("FOREACH: {msg}: {e}"), e)
+    }
 
     // 2. Convert to rows for expression evaluation
     let rows = batches_to_rows(&input_batches)
-        .map_err(|e| df_err("failed to convert batches to rows", &e))?;
+        .map_err(|e| df_err("failed to convert batches to rows", e))?;
 
     // 3. Execute FOREACH body per row, per list item
     let exec = &mutation_ctx.executor;
@@ -205,12 +228,21 @@ async fn execute_foreach_inner(
     let writer_lock = &mutation_ctx.writer;
     let writer: &uni_store::Writer = writer_lock.as_ref();
 
-    for row in &rows {
+    // Input rows run in order, and a row's body sees the writes of the bodies
+    // before it, as running the statement once per row does. Each row carries
+    // its own copy of every entity from the MATCH, so before a row runs, every
+    // entity it binds that an earlier body wrote -- through any variable, a
+    // body `MERGE`'s included -- is read back into it (see `WriteMark`).
+    let mark = WriteMark::take(writer, mutation_ctx.tx_l0_override.as_ref());
+    for mut row in rows {
+        mark.refresh_rows(std::slice::from_mut(&mut row), 1, writer, pm, ctx)
+            .await
+            .map_err(|e| df_err("refreshing written entities", e))?;
         // Evaluate the list expression
         let list_val = exec
-            .evaluate_expr(&list_expr, row, pm, params, ctx)
+            .evaluate_expr(&list_expr, &row, pm, params, ctx)
             .await
-            .map_err(|e| df_err("list evaluation failed", &e))?;
+            .map_err(|e| df_err("list evaluation failed", e))?;
 
         let items = match list_val {
             Value::List(arr) => arr,
@@ -232,23 +264,30 @@ async fn execute_foreach_inner(
         // because all three iterations read the row's original `seen = 0`.
         // openCypher requires a later iteration to observe an earlier one's
         // writes. Reachable only since #176 gave the clause a front end.
-        let mut scope = row.clone();
-        for item in items {
+        let mut scope = row;
+        for (i, item) in items.into_iter().enumerate() {
             scope.insert(variable.clone(), item);
-
-            for plan in &body {
-                exec.execute_foreach_body_plan(
-                    plan.clone(),
-                    &mut scope,
-                    writer,
-                    pm,
-                    params,
-                    ctx,
-                    mutation_ctx.tx_l0_override.as_ref(),
-                )
-                .await
-                .map_err(|e| df_err("body execution failed", &e))?;
+            // An iteration sees the writes of the iterations before it. Those
+            // made through a scope variable are in the scope already; this
+            // picks up one made through another variable bound to the same
+            // entity (a body `MERGE` that matched it).
+            if i > 0 {
+                mark.refresh_rows(std::slice::from_mut(&mut scope), 1, writer, pm, ctx)
+                    .await
+                    .map_err(|e| df_err("refreshing written entities", e))?;
             }
+
+            exec.execute_foreach_body(
+                &body,
+                &mut scope,
+                writer,
+                pm,
+                params,
+                ctx,
+                mutation_ctx.tx_l0_override.as_ref(),
+            )
+            .await
+            .map_err(|e| df_err("body execution failed", e))?;
         }
     }
 
@@ -269,16 +308,21 @@ async fn execute_foreach_inner(
     //   expected Struct("_vid": UInt64, "_labels": List(Utf8), ...)
     //   but found LargeBinary at column index 4
     //
-    // — on the first query that ever reached this operator. There was nothing
-    // to normalize in any case: `ForeachExec`'s output schema *is* its input
-    // schema, and the input batches already satisfy it. `rows` stays as the
-    // body's evaluation scope and is no longer the source of the output.
+    // — on the first query that ever reached this operator. `rows` stays as the
+    // body's evaluation scope and is no longer the source of the output. The
+    // output schema is the input's, unless labels have changed: then its
+    // properties are encoded here, for a write of any type to fit in.
     //
     // Only reachable since #176 gave `FOREACH` a front end; see
     // `cypher_write::foreach_test`.
-    let result_batches = input_batches;
-    let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-    baseline.record_output(output_rows);
+    //
+    // Every cell of an entity a body wrote is refreshed, though: the clauses
+    // after this one see the writes of every row.
+    let mut result_batches = Vec::with_capacity(input_batches.len());
+    for batch in &input_batches {
+        let batch = in_any_property_schema(batch, &output_schema)?;
+        result_batches.push(mark.refresh_batch(&batch, writer, pm, ctx).await?);
+    }
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
 }

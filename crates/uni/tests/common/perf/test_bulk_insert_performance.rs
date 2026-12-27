@@ -118,8 +118,7 @@ async fn test_bulk_insert_with_constraints() {
                 "name": "unique_email",
                 "target": { "Label": "User" },
                 "constraint_type": { "Unique": { "properties": ["email"] } },
-                "enabled": true,
-                "created_at": "2024-01-01T00:00:00Z"
+                "enabled": true
             }
         ],
         "indexes": []

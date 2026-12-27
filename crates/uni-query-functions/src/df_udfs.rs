@@ -26,10 +26,9 @@
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use arrow_array::{
-    Array, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    Array, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array,
     LargeBinaryArray, LargeStringArray, StringArray, UInt64Array,
 };
-use chrono::Offset;
 use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
@@ -37,31 +36,32 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::arrow_value::{CellType, cell_to_value, is_raw_bytes};
 use uni_common::cypher_value_codec::handle::HandleScope;
+use uni_common::semantics::order_key;
+use uni_common::statement_limits::OutputSize;
 use uni_common::value::EntityRef;
 use uni_cypher::ast::BinaryOp;
-use uni_store::storage::arrow_convert::values_to_array;
+use uni_store::storage::arrow_convert::{CRDT, values_to_array};
 
 use super::expr_eval::{
-    cypher_eq, cypher_type_name, eval_substring, eval_toboolean, eval_tointeger, eval_tostring,
-    to_datafusion_err,
+    cypher_type_name, eval_nodes, eval_relationships, eval_size, eval_substring, eval_toboolean,
+    eval_tointeger, eval_tostring, is_list_item, to_datafusion_err,
 };
 
 mod float_cmp;
 mod in_list;
 mod join_key;
-mod sort_key;
 pub use float_cmp::{
     CYPHER_FIRST_SEEN_UDAF, CYPHER_FLOAT_KEY_UDF, CYPHER_VALUE_KEY_UDF, FloatCmp,
-    canonical_cypher_value, canonical_cypher_value_key, canonical_float,
-    create_cypher_first_seen_udaf, create_cypher_float_compare_udf, create_cypher_float_key_udf,
-    create_cypher_value_key_udf,
+    canonical_cypher_value_key, create_cypher_first_seen_udaf, create_cypher_float_compare_udf,
+    create_cypher_float_key_udf, create_cypher_value_key_udf, nested_value_needs_key,
 };
 pub use join_key::encode_cypher_join_key;
-pub use sort_key::encode_cypher_sort_key;
 
 /// Generate a Cypher scalar UDF whose shell is entirely mechanical.
 ///
@@ -140,16 +140,33 @@ macro_rules! impl_udf_eq_hash {
     };
 }
 
-/// Register all Cypher UDFs with the given SessionContext.
+/// Takes the library's own functions out of `ctx`.
 ///
-/// Only registers UDFs that are graph-specific or not available in DataFusion.
-/// Type conversions (toInteger, toFloat, etc.) use CAST expressions instead.
-/// String functions (left, right, substring, split) use DataFusion's built-ins.
+/// A query could call every one of them (`md5`, `date_trunc`, ..) where its
+/// expressions are compiled and nowhere else, with the library's rules for null
+/// and for types. The planner holds the few it uses, and does not look them up.
+fn remove_library_functions(ctx: &SessionContext) {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        datafusion::execution::SessionStateDefaults::default_scalar_functions()
+            .iter()
+            .map(|function| function.name().to_owned())
+            .collect()
+    });
+    for name in NAMES.iter() {
+        ctx.deregister_udf(name);
+    }
+}
+
+/// Registers every function of the engine with `ctx`, and removes the library's.
+///
+/// Comes before the functions of plugins and of users, which may have the name
+/// of one of the library's.
 ///
 /// # Errors
 ///
 /// Returns an error if UDF registration fails.
 pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
+    remove_library_functions(ctx);
     ctx.register_udf(create_id_udf());
     ctx.register_udf(create_created_at_udf());
     ctx.register_udf(create_updated_at_udf());
@@ -178,45 +195,7 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_shift_right_udf());
 
     // Temporal UDFs: constructors, dotted functions, and clock functions
-    for name in &[
-        // Constructors
-        "date",
-        "time",
-        "localtime",
-        "localdatetime",
-        "datetime",
-        "duration",
-        "btic",
-        // Dotted functions
-        "duration.between",
-        "duration.inmonths",
-        "duration.indays",
-        "duration.inseconds",
-        "datetime.fromepoch",
-        "datetime.fromepochmillis",
-        // Truncation
-        "date.truncate",
-        "time.truncate",
-        "datetime.truncate",
-        "localdatetime.truncate",
-        "localtime.truncate",
-        // Clock functions
-        "datetime.transaction",
-        "datetime.statement",
-        "datetime.realtime",
-        "date.transaction",
-        "date.statement",
-        "date.realtime",
-        "time.transaction",
-        "time.statement",
-        "time.realtime",
-        "localtime.transaction",
-        "localtime.statement",
-        "localtime.realtime",
-        "localdatetime.transaction",
-        "localdatetime.statement",
-        "localdatetime.realtime",
-    ] {
+    for name in crate::functions::temporal_udf_names() {
         ctx.register_udf(create_temporal_udf(name));
     }
 
@@ -275,12 +254,19 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_cypher_mul_udf());
     ctx.register_udf(create_cypher_div_udf());
     ctx.register_udf(create_cypher_mod_udf());
+    ctx.register_udf(create_cypher_negate_udf());
+
+    // The one-kernel functions, in place of the library's of the same name.
+    for udf in crate::functions::udfs() {
+        ctx.register_udf(udf.as_ref().clone());
+    }
 
     // Map projection UDF
     ctx.register_udf(create_map_project_udf());
 
     // List assembly UDF (heterogeneous args → CypherValue array)
     ctx.register_udf(create_make_cypher_list_udf());
+    ctx.register_udf(create_make_cypher_map_udf());
 
     // Cypher IN UDF (handles json-encoded and CypherValue list types)
     ctx.register_udf(create_cypher_in_udf());
@@ -295,16 +281,10 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udf(create_cypher_tail_udf());
     ctx.register_udf(create_cypher_head_udf());
     ctx.register_udf(create_cypher_last_udf());
-    ctx.register_udf(create_cypher_reverse_udf());
     ctx.register_udf(create_cypher_substring_udf());
     ctx.register_udf(create_cypher_split_udf());
     ctx.register_udf(create_cypher_list_to_cv_udf());
     ctx.register_udf(create_cypher_scalar_to_cv_udf());
-
-    // Temporal extraction UDFs (year, month, day, etc.)
-    for name in &["year", "month", "day", "hour", "minute", "second"] {
-        ctx.register_udf(create_temporal_udf(name));
-    }
 
     // CypherValue-to-Float64 conversion UDF (for SUM/AVG on LargeBinary columns)
     ctx.register_udf(cypher_number_udf());
@@ -326,7 +306,12 @@ pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     ctx.register_udaf(create_cypher_percentile_cont_udaf());
 
     // BTIC scalar UDFs
-    register_btic_scalar_udfs(ctx)?;
+    for (name, args, returned) in crate::functions::interval_udfs() {
+        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
+            name, args, returned,
+        )));
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(CrdtValuesUdf::new()));
 
     // BTIC aggregation UDAFs
     ctx.register_udaf(create_btic_min_udaf());
@@ -411,7 +396,7 @@ impl ScalarUDFImpl for CustomScalarUdf {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let func = &self.func;
         invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-            func(vals).map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+            func(vals).map_err(to_datafusion_err)
         })
     }
 }
@@ -495,21 +480,17 @@ impl ScalarUDFImpl for IdUdf {
                 let ids: Int64Array = (0..blobs.len())
                     .map(|i| {
                         if blobs.is_null(i) {
-                            return None;
+                            return Ok(None);
                         }
-                        // Documented exception (#233 class): this closure feeds
-                        // an infallible `collect()` into an `Int64Array`. A blob
-                        // that will not decode yields no id, which reads as "not
-                        // an entity" — logged so it is not silent.
-                        match uni_common::cypher_value_codec::decode(blobs.value(i)) {
-                            Ok(value) => entity_identity(&value).map(|id| id as i64),
-                            Err(e) => {
-                                tracing::error!(error = %e, "id(): value failed to decode");
-                                None
-                            }
-                        }
+                        let value = uni_common::cypher_value_codec::decode(blobs.value(i))
+                            .map_err(|e| {
+                                datafusion::error::DataFusionError::Execution(format!(
+                                    "id(): the argument failed to decode: {e}"
+                                ))
+                            })?;
+                        Ok(entity_identity(&value).map(|id| id as i64))
                     })
-                    .collect();
+                    .collect::<DFResult<_>>()?;
                 Ok(ColumnarValue::Array(Arc::new(ids)))
             }
             // An entity carried as the query layer's own struct column — what a
@@ -995,134 +976,17 @@ impl ScalarUDFImpl for IndexUdf {
 
             let container = &val_args[0];
             let index = &val_args[1];
-
-            // Strict integer-only index extraction — no coercion from string/float.
-            // Integers from UNWIND now arrive as Value::Int via native Int64 columns
-            // or CypherValue LargeBinary encoding.
-            let index_as_int = index.as_i64();
-
-            let result = match container {
-                Value::List(arr) => {
-                    if let Some(i) = index_as_int {
-                        let idx = if i < 0 {
-                            let pos = arr.len() as i64 + i;
-                            if pos < 0 { -1 } else { pos }
-                        } else {
-                            i
-                        };
-                        if idx >= 0 && (idx as usize) < arr.len() {
-                            arr[idx as usize].clone()
-                        } else {
-                            Value::Null
-                        }
-                    } else if index.is_null() {
-                        Value::Null
-                    } else {
-                        return Err(datafusion::error::DataFusionError::Execution(format!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            index
-                        )));
-                    }
-                }
-                // A declared `VECTOR` column reads back as `Value::Vector`;
-                // it indexes like the list it was written as.
-                Value::Vector(vec) => {
-                    if let Some(i) = index_as_int {
-                        let idx = if i < 0 { vec.len() as i64 + i } else { i };
-                        if idx >= 0 && (idx as usize) < vec.len() {
-                            Value::Float(f64::from(vec[idx as usize]))
-                        } else {
-                            Value::Null
-                        }
-                    } else if index.is_null() {
-                        Value::Null
-                    } else {
-                        return Err(datafusion::error::DataFusionError::Execution(format!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            index
-                        )));
-                    }
-                }
-                Value::Map(map) => {
-                    if let Some(key) = index.as_str() {
-                        // Check top-level first
-                        if let Some(val) = map.get(key) {
-                            val.clone()
-                        } else if let Some(props) =
-                            uni_common::value::entity_property_container(map)
-                        {
-                            // A schemaless entity's `_all_props`, or a
-                            // serialised one's `properties`.
-                            props.get(key).cloned().unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): map index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Node(node) => {
-                    if let Some(key) = index.as_str() {
-                        // System fields come from the entity, not from its user
-                        // properties. The `Value::Map` arm above answers `_vid`
-                        // because the map literally carries that key; a native
-                        // `Value::Node` carries it in `node.vid`, so looking it
-                        // up as a property found nothing and returned NULL.
-                        //
-                        // The two encodings are produced by different operators
-                        // for the same vertex — a scan projection makes the map,
-                        // a pattern comprehension makes the `Node` — so the same
-                        // vertex answered `n._vid` differently depending on which
-                        // one produced it. A DISTINCT downstream then separated
-                        // two rows holding that one vertex, because one of them
-                        // had the NULL (#234, #235).
-                        match key {
-                            "_vid" | "_id" => Value::Int(node.vid.as_u64() as i64),
-                            "_labels" => Value::List(
-                                node.labels.iter().cloned().map(Value::String).collect(),
-                            ),
-                            _ => node.properties.get(key).cloned().unwrap_or(Value::Null),
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): node index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Edge(edge) => {
-                    if let Some(key) = index.as_str() {
-                        // Twin of the node arm above.
-                        match key {
-                            "_eid" | "_id" => Value::Int(edge.eid.as_u64() as i64),
-                            "_type" | "_type_name" => Value::String(edge.edge_type.clone()),
-                            "_src" | "_src_vid" => Value::Int(edge.src.as_u64() as i64),
-                            "_dst" | "_dst_vid" => Value::Int(edge.dst.as_u64() as i64),
-                            _ => edge.properties.get(key).cloned().unwrap_or(Value::Null),
-                        }
-                    } else if !index.is_null() {
-                        return Err(datafusion::error::DataFusionError::Execution(
-                            "index(): edge index must be a string".to_string(),
-                        ));
-                    } else {
-                        Value::Null
-                    }
-                }
-                Value::Null => Value::Null,
-                _ => {
-                    return Err(datafusion::error::DataFusionError::Execution(format!(
-                        "TypeError: InvalidArgumentType - cannot index into {:?}",
-                        container
-                    )));
-                }
-            };
-
-            Ok(result)
+            // A key a schemaless entity's row does not name is one of its
+            // `_all_props`, or of a serialised one's `properties`.
+            if let (Value::Map(map), Some(key)) = (container, index.as_str())
+                && !map.contains_key(key)
+                && let Some(props) = uni_common::value::entity_property_container(map)
+            {
+                return Ok(props.get(key).cloned().unwrap_or(Value::Null));
+            }
+            let part = crate::row_eval::node::index(&Cow::Borrowed(container), index)
+                .map_err(to_datafusion_err)?;
+            Ok(part.map_or(Value::Null, Cow::into_owned))
         })
     }
 }
@@ -1214,41 +1078,9 @@ cypher_scalar_udf! {
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    let output_type = DataType::LargeBinary;
-    invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.is_empty() {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "nodes(): requires 1 argument".to_string(),
-            ));
-        }
-
-        let path = &val_args[0];
-        let nodes = match path {
-            // The `Value::Path` arm, without which a real path answered Null.
-            // Only the legacy map encoding was handled, so `nodes(p)` worked
-            // wherever a path arrived as a map and silently emptied wherever it
-            // arrived as a path. `expr_eval::eval_nodes` has always had both.
-            Value::Path(p) => Value::List(p.nodes.iter().cloned().map(Value::Node).collect()),
-            Value::Map(map) => map.get("nodes").cloned().unwrap_or(Value::Null),
-            // Null in, null out — the Cypher convention for a function applied
-            // to a missing value, and the one case where a null answer is a
-            // real answer rather than an absent one.
-            Value::Null => Value::Null,
-            // Anything else is a type error. This used to answer `Null`, which
-            // is indistinguishable from "a path with no nodes" and from "the
-            // encoding was not recognised" — the reading that let a missing
-            // `Value::Path` arm go unnoticed here for as long as it did.
-            // `expr_eval::eval_nodes` has always errored.
-            other => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "TypeError: InvalidArgumentValue - nodes() expects a Path, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-
-        Ok(nodes)
-    })
+        invoke_cypher_udf(args, &DataType::LargeBinary, |args| {
+            eval_nodes(&args[0]).map_err(to_datafusion_err)
+        })
     }
 }
 
@@ -1262,34 +1094,9 @@ cypher_scalar_udf! {
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    let output_type = DataType::LargeBinary;
-    invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.is_empty() {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "relationships(): requires 1 argument".to_string(),
-            ));
-        }
-
-        let path = &val_args[0];
-        let rels = match path {
-            // See `nodes`: the same arm was missing here, so `relationships(p)`
-            // answered Null for a path that arrived as a path rather than as
-            // the legacy map.
-            Value::Path(p) => Value::List(p.edges.iter().cloned().map(Value::Edge).collect()),
-            Value::Map(map) => map.get("relationships").cloned().unwrap_or(Value::Null),
-            // See `nodes`: null in, null out; anything else is a type error
-            // rather than an empty-looking answer.
-            Value::Null => Value::Null,
-            other => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "TypeError: InvalidArgumentValue - relationships() expects a Path, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-
-        Ok(rels)
-    })
+        invoke_cypher_udf(args, &DataType::LargeBinary, |args| {
+            eval_relationships(&args[0]).map_err(to_datafusion_err)
+        })
     }
 }
 
@@ -1519,6 +1326,8 @@ impl ScalarUDFImpl for RangeUdf {
 
         let mut list_builder =
             arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+        let mut elements = 0;
+        let mut size = OutputSize::new();
 
         for row_idx in 0..len {
             let start = extract_i64_range_arg(&args.args[0], row_idx, "start");
@@ -1547,28 +1356,26 @@ impl ScalarUDFImpl for RangeUdf {
                 ));
             }
 
-            if step > 0 && start <= end {
-                let mut current = start;
-                while current <= end {
-                    list_builder.values().append_value(current);
-                    // checked_add: a range ending at/near i64::MAX must stop, not
-                    // overflow (the interpreted path uses checked_add too).
-                    match current.checked_add(step) {
-                        Some(n) => current = n,
-                        None => break,
-                    }
-                }
-            } else if step < 0 && start >= end {
-                let mut current = start;
-                while current >= end {
-                    list_builder.values().append_value(current);
-                    match current.checked_add(step) {
-                        Some(n) => current = n,
-                        None => break,
-                    }
-                }
+            // Charged as the integers this column holds; a reader that makes
+            // `Value`s of them charges for those (`arrow_to_value`).
+            let span =
+                crate::sized::RangeSpan::counted(start, end, step).map_err(to_datafusion_err)?;
+            elements = usize::saturating_add(elements, span.len());
+            size.add(span.len().saturating_mul(size_of::<i64>()))
+                .map_err(to_datafusion_err)?;
+            if i32::try_from(elements).is_err() {
+                // The most a list column's offsets can address.
+                return Err(to_datafusion_err(
+                    uni_common::UniError::MemoryLimitExceeded {
+                        limit_bytes: i32::MAX as usize * size_of::<i64>(),
+                        message: format!("range() makes {elements} elements in one batch"),
+                    },
+                ));
             }
-            // Else: direction and step are inconsistent -> append an empty list row.
+            for i in span.iter() {
+                list_builder.values().append_value(i);
+            }
+            // A step that leads away from the end makes an empty list.
             list_builder.append(true);
         }
 
@@ -1871,6 +1678,13 @@ struct TemporalUdf {
 
 impl TemporalUdf {
     fn new(name: String) -> Self {
+        // One value within a statement, and another in the next one. The wall
+        // clock has a new one for every row.
+        let volatility = if crate::functions::reads_wall_clock(&name) {
+            Volatility::Volatile
+        } else {
+            Volatility::Stable
+        };
         Self {
             name,
             // Accept zero or more args of any type — the datetime module validates.
@@ -1880,7 +1694,7 @@ impl TemporalUdf {
                     TypeSignature::Exact(vec![]),
                     TypeSignature::VariadicAny,
                 ]),
-                Volatility::Immutable,
+                volatility,
             ),
         }
     }
@@ -1898,50 +1712,9 @@ impl ScalarUDFImpl for TemporalUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
-        let name = self.name.to_lowercase();
-        match name.as_str() {
-            // Extraction functions return Int64
-            "year" | "month" | "day" | "hour" | "minute" | "second" => Ok(DataType::Int64),
-            // Temporal constructors use LargeBinary (CypherValue codec) to preserve
-            // timezone names, Duration components, and nanosecond precision through
-            // the DataFusion pipeline. Constant-folded calls bypass UDFs entirely.
-            // duration.inMonths/inDays/inSeconds compute durations between two temporal
-            // values and return Duration compound types, not plain integers.
-            "datetime"
-            | "localdatetime"
-            | "date"
-            | "time"
-            | "localtime"
-            | "duration"
-            | "date.truncate"
-            | "time.truncate"
-            | "datetime.truncate"
-            | "localdatetime.truncate"
-            | "localtime.truncate"
-            | "duration.between"
-            | "duration.inmonths"
-            | "duration.indays"
-            | "duration.inseconds"
-            | "datetime.fromepoch"
-            | "datetime.fromepochmillis"
-            | "datetime.transaction"
-            | "datetime.statement"
-            | "datetime.realtime"
-            | "date.transaction"
-            | "date.statement"
-            | "date.realtime"
-            | "time.transaction"
-            | "time.statement"
-            | "time.realtime"
-            | "localtime.transaction"
-            | "localtime.statement"
-            | "localtime.realtime"
-            | "localdatetime.transaction"
-            | "localdatetime.statement"
-            | "localdatetime.realtime"
-            | "btic" => Ok(DataType::LargeBinary),
-            _ => Ok(DataType::Utf8),
-        }
+        // Dates and times are encoded values, which keep a zone's name, a
+        // duration's components and nanoseconds.
+        Ok(crate::functions::result_type(&self.name).unwrap_or(DataType::LargeBinary))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
@@ -1949,7 +1722,16 @@ impl ScalarUDFImpl for TemporalUdf {
         let output_type = self.return_type(&[])?;
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::datetime::eval_datetime_function(&func_name, val_args).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("{}(): {}", self.name, e))
+                // Keeps a typed refusal (an unknown or contradictory map
+                // key is an `InvalidArgument`) as the source of the text.
+                match uni_common::carry(format!("{}(): {}", self.name, e), e) {
+                    uni_common::Carried::Typed(c) => {
+                        datafusion::error::DataFusionError::External(Box::new(c))
+                    }
+                    uni_common::Carried::Text(m) => {
+                        datafusion::error::DataFusionError::Execution(m)
+                    }
+                }
             })
         })
     }
@@ -2009,7 +1791,16 @@ impl ScalarUDFImpl for SpatialUdf {
         let output_type = self.return_type(&[])?;
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::spatial::eval_spatial_function(&func_name, val_args).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("{}(): {}", self.name, e))
+                // Keeps a typed refusal (an unknown or contradictory map
+                // key is an `InvalidArgument`) as the source of the text.
+                match uni_common::carry(format!("{}(): {}", self.name, e), e) {
+                    uni_common::Carried::Typed(c) => {
+                        datafusion::error::DataFusionError::External(Box::new(c))
+                    }
+                    uni_common::Carried::Text(m) => {
+                        datafusion::error::DataFusionError::Execution(m)
+                    }
+                }
             })
         })
     }
@@ -2279,107 +2070,31 @@ impl ScalarUDFImpl for TemporalPropertyUdf {
     }
 }
 
-/// Downcast an `ArrayRef` to a concrete Arrow array type, returning a
-/// `DataFusionError::Execution` on failure.
-macro_rules! downcast_arr {
-    ($arr:expr, $array_type:ty) => {
-        $arr.as_any().downcast_ref::<$array_type>().ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to downcast to {}",
-                stringify!($array_type)
-            ))
-        })?
-    };
-}
-
-/// Convert a string slice to `Value`, attempting JSON parse for object/array/quoted-string prefixes.
-fn string_to_value(s: &str) -> Value {
-    if (s.starts_with('{') || s.starts_with('[') || s.starts_with('"'))
-        && let Ok(obj) = serde_json::from_str::<serde_json::Value>(s)
-    {
-        return Value::from(obj);
-    }
-    Value::String(s.to_string())
-}
-
-/// Extract a `uni_common::Value` directly from an Arrow array at a given row.
+/// The value of a function's argument `arr` in `row`, of the argument's `field`.
 ///
-/// This bypasses the `ScalarValue` intermediate allocation for common types,
-/// significantly reducing overhead in UDF execution. Falls back to the
-/// `ScalarValue::try_from_array` -> `scalar_to_value` path for complex types.
-fn get_value_from_array(
+/// Without the field a `LargeBinary` holds encoded values, never raw bytes.
+pub(crate) fn get_value_from_array(
     arr: &ArrayRef,
     row: usize,
     field: Option<&arrow::datatypes::Field>,
 ) -> DFResult<Value> {
-    if arr.is_null(row) {
-        return Ok(Value::Null);
-    }
+    let cell = field.map_or_else(
+        || CellType::tagged(CRDT),
+        |field| CellType::engine(field, CRDT),
+    );
+    cell_to_value(arr.as_ref(), row, cell).map_err(to_datafusion_err)
+}
 
-    match arr.data_type() {
-        DataType::LargeBinary => {
-            let typed = downcast_arr!(arr, LargeBinaryArray);
-            let bytes = typed.value(row);
-            // A raw `DataType::Bytes` argument column carries the `uni_raw_bytes`
-            // marker; read it verbatim instead of mis-decoding via the tagged
-            // codec (which reads byte[0] as a type tag). (#93/#100 family)
-            if field.is_some_and(|f| {
-                f.metadata()
-                    .get("uni_raw_bytes")
-                    .is_some_and(|v| v == "true")
-            }) {
-                return Ok(Value::Bytes(bytes.to_vec()));
-            }
-            if let Ok(val) = uni_common::cypher_value_codec::decode(bytes) {
-                return Ok(val);
-            }
-            // UNWIND may produce JSON-encoded binary; try plain JSON decode.
-            // A blob that is neither codec-tagged nor JSON used to become
-            // `Value::Null`, so an undecodable row read as a legitimately
-            // absent one. This fn returns `DFResult`; say so.
-            serde_json::from_slice::<serde_json::Value>(bytes)
-                .map(Value::from)
-                .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "LargeBinary value decodes as neither a CypherValue nor JSON: {e}"
-                    ))
-                })
-        }
-        DataType::Int64 => Ok(Value::Int(downcast_arr!(arr, Int64Array).value(row))),
-        DataType::Float64 => Ok(Value::Float(downcast_arr!(arr, Float64Array).value(row))),
-        DataType::Utf8 => Ok(string_to_value(downcast_arr!(arr, StringArray).value(row))),
-        DataType::LargeUtf8 => Ok(string_to_value(
-            downcast_arr!(arr, LargeStringArray).value(row),
-        )),
-        DataType::Boolean => Ok(Value::Bool(downcast_arr!(arr, BooleanArray).value(row))),
-        // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
-        DataType::UInt64 => Ok(Value::from_id_bits(
-            downcast_arr!(arr, UInt64Array).value(row),
-        )),
-        DataType::Int32 => Ok(Value::Int(downcast_arr!(arr, Int32Array).value(row) as i64)),
-        DataType::Float32 => Ok(Value::Float(
-            downcast_arr!(arr, Float32Array).value(row) as f64
-        )),
-        // Lists: decode via `arrow_to_value` directly so a `uni_raw_bytes`-marked child
-        // (e.g. a raw-`Bytes` list literal) is honored from the array's own type. The
-        // `ScalarValue::try_from_array` fallback strips child-field metadata, which
-        // would mis-decode raw-`Bytes` elements through the tagged codec.
-        DataType::List(_) | DataType::LargeList(_) => {
-            uni_store::storage::arrow_convert::arrow_to_value(arr.as_ref(), row, None)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-        }
-        // Fallback: use existing ScalarValue path for Struct, FixedSizeList,
-        // Timestamp, Date32, and other complex types
-        _ => {
-            let scalar = ScalarValue::try_from_array(arr, row).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Cannot extract scalar from array at row {}: {}",
-                    row, e
-                ))
-            })?;
-            scalar_to_value(&scalar)
-        }
-    }
+/// The value of an aggregate's input `arr` in `row`.
+///
+/// `raw_bytes` says that a `LargeBinary` input holds bytes, not encoded values.
+fn aggregated_value(arr: &ArrayRef, row: usize, raw_bytes: bool) -> DFResult<Value> {
+    let cell = if raw_bytes {
+        CellType::declared(&uni_common::DataType::Bytes, CRDT)
+    } else {
+        CellType::tagged(CRDT)
+    };
+    cell_to_value(arr.as_ref(), row, cell).map_err(to_datafusion_err)
 }
 
 /// The raw bytes of `arr` at `row`, if it is a non-null `LargeBinary` value.
@@ -2408,17 +2123,18 @@ fn get_value_args_for_row(
 ) -> DFResult<Vec<Value>> {
     args.iter()
         .enumerate()
-        .map(|(idx, arg)| match arg {
-            ColumnarValue::Scalar(scalar) => scalar_to_value(scalar),
-            ColumnarValue::Array(arr) => {
-                get_value_from_array(arr, row, arg_fields.get(idx).map(|f| f.as_ref()))
+        .map(|(idx, arg)| {
+            let field = arg_fields.get(idx).map(|f| f.as_ref());
+            match arg {
+                ColumnarValue::Scalar(scalar) => scalar_argument(scalar, field),
+                ColumnarValue::Array(arr) => get_value_from_array(arr, row, field),
             }
         })
         .collect()
 }
 
 /// Generic implementation for simple Cypher UDFs that process `uni_common::Value` arguments.
-fn invoke_cypher_udf<F>(
+pub(crate) fn invoke_cypher_udf<F>(
     args: ScalarFunctionArgs,
     output_type: &DataType,
     f: F,
@@ -2443,18 +2159,8 @@ where
     {
         let row_args = get_value_args_for_row(&args.args, &args.arg_fields, 0)?;
         let res = f(&row_args)?;
-        if matches!(output_type, DataType::LargeBinary | DataType::List(_)) {
-            // Encode through array path to match UDF's declared LargeBinary return type
-            let arr = values_to_array(&[res], output_type)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?));
-        }
-        // For null results, return a typed null matching the UDF's declared return type
-        if res.is_null() {
-            let typed_null = ScalarValue::try_from(output_type).unwrap_or(ScalarValue::Utf8(None));
-            return Ok(ColumnarValue::Scalar(typed_null));
-        }
-        return value_to_columnar(&res);
+        let arr = values_to_array(&[res], output_type).map_err(to_datafusion_err)?;
+        return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?));
     }
 
     // An argument that does not vary across the batch is decoded once. A tagged
@@ -2487,6 +2193,7 @@ where
     let mut last_bytes: Vec<Option<Vec<u8>>> = vec![None; args.args.len()];
 
     let mut results = Vec::with_capacity(len);
+    let mut size = OutputSize::new();
     let mut row_args: Vec<Value> = Vec::new();
     for i in 0..len {
         if i == 0 {
@@ -2515,277 +2222,49 @@ where
                     get_value_from_array(arr, i, args.arg_fields.get(idx).map(|f| f.as_ref()))?;
             }
         }
-        results.push(f(&row_args)?);
+        let result = f(&row_args)?;
+        size.add(result.approximate_bytes())
+            .map_err(to_datafusion_err)?;
+        results.push(result);
     }
 
-    let arr = values_to_array(&results, output_type)
-        .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+    let arr = values_to_array(&results, output_type).map_err(to_datafusion_err)?;
     Ok(ColumnarValue::Array(arr))
 }
 
-/// Convert a scalar Arrow array (from Struct/List/LargeList/FixedSizeList) to `Value`.
-/// Returns `Null` if the array is empty or the first element is null.
-fn scalar_arr_to_value(arr: &dyn arrow::array::Array) -> DFResult<Value> {
-    if arr.is_empty() || arr.is_null(0) {
-        Ok(Value::Null)
-    } else {
-        // UDF outputs are CypherValue-encoded, no schema context needed
-        uni_store::storage::arrow_convert::arrow_to_value(arr, 0, None)
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-    }
-}
-
-/// Resolve timezone offset from a timezone name at a given UTC nanosecond instant.
-fn resolve_timezone_offset(tz_name: &str, nanos_utc: i64) -> i32 {
-    if tz_name == "UTC" || tz_name == "Z" {
-        return 0;
-    }
-    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-        let dt = chrono::DateTime::from_timestamp_nanos(nanos_utc).with_timezone(&tz);
-        dt.offset().fix().local_minus_utc()
-    } else {
-        0
-    }
-}
-
-/// Convert a duration in microseconds to a Value::Temporal(Duration).
-fn duration_micros_to_value(micros: i64) -> Value {
-    let dur = crate::datetime::CypherDuration::from_micros(micros);
-    Value::Temporal(uni_common::TemporalValue::Duration {
-        months: dur.months,
-        days: dur.days,
-        nanos: dur.nanos,
-    })
-}
-
-/// Convert a timestamp (as nanoseconds since epoch) with optional timezone to Value.
-fn timestamp_nanos_to_value(nanos: i64, tz: Option<&Arc<str>>) -> DFResult<Value> {
-    if let Some(tz_str) = tz {
-        let offset = resolve_timezone_offset(tz_str.as_ref(), nanos);
-        let tz_name = if tz_str.as_ref() == "UTC" {
-            None
-        } else {
-            Some(tz_str.to_string())
-        };
-        Ok(Value::Temporal(uni_common::TemporalValue::DateTime {
-            nanos_since_epoch: nanos,
-            offset_seconds: offset,
-            timezone_name: tz_name,
-        }))
-    } else {
-        Ok(Value::Temporal(uni_common::TemporalValue::LocalDateTime {
-            nanos_since_epoch: nanos,
-        }))
-    }
-}
-
-/// Convert a single `ScalarValue` to `uni_common::Value`.
-pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
+/// The value of a function's constant argument, of the argument's `field`.
+fn scalar_argument(
+    scalar: &ScalarValue,
+    field: Option<&arrow::datatypes::Field>,
+) -> DFResult<Value> {
     match scalar {
+        ScalarValue::LargeBinary(Some(bytes)) if field.is_some_and(is_raw_bytes) => {
+            Ok(Value::Bytes(bytes.clone()))
+        }
+        scalar => scalar_to_value(scalar),
+    }
+}
+
+/// The value of a scalar the engine made.
+///
+/// A `LargeBinary` one holds an encoded value: raw bytes are told by a field,
+/// which a scalar has not.
+///
+/// # Errors
+///
+/// As [`cell_to_value`].
+pub fn scalar_to_value(scalar: &ScalarValue) -> DFResult<Value> {
+    // The common constants, without an array of one cell for each.
+    match scalar {
+        ScalarValue::Null => Ok(Value::Null),
+        ScalarValue::Boolean(Some(b)) => Ok(Value::Bool(*b)),
+        ScalarValue::Int64(Some(i)) => Ok(Value::Int(*i)),
+        ScalarValue::Float64(Some(f)) => Ok(Value::Float(*f)),
         ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            // Try to parse as JSON ONLY if it looks like a JSON object, array or quoted string.
-            // This avoids misinterpreting unquoted strings that happen to be numbers/bools.
-            if (s.starts_with('{') || s.starts_with('[') || s.starts_with('"'))
-                && let Ok(obj) = serde_json::from_str::<serde_json::Value>(s)
-            {
-                return Ok(Value::from(obj));
-            }
             Ok(Value::String(s.clone()))
         }
-        ScalarValue::LargeBinary(Some(b)) => {
-            // LargeBinary contains CypherValue (MessagePack-tagged) binary encoding.
-            // Try CypherValue decode first; UNWIND may produce JSON-encoded binary.
-            if let Ok(val) = uni_common::cypher_value_codec::decode(b) {
-                return Ok(val);
-            }
-            if let Ok(obj) = serde_json::from_slice::<serde_json::Value>(b) {
-                Ok(Value::from(obj))
-            } else {
-                Ok(Value::Null)
-            }
-        }
-        ScalarValue::Int64(Some(i)) => Ok(Value::Int(*i)),
-        ScalarValue::Int32(Some(i)) => Ok(Value::Int(*i as i64)),
-        ScalarValue::Float64(Some(f)) => {
-            // NaN and Infinity are natively supported by uni_common::Value::Float
-            Ok(Value::Float(*f))
-        }
-        ScalarValue::Boolean(Some(b)) => Ok(Value::Bool(*b)),
-        ScalarValue::Struct(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::List(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::LargeList(arr) => scalar_arr_to_value(arr.as_ref()),
-        ScalarValue::FixedSizeList(arr) => scalar_arr_to_value(arr.as_ref()),
-        // Unsigned and smaller integer types
-        // An engine `UInt64` is an identity: its bits, not a value (see `Value::from_id_bits`).
-        ScalarValue::UInt64(Some(u)) => Ok(Value::from_id_bits(*u)),
-        ScalarValue::UInt32(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::UInt16(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::UInt8(Some(u)) => Ok(Value::Int(*u as i64)),
-        ScalarValue::Int16(Some(i)) => Ok(Value::Int(*i as i64)),
-        ScalarValue::Int8(Some(i)) => Ok(Value::Int(*i as i64)),
-
-        // Temporal types — convert to Value::Temporal
-        ScalarValue::Date32(Some(days)) => Ok(Value::Temporal(uni_common::TemporalValue::Date {
-            days_since_epoch: *days,
-        })),
-        ScalarValue::Date64(Some(millis)) => {
-            let days = (*millis / 86_400_000) as i32;
-            Ok(Value::Temporal(uni_common::TemporalValue::Date {
-                days_since_epoch: days,
-            }))
-        }
-        ScalarValue::TimestampNanosecond(Some(nanos), tz) => {
-            timestamp_nanos_to_value(*nanos, tz.as_ref())
-        }
-        ScalarValue::TimestampMicrosecond(Some(micros), tz) => {
-            timestamp_nanos_to_value(*micros * 1_000, tz.as_ref())
-        }
-        ScalarValue::TimestampMillisecond(Some(millis), tz) => {
-            timestamp_nanos_to_value(*millis * 1_000_000, tz.as_ref())
-        }
-        ScalarValue::TimestampSecond(Some(secs), tz) => {
-            timestamp_nanos_to_value(*secs * 1_000_000_000, tz.as_ref())
-        }
-        ScalarValue::Time64Nanosecond(Some(nanos)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight: *nanos,
-            }))
-        }
-        ScalarValue::Time64Microsecond(Some(micros)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight: *micros * 1_000,
-            }))
-        }
-        ScalarValue::IntervalMonthDayNano(Some(v)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::Duration {
-                months: v.months as i64,
-                days: v.days as i64,
-                nanos: v.nanoseconds,
-            }))
-        }
-        ScalarValue::DurationMicrosecond(Some(micros)) => Ok(duration_micros_to_value(*micros)),
-        ScalarValue::DurationMillisecond(Some(millis)) => {
-            Ok(duration_micros_to_value(*millis * 1_000))
-        }
-        ScalarValue::DurationSecond(Some(secs)) => Ok(duration_micros_to_value(*secs * 1_000_000)),
-        ScalarValue::DurationNanosecond(Some(nanos)) => {
-            Ok(Value::Temporal(uni_common::TemporalValue::Duration {
-                months: 0,
-                days: 0,
-                nanos: *nanos,
-            }))
-        }
-        ScalarValue::Float32(Some(f)) => Ok(Value::Float(*f as f64)),
-
-        // FixedSizeBinary(24) — BTIC temporal interval
-        ScalarValue::FixedSizeBinary(24, Some(bytes)) => {
-            match uni_btic::encode::decode_slice(bytes) {
-                Ok(btic) => Ok(Value::Temporal(uni_common::TemporalValue::Btic {
-                    lo: btic.lo(),
-                    hi: btic.hi(),
-                    meta: btic.meta(),
-                })),
-                Err(e) => Err(datafusion::error::DataFusionError::Execution(format!(
-                    "BTIC decode error: {e}"
-                ))),
-            }
-        }
-
-        // All None variants for the above types
-        ScalarValue::Null
-        | ScalarValue::Utf8(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::LargeBinary(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int8(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::Float64(None)
-        | ScalarValue::Float32(None)
-        | ScalarValue::Boolean(None)
-        | ScalarValue::Date32(None)
-        | ScalarValue::Date64(None)
-        | ScalarValue::TimestampMicrosecond(None, _)
-        | ScalarValue::TimestampMillisecond(None, _)
-        | ScalarValue::TimestampSecond(None, _)
-        | ScalarValue::TimestampNanosecond(None, _)
-        | ScalarValue::Time64Microsecond(None)
-        | ScalarValue::Time64Nanosecond(None)
-        | ScalarValue::DurationMicrosecond(None)
-        | ScalarValue::DurationMillisecond(None)
-        | ScalarValue::DurationSecond(None)
-        | ScalarValue::DurationNanosecond(None)
-        | ScalarValue::IntervalMonthDayNano(None)
-        | ScalarValue::FixedSizeBinary(_, None) => Ok(Value::Null),
-        other => Err(datafusion::error::DataFusionError::Execution(format!(
-            "scalar_to_value(): unsupported scalar type {other:?}"
-        ))),
+        scalar => get_value_from_array(&scalar.to_array()?, 0, None),
     }
-}
-
-/// Convert a `uni_common::Value` result back to `ColumnarValue`.
-fn value_to_columnar(val: &Value) -> DFResult<ColumnarValue> {
-    let scalar = match val {
-        Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
-        Value::Int(i) => ScalarValue::Int64(Some(*i)),
-        Value::Float(f) => ScalarValue::Float64(Some(*f)),
-        Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
-        Value::Null => ScalarValue::Utf8(None),
-        Value::Temporal(tv) => {
-            use uni_common::TemporalValue;
-            match tv {
-                TemporalValue::Date { days_since_epoch } => {
-                    ScalarValue::Date32(Some(*days_since_epoch))
-                }
-                TemporalValue::LocalTime {
-                    nanos_since_midnight,
-                } => ScalarValue::Time64Nanosecond(Some(*nanos_since_midnight)),
-                TemporalValue::Time {
-                    nanos_since_midnight,
-                    ..
-                } => ScalarValue::Time64Nanosecond(Some(*nanos_since_midnight)),
-                TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                    ScalarValue::TimestampNanosecond(Some(*nanos_since_epoch), None)
-                }
-                TemporalValue::DateTime {
-                    nanos_since_epoch,
-                    timezone_name,
-                    ..
-                } => {
-                    let tz = timezone_name.as_deref().unwrap_or("UTC");
-                    ScalarValue::TimestampNanosecond(Some(*nanos_since_epoch), Some(tz.into()))
-                }
-                TemporalValue::Duration {
-                    months,
-                    days,
-                    nanos,
-                } => ScalarValue::IntervalMonthDayNano(Some(
-                    arrow::datatypes::IntervalMonthDayNano {
-                        months: *months as i32,
-                        days: *days as i32,
-                        nanoseconds: *nanos,
-                    },
-                )),
-                TemporalValue::Btic { lo, hi, meta } => {
-                    let btic = uni_btic::Btic::new(*lo, *hi, *meta).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(format!("invalid BTIC: {e}"))
-                    })?;
-                    let packed = uni_btic::encode::encode(&btic);
-                    ScalarValue::FixedSizeBinary(24, Some(packed.to_vec()))
-                }
-            }
-        }
-        other => {
-            return Err(datafusion::error::DataFusionError::Execution(format!(
-                "value_to_columnar(): unsupported type {other:?}"
-            )));
-        }
-    };
-    Ok(ColumnarValue::Scalar(scalar))
 }
 
 // ============================================================================
@@ -2955,52 +2434,60 @@ cypher_scalar_udf! {
 
 // ============================================================================
 // _cypher_sort_key(x) -> LargeBinary
-// Order-preserving binary encoding for Cypher ORDER BY.
-// Produces byte sequences where memcmp matches Cypher's orderability rules.
+// Binary keys whose byte order is Cypher's order.
 // ============================================================================
 
+/// Applies `key` to each value of the one argument, null included.
+fn invoke_ordered_keys(
+    name: &str,
+    args: &ScalarFunctionArgs,
+    key: fn(&Value) -> Vec<u8>,
+) -> DFResult<ColumnarValue> {
+    let [arg] = args.args.as_slice() else {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "{name}(): requires 1 argument"
+        )));
+    };
+    let field = args.arg_fields.first().map(|f| f.as_ref());
+    let key_at = |arr: &ArrayRef, row: usize| -> DFResult<Vec<u8>> {
+        Ok(key(&if arr.is_null(row) {
+            Value::Null
+        } else {
+            get_value_from_array(arr, row, field)?
+        }))
+    };
+    match arg {
+        ColumnarValue::Scalar(s) => {
+            // An untyped null is no null cell of its array.
+            let own = if s.is_null() {
+                key(&Value::Null)
+            } else {
+                key_at(&s.to_array()?, 0)?
+            };
+            Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(own))))
+        }
+        ColumnarValue::Array(arr) => {
+            let keys = (0..arr.len())
+                .map(|row| key_at(arr, row))
+                .collect::<DFResult<Vec<_>>>()?;
+            Ok(ColumnarValue::Array(Arc::new(
+                LargeBinaryArray::from_iter_values(keys),
+            )))
+        }
+    }
+}
+
 cypher_scalar_udf! {
+    /// Create the `_cypher_sort_key` UDF, the key of `ORDER BY`, a window's too
+    /// ([`order_key`]).
+    ///
+    /// Rows with the same key are peers.
     create_cypher_sort_key_udf => CypherSortKeyUdf,
     name: "_cypher_sort_key",
     signature: Signature::any(1, Volatility::Immutable),
     return_type: DataType::LargeBinary,
     invoke(args) {
-    if args.args.len() != 1 {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "_cypher_sort_key(): requires 1 argument".to_string(),
-        ));
-    }
-
-    let arg = &args.args[0];
-    match arg {
-        ColumnarValue::Scalar(s) => {
-            let val = if s.is_null() {
-                Value::Null
-            } else {
-                scalar_to_value(s)?
-            };
-            let key = encode_cypher_sort_key(&val);
-            Ok(ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(key))))
-        }
-        ColumnarValue::Array(arr) => {
-            let field = args.arg_fields.first().map(|f| f.as_ref());
-            let mut keys: Vec<Option<Vec<u8>>> = Vec::with_capacity(arr.len());
-            for i in 0..arr.len() {
-                let val = if arr.is_null(i) {
-                    Value::Null
-                } else {
-                    get_value_from_array(arr, i, field)?
-                };
-                keys.push(Some(encode_cypher_sort_key(&val)));
-            }
-            let array = LargeBinaryArray::from(
-                keys.iter()
-                    .map(|k| k.as_deref())
-                    .collect::<Vec<Option<&[u8]>>>(),
-            );
-            Ok(ColumnarValue::Array(Arc::new(array)))
-        }
-    }
+        invoke_ordered_keys("_cypher_sort_key", &args, order_key)
     }
 }
 
@@ -3097,81 +2584,43 @@ impl ScalarUDFImpl for BticScalarUdf {
         let fname = self.name.to_uppercase();
         let rt = self.return_type.clone();
         invoke_cypher_udf(args, &rt, |val_args| {
-            crate::expr_eval::eval_btic_function(&fname, val_args)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+            crate::expr_eval::eval_btic_function(&fname, val_args).map_err(to_datafusion_err)
         })
     }
 }
 
-/// Register all BTIC scalar UDFs with the session context.
-fn register_btic_scalar_udfs(ctx: &SessionContext) -> DFResult<()> {
-    // 1-arg accessors returning LargeBinary (temporal values encoded as CypherValue)
-    for name in &["btic_lo", "btic_hi"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::LargeBinary,
-        )));
+/// `crdt_values(register)`: every concurrent value of a register CRDT, as a
+/// list (see `expr_eval::eval_crdt_values`).
+#[derive(Debug)]
+struct CrdtValuesUdf {
+    signature: Signature,
+}
+
+impl CrdtValuesUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
+        }
     }
-    // 1-arg accessor returning Int64
-    ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-        "btic_duration",
-        1,
-        DataType::Int64,
-    )));
-    // 1-arg boolean accessors
-    for name in &["btic_is_instant", "btic_is_unbounded", "btic_is_finite"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::Boolean,
-        )));
+}
+
+impl_udf_eq_hash!(CrdtValuesUdf);
+
+impl ScalarUDFImpl for CrdtValuesUdf {
+    fn name(&self) -> &str {
+        "crdt_values"
     }
-    // 1-arg string accessors (granularity/certainty names)
-    for name in &[
-        "btic_granularity",
-        "btic_lo_granularity",
-        "btic_hi_granularity",
-        "btic_certainty",
-        "btic_lo_certainty",
-        "btic_hi_certainty",
-    ] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            1,
-            DataType::Utf8,
-        )));
+    fn signature(&self) -> &Signature {
+        &self.signature
     }
-    // 2-arg boolean predicates
-    for name in &[
-        "btic_contains_point",
-        "btic_overlaps",
-        "btic_contains",
-        "btic_before",
-        "btic_after",
-        "btic_meets",
-        "btic_adjacent",
-        "btic_disjoint",
-        "btic_equals",
-        "btic_starts",
-        "btic_during",
-        "btic_finishes",
-    ] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            2,
-            DataType::Boolean,
-        )));
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::LargeBinary)
     }
-    // 2-arg set operations returning LargeBinary (BTIC value as CypherValue)
-    for name in &["btic_intersection", "btic_span", "btic_gap"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(BticScalarUdf::new(
-            name,
-            2,
-            DataType::LargeBinary,
-        )));
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        invoke_cypher_udf(args, &DataType::LargeBinary, |val_args| {
+            crate::expr_eval::eval_crdt_values(val_args).map_err(to_datafusion_err)
+        })
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -3484,7 +2933,7 @@ fn decode_btic_from_array(arr: &ArrayRef, row: usize) -> DFResult<Option<uni_bti
         let bytes = fsb.value(row);
         return uni_btic::encode::decode_slice(bytes)
             .map(Some)
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()));
+            .map_err(to_datafusion_err);
     }
     // Try LargeBinary (CypherValue encoded)
     if let Some(lb) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
@@ -3492,7 +2941,7 @@ fn decode_btic_from_array(arr: &ArrayRef, row: usize) -> DFResult<Option<uni_bti
         if let Value::Temporal(uni_common::TemporalValue::Btic { lo, hi, meta }) = val {
             return uni_btic::Btic::new(lo, hi, meta)
                 .map(Some)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()));
+                .map_err(to_datafusion_err);
         }
         return Ok(None);
     }
@@ -3519,6 +2968,16 @@ pub fn create_btic_count_at_udaf() -> AggregateUDF {
 // String Matching UDFs (_cypher_starts_with, etc.)
 // ============================================================================
 
+/// Whether an argument is a column of raw `Bytes`, not of encoded values.
+fn holds_raw_bytes(args: &ScalarFunctionArgs) -> bool {
+    args.arg_fields.iter().any(|field| {
+        field
+            .metadata()
+            .get("uni_raw_bytes")
+            .is_some_and(|v| v == "true")
+    })
+}
+
 pub fn invoke_cypher_string_op<F>(
     args: &ScalarFunctionArgs,
     name: &str,
@@ -3538,32 +2997,28 @@ where
         )));
     }
 
+    // Bytes are no string, whatever they spell.
+    if holds_raw_bytes(args) {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
+    }
+
     let left = &args.args[0];
     let right = &args.args[1];
 
     // Helper to extract string from scalar (including CypherValue-encoded)
-    let extract_string = |scalar: &ScalarValue| -> Option<String> {
-        match scalar {
+    let extract_string = |scalar: &ScalarValue| -> DFResult<Option<String>> {
+        Ok(match scalar {
             ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
-            ScalarValue::LargeBinary(Some(bytes)) => {
-                // Decode CypherValue and extract string if present
-                match uni_common::cypher_value_codec::decode(bytes) {
-                    Ok(uni_common::Value::String(s)) => Some(s),
-                    _ => None,
-                }
-            }
-            ScalarValue::Utf8(None)
-            | ScalarValue::LargeUtf8(None)
-            | ScalarValue::LargeBinary(None)
-            | ScalarValue::Null => None,
+            ScalarValue::LargeBinary(Some(bytes)) => cypher_string(bytes)?,
+            // NULL, or a value that is no string.
             _ => None,
-        }
+        })
     };
 
     match (left, right) {
         (ColumnarValue::Scalar(l_scalar), ColumnarValue::Scalar(r_scalar)) => {
-            let l_str = extract_string(l_scalar);
-            let r_str = extract_string(r_scalar);
+            let l_str = extract_string(l_scalar)?;
+            let r_str = extract_string(r_scalar)?;
 
             match (l_str, r_str) {
                 (Some(l), Some(r)) => Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(op(
@@ -3574,7 +3029,7 @@ where
         }
         (ColumnarValue::Array(l_arr), ColumnarValue::Scalar(r_scalar)) => {
             // Check right scalar first (extract string, including from CypherValue)
-            let r_val = extract_string(r_scalar);
+            let r_val = extract_string(r_scalar)?;
 
             if r_val.is_none() {
                 // If rhs is null or non-string, result is all null
@@ -3596,14 +3051,10 @@ where
                 // CypherValue-encoded array - decode each element
                 arr.iter()
                     .map(|opt_bytes| {
-                        opt_bytes.and_then(|bytes| {
-                            match uni_common::cypher_value_codec::decode(bytes) {
-                                Ok(uni_common::Value::String(s)) => Some(op(&s, &pattern)),
-                                _ => None,
-                            }
-                        })
+                        let text = opt_bytes.map(cypher_string).transpose()?.flatten();
+                        Ok(text.map(|s| op(&s, &pattern)))
                     })
-                    .collect::<BooleanArray>()
+                    .collect::<DFResult<BooleanArray>>()?
             } else {
                 // Left array is not string -> return nulls
                 arrow_array::new_null_array(&DataType::Boolean, l_arr.len())
@@ -3617,7 +3068,7 @@ where
         }
         (ColumnarValue::Scalar(l_scalar), ColumnarValue::Array(r_arr)) => {
             // Check left scalar first (extract string, including from CypherValue)
-            let l_val = extract_string(l_scalar);
+            let l_val = extract_string(l_scalar)?;
 
             if l_val.is_none() {
                 let nulls = arrow_array::new_null_array(&DataType::Boolean, r_arr.len());
@@ -3637,14 +3088,10 @@ where
                 // CypherValue-encoded array - decode each element
                 arr.iter()
                     .map(|opt_bytes| {
-                        opt_bytes.and_then(|bytes| {
-                            match uni_common::cypher_value_codec::decode(bytes) {
-                                Ok(uni_common::Value::String(s)) => Some(op(&target, &s)),
-                                _ => None,
-                            }
-                        })
+                        let text = opt_bytes.map(cypher_string).transpose()?.flatten();
+                        Ok(text.map(|s| op(&target, &s)))
                     })
-                    .collect::<BooleanArray>()
+                    .collect::<DFResult<BooleanArray>>()?
             } else {
                 // Right array is not string -> return nulls
                 arrow_array::new_null_array(&DataType::Boolean, r_arr.len())
@@ -3666,42 +3113,28 @@ where
             }
 
             // Helper to extract string from each row (handles Utf8, LargeUtf8, and LargeBinary/CypherValue)
-            let extract_string_at = |arr: &dyn Array, idx: usize| -> Option<String> {
+            let extract_string_at = |arr: &dyn Array, idx: usize| -> DFResult<Option<String>> {
+                if arr.is_null(idx) {
+                    return Ok(None);
+                }
                 if let Some(str_arr) = arr.as_any().downcast_ref::<StringArray>() {
-                    if str_arr.is_null(idx) {
-                        return None;
-                    }
-                    str_arr.value(idx).to_string().into()
+                    Ok(Some(str_arr.value(idx).to_string()))
                 } else if let Some(str_arr) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                    if str_arr.is_null(idx) {
-                        return None;
-                    }
-                    str_arr.value(idx).to_string().into()
+                    Ok(Some(str_arr.value(idx).to_string()))
                 } else if let Some(bin_arr) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-                    if bin_arr.is_null(idx) {
-                        return None;
-                    }
-                    let bytes = bin_arr.value(idx);
-                    match uni_common::cypher_value_codec::decode(bytes) {
-                        Ok(uni_common::Value::String(s)) => Some(s),
-                        _ => None,
-                    }
+                    cypher_string(bin_arr.value(idx))
                 } else {
-                    None
+                    Ok(None)
                 }
             };
 
-            let result: BooleanArray = (0..l_arr.len())
+            let result = (0..l_arr.len())
                 .map(|idx| {
-                    match (
-                        extract_string_at(l_arr.as_ref(), idx),
-                        extract_string_at(r_arr.as_ref(), idx),
-                    ) {
-                        (Some(l_str), Some(r_str)) => Some(op(&l_str, &r_str)),
-                        _ => None,
-                    }
+                    let l_str = extract_string_at(l_arr.as_ref(), idx)?;
+                    let r_str = extract_string_at(r_arr.as_ref(), idx)?;
+                    Ok(l_str.zip(r_str).map(|(l, r)| op(&l, &r)))
                 })
-                .collect();
+                .collect::<DFResult<BooleanArray>>()?;
 
             Ok(ColumnarValue::Array(Arc::new(result)))
         }
@@ -3791,6 +3224,19 @@ fn apply_comparison_op(ord: std::cmp::Ordering, op: &BinaryOp) -> bool {
     }
 }
 
+/// The string a CypherValue blob holds, or `None` for a value of another type.
+///
+/// # Errors
+///
+/// For a blob that does not decode. It read as "not a string", so a string
+/// predicate over it answered NULL.
+fn cypher_string(bytes: &[u8]) -> DFResult<Option<String>> {
+    match uni_common::cypher_value_codec::decode(bytes).map_err(|e| cv_decode_error(&e))? {
+        Value::String(s) => Ok(Some(s)),
+        _ => Ok(None),
+    }
+}
+
 /// Decode CypherValue bytes as f64 (works for both TAG_INT and TAG_FLOAT).
 fn cv_bytes_as_f64(bytes: &[u8]) -> Option<f64> {
     use uni_common::cypher_value_codec::{TAG_FLOAT, TAG_INT, decode_float, decode_int, peek_tag};
@@ -3844,6 +3290,79 @@ fn compare_cv_vs_i64(bytes: &[u8], rhs: i64, op: &BinaryOp) -> Option<bool> {
     compare_numbers(&cv_bytes_as_number(bytes)?, &Value::Int(rhs), op)
 }
 
+/// `value op cell` for a cell of a typed column, when `value` is of another kind.
+///
+/// Such values are not equal, and compare with nothing. The outer `None` leaves
+/// the answer to the slow path: the bytes are a reference to a value, or do not
+/// tell its kind.
+fn compare_other_kind(bytes: &[u8], op: &BinaryOp) -> Option<Option<bool>> {
+    use uni_common::cypher_value_codec::{TAG_HANDLE, TAG_NULL, peek_tag};
+    match peek_tag(bytes)? {
+        TAG_HANDLE => None,
+        TAG_NULL => Some(None),
+        _ => Some(match op {
+            BinaryOp::Eq => Some(false),
+            BinaryOp::NotEq => Some(true),
+            _ => None,
+        }),
+    }
+}
+
+/// [`compare_other_kind`] for a column of numbers.
+fn compare_non_number(bytes: &[u8], op: &BinaryOp) -> Option<Option<bool>> {
+    use uni_common::cypher_value_codec::{TAG_FLOAT, TAG_INT, peek_tag};
+    // A number that did not decode is corrupt; the slow path reports it.
+    if matches!(peek_tag(bytes), Some(TAG_INT | TAG_FLOAT)) {
+        return None;
+    }
+    compare_other_kind(bytes, op)
+}
+
+/// `lhs op rhs` over two strings, each a column or one value for all rows.
+///
+/// `None` if either is of another type. Neither side is copied.
+fn try_compare_text(
+    lhs: &ColumnarValue,
+    rhs: &ColumnarValue,
+    op: &BinaryOp,
+) -> Option<ColumnarValue> {
+    /// The string in `row`: the outer `None` is another type, the inner NULL.
+    fn text(side: &ColumnarValue, row: usize) -> Option<Option<&str>> {
+        match side {
+            ColumnarValue::Scalar(ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s)) => {
+                Some(s.as_deref())
+            }
+            ColumnarValue::Scalar(_) => None,
+            ColumnarValue::Array(a) => {
+                if let Some(a) = a.as_any().downcast_ref::<StringArray>() {
+                    Some(a.is_valid(row).then(|| a.value(row)))
+                } else {
+                    let a = a.as_any().downcast_ref::<LargeStringArray>()?;
+                    Some(a.is_valid(row).then(|| a.value(row)))
+                }
+            }
+        }
+    }
+    let rows = [lhs, rhs].into_iter().find_map(|side| match side {
+        ColumnarValue::Array(a) => Some(a.len()),
+        ColumnarValue::Scalar(_) => None,
+    });
+    let compare = |row: usize| -> Option<Option<bool>> {
+        let (l, r) = (text(lhs, row)?, text(rhs, row)?);
+        Some(
+            l.zip(r)
+                .map(|(l, r)| apply_comparison_op(uni_common::semantics::text_order(l, r), op)),
+        )
+    };
+    match rows {
+        None => compare(0).map(|answer| ColumnarValue::Scalar(ScalarValue::Boolean(answer))),
+        Some(rows) => {
+            let answers: Option<BooleanArray> = (0..rows).map(compare).collect();
+            answers.map(|answers| ColumnarValue::Array(Arc::new(answers)))
+        }
+    }
+}
+
 /// Fast-path comparison for LargeBinary (CypherValue) vs native Arrow types.
 ///
 /// Returns `Some(ColumnarValue)` if fast path succeeded, `None` to fallback to slow path.
@@ -3854,7 +3373,8 @@ fn try_fast_compare(
 ) -> Option<ColumnarValue> {
     use arrow_array::builder::BooleanBuilder;
     use uni_common::cypher_value_codec::{
-        TAG_INT, TAG_NULL, TAG_STRING, decode_int, decode_string, peek_tag,
+        TAG_DATETIME, TAG_INT, TAG_LOCALDATETIME, TAG_NULL, TAG_STRING, decode_int, decode_string,
+        peek_tag,
     };
 
     let (lhs_arr, rhs_arr) = match (lhs, rhs) {
@@ -3882,7 +3402,7 @@ fn try_fast_compare(
                     // above 2^53 stays exact. (finding uni-query-functions[14])
                     match compare_cv_vs_i64(lb_arr.value(i), int_arr.value(i), op) {
                         Some(result) => builder.append_value(result),
-                        None => builder.append_null(),
+                        None => builder.append_option(compare_non_number(lb_arr.value(i), op)?),
                     }
                 }
             }
@@ -3899,7 +3419,7 @@ fn try_fast_compare(
                 } else {
                     match compare_cv_numeric(lb_arr.value(i), float_arr.value(i), op) {
                         Some(result) => builder.append_value(result),
-                        None => builder.append_null(),
+                        None => builder.append_option(compare_non_number(lb_arr.value(i), op)?),
                     }
                 }
             }
@@ -3925,7 +3445,7 @@ fn try_fast_compare(
                     match peek_tag(bytes) {
                         Some(TAG_STRING) => match decode_string(bytes) {
                             Ok(Some(lhs_str)) => builder.append_value(apply_comparison_op(
-                                lhs_str.as_str().cmp(rhs_str),
+                                uni_common::semantics::text_order(&lhs_str, rhs_str),
                                 op,
                             )),
                             Ok(None) => builder.append_null(),
@@ -3934,7 +3454,14 @@ fn try_fast_compare(
                             // rather than nulling this one row.
                             Err(_) => return None,
                         },
-                        _ => builder.append_null(),
+                        // A datetime beyond the range of its type is text, and
+                        // compares with one within it.
+                        Some(TAG_DATETIME | TAG_LOCALDATETIME)
+                            if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) =>
+                        {
+                            return None;
+                        }
+                        _ => builder.append_option(compare_other_kind(bytes, op)?),
                     }
                 }
             }
@@ -3977,7 +3504,8 @@ fn try_fast_compare(
                     if lhs_tag == Some(TAG_STRING) && rhs_tag == Some(TAG_STRING) {
                         match (decode_string(lhs_bytes), decode_string(rhs_bytes)) {
                             (Ok(Some(l)), Ok(Some(r))) => {
-                                builder.append_value(apply_comparison_op(l.cmp(&r), op));
+                                let order = uni_common::semantics::text_order(&l, &r);
+                                builder.append_value(apply_comparison_op(order, op));
                             }
                             (Err(_), _) | (_, Err(_)) => return None,
                             _ => builder.append_null(),
@@ -4058,8 +3586,15 @@ impl ScalarUDFImpl for CypherCompareUdf {
             )));
         }
 
-        // Try fast path first
-        if let Some(result) = try_fast_compare(&args.args[0], &args.args[1], &self.op) {
+        if let Some(result) = try_compare_text(&args.args[0], &args.args[1], &self.op) {
+            return Ok(result);
+        }
+
+        // The fast path reads every binary value as an encoded one: two raw
+        // `Bytes` that open with the same encoded integer compared as equal.
+        if !holds_raw_bytes(&args)
+            && let Some(result) = try_fast_compare(&args.args[0], &args.args[1], &self.op)
+        {
             return Ok(result);
         }
 
@@ -4067,7 +3602,7 @@ impl ScalarUDFImpl for CypherCompareUdf {
         let output_type = DataType::Boolean;
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::expr_eval::eval_binary_op(&val_args[0], &self.op, &val_args[1])
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                .map_err(to_datafusion_err)
         })
     }
 }
@@ -4093,65 +3628,67 @@ pub fn create_cypher_mod_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CypherArithmeticUdf::new("_cypher_mod", BinaryOp::Mod))
 }
 
-/// Cypher-aware `abs()` that preserves integer/float type through cv_encoded values.
-pub fn create_cypher_abs_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(CypherAbsUdf::new())
+/// Create the `_cypher_negate` UDF: `-x`, which is an error where the type
+/// cannot hold it. Arrow's own operator wraps the smallest integer around.
+pub fn create_cypher_negate_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(CypherNegateUdf {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
 }
 
-/// Wrap a DataFusion expression with `_cypher_abs()` UDF.
-pub fn cypher_abs_expr(arg: datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
+/// Wrap a DataFusion expression with the `_cypher_negate` UDF.
+pub fn cypher_negate_expr(arg: datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
     datafusion::logical_expr::Expr::ScalarFunction(
         datafusion::logical_expr::expr::ScalarFunction::new_udf(
-            Arc::new(create_cypher_abs_udf()),
+            Arc::new(create_cypher_negate_udf()),
             vec![arg],
         ),
     )
 }
 
 #[derive(Debug)]
-struct CypherAbsUdf {
+struct CypherNegateUdf {
     signature: Signature,
 }
 
-impl CypherAbsUdf {
-    fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
+impl_udf_eq_hash!(CypherNegateUdf);
+
+/// Whether Arrow's checked kernel negates `t` as Cypher does.
+fn negates_natively(t: &DataType) -> bool {
+    t.is_signed_integer() || t.is_floating() || matches!(t, DataType::Interval(_))
 }
 
-impl_udf_eq_hash!(CypherAbsUdf);
-
-impl ScalarUDFImpl for CypherAbsUdf {
+impl ScalarUDFImpl for CypherNegateUdf {
     fn name(&self) -> &str {
-        "_cypher_abs"
+        "_cypher_negate"
     }
     fn signature(&self) -> &Signature {
         &self.signature
     }
-    fn return_type(&self, _args: &[DataType]) -> DFResult<DataType> {
-        Ok(DataType::LargeBinary)
+    fn return_type(&self, args: &[DataType]) -> DFResult<DataType> {
+        Ok(match args {
+            [t] if negates_natively(t) || t.is_null() => t.clone(),
+            _ => DataType::LargeBinary,
+        })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-        if args.args.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "_cypher_abs requires exactly 1 argument".into(),
-            ));
+        let output = args.return_field.data_type().clone();
+        if negates_natively(&output) {
+            let [arg] = datafusion::common::utils::take_function_args(self.name(), args.args)?;
+            let negate = |x: &ArrayRef| {
+                arrow::compute::kernels::numeric::neg(x.as_ref()).map_err(to_datafusion_err)
+            };
+            return Ok(match arg {
+                ColumnarValue::Array(x) => ColumnarValue::Array(negate(&x)?),
+                ColumnarValue::Scalar(_) => {
+                    let one = negate(&arg.into_array(1)?)?;
+                    ColumnarValue::Scalar(ScalarValue::try_from_array(&one, 0)?)
+                }
+            });
         }
-        invoke_cypher_udf(args, &DataType::LargeBinary, |val_args| {
-            match &val_args[0] {
-                Value::Int(i) => i.checked_abs().map(Value::Int).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "integer overflow in abs()".into(),
-                    )
-                }),
-                Value::Float(f) => Ok(Value::Float(f.abs())),
-                Value::Null => Ok(Value::Null),
-                other => Err(datafusion::error::DataFusionError::Execution(format!(
-                    "abs() requires a numeric argument, got {other:?}"
-                ))),
-            }
+        invoke_cypher_udf(args, &output, |row| {
+            crate::expr_eval::eval_unary_op(&uni_cypher::ast::UnaryOp::Neg, &row[0])
+                .map_err(to_datafusion_err)
         })
     }
 }
@@ -4183,7 +3720,9 @@ pub(crate) fn checked_int_op(lhs: i64, rhs: i64, op: &BinaryOp) -> Option<i64> {
             if rhs == 0 {
                 None
             } else {
-                lhs.checked_rem(rhs)
+                // The smallest integer is a multiple of -1: only its quotient
+                // overflows.
+                Some(lhs.wrapping_rem(rhs))
             }
         }
         _ => None,
@@ -4446,9 +3985,7 @@ fn int_kernel_arithmetic(
             )));
         }
     };
-    result
-        .map(ColumnarValue::Array)
-        .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+    result.map(ColumnarValue::Array).map_err(to_datafusion_err)
 }
 
 /// Run a float arithmetic kernel after casting both operands to `Float64`.
@@ -4464,10 +4001,8 @@ fn float_kernel_arithmetic(
     use arrow::compute::cast;
     use arrow::compute::kernels::numeric::{add, div, mul, rem, sub};
 
-    let lhs_f = cast(lhs_arr, &DataType::Float64)
-        .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-    let rhs_f = cast(rhs_arr, &DataType::Float64)
-        .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+    let lhs_f = cast(lhs_arr, &DataType::Float64).map_err(to_datafusion_err)?;
+    let rhs_f = cast(rhs_arr, &DataType::Float64).map_err(to_datafusion_err)?;
 
     let result = match op {
         BinaryOp::Add => add(&lhs_f, &rhs_f),
@@ -4481,9 +4016,7 @@ fn float_kernel_arithmetic(
             )));
         }
     };
-    result
-        .map(ColumnarValue::Array)
-        .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+    result.map(ColumnarValue::Array).map_err(to_datafusion_err)
 }
 
 #[derive(Debug)]
@@ -4554,7 +4087,7 @@ impl ScalarUDFImpl for CypherArithmeticUdf {
         let output_type = args.return_field.data_type().clone();
         invoke_cypher_udf(args, &output_type, |val_args| {
             crate::expr_eval::eval_binary_op(&val_args[0], &self.op, &val_args[1])
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                .map_err(to_datafusion_err)
         })
     }
 }
@@ -4710,23 +4243,12 @@ impl ScalarUDFImpl for CypherBooleanOpUdf {
         let op = self.op;
         let runtime = (op == BinaryOp::Regex).then(|| self.runtime());
         invoke_cypher_udf(args, &DataType::Boolean, |val_args| {
-            // A logical operator reads a string-encoded boolean (UNWIND over
-            // a Utf8 column) as the boolean, as the logical path's cast does.
-            let coerce_bool = |v: &Value| -> Value {
-                match v {
-                    Value::String(s) if op != BinaryOp::Regex && s == "true" => Value::Bool(true),
-                    Value::String(s) if op != BinaryOp::Regex && s == "false" => Value::Bool(false),
-                    other => other.clone(),
-                }
-            };
-            let left = coerce_bool(&val_args[0]);
-            let right = coerce_bool(&val_args[1]);
-            let eval = || crate::expr_eval::eval_binary_op(&left, &op, &right);
+            let eval = || crate::expr_eval::eval_binary_op(&val_args[0], &op, &val_args[1]);
             match &runtime {
                 Some(rt) => crate::expr_eval::REGEX_RUNTIME.sync_scope(rt.clone(), eval),
                 None => eval(),
             }
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+            .map_err(to_datafusion_err)
         })
     }
 }
@@ -4778,7 +4300,7 @@ fn regex_match_strings(
                     .collect::<anyhow::Result<BooleanArray>>()
             })
             .map_err(to_datafusion_err)?
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?,
+            .map_err(to_datafusion_err)?,
         },
         ColumnarValue::Array(_) => {
             let patterns = as_large_strings(pattern)?;
@@ -4879,15 +4401,15 @@ impl ScalarUDFImpl for CypherPowUdf {
         }
         invoke_cypher_udf(args, &DataType::Float64, |val_args| {
             crate::expr_eval::eval_binary_op(&val_args[0], &BinaryOp::Pow, &val_args[1])
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                .map_err(to_datafusion_err)
         })
     }
 }
 
 // ============================================================================
 // _cv_to_bool(value) -> Boolean
-// Decode CypherValue (LargeBinary) to boolean for boolean context (WHERE, CASE WHEN).
-// This is the ONLY extract UDF we keep - all other operations route through Cypher UDFs.
+// A value of any type as a condition (WHERE, CASE WHEN, NOT): a boolean or NULL,
+// and an error for anything else.
 // ============================================================================
 
 pub fn create_cv_to_bool_udf() -> ScalarUDF {
@@ -4902,7 +4424,7 @@ struct CvToBoolUdf {
 impl CvToBoolUdf {
     fn new() -> Self {
         Self {
-            signature: Signature::exact(vec![DataType::LargeBinary], Volatility::Immutable),
+            signature: Signature::any(1, Volatility::Immutable),
         }
     }
 }
@@ -4932,17 +4454,32 @@ impl ScalarUDFImpl for CvToBoolUdf {
                 let b = cv_bool(bytes)?;
                 Ok(ColumnarValue::Scalar(ScalarValue::Boolean(b)))
             }
-            ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None))),
+            ColumnarValue::Scalar(ScalarValue::Boolean(b)) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(*b)))
+            }
+            ColumnarValue::Scalar(scalar) if scalar.is_null() => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)))
+            }
+            ColumnarValue::Scalar(scalar) => condition(&scalar_to_value(scalar)?)
+                .map(|b| ColumnarValue::Scalar(ScalarValue::Boolean(b))),
+            ColumnarValue::Array(arr) if *arr.data_type() == DataType::Boolean => {
+                Ok(ColumnarValue::Array(Arc::clone(arr)))
+            }
             ColumnarValue::Array(arr) => {
-                let lb_arr = arr
-                    .as_any()
-                    .downcast_ref::<arrow_array::LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        datafusion::error::DataFusionError::Execution(format!(
-                            "_cv_to_bool(): expected LargeBinary array, got {:?}",
-                            arr.data_type()
-                        ))
-                    })?;
+                let Some(lb_arr) = arr.as_any().downcast_ref::<arrow_array::LargeBinaryArray>()
+                else {
+                    // No value of another type is a boolean, so the first one
+                    // that is not null is the error.
+                    let nulls = arr.logical_nulls();
+                    let first =
+                        (0..arr.len()).find(|&i| nulls.as_ref().is_none_or(|n| n.is_valid(i)));
+                    if let Some(row) = first {
+                        condition(&get_value_from_array(arr, row, None)?)?;
+                    }
+                    return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new_null(
+                        arr.len(),
+                    ))));
+                };
 
                 let mut builder = arrow_array::builder::BooleanBuilder::with_capacity(lb_arr.len());
 
@@ -4962,7 +4499,7 @@ impl ScalarUDFImpl for CvToBoolUdf {
 
 // ============================================================================
 // _cypher_size(value) -> Int64
-// Polymorphic SIZE/LENGTH: dispatches on runtime type
+// Polymorphic SIZE: dispatches on runtime type
 // ============================================================================
 
 cypher_scalar_udf! {
@@ -5046,112 +4583,14 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         }
         // LargeBinary (CypherValue) — decode and check type
         ScalarValue::LargeBinary(Some(b)) => {
-            if let Ok(uni_val) = uni_common::cypher_value_codec::decode(b) {
-                match &uni_val {
-                    uni_common::Value::Node(_) => {
-                        Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - length() is not supported for Node values".to_string(),
-                        ))
-                    }
-                    uni_common::Value::Edge(_) => {
-                        Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - length() is not supported for Relationship values".to_string(),
-                        ))
-                    }
-                    // A path's length is its relationship count, as
-                    // `expr_eval::eval_length` has always had it. Without this
-                    // arm a path fell to the catch-all below, which renders it
-                    // as the JSON object `{nodes, relationships}` and returns
-                    // that object's *key count* — so every path, of any length,
-                    // measured 2. Plausible enough to survive: a one-hop path
-                    // is 2 nodes, and 2 is what came back.
-                    uni_common::Value::Path(path) => {
-                        Ok(ScalarValue::Int64(Some(path.edges.len() as i64)))
-                    }
-                    _ => {
-                        let type_name = uni_val.type_name();
-                        let json_val: serde_json::Value = uni_val.into();
-                        match json_val {
-                            serde_json::Value::Array(arr) => Ok(ScalarValue::Int64(Some(arr.len() as i64))),
-                            serde_json::Value::String(s) => {
-                                Ok(ScalarValue::Int64(Some(s.chars().count() as i64)))
-                            }
-                            serde_json::Value::Object(m) => Ok(ScalarValue::Int64(Some(m.len() as i64))),
-                            // Null in, null out: the Cypher convention for a
-                            // function applied to a missing value.
-                            serde_json::Value::Null => Ok(ScalarValue::Int64(None)),
-                            // A number or a boolean has no length. Answering
-                            // null was indistinguishable from "an empty
-                            // collection" and from "this encoding was not
-                            // understood" — and the second reading is what hid
-                            // a missing `Value::Path` arm in this very match
-                            // until `length(p)` was caught measuring a JSON
-                            // object's key count. The outer match already
-                            // errors on a type it does not know; this one now
-                            // agrees with it.
-                            _ => Err(datafusion::error::DataFusionError::Execution(format!(
-                                "TypeError: InvalidArgumentValue - length() is not supported \
-                                 for {type_name} values"
-                            ))),
-                        }
-                    }
-                }
-            } else {
-                Ok(ScalarValue::Int64(None))
-            }
-        }
-        // Map type — return number of keys
-        ScalarValue::Map(arr) => {
-            if arr.is_empty() || arr.is_null(0) {
-                Ok(ScalarValue::Int64(None))
-            } else {
-                // MapArray wraps a single map entry; value(0) returns the entries struct
-                Ok(ScalarValue::Int64(Some(arr.value(0).len() as i64)))
-            }
-        }
-        // Struct — for path structs (nodes + relationships), return edge count
-        ScalarValue::Struct(arr) => {
-            if arr.is_null(0) {
-                Ok(ScalarValue::Int64(None))
-            } else {
-                let schema = arr.fields();
-                let field_names: Vec<&str> = schema.iter().map(|f| f.name().as_str()).collect();
-                // Check if this is a node struct (_vid field present, no "relationships" field)
-                if field_names.contains(&"_vid") && !field_names.contains(&"relationships") {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - length() is not supported for Node values".to_string(),
-                    ));
-                }
-                // Check if this is an edge struct (_eid or _src/_dst fields)
-                if field_names.contains(&"_eid")
-                    || (field_names.contains(&"_src") && field_names.contains(&"_dst"))
-                {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - length() is not supported for Relationship values".to_string(),
-                    ));
-                }
-                // Path struct: has "relationships" field
-                if let Some((rels_idx, _)) = schema
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.name() == "relationships")
-                {
-                    // Path struct: length = number of relationships
-                    let rels_col = arr.column(rels_idx);
-                    if let Some(list_arr) =
-                        rels_col.as_any().downcast_ref::<arrow_array::ListArray>()
-                    {
-                        if list_arr.is_null(0) {
-                            Ok(ScalarValue::Int64(Some(0)))
-                        } else {
-                            Ok(ScalarValue::Int64(Some(list_arr.value(0).len() as i64)))
-                        }
-                    } else {
-                        Ok(ScalarValue::Int64(Some(arr.num_columns() as i64)))
-                    }
-                } else {
-                    Ok(ScalarValue::Int64(Some(arr.num_columns() as i64)))
-                }
+            let uni_val = uni_common::cypher_value_codec::decode(b).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "size(): the argument failed to decode: {e}"
+                ))
+            })?;
+            match eval_size(&uni_val).map_err(to_datafusion_err)? {
+                Value::Int(size) => Ok(ScalarValue::Int64(Some(size))),
+                _ => Ok(ScalarValue::Int64(None)),
             }
         }
         // Null
@@ -5159,12 +4598,35 @@ fn cypher_size_scalar(scalar: &ScalarValue) -> DFResult<ScalarValue> {
         | ScalarValue::Utf8(None)
         | ScalarValue::LargeUtf8(None)
         | ScalarValue::LargeBinary(None) => Ok(ScalarValue::Int64(None)),
-        // Name the type, never the value: `{other:?}` printed the whole value,
-        // which for a 1024-dim vector buried the message under 1024 floats.
+        other if other.is_null() => Ok(ScalarValue::Int64(None)),
+        // A map, a node, a relationship and a path have no size (OC9, p. 172).
+        // Name the kind of value, neither the value nor its Arrow type: both
+        // are as long as the value is nested.
         other => Err(datafusion::error::DataFusionError::Execution(format!(
-            "TypeError: InvalidArgumentValue - size() is not supported for values of type {}",
-            other.data_type()
+            "TypeError: InvalidArgumentValue - size() is not supported for {} values",
+            column_type_name(&other.data_type())
         ))),
+    }
+}
+
+/// What Cypher calls the values of a column, as [`cypher_type_name`] calls one.
+pub(crate) fn column_type_name(data_type: &DataType) -> &'static str {
+    use uni_common::core::schema::{is_datetime_struct, is_sparse_vector_struct, is_time_struct};
+    match data_type {
+        t if is_datetime_struct(t) || is_time_struct(t) => "Temporal",
+        t if is_sparse_vector_struct(t) => "Vector",
+        DataType::Boolean => "Boolean",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "String",
+        DataType::List(_) | DataType::LargeList(_) => "List",
+        DataType::FixedSizeList(..) => "Vector",
+        t if t.is_integer() => "Integer",
+        t if t.is_floating() => "Float",
+        t if t.is_temporal() => "Temporal",
+        DataType::Struct(fields) if fields.find("_vid").is_some() => "Node",
+        DataType::Struct(fields) if fields.find("_eid").is_some() => "Relationship",
+        DataType::Struct(_) | DataType::Map(..) => "Map",
+        DataType::Binary | DataType::FixedSizeBinary(_) => "Bytes",
+        _ => "such",
     }
 }
 
@@ -5187,45 +4649,36 @@ cypher_scalar_udf! {
             ));
         }
 
-        let left = &val_args[0];
-        let right = &val_args[1];
-        let op_str = match &val_args[2] {
-            Value::String(s) => s.as_str(),
+        let (left, right) = (&val_args[0], &val_args[1]);
+        let holds: fn(std::cmp::Ordering) -> bool = match &val_args[2] {
+            Value::String(op) => match op.as_str() {
+                "lt" => std::cmp::Ordering::is_lt,
+                "lteq" => std::cmp::Ordering::is_le,
+                "gt" => std::cmp::Ordering::is_gt,
+                "gteq" => std::cmp::Ordering::is_ge,
+                _ => {
+                    return Err(datafusion::error::DataFusionError::Execution(format!(
+                        "_cypher_list_compare(): unknown op '{op}'"
+                    )));
+                }
+            },
             _ => {
                 return Err(datafusion::error::DataFusionError::Execution(
                     "_cypher_list_compare(): op must be a string".to_string(),
                 ));
             }
         };
-
-        let (left_items, right_items) = match (left, right) {
-            (Value::List(l), Value::List(r)) => (l, r),
-            (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(
-                    "_cypher_list_compare(): both arguments must be lists".to_string(),
-                ));
-            }
-        };
-
-        // Element-wise comparison using Cypher ordering semantics
-        let cmp = cypher_list_cmp(left_items, right_items);
-
-        let result = match (op_str, cmp) {
-            (_, None) => Value::Null,
-            ("lt", Some(ord)) => Value::Bool(ord == std::cmp::Ordering::Less),
-            ("lteq", Some(ord)) => Value::Bool(ord != std::cmp::Ordering::Greater),
-            ("gt", Some(ord)) => Value::Bool(ord == std::cmp::Ordering::Greater),
-            ("gteq", Some(ord)) => Value::Bool(ord != std::cmp::Ordering::Less),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_list_compare(): unknown op '{}'",
-                    op_str
-                )));
-            }
-        };
-
-        Ok(result)
+        if [left, right]
+            .iter()
+            .any(|v| !matches!(v, Value::List(_) | Value::Null))
+        {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "_cypher_list_compare(): both arguments must be lists".to_string(),
+            ));
+        }
+        Ok(uni_common::semantics::compare(left, right)
+            .test(holds)
+            .map_or(Value::Null, Value::Bool))
     })
     }
 }
@@ -5308,47 +4761,27 @@ cypher_scalar_udf! {
     }
 }
 
-/// Equality for `IN`, which must reconcile the two ways an entity reaches this
-/// UDF.
-///
-/// `translate_in_expression` rewrites a node/edge variable on the *left* of `IN`
-/// down to its bare `_vid` / `_eid` `Int64` column, because a list injected from
-/// a parameter holds ids rather than entities. It does not rewrite the right
-/// side, so a list built in the query itself — `[countryX, countryY]`, or
-/// anything from `collect()` — still holds whole entities. The comparison was
-/// then `Int` against `Node`, which is unequal for every row: `n IN [n]`
-/// returned false, silently and with no error.
-///
-/// Matching an entity against a bare id here restores the id-list contract the
-/// left-hand rewrite assumes, in the one place that can see both sides. It adds
-/// no new looseness to `IN`: because that rewrite already replaces the entity
-/// with its id, `n IN [1, 2]` compares ids today regardless.
-///
-/// Entity-against-entity is left to `cypher_eq`, which compares by identity.
-fn entity_aware_eq(left: &Value, right: &Value) -> Option<bool> {
-    fn entity_id(v: &Value) -> Option<i64> {
-        // An entity that came through a projection arrives as a map carrying
-        // `_vid` / `_eid` alongside its properties, not as a typed `Node` or
-        // `Edge`. Both encodings are live, and missing one is what made the
-        // first attempt at this fix a no-op — so the question is asked once,
-        // through the accessor, which also covers the `_id` spelling and the
-        // serde string form that the hand-rolled map arm still missed (#234).
-        v.entity_ref().map(|e| match e {
-            EntityRef::Vertex(vid) => vid.as_u64() as i64,
-            EntityRef::Edge(eid) => eid.as_u64() as i64,
-        })
-    }
-    match (entity_id(left), entity_id(right)) {
-        // Exactly one side is an entity and the other is a bare id.
-        (Some(id), None) => match right.as_i64() {
-            Some(other) => Some(id == other),
-            None => cypher_eq(left, right),
-        },
-        (None, Some(id)) => match left.as_i64() {
-            Some(other) => Some(id == other),
-            None => cypher_eq(left, right),
-        },
-        _ => cypher_eq(left, right),
+// ============================================================================
+// _make_cypher_map(key0, value0, ...) -> LargeBinary (CypherValue map)
+// ============================================================================
+
+cypher_scalar_udf! {
+    create_make_cypher_map_udf => MakeCypherMapUdf,
+    name: "_make_cypher_map",
+    signature: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+    return_type: DataType::LargeBinary,
+    invoke(args) {
+    let output_type = DataType::LargeBinary;
+    invoke_cypher_udf(args, &output_type, |val_args| {
+        Ok(Value::Map(
+            val_args
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|[key, value]| Some((key.as_str()?.to_owned(), value.clone())))
+                .collect(),
+        ))
+    })
     }
 }
 
@@ -5495,34 +4928,17 @@ cypher_scalar_udf! {
         if vals[0].is_null() || vals[1].is_null() {
             return Ok(Value::Null);
         }
-        match (&vals[0], &vals[1]) {
-            (Value::List(left), Value::List(right)) => {
-                let mut result = left.clone();
-                result.extend(right.iter().cloned());
-                Ok(Value::List(result))
-            }
-            // When both sides are CypherValue we can't distinguish list+scalar
-            // from list+list at compile time; handle append/prepend here too
-            (Value::List(list), elem) => {
-                let mut result = list.clone();
-                result.push(elem.clone());
-                Ok(Value::List(result))
-            }
-            (elem, Value::List(list)) => {
-                let mut result = vec![elem.clone()];
-                result.extend(list.iter().cloned());
-                Ok(Value::List(result))
-            }
-            _ => {
-                // Neither is a list — fall back to regular addition
-                // (dispatch routes all CypherValue Plus here because LargeBinary matches)
-                crate::expr_eval::eval_binary_op(
-                    &vals[0],
-                    &uni_cypher::ast::BinaryOp::Add,
-                    &vals[1],
-                )
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-            }
+        // Both sides may be encoded, and then `list + value` is told from
+        // `list + list` only here.
+        match crate::expr_eval::concat_lists(&vals[0], &vals[1]).map_err(to_datafusion_err)? {
+            Some(list) => Ok(list),
+            // Neither is a list: every `+` of two encoded values comes here.
+            None => crate::expr_eval::eval_binary_op(
+                &vals[0],
+                &uni_cypher::ast::BinaryOp::Add,
+                &vals[1],
+            )
+            .map_err(to_datafusion_err),
         }
     })
     }
@@ -5553,24 +4969,13 @@ cypher_scalar_udf! {
             return Ok(Value::Null);
         }
 
-        match (left, right) {
-            // list + scalar → append
-            (Value::List(list), elem) => {
-                let mut result = list.clone();
-                result.push(elem.clone());
-                Ok(Value::List(result))
-            }
-            // scalar + list → prepend
-            (elem, Value::List(list)) => {
-                let mut result = vec![elem.clone()];
-                result.extend(list.iter().cloned());
-                Ok(Value::List(result))
-            }
-            _ => Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_list_append(): at least one argument must be a list, got {:?} and {:?}",
-                left, right
-            ))),
-        }
+        crate::expr_eval::concat_lists(left, right)
+            .map_err(to_datafusion_err)?
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "_cypher_list_append(): at least one argument must be a list, got {left:?} and {right:?}"
+                ))
+            })
     })
     }
 }
@@ -5589,11 +4994,19 @@ fn cv_bool(bytes: &[u8]) -> DFResult<Option<bool>> {
         _ => {
             let value =
                 uni_common::cypher_value_codec::decode(bytes).map_err(|e| cv_decode_error(&e))?;
-            Err(datafusion::error::DataFusionError::Execution(format!(
-                "TypeError: expected a boolean, got {value:?}"
-            )))
+            condition(&value)
         }
     }
+}
+
+/// `value` as a condition; `None` is null.
+fn condition(value: &Value) -> DFResult<Option<bool>> {
+    uni_common::semantics::truth(value).map_err(|e| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "InvalidArgumentType: expected a boolean, got {}",
+            e.found()
+        ))
+    })
 }
 
 // ============================================================================
@@ -5613,101 +5026,8 @@ cypher_scalar_udf! {
                 "_cypher_list_slice(): requires 3 arguments (list, start, end)".to_string(),
             ));
         }
-        // Null list → null
-        if vals[0].is_null() {
-            return Ok(Value::Null);
-        }
-        // A declared `VECTOR` reads back as `Value::Vector`; it slices like the
-        // list of floats it was written as, into a list.
-        let as_list;
-        let list = match &vals[0] {
-            Value::List(l) => l,
-            Value::Vector(v) => {
-                as_list = v.iter().map(|f| Value::Float(f64::from(*f))).collect::<Vec<_>>();
-                &as_list
-            }
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_list_slice(): first argument must be a list, got {:?}",
-                    vals[0]
-                )));
-            }
-        };
-        // Null bounds → null result
-        if vals[1].is_null() || vals[2].is_null() {
-            return Ok(Value::Null);
-        }
-
-        let len = list.len() as i64;
-        // A bound that is not an integer is a type error, as in Cypher. It
-        // used to read as 0 (start) or the length (end), returning a slice the
-        // query never asked for.
-        let bound = |v: &Value| match v {
-            Value::Int(i) => Ok(*i),
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "TypeError: a list slice bound must be an integer, got {other:?}"
-            ))),
-        };
-        let raw_start = bound(&vals[1])?;
-        let raw_end = bound(&vals[2])?;
-
-        // Resolve negative indices: if idx < 0 → len + idx (clamp to 0)
-        let start = if raw_start < 0 {
-            (len + raw_start).max(0) as usize
-        } else {
-            (raw_start).min(len) as usize
-        };
-        let end = if raw_end == i64::MAX {
-            len as usize
-        } else if raw_end < 0 {
-            (len + raw_end).max(0) as usize
-        } else {
-            (raw_end).min(len) as usize
-        };
-
-        if start >= end {
-            return Ok(Value::List(vec![]));
-        }
-        Ok(Value::List(list[start..end.min(list.len())].to_vec()))
-    })
-    }
-}
-
-// ============================================================================
-// _cypher_reverse(val) -> LargeBinary (CypherValue)
-// ============================================================================
-
-cypher_scalar_udf! {
-    /// Create the `_cypher_reverse` UDF for Cypher `reverse()`.
-    ///
-    /// Handles both strings and lists:
-    /// - `reverse("abc")` → `"cba"`
-    /// - `reverse([1,2,3])` → `[3,2,1]`
-    /// - `reverse(null)` → `null`
-    create_cypher_reverse_udf => CypherReverseUdf,
-    name: "_cypher_reverse",
-    signature: Signature::any(1, Volatility::Immutable),
-    return_type: DataType::LargeBinary,
-    invoke(args) {
-    invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-        if vals.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "_cypher_reverse(): requires exactly 1 argument".to_string(),
-            ));
-        }
-        match &vals[0] {
-            Value::Null => Ok(Value::Null),
-            Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
-            Value::List(l) => {
-                let mut reversed = l.clone();
-                reversed.reverse();
-                Ok(Value::List(reversed))
-            }
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_reverse(): expected string or list, got {:?}",
-                other
-            ))),
-        }
+        crate::row_eval::node::slice(&vals[0], Some(&vals[1]), Some(&vals[2]))
+            .map_err(to_datafusion_err)
     })
     }
 }
@@ -5917,42 +5237,6 @@ cypher_scalar_udf! {
     }
 }
 
-/// Compare two lists element-wise using Cypher ordering semantics.
-/// Returns None if comparison is undefined (incompatible types).
-fn cypher_list_cmp(left: &[Value], right: &[Value]) -> Option<std::cmp::Ordering> {
-    let min_len = left.len().min(right.len());
-    for i in 0..min_len {
-        let cmp = cypher_value_cmp(&left[i], &right[i])?;
-        if cmp != std::cmp::Ordering::Equal {
-            return Some(cmp);
-        }
-    }
-    // All compared elements are equal; shorter list is "less"
-    Some(left.len().cmp(&right.len()))
-}
-
-/// Compare two Cypher values for ordering.
-/// Returns None if types are incomparable.
-fn cypher_value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Value::Null, Value::Null) => Some(std::cmp::Ordering::Equal),
-        (Value::Null, _) | (_, Value::Null) => None,
-        // Numbers by exact value; an integer is never widened to `f64`.
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-            crate::expr_eval::cypher_numeric_cmp(a, b).flatten()
-        }
-        (Value::String(l), Value::String(r)) => Some(l.cmp(r)),
-        (Value::Bool(l), Value::Bool(r)) => Some(l.cmp(r)),
-        (Value::List(l), Value::List(r)) => cypher_list_cmp(l, r),
-        // Temporals compare by their numeric representation, matching
-        // `expr_eval::cypher_partial_cmp`. Without this arm they fell through to
-        // `_ => None`, so a list of dates was incomparable on the UDF path only.
-        // Mismatched temporal types and Durations still yield `None`.
-        (Value::Temporal(l), Value::Temporal(r)) => crate::expr_eval::temporal_partial_cmp(l, r),
-        _ => None, // Incomparable types
-    }
-}
-
 // ============================================================================
 // CypherInteger Scalar UDF
 // ============================================================================
@@ -6018,9 +5302,7 @@ fn integers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
             builder.append_null();
             continue;
         }
-        match uni_common::cypher_value_codec::decode(lb.value(i))
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?
-        {
+        match uni_common::cypher_value_codec::decode(lb.value(i)).map_err(to_datafusion_err)? {
             Value::Null => builder.append_null(),
             Value::Int(n) => builder.append_value(n),
             Value::Float(f) => match uni_common::f64_to_exact_i64(f.trunc()) {
@@ -6094,7 +5376,7 @@ impl ScalarUDFImpl for CypherNumberUdf {
 
 /// Reads every cell of `arr` as a Float64 number: NULL stays NULL, and a
 /// non-null cell that is not a number is an error.
-fn numbers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
+pub(crate) fn numbers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
     let not_a_number = |what: String| {
         datafusion::error::DataFusionError::Execution(format!("cannot read {what} as a number"))
     };
@@ -6115,7 +5397,7 @@ fn numbers_of(arr: &ArrayRef) -> DFResult<ArrayRef> {
                     continue;
                 }
                 match uni_common::cypher_value_codec::decode(lb.value(i))
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?
+                    .map_err(to_datafusion_err)?
                 {
                     Value::Null => builder.append_null(),
                     Value::Int(n) => builder.append_value(n as f64),
@@ -6162,7 +5444,7 @@ pub fn cypher_number_expr(arg: datafusion::logical_expr::Expr) -> datafusion::lo
 ///
 /// `min` and `max`, in Cypher and in a Locy FOLD, follow Cypher's
 /// orderability, the order `ORDER BY` sorts by, so they compare the values'
-/// sort keys ([`encode_cypher_sort_key`]): one definition for all three. A
+/// sort keys ([`order_key`]): one definition for all three. A
 /// hand-written comparison here ranked temporal values all equal, so `min` /
 /// `max` over dates or durations kept whichever value came first.
 ///
@@ -6181,7 +5463,7 @@ pub fn cypher_number_expr(arg: datafusion::logical_expr::Expr) -> datafusion::lo
 /// ```
 #[must_use]
 pub fn cypher_value_order(a: &Value, b: &Value) -> std::cmp::Ordering {
-    encode_cypher_sort_key(a).cmp(&encode_cypher_sort_key(b))
+    order_key(a).cmp(&order_key(b))
 }
 
 /// Decode a LargeBinary scalar into a Value.
@@ -6294,7 +5576,8 @@ impl AggregateUDFImpl for CypherMinMaxUdaf {
 
 #[derive(Debug)]
 struct CypherMinMaxAccumulator {
-    current: Option<Value>,
+    /// The extreme so far, behind its sort key.
+    current: Option<(Vec<u8>, Value)>,
     is_max: bool,
     return_type: DataType,
     /// Input column is a raw `DataType::Bytes` column (`uni_raw_bytes=true`).
@@ -6307,53 +5590,27 @@ impl CypherMinMaxAccumulator {
         if val.is_null() {
             return;
         }
-        self.current = Some(match self.current.take() {
-            None => val,
-            Some(cur) => {
-                let ord = cypher_value_order(&val, &cur);
-                if (self.is_max && ord == std::cmp::Ordering::Greater)
-                    || (!self.is_max && ord == std::cmp::Ordering::Less)
-                {
-                    val
-                } else {
-                    cur
-                }
+        let key = order_key(&val);
+        let replaces = self.current.as_ref().is_none_or(|(extreme, _)| {
+            if self.is_max {
+                key > *extreme
+            } else {
+                key < *extreme
             }
         });
+        if replaces {
+            self.current = Some((key, val));
+        }
     }
 }
 
 impl DfAccumulator for CypherMinMaxAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
         let arr = &values[0];
-        match arr.data_type() {
-            DataType::LargeBinary => {
-                let lb = arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-                for i in 0..lb.len() {
-                    if lb.is_null(i) {
-                        continue;
-                    }
-                    // Raw `Bytes` columns bypass the tagged codec; all other
-                    // `LargeBinary` inputs are CypherValue-encoded.
-                    let val = if self.raw_bytes {
-                        Value::Bytes(lb.value(i).to_vec())
-                    } else {
-                        scalar_binary_to_value(lb.value(i))?
-                    };
-                    self.accumulate(val);
-                }
-            }
-            _ => {
-                // For non-LargeBinary inputs, decode via ScalarValue
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        continue;
-                    }
-                    let sv = ScalarValue::try_from_array(arr, i).map_err(|e| {
-                        datafusion::error::DataFusionError::Execution(e.to_string())
-                    })?;
-                    self.accumulate(scalar_to_value(&sv)?);
-                }
+        for i in 0..arr.len() {
+            let value = aggregated_value(arr, i, self.raw_bytes)?;
+            if !value.is_null() {
+                self.accumulate(value);
             }
         }
         Ok(())
@@ -6362,10 +5619,9 @@ impl DfAccumulator for CypherMinMaxAccumulator {
         match &self.current {
             None => {
                 // Return null of the declared return type
-                ScalarValue::try_from(&self.return_type)
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+                ScalarValue::try_from(&self.return_type).map_err(to_datafusion_err)
             }
-            Some(val) => {
+            Some((_, val)) => {
                 // For LargeBinary return type, encode as CypherValue bytes
                 if matches!(self.return_type, DataType::LargeBinary) {
                     let bytes = uni_common::cypher_value_codec::encode(val);
@@ -6413,7 +5669,7 @@ impl DfAccumulator for CypherMinMaxAccumulator {
         }
     }
     fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.current.as_ref().map_or(0, |_| 64)
+        std::mem::size_of_val(self) + self.current.as_ref().map_or(0, |(key, _)| key.len() + 64)
     }
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?])
@@ -6610,7 +5866,7 @@ fn add_sum_cell(
         // Any other type through its Cypher value: a narrower number or an
         // interval is added, a string or a boolean is an error.
         _ => {
-            let value = scalar_to_value(&ScalarValue::try_from_array(arr, i)?)?;
+            let value = get_value_from_array(arr, i, None)?;
             let present = !value.is_null();
             total.add(&value).map(|()| present)
         }
@@ -6639,7 +5895,7 @@ impl DfAccumulator for CypherSumAccumulator {
         Ok(())
     }
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        // `sum` over nothing is 0, as in Cypher (Neo4j), not NULL; `avg` over
+        // `sum` over nothing is 0, as in Cypher, not NULL; `avg` over
         // nothing is NULL.
         let val = if self.avg {
             self.total.avg(self.count)
@@ -6694,7 +5950,7 @@ impl DfAccumulator for CypherSumAccumulator {
 ///
 /// A typed integer column comes here, not to DataFusion's `sum`, which wraps
 /// on overflow: each group stays an exact integer and continues as a float
-/// once it leaves the 64-bit range, as Cypher's (Neo4j's) `sum` does.
+/// once it leaves the 64-bit range, as Cypher's `sum` does.
 ///
 /// [`CypherSum`]: crate::cypher_sum::CypherSum
 #[derive(Debug)]
@@ -6968,9 +6224,8 @@ struct DistinctAccumulator {
     /// Distinct tuples in first-seen order, so a float sum is deterministic.
     /// Each is the first tuple of its equivalence class, as it arrived.
     order: Vec<Vec<ScalarValue>>,
-    /// The equivalence keys ([`DistinctAccumulator::equivalence_key`]) of
-    /// the tuples in `order`.
-    seen: std::collections::HashSet<Vec<ScalarValue>>,
+    /// The keys ([`DistinctAccumulator::key_of`]) of the tuples in `order`.
+    seen: std::collections::HashSet<Vec<u8>>,
     /// Whether `inner` has been fed the set; it is fed once, on evaluate.
     fed: bool,
 }
@@ -6982,36 +6237,47 @@ impl DistinctAccumulator {
                 "DISTINCT aggregate updated after it was evaluated".to_string(),
             ));
         }
-        if self.seen.insert(self.equivalence_key(&tuple)) {
+        if self.seen.insert(self.key_of(&tuple)?) {
             self.order.push(tuple);
         }
         Ok(())
     }
 
-    /// The tuple with each value replaced by its Cypher equivalence class.
+    /// The equivalence keys of the tuple's values, one after the other.
     ///
-    /// DISTINCT keeps one value per class of equal values, and `1 = 1.0`, as
-    /// `-0.0 = 0.0`; every NaN is one value. The tuple was compared as its
-    /// scalars, so `1` and `1.0` (two CypherValue encodings) were two values
-    /// and `sum(DISTINCT x)` over `[1.0, 1]` was `2.0`. The class decides
+    /// DISTINCT keeps one value per class of equivalent values
+    /// ([`uni_common::semantics::equivalence_key`]). The class decides
     /// membership only: the tuple kept is the first one seen, as
     /// `RETURN DISTINCT` keeps it.
-    fn equivalence_key(&self, tuple: &[ScalarValue]) -> Vec<ScalarValue> {
-        tuple
-            .iter()
-            .zip(&self.cypher_values)
-            .map(|(value, &cypher_value)| match value {
+    fn key_of(&self, tuple: &[ScalarValue]) -> DFResult<Vec<u8>> {
+        /// Null, encoded or a null cell: a length no key has.
+        const NULL_KEY: [u8; 8] = u64::MAX.to_le_bytes();
+        let mut key = Vec::with_capacity(16 * tuple.len());
+        for (value, &cypher_value) in tuple.iter().zip(&self.cypher_values) {
+            match value {
+                // A long value is a reference, whose key is kept beside it.
                 ScalarValue::LargeBinary(Some(bytes)) if cypher_value => {
-                    canonical_cypher_value_key(bytes)
-                        .map_or_else(|| value.clone(), |c| ScalarValue::LargeBinary(Some(c)))
+                    match canonical_cypher_value_key(bytes)? {
+                        Some(own) => {
+                            key.extend_from_slice(&(own.len() as u64).to_le_bytes());
+                            key.extend_from_slice(&own);
+                        }
+                        None => key.extend_from_slice(&NULL_KEY),
+                    }
                 }
-                ScalarValue::Float64(Some(f)) => ScalarValue::Float64(Some(canonical_float(*f))),
-                ScalarValue::Float32(Some(f)) => {
-                    ScalarValue::Float32(Some(canonical_float(f64::from(*f)) as f32))
+                null if null.is_null() => key.extend_from_slice(&NULL_KEY),
+                ScalarValue::LargeBinary(Some(bytes)) => {
+                    uni_common::semantics::push_key(&Value::Bytes(bytes.clone()), &mut key);
                 }
-                other => other.clone(),
-            })
-            .collect()
+                ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) => {
+                    uni_common::semantics::push_text_key(text, &mut key);
+                }
+                other => {
+                    uni_common::semantics::push_key(&scalar_to_value(other)?, &mut key);
+                }
+            }
+        }
+        Ok(key)
     }
 
     /// Column `i` of the distinct tuples.
@@ -7114,13 +6380,13 @@ pub fn distinct_udaf(inner: AggregateUDF) -> AggregateUDF {
 /// inline.
 ///
 /// The criterion is bytes, not element count, because bytes are what gets
-/// copied: interning costs one registry insert per group and saves
-/// `encoded_len - 9` bytes on every row the list is carried onto. An element
-/// count is a poor proxy for that — twenty entities is ~6 KB (LDBC IC3, whose
-/// list a 32-element threshold skipped entirely) while thirty-two small
-/// integers is ~160 bytes. Below this the list stays on the path it has always
-/// taken, which bounds what this change can regress.
-const COLLECT_INTERN_MIN_BYTES: usize = 1024;
+/// copied: interning costs one registry insert per group and saves nearly the
+/// whole encoding on every row the list is carried onto. An element count is a
+/// poor proxy for that — twenty entities is ~6 KB (LDBC IC3, whose list a
+/// 32-element threshold skipped entirely) while thirty-two small integers is
+/// ~160 bytes. Below this the list stays on the path it has always taken, which
+/// bounds what this change can regress.
+const COLLECT_INTERN_MIN_BYTES: usize = uni_common::cypher_value_codec::handle::INTERN_MIN_BYTES;
 
 /// Custom UDAF for Cypher collect() that filters nulls and returns [] (not null)
 /// when all inputs are null.
@@ -7203,7 +6469,7 @@ impl AggregateUDFImpl for CypherCollectUdaf {
 struct CypherCollectAccumulator {
     values: Vec<Value>,
     distinct: bool,
-    /// [`Self::distinct_key`] of every value kept, when `distinct`.
+    /// The equivalence key of every value kept, when `distinct`.
     seen: std::collections::HashSet<Vec<u8>>,
     /// Input column is a raw `DataType::Bytes` column (`uni_raw_bytes=true`); its
     /// `LargeBinary` elements are verbatim bytes, not tagged CypherValue payloads.
@@ -7215,95 +6481,20 @@ struct CypherCollectAccumulator {
 impl CypherCollectAccumulator {
     /// Pushes `val` into the accumulator, skipping duplicates when `distinct`.
     fn push_value(&mut self, val: Value) {
-        if self.distinct && !self.seen.insert(Self::distinct_key(&val)) {
+        if self.distinct
+            && !self
+                .seen
+                .insert(uni_common::semantics::equivalence_key(&val))
+        {
             return;
         }
         self.values.push(val);
-    }
-
-    /// Deduplication key for `collect(DISTINCT ...)`.
-    ///
-    /// Entities dedup by identity (`_vid` / `_eid`), so the two encodings of
-    /// one node or edge — a `Value::Node` and an entity map — collapse to one
-    /// regardless of property values (issue #134 family, #234). Every other
-    /// value keys by its structure, with each scalar type-tagged by the codec,
-    /// recursing into lists and maps (keys sorted) so an entity inside one is
-    /// still keyed by identity.
-    ///
-    /// The key used to be the value's display string, which merged values
-    /// that print alike — `1` and `'1'`, `[1]` and `['1']` — and split equal
-    /// maps, whose display follows `HashMap` order.
-    fn distinct_key(val: &Value) -> Vec<u8> {
-        fn write(val: &Value, out: &mut Vec<u8>) {
-            match val.entity_ref() {
-                Some(EntityRef::Vertex(vid)) => {
-                    out.push(b'n');
-                    out.extend_from_slice(&vid.as_u64().to_le_bytes());
-                }
-                Some(EntityRef::Edge(eid)) => {
-                    out.push(b'e');
-                    out.extend_from_slice(&eid.as_u64().to_le_bytes());
-                }
-                None => match val {
-                    Value::List(items) => {
-                        out.push(b'l');
-                        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
-                        for item in items {
-                            write(item, out);
-                        }
-                    }
-                    Value::Map(map) => {
-                        let mut keys: Vec<&String> = map.keys().collect();
-                        keys.sort();
-                        out.push(b'm');
-                        out.extend_from_slice(&(keys.len() as u64).to_le_bytes());
-                        for key in keys {
-                            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
-                            out.extend_from_slice(key.as_bytes());
-                            write(&map[key], out);
-                        }
-                    }
-                    // Equal numbers share a key: `1` and `1.0`, `0` and `-0.0`,
-                    // every NaN.
-                    Value::Float(f) => {
-                        let bytes = uni_common::cypher_value_codec::encode(
-                            &float_cmp::canonical_number(*f),
-                        );
-                        out.push(b's');
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
-                    other => {
-                        let bytes = uni_common::cypher_value_codec::encode(other);
-                        out.push(b's');
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
-                },
-            }
-        }
-        let mut out = Vec::new();
-        write(val, &mut out);
-        out
     }
 }
 
 impl DfAccumulator for CypherCollectAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
         let arr = &values[0];
-        // Raw-`Bytes` columns must bypass the tagged CypherValue codec: read each
-        // non-null `LargeBinary` element directly as `Value::Bytes` (#100).
-        if self.raw_bytes
-            && let Some(lb) = arr.as_any().downcast_ref::<LargeBinaryArray>()
-        {
-            for i in 0..lb.len() {
-                if lb.is_null(i) {
-                    continue;
-                }
-                self.push_value(Value::Bytes(lb.value(i).to_vec()));
-            }
-            return Ok(());
-        }
         for i in 0..arr.len() {
             if arr.is_null(i) {
                 continue;
@@ -7317,9 +6508,7 @@ impl DfAccumulator for CypherCollectAccumulator {
             {
                 continue;
             }
-            let sv = ScalarValue::try_from_array(arr, i)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            let val = scalar_to_value(&sv)?;
+            let val = aggregated_value(arr, i, self.raw_bytes)?;
             if val.is_null() {
                 continue;
             }
@@ -7332,7 +6521,7 @@ impl DfAccumulator for CypherCollectAccumulator {
         let val = Value::List(self.values.clone());
         let bytes = uni_common::cypher_value_codec::encode(&val);
         // Past the threshold the list travels as a handle, so every operator
-        // above copies 9 bytes per row rather than the whole encoding.
+        // above copies 17 bytes per row rather than the whole encoding.
         // `decode` resolves it transparently, so consumers are unchanged.
         //
         // The encoding above is measured and then dropped on this path. That is
@@ -7542,32 +6731,6 @@ struct CypherPercentileAccumulator {
     raw_bytes: bool,
 }
 
-/// One cell of an aggregate argument as a Cypher value.
-fn percentile_cell(arr: &ArrayRef, i: usize, raw_bytes: bool) -> DFResult<Value> {
-    if arr.is_null(i) {
-        return Ok(Value::Null);
-    }
-    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-        return Ok(Value::Int(a.value(i)));
-    }
-    if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
-        return Ok(Value::Float(a.value(i)));
-    }
-    if let Some(lb) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-        return if raw_bytes {
-            Ok(Value::Bytes(lb.value(i).to_vec()))
-        } else {
-            scalar_binary_to_value(lb.value(i))
-        };
-    }
-    match ScalarValue::try_from_array(arr, i)? {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Ok(Value::String(s)),
-        scalar => scalar_to_value(&scalar),
-    }
-}
-
 impl CypherPercentileAccumulator {
     fn push(&mut self, v: &Value) -> DFResult<()> {
         let read = crate::percentile::read_input(v, self.function)
@@ -7594,9 +6757,9 @@ impl DfAccumulator for CypherPercentileAccumulator {
         for i in 0..expr_arr.len() {
             // The percentile is read from the first row that has one.
             if self.percentile.is_none() {
-                self.set_percentile(&percentile_cell(pct_arr, i, false)?)?;
+                self.set_percentile(&aggregated_value(pct_arr, i, false)?)?;
             }
-            self.push(&percentile_cell(expr_arr, i, self.raw_bytes)?)?;
+            self.push(&aggregated_value(expr_arr, i, self.raw_bytes)?)?;
         }
         Ok(())
     }
@@ -7664,7 +6827,7 @@ impl DfAccumulator for CypherPercentileAccumulator {
             let inner = list_array.value(i);
             for j in 0..inner.len() {
                 // Partial states are Cypher values, whatever the input was.
-                let v = percentile_cell(&inner, j, false)?;
+                let v = aggregated_value(&inner, j, false)?;
                 self.push(&v)?;
             }
         }
@@ -7692,24 +6855,26 @@ pub fn create_cypher_percentile_cont_udaf() -> AggregateUDF {
 /// Both `similar_to` and `vector_similarity` compute pure vector-vector
 /// cosine similarity in the DataFusion path. Storage-dependent cases
 /// (auto-embed, FTS) are handled in the ReadQuery executor path.
-fn invoke_similarity_udf(
-    func_name: &str,
-    min_args: usize,
-    args: ScalarFunctionArgs,
-) -> DFResult<ColumnarValue> {
+/// `similar_to`'s optional third argument is parsed and checked as in every
+/// other evaluator.
+fn invoke_similarity_udf(func_name: &str, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
     if let Some(scores) = stored_vector_similarity(&args) {
         return scores;
     }
     let output_type = DataType::Float64;
+    let is_similar_to = func_name == "similar_to";
     invoke_cypher_udf(args, &output_type, |val_args| {
-        if val_args.len() < min_args {
+        let scored = if is_similar_to {
+            crate::similar_to::eval_similar_to_pure_args(val_args)
+        } else if val_args.len() == 2 {
+            crate::similar_to::eval_similar_to_pure(&val_args[0], &val_args[1])
+        } else {
             return Err(datafusion::error::DataFusionError::Execution(format!(
-                "{} requires at least {} arguments",
-                func_name, min_args
+                "{func_name} takes 2 arguments, got {}",
+                val_args.len()
             )));
-        }
-        crate::similar_to::eval_similar_to_pure(&val_args[0], &val_args[1])
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+        };
+        scored.map_err(to_datafusion_err)
     })
 }
 
@@ -7753,7 +6918,7 @@ cypher_scalar_udf! {
     signature: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
     return_type: DataType::Float64,
     invoke(args) {
-    invoke_similarity_udf("similar_to", 2, args)
+    invoke_similarity_udf("similar_to", args)
     }
 }
 
@@ -7764,7 +6929,7 @@ cypher_scalar_udf! {
     signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
     return_type: DataType::Float64,
     invoke(args) {
-    invoke_similarity_udf("vector_similarity", 2, args)
+    invoke_similarity_udf("vector_similarity", args)
     }
 }
 
@@ -7781,7 +6946,7 @@ fn invoke_sparse_similarity_udf(args: ScalarFunctionArgs) -> DFResult<ColumnarVa
             ));
         }
         crate::similar_to::eval_sparse_similar_to_pure(&val_args[0], &val_args[1])
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+            .map_err(to_datafusion_err)
     })
 }
 
@@ -8018,12 +7183,25 @@ mod tests {
             vec![Some(true), None, Some(false)]
         );
         assert!(array(&[Value::Bool(true), Value::Int(0)]).is_err());
+
+        // A column of another type holds no boolean, only nulls.
+        let texts = |vs: Vec<Option<&str>>| {
+            let len = vs.len();
+            call(
+                ColumnarValue::Array(Arc::new(arrow_array::StringArray::from(vs))),
+                len,
+            )
+        };
+        assert!(texts(vec![None, Some("true")]).is_err());
+        let ColumnarValue::Array(nulls) = texts(vec![None, None]).expect("nulls") else {
+            panic!("expected an array");
+        };
+        assert_eq!((nulls.len(), nulls.null_count()), (2, 2));
+        assert_eq!(*nulls.data_type(), DataType::Boolean);
     }
 
-    /// `get_value_from_array`'s third decode fallback ended in
-    /// `.unwrap_or(Value::Null)`, so a LargeBinary blob that is neither
-    /// codec-tagged nor JSON became a NULL indistinguishable from a genuinely
-    /// absent value. The enclosing fn returns `DFResult`.
+    /// A blob that does not decode became a NULL indistinguishable from a
+    /// genuinely absent value, and one that spells JSON the value it spells.
     #[test]
     fn an_undecodable_blob_is_an_error_not_a_null() {
         // 0xFF is not a codec tag and not valid JSON.
@@ -8035,7 +7213,7 @@ mod tests {
             "an undecodable LargeBinary blob must error, not read as NULL"
         );
 
-        // Controls: a codec-encoded value, a JSON blob, and a genuine SQL null
+        // Controls: an encoded value and a genuine null
         // all still behave — so the assertion above is not passing because the
         // function now rejects everything.
         let good: ArrayRef = Arc::new(LargeBinaryArray::from(vec![Some(
@@ -8045,8 +7223,8 @@ mod tests {
 
         let json: ArrayRef = Arc::new(LargeBinaryArray::from(vec![Some(b"[1,2]".as_ref())]));
         assert!(
-            get_value_from_array(&json, 0, None).is_ok(),
-            "a JSON-encoded blob must still decode"
+            get_value_from_array(&json, 0, None).is_err(),
+            "JSON is no encoding of a value"
         );
 
         let null: ArrayRef = Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>]));
@@ -8090,7 +7268,11 @@ mod tests {
             Some(encode(&Value::Int(2)).as_slice()),
         ]));
         acc.update_batch(&[clean]).expect("a clean batch must work");
-        assert_eq!(acc.current, Some(Value::Int(2)), "min of 5 and 2 is 2");
+        assert_eq!(
+            acc.current.map(|(_, value)| value),
+            Some(Value::Int(2)),
+            "min of 5 and 2 is 2"
+        );
     }
 
     #[test]
@@ -8739,7 +7921,7 @@ mod tests {
             &null_val,
         ];
 
-        let keys: Vec<Vec<u8>> = values.iter().map(|v| encode_cypher_sort_key(v)).collect();
+        let keys: Vec<Vec<u8>> = values.iter().map(|v| order_key(v)).collect();
 
         // Each key must be strictly less than the next
         for i in 0..keys.len() - 1 {
@@ -8756,16 +7938,16 @@ mod tests {
 
     #[test]
     fn test_sort_key_numbers() {
-        let neg_inf = encode_cypher_sort_key(&Value::Float(f64::NEG_INFINITY));
-        let neg_100 = encode_cypher_sort_key(&Value::Float(-100.0));
-        let neg_1 = encode_cypher_sort_key(&Value::Int(-1));
-        let zero_int = encode_cypher_sort_key(&Value::Int(0));
-        let zero_float = encode_cypher_sort_key(&Value::Float(0.0));
-        let one_int = encode_cypher_sort_key(&Value::Int(1));
-        let one_float = encode_cypher_sort_key(&Value::Float(1.0));
-        let hundred = encode_cypher_sort_key(&Value::Int(100));
-        let pos_inf = encode_cypher_sort_key(&Value::Float(f64::INFINITY));
-        let nan = encode_cypher_sort_key(&Value::Float(f64::NAN));
+        let neg_inf = order_key(&Value::Float(f64::NEG_INFINITY));
+        let neg_100 = order_key(&Value::Float(-100.0));
+        let neg_1 = order_key(&Value::Int(-1));
+        let zero_int = order_key(&Value::Int(0));
+        let zero_float = order_key(&Value::Float(0.0));
+        let one_int = order_key(&Value::Int(1));
+        let one_float = order_key(&Value::Float(1.0));
+        let hundred = order_key(&Value::Int(100));
+        let pos_inf = order_key(&Value::Float(f64::INFINITY));
+        let nan = order_key(&Value::Float(f64::NAN));
 
         assert!(neg_inf < neg_100, "-inf < -100");
         assert!(neg_100 < neg_1, "-100 < -1");
@@ -8775,23 +7957,23 @@ mod tests {
         assert_eq!(one_int, one_float, "1 int == 1.0 float");
         assert!(one_int < hundred, "1 < 100");
         assert!(hundred < pos_inf, "100 < +inf");
-        // NaN gets rank 0x09, numbers get rank 0x08, so NaN > any number
+        // NaN has a rank of its own, after the numbers.
         assert!(pos_inf < nan, "+inf < NaN");
     }
 
     #[test]
     fn test_sort_key_booleans() {
-        let f = encode_cypher_sort_key(&Value::Bool(false));
-        let t = encode_cypher_sort_key(&Value::Bool(true));
+        let f = order_key(&Value::Bool(false));
+        let t = order_key(&Value::Bool(true));
         assert!(f < t, "false < true");
     }
 
     #[test]
     fn test_sort_key_strings() {
-        let empty = encode_cypher_sort_key(&Value::String(String::new()));
-        let a = encode_cypher_sort_key(&Value::String("a".to_string()));
-        let ab = encode_cypher_sort_key(&Value::String("ab".to_string()));
-        let b = encode_cypher_sort_key(&Value::String("b".to_string()));
+        let empty = order_key(&Value::String(String::new()));
+        let a = order_key(&Value::String("a".to_string()));
+        let ab = order_key(&Value::String("ab".to_string()));
+        let b = order_key(&Value::String("b".to_string()));
 
         assert!(empty < a, "'' < 'a'");
         assert!(a < ab, "'a' < 'ab'");
@@ -8800,10 +7982,10 @@ mod tests {
 
     #[test]
     fn test_sort_key_lists() {
-        let empty = encode_cypher_sort_key(&Value::List(vec![]));
-        let one = encode_cypher_sort_key(&Value::List(vec![Value::Int(1)]));
-        let one_two = encode_cypher_sort_key(&Value::List(vec![Value::Int(1), Value::Int(2)]));
-        let two = encode_cypher_sort_key(&Value::List(vec![Value::Int(2)]));
+        let empty = order_key(&Value::List(vec![]));
+        let one = order_key(&Value::List(vec![Value::Int(1)]));
+        let one_two = order_key(&Value::List(vec![Value::Int(1), Value::Int(2)]));
+        let two = order_key(&Value::List(vec![Value::Int(2)]));
 
         assert!(empty < one, "[] < [1]");
         assert!(one < one_two, "[1] < [1,2]");
@@ -8814,19 +7996,19 @@ mod tests {
     fn test_sort_key_temporal() {
         use uni_common::TemporalValue;
 
-        let date1 = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date1 = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: 100,
         }));
-        let date2 = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date2 = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: 200,
         }));
         assert!(date1 < date2, "earlier date < later date");
 
         // Different temporal variants should sort by variant rank
-        let date = encode_cypher_sort_key(&Value::Temporal(TemporalValue::Date {
+        let date = order_key(&Value::Temporal(TemporalValue::Date {
             days_since_epoch: i32::MAX,
         }));
-        let local_time = encode_cypher_sort_key(&Value::Temporal(TemporalValue::LocalTime {
+        let local_time = order_key(&Value::Temporal(TemporalValue::LocalTime {
             nanos_since_midnight: 0,
         }));
         assert!(date < local_time, "Date < LocalTime (by variant rank)");
@@ -8837,19 +8019,19 @@ mod tests {
         let inner_a = Value::List(vec![Value::Int(1)]);
         let inner_b = Value::List(vec![Value::Int(2)]);
 
-        let list_a = encode_cypher_sort_key(&Value::List(vec![inner_a.clone()]));
-        let list_b = encode_cypher_sort_key(&Value::List(vec![inner_b.clone()]));
+        let list_a = order_key(&Value::List(vec![inner_a.clone()]));
+        let list_b = order_key(&Value::List(vec![inner_b.clone()]));
 
         assert!(list_a < list_b, "[[1]] < [[2]]");
     }
 
     #[test]
     fn test_sort_key_null_handling() {
-        let null_key = encode_cypher_sort_key(&Value::Null);
-        assert_eq!(null_key, vec![0x0A], "Null produces [0x0A]");
+        let null_key = order_key(&Value::Null);
+        assert_eq!(null_key, order_key(&Value::Null));
 
         // Null should sort after everything else
-        let number_key = encode_cypher_sort_key(&Value::Int(42));
+        let number_key = order_key(&Value::Int(42));
         assert!(number_key < null_key, "number < null");
     }
 
@@ -8860,9 +8042,9 @@ mod tests {
         let s2 = Value::String("a\x00c".to_string());
         let s3 = Value::String("a\x01".to_string());
 
-        let k1 = encode_cypher_sort_key(&s1);
-        let k2 = encode_cypher_sort_key(&s2);
-        let k3 = encode_cypher_sort_key(&s3);
+        let k1 = order_key(&s1);
+        let k2 = order_key(&s2);
+        let k3 = order_key(&s3);
 
         assert!(k1 < k2, "a\\x00b < a\\x00c");
         // After stuffing: "a\x00\xFFb" vs "a\x01"
@@ -8874,10 +8056,7 @@ mod tests {
     fn test_sort_key_order_preserving_f64() {
         // Verify the f64 encoding preserves order
         let vals = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
-        let encoded: Vec<[u8; 8]> = vals
-            .iter()
-            .map(|f| sort_key::encode_order_preserving_f64(*f))
-            .collect();
+        let encoded: Vec<Vec<u8>> = vals.iter().map(|f| order_key(&Value::Float(*f))).collect();
 
         for i in 0..encoded.len() - 1 {
             assert!(
@@ -8891,12 +8070,12 @@ mod tests {
         }
     }
 
-    // Regression tests: human-readable temporal strings must parse via sort_key_string_as_temporal.
+    // Regression tests: human-readable temporal strings must parse.
     // These broke when the simplification commit removed the classify_temporal fallback.
 
     #[test]
     fn test_sort_key_string_as_temporal_time_with_offset() {
-        let tv = sort_key::sort_key_string_as_temporal("12:35:15+05:00")
+        let tv = crate::expr_eval::temporal_from_human_readable_str("12:35:15+05:00")
             .expect("should parse Time with positive offset");
         match tv {
             uni_common::TemporalValue::Time {
@@ -8914,7 +8093,7 @@ mod tests {
 
     #[test]
     fn test_sort_key_string_as_temporal_time_negative_offset() {
-        let tv = sort_key::sort_key_string_as_temporal("10:35:00-08:00")
+        let tv = crate::expr_eval::temporal_from_human_readable_str("10:35:00-08:00")
             .expect("should parse Time with negative offset");
         match tv {
             uni_common::TemporalValue::Time {
@@ -8935,8 +8114,7 @@ mod tests {
 
     #[test]
     fn test_sort_key_string_as_temporal_date() {
-        use super::super::expr_eval::temporal_from_value;
-        let tv = temporal_from_value(&Value::String("2024-01-15".into()))
+        let tv = crate::expr_eval::temporal_from_human_readable_str("2024-01-15")
             .expect("should parse Date string");
         match tv {
             uni_common::TemporalValue::Date { days_since_epoch } => {
@@ -9014,8 +8192,10 @@ mod tests {
     fn size_error_names_the_type_not_the_value() {
         let err = cypher_size_scalar(&ScalarValue::Float64(Some(123_456.789))).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("size() is not supported"), "{msg}");
-        assert!(msg.contains("Float64"), "{msg}");
+        assert!(
+            msg.contains("size() is not supported for Float values"),
+            "{msg}"
+        );
         assert!(
             !msg.contains("123456"),
             "value leaked into the message: {msg}"

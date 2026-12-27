@@ -99,9 +99,9 @@ impl AlgoBenchContext {
             .unwrap(),
         );
 
-        let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+        let executor = Executor::root_with_writer(storage.clone(), writer.clone());
         let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 10000);
-        let planner = QueryPlanner::new(schema_manager.schema());
+        let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
         Self {
             _dir: dir,
@@ -169,7 +169,7 @@ fn run_algo_benchmark(c: &mut Criterion, name: &str, query: &str) {
                         let plan = ctx.planner.plan(ast).unwrap();
                         let res = ctx
                             .executor
-                            .execute(plan, &ctx.prop_manager, &HashMap::new())
+                            .execute(plan, &ctx.prop_manager, &Default::default())
                             .await
                             .unwrap();
                         assert!(!res.is_empty());

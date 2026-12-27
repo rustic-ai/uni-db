@@ -17,9 +17,13 @@ use uni_locy::{
     CommandResult, CompiledProgram, DerivedFactSet, FactRow, LocyCompileError, LocyConfig,
     LocyError, LocyStats, RuntimeWarning, RuntimeWarningCode,
 };
-use uni_query::{QueryMetrics, QueryPlanner};
+use uni_query::QueryMetrics;
 
+use crate::api::impl_query::{QueryOverrides, query_timed_out_error};
 use crate::api::locy_result::LocyResult;
+use crate::api::statement::{StatementRun, TxView, whole};
+use crate::api::statement_hooks::ProgramObservation;
+use crate::api::statement_stack::{program_limits, run_program, stack_for_locy};
 use uni_query::query::df_graph::locy_ast_builder::build_match_return_query;
 use uni_query::query::df_graph::locy_delta::{RowRelation, RowStore};
 use uni_query::query::df_graph::locy_derive::CollectedDeriveOutput;
@@ -29,33 +33,7 @@ use uni_query::query::df_graph::locy_sequence::{
     CommandFacts, CommandSequence, SequencePrograms, SequenceScope, reads_facts,
 };
 use uni_query::query::df_graph::{DerivedFactSource, LocyExecutionContext};
-
-/// Copy `parent`'s deadline and cancellation token onto a derived context.
-///
-/// The Locy paths build a fresh `GraphExecutionContext` when a transaction
-/// changes L0 visibility. That constructor takes no budget, so the derived
-/// context would start unbounded even though it stands in for the parent for
-/// the rest of the query. See issue #207.
-fn carry_budget(
-    mut ctx: uni_query::query::df_graph::GraphExecutionContext,
-    parent: &uni_query::query::df_graph::GraphExecutionContext,
-) -> uni_query::query::df_graph::GraphExecutionContext {
-    if let Some(deadline) = parent.deadline_for_host() {
-        ctx = ctx.with_deadline(deadline);
-    }
-    if let Some(token) = parent.cancellation_token_for_host() {
-        ctx = ctx.with_cancellation_token(token);
-    }
-    // Counters travel with the budget. `GraphExecutionContext::with_parts`
-    // defaults them to `None`, so a context rebuilt here silently stopped
-    // counting — which made `tx.locy(...)` under-report against
-    // `session.locy(...)`, since only the transaction path rebuilds one.
-    ctx = ctx.with_counters(parent.counters().cloned());
-    // And the statement's memory pool, so a procedure called from a rebuilt
-    // context charges the same budget.
-    ctx = ctx.with_memory_pool(parent.memory_pool().cloned());
-    ctx
-}
+use uni_store::storage::store_state::SeenState;
 
 /// Session-level registry for pre-compiled Locy rules.
 ///
@@ -223,7 +201,7 @@ pub(crate) fn check_program_parameters(
             names.push(name.clone());
         }
     }
-    crate::api::impl_query::check_parameters(&names, params)
+    crate::api::impl_query::check_parameters(&names, |name| params.contains_key(name))
 }
 
 /// Rebuilds a fresh registry by recompiling each source in order.
@@ -240,9 +218,9 @@ pub(crate) fn check_program_parameters(
 /// that no longer parses or compiles.
 pub(crate) fn rebuild_registry_from_sources(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<LocyRuleRegistry> {
-    rebuild_registry_reporting_source(sources, plugin_registry).map_err(|failed| failed.error)
+    rebuild_registry_reporting_source(sources, plugins).map_err(|failed| failed.error)
 }
 
 /// A source that failed to recompile during a registry rebuild.
@@ -257,10 +235,11 @@ pub(crate) struct FailedSource {
 /// failed, so a caller that removed a source can say which rules needed it.
 pub(crate) fn rebuild_registry_reporting_source(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> std::result::Result<LocyRuleRegistry, Box<FailedSource>> {
-    let oracle = plugin_monotonicity_oracle(plugin_registry);
-    let direction = plugin_direction_oracle(plugin_registry);
+    let oracle = |name: &str| plugins.locy_monotonicity(name);
+    let direction = |name: &str| plugins.locy_direction(name);
+    let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
     let config = registration_config();
     let mut registry = LocyRuleRegistry::default();
     for src in sources {
@@ -283,6 +262,7 @@ pub(crate) fn rebuild_registry_reporting_source(
             &config,
             &oracle,
             &direction,
+            &aggregate,
         )
         .map_err(map_compile_error)
         .map_err(failed)?;
@@ -323,10 +303,10 @@ pub(crate) fn rebuild_registry_reporting_source(
 pub(crate) fn build_locy_registry_from_persisted(
     sources: &[crate::api::locy_rule_catalog::RegisteredSource],
     skip_invalid: bool,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<LocyRuleRegistry> {
     if !skip_invalid {
-        return rebuild_registry_from_sources(sources, plugin_registry).map_err(|e| {
+        return rebuild_registry_from_sources(sources, plugins).map_err(|e| {
             UniError::Internal(anyhow::anyhow!(
                 "a persisted Locy rule in catalog/locy_rules.json no longer compiles: {e}. \
                  Re-register the rule, or open with skip_invalid_locy_rules(true) to skip it."
@@ -341,7 +321,7 @@ pub(crate) fn build_locy_registry_from_persisted(
     for src in sources {
         let mut trial = good.clone();
         trial.push(src.clone());
-        match rebuild_registry_from_sources(&trial, plugin_registry) {
+        match rebuild_registry_from_sources(&trial, plugins) {
             Ok(_) => good.push(src.clone()),
             Err(e) => {
                 tracing::warn!(
@@ -353,18 +333,13 @@ pub(crate) fn build_locy_registry_from_persisted(
             }
         }
     }
-    rebuild_registry_from_sources(&good, plugin_registry)
+    rebuild_registry_from_sources(&good, plugins)
 }
 
-/// Registers a Locy program into a registry, rebuilding from sources.
+/// Registers a Locy program into a registry in memory.
 ///
-/// Registration is idempotent: an exact-duplicate source text is a no-op and
-/// returns `Ok(false)`. Otherwise the program is appended and the whole
-/// registry is rebuilt and swapped atomically, returning `Ok(true)`. The
-/// boolean lets callers persist only when state actually changed.
-///
-/// Shared logic used by the [`RuleRegistry`](crate::RuleRegistry) facade and
-/// [`SessionTemplate`](crate::SessionTemplate). Performs no I/O.
+/// For the registries nothing persists; see [`with_registered_program`] for
+/// the rest.
 ///
 /// # Errors
 ///
@@ -372,24 +347,43 @@ pub(crate) fn build_locy_registry_from_persisted(
 pub(crate) fn register_rules_on_registry(
     registry_lock: &std::sync::RwLock<LocyRuleRegistry>,
     program: &str,
-    plugin_registry: &uni_plugin::PluginRegistry,
-) -> Result<bool> {
-    // Hold the WRITE lock across the whole read → compile → rebuild → assign so
-    // concurrent register/remove calls serialize and cannot clobber each other's
-    // update. Previously the read lock was released before `*write() = rebuilt`,
-    // so two concurrent registrations both rebuilt from the same snapshot and the
-    // second overwrite silently dropped the first's rule (lost update).
+    plugins: &uni_query::PluginContext,
+) -> Result<()> {
+    // Held from the read to the assignment, so concurrent changes cannot lose
+    // one another.
     let mut registry = registry_lock.write().unwrap();
-    // Idempotent: exact-duplicate registration changes nothing.
+    if let Some(next) = with_registered_program(&registry, program, plugins)? {
+        *registry = next;
+    }
+    Ok(())
+}
+
+/// The registry that `registry` becomes with `program` registered.
+///
+/// `None` if it has exactly that source already. Otherwise the program is
+/// appended and everything is rebuilt from the sources, so a caller can store
+/// the result before it becomes the registry.
+///
+/// Shared logic used by the [`RuleRegistry`](crate::RuleRegistry) facade and
+/// [`SessionTemplate`](crate::SessionTemplate). Performs no I/O.
+///
+/// # Errors
+///
+/// Returns a parse or compile error if `program` is invalid.
+pub(crate) fn with_registered_program(
+    registry: &LocyRuleRegistry,
+    program: &str,
+    plugins: &uni_query::PluginContext,
+) -> Result<Option<LocyRuleRegistry>> {
     if registry.sources.iter().any(|s| s.source == program) {
-        return Ok(false);
+        return Ok(None);
     }
     let existing = registry.sources.clone();
 
     // Discover the rule names this program defines so that any prior source
     // defining them is superseded — the last registration of a name wins, and
     // each name is owned by exactly one source (keeping `remove` unambiguous).
-    let new_names = compile_defined_names(program, &existing, &registry.modules, plugin_registry)?;
+    let new_names = compile_defined_names(program, &existing, &registry.modules, plugins)?;
 
     let mut kept: Vec<crate::api::locy_rule_catalog::RegisteredSource> =
         Vec::with_capacity(existing.len() + 1);
@@ -425,9 +419,7 @@ pub(crate) fn register_rules_on_registry(
         rule_names: new_names,
     });
 
-    let rebuilt = rebuild_registry_from_sources(&kept, plugin_registry)?;
-    *registry = rebuilt;
-    Ok(true)
+    rebuild_registry_from_sources(&kept, plugins).map(Some)
 }
 
 /// Compiles `program` only to discover the rule names it defines.
@@ -443,15 +435,16 @@ fn compile_defined_names(
     program: &str,
     existing: &[crate::api::locy_rule_catalog::RegisteredSource],
     modules: &HashMap<String, Vec<String>>,
-    plugin_registry: &uni_plugin::PluginRegistry,
+    plugins: &uni_query::PluginContext,
 ) -> Result<Vec<String>> {
     let ast = uni_cypher::parse_locy(program).map_err(map_parse_error)?;
     let external: Vec<String> = existing
         .iter()
         .flat_map(|s| s.rule_names.iter().cloned())
         .collect();
-    let oracle = plugin_monotonicity_oracle(plugin_registry);
-    let direction = plugin_direction_oracle(plugin_registry);
+    let oracle = |name: &str| plugins.locy_monotonicity(name);
+    let direction = |name: &str| plugins.locy_direction(name);
+    let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
     let compiled = uni_locy::compile_with_oracles_and_config(
         &ast,
         modules,
@@ -459,6 +452,7 @@ fn compile_defined_names(
         &registration_config(),
         &oracle,
         &direction,
+        &aggregate,
     )
     .map_err(map_compile_error)?;
     let mut names: Vec<String> = compiled.rule_catalog.keys().cloned().collect();
@@ -506,138 +500,20 @@ fn bare_rule_hint(program: &str, registry: &std::sync::RwLock<LocyRuleRegistry>)
     None
 }
 
-/// Evaluate a Locy program against the database with a specific rule registry.
-///
-/// This is the core evaluation path used by Session and Transaction.
-/// `principal` is who the program is authorized for (anonymous when `None`).
-pub(crate) async fn evaluate_with_db_and_config(
-    db: &Arc<crate::api::UniInner>,
-    program: &str,
-    config: &LocyConfig,
-    rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
-    cancel: crate::api::impl_query::CancelScope,
-    max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
-) -> Result<LocyResult> {
-    evaluate_with_db_and_config_capturing(
-        db,
-        program,
-        config,
-        rule_registry,
-        None,
-        cancel,
-        max_memory,
-        principal,
-    )
-    .await
-}
-
-/// Like [`evaluate_with_db_and_config`], but optionally captures a structured
-/// execution profile into `profile_capture` (the session `profile()` path).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The session evaluation's program, registry, profile slot and per-call scope (cancellation, memory bound, principal)"
-)]
-pub(crate) async fn evaluate_with_db_and_config_capturing(
-    db: &Arc<crate::api::UniInner>,
-    program: &str,
-    config: &LocyConfig,
-    rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
-    profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
-    cancel: crate::api::impl_query::CancelScope,
-    max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
-) -> Result<LocyResult> {
-    // A read-only handle picks up newer flushes, as a Cypher query does.
-    db.storage.refresh_read_cut().await;
-    // Compile with the given registry
-    let (ast, parameters) = match uni_cypher::parse_locy_with_parameters(program) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            let mut err = map_parse_error(e);
-            if let (UniError::Parse { message, .. }, Some(hint)) =
-                (&mut err, bare_rule_hint(program, rule_registry))
-            {
-                message.push('\n');
-                message.push_str(&hint);
-            }
-            return Err(err);
-        }
-    };
-    let (external_names, modules): (Vec<String>, HashMap<String, Vec<String>>) = {
-        let registry = rule_registry.read().unwrap();
-        (
-            registry.rules.keys().cloned().collect(),
-            registry.modules.clone(),
-        )
-    };
-    let oracle = plugin_monotonicity_oracle(&db.plugin_registry);
-    let direction = plugin_direction_oracle(&db.plugin_registry);
-    let mut compiled = uni_locy::compile_with_oracles_and_config(
-        &ast,
-        &modules,
-        &external_names,
-        config,
-        &oracle,
-        &direction,
-    )
-    .map_err(map_compile_error)?;
-
-    // Merge registered rules
-    merge_registered_rules(&mut compiled, &rule_registry.read().unwrap())
-        .map_err(map_compile_error)?;
-    // After compiling and merging, so a program invalid for another reason
-    // reports that; the merged rules' parameters count too.
-    check_program_parameters(&parameters, &compiled, &config.params)?;
-
-    // Create a LocyEngine directly from &UniInner.
-    // Session-level: collect DERIVE output for deferred materialization.
-    // Always create an ephemeral locy_l0 for the evaluation scope — this provides:
-    // - DERIVE visibility: trailing Cypher sees DERIVE mutations
-    // - ASSUME/ABDUCE isolation: fork/restore from this buffer
-    // Read-only DB returns None and degrades gracefully.
-    let locy_l0 = db
-        .writer
-        .as_ref()
-        .map(|writer| writer.create_transaction_l0());
-    let engine = LocyEngine {
-        db,
-        counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-        statement_memory: Default::default(),
-        tx_l0_override: locy_l0.clone(),
-        locy_l0,
-        collect_derive: true,
-        read_snapshot: None,
-        cancel,
-        max_memory,
-        principal,
-        handle: Some(Arc::downgrade(db)),
-    };
-    engine
-        .evaluate_compiled_capturing(compiled, program, config, profile_capture)
-        .await
-}
-
-/// Build a monotonicity oracle backed by `registry`, falling back to the
-/// built-in `M*` contract.
-///
-/// Returned as an `impl Fn` borrowed for the call: `MonotonicityOracle<'a>` is
-/// `&'a dyn Fn(&str) -> Option<bool>`, so no `'static` bound, boxing or `Arc` is
-/// needed — `&oracle` coerces at the call site.
-pub(crate) fn plugin_monotonicity_oracle(
-    registry: &uni_plugin::PluginRegistry,
-) -> impl Fn(&str) -> Option<bool> + '_ {
-    move |name: &str| {
-        uni_query::query::df_graph::locy_fold::locy_monotonicity_verdict(registry, name)
+/// The error of a program that could not be planned; reaching a limit of the
+/// statement stays that error.
+fn plan_build_error(e: impl std::fmt::Display + Send + Sync + 'static) -> UniError {
+    match uni_query::typed_error::recover(&e) {
+        Some(
+            limit @ (UniError::Timeout { .. }
+            | UniError::Cancelled
+            | UniError::MemoryLimitExceeded { .. }),
+        ) => limit,
+        _ => UniError::Query {
+            message: format!("LocyPlanBuildError: {e:#}"),
+            query: None,
+        },
     }
-}
-
-/// Build a `REQUIRE` direction oracle backed by `registry`, falling back to the
-/// built-in `M*` table; the sibling of [`plugin_monotonicity_oracle`].
-pub(crate) fn plugin_direction_oracle(
-    registry: &uni_plugin::PluginRegistry,
-) -> impl Fn(&str) -> uni_common::locy::FoldDirection + '_ {
-    move |name: &str| uni_query::query::df_graph::locy_fold::locy_direction_verdict(registry, name)
 }
 
 /// Engine for evaluating Locy programs against a real database.
@@ -651,6 +527,16 @@ pub struct LocyEngine<'a> {
     /// Transaction path: same as tx_l0 (DERIVE auto-applies).
     /// ASSUME/ABDUCE fork from here via fork_l0/restore_l0.
     pub(crate) locy_l0: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    /// The ids reserved for the transaction this evaluation runs in, which its
+    /// write commands draw from as the transaction's statements do. `None` at
+    /// session level.
+    pub(crate) id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
+    /// The registered rules a program is compiled with: the session's or the
+    /// transaction's.
+    pub(crate) rules: &'a std::sync::RwLock<LocyRuleRegistry>,
+    /// Told once a policy has allowed the program, before anything of it runs.
+    /// `None` for an internal evaluation, which is part of an observed one.
+    pub(crate) observation: Option<&'a ProgramObservation>,
     /// When true, DERIVE commands collect ASTs + data instead of executing.
     /// Session-level evaluation sets this to true; transaction-level sets false.
     pub(crate) collect_derive: bool,
@@ -689,10 +575,13 @@ pub struct LocyEngine<'a> {
     /// builder had no way to raise or lower the bound for one program
     /// (issue #284). `None` keeps the database setting.
     pub(crate) max_memory: Option<usize>,
-    /// Who the program runs for, authorized against the `AuthzPolicy` chain
-    /// before it runs ([`crate::api::locy_authz`]). `None` is the anonymous
-    /// principal, as for Cypher.
-    pub(crate) principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
+    /// The caller's plugin context: the registries the program is compiled
+    /// against and its statements resolve plugins in (the session's first,
+    /// then the instance's), and who the program runs for, authorized
+    /// against the `AuthzPolicy` chain before it runs
+    /// ([`crate::api::locy_authz`]). A `None` principal is the anonymous one,
+    /// as for Cypher.
+    pub(crate) plugins: uni_query::PluginContext,
     /// A handle on the database `db` is, for the work a result does after the
     /// evaluation returned: deriving the rules [`GoalDirected::Auto`] left
     /// out ([`SnapshotMaterializer`]). Weak, so a result kept around does
@@ -744,6 +633,99 @@ impl LocyEngine<'_> {
 }
 
 impl<'a> LocyEngine<'a> {
+    /// The engine of a program that owns its evaluation: it collects what the
+    /// program derives and writes, and has no limits of its own.
+    pub(crate) fn new(
+        db: &'a crate::api::UniInner,
+        rules: &'a std::sync::RwLock<LocyRuleRegistry>,
+        cancel: crate::api::impl_query::CancelScope,
+        plugins: uni_query::PluginContext,
+    ) -> Self {
+        Self {
+            db,
+            tx_l0_override: None,
+            locy_l0: None,
+            id_reservoir: None,
+            rules,
+            observation: None,
+            collect_derive: true,
+            counters: Arc::new(uni_store::QueryCounters::new()),
+            statement_memory: Default::default(),
+            read_snapshot: None,
+            cancel,
+            max_memory: None,
+            plugins,
+            handle: None,
+        }
+    }
+
+    /// The engine of a program run on a session of `db`. Rules it left out can
+    /// be derived after it returned.
+    pub(crate) fn on_session(
+        db: &'a Arc<crate::api::UniInner>,
+        rules: &'a std::sync::RwLock<LocyRuleRegistry>,
+        cancel: crate::api::impl_query::CancelScope,
+        plugins: uni_query::PluginContext,
+    ) -> Self {
+        Self {
+            handle: Some(Arc::downgrade(db)),
+            ..Self::new(db, rules, cancel, plugins)
+        }
+    }
+
+    /// The engine of a program run in the transaction `tx` is the view of,
+    /// which its derivations and writes land in. The transaction's state
+    /// cannot be held past the call, so it has no `handle`.
+    pub(crate) fn in_transaction(
+        db: &'a crate::api::UniInner,
+        tx: TxView,
+        rules: &'a std::sync::RwLock<LocyRuleRegistry>,
+        cancel: crate::api::impl_query::CancelScope,
+        plugins: uni_query::PluginContext,
+    ) -> Self {
+        Self {
+            tx_l0_override: Some(Arc::clone(&tx.l0)),
+            locy_l0: Some(tx.l0),
+            id_reservoir: tx.id_reservoir,
+            read_snapshot: tx.snapshot,
+            collect_derive: false,
+            ..Self::new(db, rules, cancel, plugins)
+        }
+    }
+
+    /// This engine, telling `observation` once its program is allowed.
+    pub(crate) fn observed_by(mut self, observation: &'a ProgramObservation) -> Self {
+        self.observation = Some(observation);
+        self
+    }
+
+    /// The executor of a run of the program's strata: on the evaluation's
+    /// counters and memory, over its buffer and `snapshot`.
+    ///
+    /// Clause bodies then read the transaction's own writes and the snapshot
+    /// the rest of it reads, and are recorded in its read set, which commit
+    /// validates.
+    fn program_executor(
+        &self,
+        config: uni_common::UniConfig,
+        env: &Arc<uni_query::PlannerEnv>,
+        snapshot: &Option<uni_store::runtime::SnapshotView>,
+    ) -> uni_query::Executor {
+        let mut executor = self.db.statement_executor(config, env);
+        executor.set_counters(self.counters.clone());
+        executor.set_statement_memory(self.statement_memory.clone());
+        match &self.tx_l0_override {
+            Some(l0) => TxView {
+                l0: Arc::clone(l0),
+                id_reservoir: self.id_reservoir.clone(),
+                snapshot: snapshot.clone(),
+            }
+            .install(&mut executor),
+            None => executor.set_read_snapshot(snapshot.clone()),
+        }
+        executor
+    }
+
     /// Parse and compile a Locy program without executing it.
     ///
     /// If the session's rule registry contains pre-compiled rules, their names
@@ -762,8 +744,10 @@ impl<'a> LocyEngine<'a> {
         program: &str,
         config: &LocyConfig,
     ) -> Result<CompiledProgram> {
-        self.compile_with_parameters(program, config)
-            .map(|(compiled, _)| compiled)
+        uni_query::deep_stack::run(stack_for_locy(program), || {
+            self.compile_with_parameters(program, config)
+                .map(|(compiled, _)| compiled)
+        })
     }
 
     /// [`Self::compile_only_with_config`], also returning every parameter
@@ -774,14 +758,23 @@ impl<'a> LocyEngine<'a> {
         program: &str,
         config: &LocyConfig,
     ) -> Result<(CompiledProgram, Vec<String>)> {
-        let (ast, parameters) =
-            uni_cypher::parse_locy_with_parameters(program).map_err(map_parse_error)?;
-        let registry = self.db.locy_rule_registry.read().unwrap();
+        let (ast, parameters) = uni_cypher::parse_locy_with_parameters(program).map_err(|e| {
+            let mut err = map_parse_error(e);
+            if let (UniError::Parse { message, .. }, Some(hint)) =
+                (&mut err, bare_rule_hint(program, self.rules))
+            {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+            err
+        })?;
+        let registry = self.rules.read().unwrap();
         let external_names: Vec<String> = registry.rules.keys().cloned().collect();
         let modules = registry.modules.clone();
         drop(registry);
-        let oracle = plugin_monotonicity_oracle(&self.db.plugin_registry);
-        let direction = plugin_direction_oracle(&self.db.plugin_registry);
+        let oracle = |name: &str| self.plugins.locy_monotonicity(name);
+        let direction = |name: &str| self.plugins.locy_direction(name);
+        let aggregate = |name: &str| self.plugins.is_plugin_aggregate(name);
         let compiled = uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
@@ -789,6 +782,7 @@ impl<'a> LocyEngine<'a> {
             config,
             &oracle,
             &direction,
+            &aggregate,
         )
         .map_err(map_compile_error)?;
         Ok((compiled, parameters))
@@ -882,25 +876,38 @@ impl<'a> LocyEngine<'a> {
         config: &LocyConfig,
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
-        let (mut compiled, parameters) = self.compile_with_parameters(program, config)?;
+        run_program(program, &config.params, self.limits(config), async {
+            let (mut compiled, parameters) = self.compile_with_parameters(program, config)?;
 
-        // Merge registered rules into the compiled program.
-        merge_registered_rules(&mut compiled, &self.db.locy_rule_registry.read().unwrap())
-            .map_err(map_compile_error)?;
-        // After compiling and merging, so a program invalid for another
-        // reason reports that; the merged rules' parameters count too.
-        check_program_parameters(&parameters, &compiled, &config.params)?;
+            // Merge registered rules into the compiled program.
+            merge_registered_rules(&mut compiled, &self.rules.read().unwrap())
+                .map_err(map_compile_error)?;
+            // After compiling and merging, so a program invalid for another
+            // reason reports that; the merged rules' parameters count too.
+            check_program_parameters(&parameters, &compiled, &config.params)?;
 
-        self.evaluate_compiled_capturing(compiled, program, config, profile_capture)
-            .await
+            self.evaluate_compiled_capturing_on_stack(compiled, program, config, profile_capture)
+                .await
+        })
+        .await
     }
 
-    /// The mode a registered procedure is declared with, by name.
+    /// The limits a program starting now is held to.
+    fn limits(&self, config: &LocyConfig) -> Arc<uni_common::statement_limits::StatementLimits> {
+        program_limits(
+            config.effective_timeout(),
+            self.max_memory.unwrap_or(self.db.config.max_query_memory),
+            &self.cancel,
+        )
+    }
+
+    /// The mode a registered procedure is declared with, by name, as the
+    /// session in scope sees it (its own registry, then the instance one).
     fn registered_procedure_mode(
         &self,
         name: &str,
     ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-        crate::api::plugins::registered_procedure_mode(&self.db.plugin_registry, name)
+        self.plugins.procedure_mode(name)
     }
 
     /// Evaluate an already-compiled Locy program with custom config.
@@ -932,7 +939,7 @@ impl<'a> LocyEngine<'a> {
     /// The guard has to be here rather than deeper: the fixpoint runtime has no
     /// cooperative cancellation check of its own, and a rule body evaluates
     /// through the native/DataFusion stratum path without ever reaching
-    /// `execute_ast_internal_with_tx_l0`. Guarding only the Cypher statements
+    /// a Cypher statement. Guarding only the Cypher statements
     /// Locy dispatches therefore left the common case — a long-running
     /// fixpoint — completely unguarded. This mirrors how the Cypher terminals
     /// enforce cancellation: race the execution, do not rely on the inner
@@ -941,7 +948,7 @@ impl<'a> LocyEngine<'a> {
     /// Every entry point that runs a program reaches here, so this is where
     /// the program is authorized: before anything of it runs, for the
     /// engine's principal, with `program` (its source text) as the resource
-    /// path. Locy consulted no policy at all before.
+    /// path. The before hooks run right after.
     pub(crate) async fn evaluate_compiled_capturing(
         &self,
         compiled: CompiledProgram,
@@ -949,18 +956,75 @@ impl<'a> LocyEngine<'a> {
         config: &LocyConfig,
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
-        crate::api::locy_authz::authorize_locy_program(
+        run_program(
+            program,
+            &config.params,
+            self.limits(config),
+            self.evaluate_compiled_capturing_on_stack(compiled, program, config, profile_capture),
+        )
+        .await
+    }
+
+    /// [`Self::evaluate_compiled_capturing`], with the stack the statement needs.
+    async fn evaluate_compiled_capturing_on_stack(
+        &self,
+        compiled: CompiledProgram,
+        program: &str,
+        config: &LocyConfig,
+        profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
+    ) -> Result<LocyResult> {
+        let allowed = crate::api::locy_authz::authorize_locy_program(
             self.db,
-            self.principal.as_deref(),
+            &self.plugins,
             program,
             &compiled,
-        )?;
+        );
+        match self.observation {
+            Some(observation) => observation.begin(program, &config.params, allowed)?,
+            None => allowed?,
+        }
+        // A read-only handle picks up newer flushes, as a Cypher query does.
         self.db.storage.refresh_read_cut().await;
-        tokio::select! {
+        self.cancel.begin_execution(program)?;
+        // One state of the store for the whole program, which reads it stratum
+        // by stratum: the transaction's, or the one that is served now.
+        let seen = self.state_seen();
+        let fixed = self.tx_l0_override.is_some() || self.db.storage.history_seen().is_some();
+        let seen = if fixed || seen.check().is_ok() {
+            seen.check()?;
+            seen
+        } else {
+            let timeout = config.effective_timeout();
+            let settled = self.db.storage.store_states().settled();
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(UniError::Cancelled),
+                settled = tokio::time::timeout(timeout, settled) => {
+                    settled.map_err(|_| query_timed_out_error(timeout))??
+                }
+            }
+        };
+        // A caller's node is the caller's claim about one: a map from here on.
+        let config = &LocyConfig {
+            params: crate::api::session::detached_params(config.params.clone()),
+            ..config.clone()
+        };
+        let done = tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(UniError::Cancelled),
             res = self.evaluate_compiled_capturing_inner(compiled, config, profile_capture) => res,
-        }
+        };
+        whole(&seen, done)
+    }
+
+    /// The state of the store this evaluation reads: that of its buffer, that a
+    /// view of an earlier manifest was made in, or the one that is served now.
+    fn state_seen(&self) -> SeenState {
+        let of_buffer = self.tx_l0_override.as_ref();
+        of_buffer
+            .and_then(|l0| l0.read().state_seen.clone())
+            .or_else(|| self.db.storage.history_seen().cloned())
+            .unwrap_or_else(|| self.db.storage.store_states().seen())
     }
 
     async fn evaluate_compiled_capturing_inner(
@@ -977,26 +1041,39 @@ impl<'a> LocyEngine<'a> {
         // prepared program's DERIVE was invisible to its later commands, its
         // ASSUME failed to fork, and its Cypher write went straight to the
         // shared graph.
-        refuse_undeferrable_procedures(&compiled.commands, self.collect_derive, false, |name| {
-            self.registered_procedure_mode(name)
-        })?;
+        refuse_undeferrable_procedures(
+            &compiled.commands,
+            self.collect_derive,
+            false,
+            |name| self.registered_procedure_mode(name),
+            |name| crate::api::plugins::procedure_side_effects(&self.plugins, name),
+        )?;
+        // A declared `CALIBRATION <method>` promises calibrated
+        // probabilities: refuse before anything runs when the registered
+        // classifier does not carry that calibrator. Every evaluation (the
+        // session, transaction, prepared and lazy-derive paths) passes here,
+        // and ASSUME bodies and re-derivations run under this config.
+        uni_locy::check_declared_calibrations(&compiled, &config.classifier_registry)
+            .map_err(calibration_contract_error)?;
         if self.collect_derive
             && self.locy_l0.is_none()
             && let Some(writer) = self.db.writer.as_ref()
         {
             let overlay = writer.create_transaction_l0();
             let scoped = LocyEngine {
-                db: self.db,
                 tx_l0_override: Some(Arc::clone(&overlay)),
                 locy_l0: Some(overlay),
-                collect_derive: true,
                 counters: Arc::clone(&self.counters),
                 statement_memory: self.statement_memory.clone(),
                 read_snapshot: self.read_snapshot.clone(),
-                cancel: self.cancel.clone(),
                 max_memory: self.max_memory,
-                principal: self.principal.clone(),
                 handle: self.handle.clone(),
+                ..LocyEngine::new(
+                    self.db,
+                    self.rules,
+                    self.cancel.clone(),
+                    self.plugins.clone(),
+                )
             };
             return Box::pin(scoped.evaluate_compiled_capturing_inner(
                 compiled,
@@ -1065,11 +1142,7 @@ impl<'a> LocyEngine<'a> {
         } else {
             self.db.writer.as_ref().map(|writer| {
                 let mut snap = writer.l0_manager.pin_snapshot();
-                snap.pinned_storage =
-                    Some(Arc::new(self.db.storage.pinned_at_version_excluding(
-                        snap.started_at_version,
-                        &snap.unpublished_bulk,
-                    )));
+                snap.pin_storage(&self.db.storage);
                 snap
             })
         };
@@ -1089,8 +1162,14 @@ impl<'a> LocyEngine<'a> {
         // plans every stratum's clause bodies up front, and was the one
         // planning step a Locy result did not report.
         let plan_start = Instant::now();
-        let schema = self.db.schema.schema();
-        let query_planner = uni_query::QueryPlanner::new(schema);
+        // The program's planning environment: the handle's catalog providers
+        // and statistics, with the program's parameters bound. The executor
+        // below and every clause body planned during the run use it too.
+        let env = Arc::new(
+            self.db
+                .planner_env(uni_query::ParamBinding::bound(config.params.clone()), false),
+        );
+        let query_planner = env.planner();
         let semiring_kind = config
             .resolve()
             .map_err(|e| UniError::Query {
@@ -1128,25 +1207,25 @@ impl<'a> LocyEngine<'a> {
                     classifier_cache.clone(),
                     classifier_provenance_store.clone(),
                 )
-                .map_err(|e| UniError::Query {
-                    message: format!("LocyPlanBuildError: {e:#}"),
-                    query: None,
-                })
+                .map_err(plan_build_error)
         };
         // What the run records. Derivations (annotations) are read only by an
         // `EXPLAIN RULE` of this program, and kept for top-k proof retention.
         // Lineage is analysed for a probabilistic fold, but under default
         // inference the analysis can change or report nothing unless some
         // fact can share a proof, which the plan shows: such a program runs
-        // without a tracker, as a program with no fold does.
+        // without a tracker, as a program with no fold does. Exact and top-k
+        // inference correct the facts of a rule without a fold too, so there
+        // any PROB column needs its lineage.
         let records_annotations = compiled.reads_derivations() || config.top_k_proofs > 0;
-        let mut needs_tracker = compiled.needs_provenance_tracker();
-        let mut logical = build_plan(needs_tracker)?;
         let default_inference = !config.exact_probability
             && matches!(
                 semiring_kind,
                 uni_locy::SemiringKind::AddMultProb | uni_locy::SemiringKind::MaxMinProb
             );
+        let mut needs_tracker = compiled.needs_provenance_tracker()
+            || (!default_inference && compiled.derives_probabilities());
+        let mut logical = build_plan(needs_tracker)?;
         if needs_tracker
             && !records_annotations
             && default_inference
@@ -1158,44 +1237,17 @@ impl<'a> LocyEngine<'a> {
         }
         let plan_time = plan_start.elapsed();
 
-        // 2. Create executor + physical planner
-        let mut df_executor = uni_query::Executor::new(self.db.storage.clone());
+        // 2. Create executor + physical planner. The handle's statement
+        // executor carries the writer, the WAL-replayed L0 of a read-only
+        // open, the Xervo runtime, the registries and the custom functions;
+        // built by hand it lacked the L0 manager, so Locy on a read-only
+        // handle missed every WAL-only row Cypher saw.
         let executor_config = self.executor_config(config);
         let limits = LocyLimits::new(&executor_config, config);
-        df_executor.set_config(executor_config);
-        df_executor.set_counters(self.counters.clone());
-        df_executor.set_statement_memory(self.statement_memory.clone());
-        if let Some(ref w) = self.db.writer {
-            df_executor.set_writer(w.clone());
-        }
-        // Install the transaction's private L0 on the executor — exactly like
-        // the Cypher path (`execute_internal_with_tx_l0`). This gives Locy
-        // clause bodies read-your-writes over the transaction's uncommitted
-        // state AND puts the tx's `occ_read_set` into the planner's
-        // L0Context, so graph scans inside the fixpoint are wrapped with
-        // `ReadSetRecordingExec` and participate in SSI validation. Without
-        // this, a `tx.locy(...)` read-modify-write commits on reads the OCC
-        // validator never saw (architecture review §2.4).
-        if let Some(tx_l0) = self.tx_l0_override.clone() {
-            df_executor.set_transaction_l0(tx_l0);
-        }
-        // And the pinned read snapshot (C1 frozen L0 generations + C2
-        // version-pinned L1 storage), matching the Cypher path's
-        // `set_read_snapshot` — Locy reads see the same snapshot the rest of
-        // the transaction does.
-        if read_snapshot.is_some() {
-            df_executor.set_read_snapshot(read_snapshot.clone());
-        }
-        df_executor.set_xervo_runtime(self.db.xervo_runtime.clone());
-        df_executor.set_procedure_registry(self.db.procedure_registry.clone());
-        if let Ok(reg) = self.db.custom_functions.read()
-            && !reg.is_empty()
-        {
-            df_executor.set_custom_functions(std::sync::Arc::new(reg.clone()));
-        }
+        let df_executor = self.program_executor(executor_config, &env, &read_snapshot);
 
         let (session_ctx, planner, _prop_mgr) = df_executor
-            .create_datafusion_planner(&self.db.properties, &config.params)
+            .create_datafusion_planner(&self.db.properties, &config.params.clone().into())
             .await
             .map_err(|e| map_native_df_error(e, limits))?;
 
@@ -1283,7 +1335,7 @@ impl<'a> LocyEngine<'a> {
         // consulted it, so a run that finished just inside its deadline went
         // on converting, hydrating and answering commands unbounded (a
         // 1200-item cross join: 2.6 s against a 614 ms timeout).
-        let deadline = start + limits.timeout;
+        let deadline = uni_common::deadline::deadline_after(start, limits.timeout);
         if let Some(mut detail) = incomplete_slot.read().ok().and_then(|g| g.clone())
             && !config.allow_partial
         {
@@ -1339,7 +1391,7 @@ impl<'a> LocyEngine<'a> {
             strict_deadline,
             read_rules.as_deref(),
         )
-        .map_err(|DeadlinePassed| budget_spent(limits))?;
+        .map_err(|e| e.into_uni(limits))?;
         if let Some(log) = &phase_log {
             let facts = orch_store.values().map(|r| r.rows.len()).sum();
             log.record(
@@ -1424,7 +1476,7 @@ impl<'a> LocyEngine<'a> {
             &compiled,
             planner.graph_ctx().clone(),
             planner.session_ctx().clone(),
-            config.params.clone(),
+            config.params.clone().into(),
             self.tx_l0_override.clone(),
             read_snapshot.clone(),
             self.cancel.clone(),
@@ -1436,6 +1488,8 @@ impl<'a> LocyEngine<'a> {
         // own run did, and shares what remains of its budget.
         let mut native_ctx = native_ctx.with_budget(tracker.is_some(), start, limits.timeout);
         native_ctx.records_annotations = records_annotations;
+        native_ctx.id_reservoir = self.id_reservoir.clone();
+        native_ctx.max_memory = self.max_memory;
         native_ctx.read_rules = read_rules.clone();
         native_ctx.phase_log = phase_log.clone();
         let mut command_profiles: Vec<uni_query::LocyCommandProfile> = Vec::new();
@@ -1666,8 +1720,9 @@ impl<'a> LocyEngine<'a> {
         let convert = |name: &str| {
             native_store
                 .get(name)
-                .map(|batches| (name.to_string(), record_batches_to_locy_rows(batches)))
+                .map(|batches| Ok((name.to_string(), record_batches_to_locy_rows(batches)?)))
         };
+        let undecodable = |e: LocyError| RowsError::Decode(e).into_uni(limits);
         // Rules returned but not in the command store, which holds only what
         // the commands read: converted here, and hydrated below.
         let mut hydrate_result = commands_may_write;
@@ -1676,7 +1731,8 @@ impl<'a> LocyEngine<'a> {
                 .rule_names()
                 .filter(|name| returned.includes(name))
                 .filter_map(convert)
-                .collect()
+                .collect::<std::result::Result<_, LocyError>>()
+                .map_err(undecodable)?
         } else {
             let mut rows: HashMap<String, Vec<FactRow>> = Arc::try_unwrap(orch_store.into_store())
                 .unwrap_or_else(|shared| (*shared).clone())
@@ -1688,7 +1744,8 @@ impl<'a> LocyEngine<'a> {
                 .rule_names()
                 .filter(|name| returned.includes(name) && !rows.contains_key(*name))
                 .filter_map(convert)
-                .collect();
+                .collect::<std::result::Result<_, LocyError>>()
+                .map_err(undecodable)?;
             if !missing.is_empty() {
                 // Nothing wrote, so these are hydrated in the state the
                 // command store's rows were. Hydrating the whole map again
@@ -1863,10 +1920,10 @@ impl<'a> LocyEngine<'a> {
                         ..config.clone()
                     },
                     read_snapshot: read_snapshot.clone(),
+                    state_seen: self.state_seen(),
                     cancel: self.cancel.caller_only(),
                     max_memory: self.max_memory,
-                    principal: self.principal.clone(),
-                    session_plugins: uni_query::current_session_plugin_registry(),
+                    plugins: self.plugins.clone(),
                 };
                 Some(uni_locy::LazyDerived::new(
                     left_out.clone(),
@@ -1918,8 +1975,11 @@ impl<'a> LocyEngine<'a> {
         tracker: Option<Arc<ProvenanceStore>>,
     ) -> Result<StrataRun> {
         let plan_start = Instant::now();
-        let schema = self.db.schema.schema();
-        let query_planner = uni_query::QueryPlanner::new(schema);
+        let env = Arc::new(
+            self.db
+                .planner_env(uni_query::ParamBinding::bound(config.params.clone()), false),
+        );
+        let query_planner = env.planner();
         // Reused strata are copied, not evaluated, so they are not planned.
         let plan_builder = uni_query::query::locy_planner::LocyPlanBuilder::new(&query_planner)
             .with_provenance(tracker.is_some())
@@ -1961,42 +2021,20 @@ impl<'a> LocyEngine<'a> {
                     .clone()
                     .or_else(|| Some(std::sync::Arc::new(uni_locy::NeuralProvenanceStore::new()))),
             )
-            .map_err(|e| UniError::Query {
-                message: format!("LocyPlanBuildError: {e:#}"),
-                query: None,
-            })?;
+            .map_err(plan_build_error)?;
         let plan_time = plan_start.elapsed();
 
-        let mut df_executor = uni_query::Executor::new(self.db.storage.clone());
+        // The handle's statement executor, as the program's own run uses.
         let executor_config = self.executor_config(config);
         let limits = LocyLimits::new(&executor_config, config);
-        df_executor.set_config(executor_config);
-        df_executor.set_counters(self.counters.clone());
-        df_executor.set_statement_memory(self.statement_memory.clone());
-        if let Some(ref w) = self.db.writer {
-            df_executor.set_writer(w.clone());
-        }
-        // Pass the tx_l0_override so the fixpoint planner sees uncommitted mutations
-        // (ASSUME/ABDUCE hypothetical state, session DERIVE mutations, etc.)
-        if let Some(ref l0) = self.tx_l0_override {
-            df_executor.set_transaction_l0(l0.clone());
-        }
-        // The same pinned snapshot and functions the program's own run used:
-        // the hypothetical state is that state plus the mutations, and the
-        // strata it reuses were derived under them.
-        if self.read_snapshot.is_some() {
-            df_executor.set_read_snapshot(self.read_snapshot.clone());
-        }
-        df_executor.set_xervo_runtime(self.db.xervo_runtime.clone());
-        df_executor.set_procedure_registry(self.db.procedure_registry.clone());
-        if let Ok(reg) = self.db.custom_functions.read()
-            && !reg.is_empty()
-        {
-            df_executor.set_custom_functions(std::sync::Arc::new(reg.clone()));
-        }
+        // Over the buffer that holds the hypothetical state (or the session's
+        // DERIVE output) and the snapshot the program's own run read: the
+        // hypothetical state is that state plus the mutations, and the strata
+        // it reuses were derived under it.
+        let df_executor = self.program_executor(executor_config, &env, &self.read_snapshot);
 
         let (session_ctx, planner, _) = df_executor
-            .create_datafusion_planner(&self.db.properties, &config.params)
+            .create_datafusion_planner(&self.db.properties, &config.params.clone().into())
             .await
             .map_err(|e| map_native_df_error(e, limits))?;
         let exec_plan = planner
@@ -2128,6 +2166,25 @@ fn merge_incomplete(
     }
 }
 
+/// [`LocyError::ModelCalibrationNotRegistered`] as its typed `UniError`.
+fn calibration_contract_error(e: LocyError) -> UniError {
+    match e {
+        LocyError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => UniError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        },
+        other => UniError::Query {
+            message: format!("LocyRuntimeError: {other}"),
+            query: None,
+        },
+    }
+}
+
 /// A failed re-evaluation as the error its command fails with, keeping the
 /// typed cases typed: a cut-short run stays `LocyIncomplete` and a deadline
 /// stays `Timeout`, as the program's own run reports them, instead of
@@ -2135,6 +2192,15 @@ fn merge_incomplete(
 fn uni_error_to_locy(e: UniError) -> LocyError {
     match e {
         UniError::LocyIncomplete { detail } => LocyError::Incomplete { detail },
+        UniError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => LocyError::ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        },
         UniError::Timeout { timeout_ms } => {
             let limit = Duration::from_millis(timeout_ms);
             LocyError::Timeout {
@@ -2142,9 +2208,9 @@ fn uni_error_to_locy(e: UniError) -> LocyError {
                 limit,
             }
         }
-        other => LocyError::ExecutorError {
-            message: other.to_string(),
-        },
+        // Kept typed (`LocyError::Engine`) so the caller gets the variant
+        // back; a generic `Query` stays text.
+        other => LocyError::executor(other.to_string(), other),
     }
 }
 
@@ -2218,7 +2284,7 @@ struct NativeExecutionAdapter<'a> {
     session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
     /// Query parameters threaded from LocyConfig; passed to execute_subplan so
     /// that $param references in rule MATCH WHERE clauses are resolved.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     /// Private transaction L0 override for commit-time serialization.
     tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     /// Pinned MVCC read snapshot (C1 frozen L0 generations + C2 version-pinned
@@ -2228,6 +2294,11 @@ struct NativeExecutionAdapter<'a> {
     /// depend on whether it runs via `session.locy()` (no snapshot) or
     /// `tx.locy()` (snapshot) — see REQ-1b. `None` for the session path.
     read_snapshot: Option<uni_store::runtime::SnapshotView>,
+    /// The transaction's reserved ids, cloned from the `LocyEngine`.
+    id_reservoir: Option<Arc<uni_store::runtime::TxIdReservoir>>,
+    /// The program's own memory limit, cloned from the `LocyEngine`; it holds
+    /// for each command.
+    max_memory: Option<usize>,
     /// Locy-scoped L0 buffer. DERIVE mutations go here. ASSUME/ABDUCE fork from here.
     /// Protected by std::sync::Mutex for interior mutability (fork/restore swap the Arc).
     locy_l0: std::sync::Mutex<Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>>,
@@ -2243,6 +2314,8 @@ struct NativeExecutionAdapter<'a> {
     next_epoch: std::sync::atomic::AtomicU64,
     /// The epoch at each `fork_l0`, restored by the paired `restore_l0`.
     epoch_save_stack: std::sync::Mutex<Vec<u64>>,
+    /// The names its writes were found free to use, across its statements.
+    free_names: uni_common::core::name_claims::FreeNames,
     /// Facts of earlier states, innermost last: the program's own (when
     /// enabled), then one per enclosing ASSUME body.
     baselines: std::sync::Mutex<Vec<HypotheticalBaseline>>,
@@ -2264,7 +2337,7 @@ struct NativeExecutionAdapter<'a> {
     sequenced_approximate: std::sync::Mutex<Option<HashMap<String, Vec<String>>>>,
     /// Warnings raised while deriving the facts again after a write.
     sequenced_warnings: std::sync::Mutex<Vec<RuntimeWarning>>,
-    /// Whether the program records provenance (see
+    /// Whether the program's own run recorded provenance (see
     /// [`CompiledProgram::needs_provenance_tracker`]): every re-evaluation
     /// then records it too, a hypothetical one included, since exact
     /// probabilities and EXPLAIN both depend on it, and reuses no stratum.
@@ -2300,7 +2373,7 @@ impl<'a> NativeExecutionAdapter<'a> {
         compiled: &'a CompiledProgram,
         graph_ctx: Arc<uni_query::query::df_graph::GraphExecutionContext>,
         session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         read_snapshot: Option<uni_store::runtime::SnapshotView>,
         cancel: crate::api::impl_query::CancelScope,
@@ -2314,11 +2387,14 @@ impl<'a> NativeExecutionAdapter<'a> {
             params,
             tx_l0_override,
             read_snapshot,
+            id_reservoir: None,
+            max_memory: None,
             locy_l0: std::sync::Mutex::new(None),
             l0_save_stack: std::sync::Mutex::new(Vec::new()),
             epoch: std::sync::atomic::AtomicU64::new(0),
             next_epoch: std::sync::atomic::AtomicU64::new(1),
             epoch_save_stack: std::sync::Mutex::new(Vec::new()),
+            free_names: Default::default(),
             baselines: std::sync::Mutex::new(Vec::new()),
             cancel,
             hypothetical_plan_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -2339,7 +2415,7 @@ impl<'a> NativeExecutionAdapter<'a> {
     /// `records_provenance`, started at `start` with the budget `timeout`.
     fn with_budget(mut self, records_provenance: bool, start: Instant, timeout: Duration) -> Self {
         self.records_provenance = records_provenance;
-        self.deadline = Some(start + timeout);
+        self.deadline = Some(uni_common::deadline::deadline_after(start, timeout));
         self.budget = Some((start, timeout));
         self
     }
@@ -2359,6 +2435,53 @@ impl<'a> NativeExecutionAdapter<'a> {
             elapsed: start.elapsed(),
             limit,
         }
+    }
+
+    /// Runs a Cypher command of the program.
+    ///
+    /// Through the active buffer, so it sees what `DERIVE` and `ASSUME` wrote,
+    /// over the snapshot the program reads; with the program's cancellation, what
+    /// is left of its budget and its memory limit.
+    async fn run_command(
+        &self,
+        ast: Query,
+        params: uni_common::Params,
+    ) -> std::result::Result<uni_query::QueryResult, LocyError> {
+        let timeout = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let run = StatementRun {
+            overrides: QueryOverrides::new(timeout, self.max_memory),
+            cancel: self.cancel.clone(),
+            tx: self.active_l0().map(|l0| TxView {
+                l0,
+                id_reservoir: self.id_reservoir.clone(),
+                snapshot: self.read_snapshot.clone(),
+            }),
+            free_names: self.free_names.clone(),
+            ..StatementRun::new("<locy>", params)
+        };
+        self.db.run_ast(ast, run).await.map_err(|e| match e {
+            // The budget is the program's, not the command's.
+            UniError::Timeout { .. } if self.budget.is_some() => self.timeout_error(),
+            e => LocyError::executor(e.to_string(), e),
+        })
+    }
+
+    /// How many mutations the buffer the commands write to has taken.
+    async fn mutation_count(&self) -> usize {
+        if let Some(l0) = self.active_l0() {
+            return l0.read().mutation_count;
+        }
+        self.db.get_mutation_count().await
+    }
+
+    /// The buffer the current state is in: the active Locy L0 (the
+    /// hypothetical overlay inside `ASSUME` and `ABDUCE`), else the
+    /// transaction's; `None` on a database without a writer.
+    fn active_l0(&self) -> Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>> {
+        let active = self.locy_l0.lock().unwrap().clone();
+        active.or_else(|| self.tx_l0_override.clone())
     }
 
     /// Total planning time of the hypothetical re-evaluations run so far.
@@ -2436,12 +2559,7 @@ impl<'a> NativeExecutionAdapter<'a> {
     /// property manager stays on live storage, matching
     /// `Executor::create_datafusion_planner`.
     fn state_ctx(&self) -> Arc<uni_query::query::df_graph::GraphExecutionContext> {
-        let active_l0 = self
-            .locy_l0
-            .lock()
-            .unwrap()
-            .clone()
-            .or_else(|| self.tx_l0_override.clone());
+        let active_l0 = self.active_l0();
         if (active_l0.is_some() || self.read_snapshot.is_some())
             && let Some(writer) = self.db.writer.as_ref()
         {
@@ -2457,15 +2575,11 @@ impl<'a> NativeExecutionAdapter<'a> {
                 transaction_l0: active_l0,
                 pending_flush_l0s,
             };
-            // Derived from `self.graph_ctx`, so it inherits that context's
-            // budget too: otherwise it silently drops the deadline (#207).
-            return Arc::new(carry_budget(
-                uni_query::query::df_graph::GraphExecutionContext::with_l0_context(
-                    self.effective_storage(),
-                    l0_ctx,
-                    self.graph_ctx.property_manager().clone(),
-                ),
-                &self.graph_ctx,
+            // The program's state over another L0 view (#207).
+            return Arc::new(self.graph_ctx.nested(
+                self.effective_storage(),
+                l0_ctx,
+                Arc::clone(self.graph_ctx.planner_env()),
             ));
         }
         self.graph_ctx.clone()
@@ -2480,7 +2594,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
             .get(rule_name)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        Ok(record_batches_to_locy_rows(batches))
+        record_batches_to_locy_rows(batches)
     }
 
     fn lookup_derived_batches(
@@ -2500,13 +2614,15 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
         where_conditions: &[Expr],
     ) -> std::result::Result<Vec<RecordBatch>, LocyError> {
         let query = build_match_return_query(pattern, where_conditions);
-        let schema = self.db.schema.schema();
-        let logical_plan =
-            QueryPlanner::new(schema)
-                .plan(query)
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
+        // The program's environment (its catalog providers and parameters),
+        // over the current schema.
+        let logical_plan = self
+            .graph_ctx
+            .planner_env()
+            .with_schema(self.db.schema.schema().clone())
+            .planner()
+            .plan(query)
+            .map_err(|e| LocyError::executor(e.to_string(), e))?;
 
         // Storage pinned to the transaction's snapshot version (C2) when a read
         // snapshot is installed, else live storage.
@@ -2528,9 +2644,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
             None, // Locy fixpoint path is read-only
         )
         .await
-        .map_err(|e| LocyError::ExecutorError {
-            message: e.to_string(),
-        })
+        .map_err(|e| LocyError::executor(e.to_string(), e))
     }
 
     async fn lookup_nodes_by_vids(
@@ -2609,51 +2723,7 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
         if uni_locy::incremental::query_may_write(&ast) {
             self.advance_epoch();
         }
-        // Route through locy_l0 so trailing Cypher sees DERIVE/ASSUME mutations.
-        // locy_l0 is the "active" L0 for this evaluation scope.
-        //
-        // Every branch runs with the program's parameters and under its
-        // cancellation scope, as the inline Cypher commands ahead of the
-        // first write do: a command after a write is dispatched here, and
-        // without them a `$param` read failed as unresolved and a `$param`
-        // write stored NULL.
-        let active_l0 = self.locy_l0.lock().unwrap().clone();
-        let result = if let Some(ref l0) = active_l0 {
-            self.db
-                .execute_ast_internal_with_tx_l0(
-                    ast,
-                    "<locy>",
-                    self.params.clone(),
-                    self.db.config.clone(),
-                    l0.clone(),
-                    self.cancel.clone(),
-                )
-                .await
-        } else if let Some(ref tx_l0) = self.tx_l0_override {
-            self.db
-                .execute_ast_internal_with_tx_l0(
-                    ast,
-                    "<locy>",
-                    self.params.clone(),
-                    self.db.config.clone(),
-                    tx_l0.clone(),
-                    self.cancel.clone(),
-                )
-                .await
-        } else {
-            self.db
-                .execute_ast_internal(
-                    ast,
-                    "<locy>",
-                    self.params.clone(),
-                    self.db.config.clone(),
-                    self.cancel.clone(),
-                )
-                .await
-        }
-        .map_err(|e| LocyError::ExecutorError {
-            message: e.to_string(),
-        })?;
+        let result = self.run_command(ast, self.params.clone()).await?;
         Ok(result
             .into_rows()
             .into_iter()
@@ -2667,65 +2737,14 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
     async fn execute_mutation(
         &self,
         ast: Query,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> std::result::Result<usize, LocyError> {
         // Advanced before running: a mutation that fails part way may still
         // have written.
         self.advance_epoch();
-        // Route through locy_l0 for all mutations within this evaluation scope.
-        let active_l0 = self.locy_l0.lock().unwrap().clone();
-        if let Some(ref l0) = active_l0 {
-            let before = l0.read().mutation_count;
-            self.db
-                .execute_ast_internal_with_tx_l0(
-                    ast,
-                    "<locy>",
-                    params,
-                    self.db.config.clone(),
-                    l0.clone(),
-                    self.cancel.clone(),
-                )
-                .await
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
-            let after = l0.read().mutation_count;
-            return Ok(after.saturating_sub(before));
-        }
-        if let Some(ref tx_l0) = self.tx_l0_override {
-            let before = tx_l0.read().mutation_count;
-            self.db
-                .execute_ast_internal_with_tx_l0(
-                    ast,
-                    "<locy>",
-                    params,
-                    self.db.config.clone(),
-                    tx_l0.clone(),
-                    self.cancel.clone(),
-                )
-                .await
-                .map_err(|e| LocyError::ExecutorError {
-                    message: e.to_string(),
-                })?;
-            let after = tx_l0.read().mutation_count;
-            return Ok(after.saturating_sub(before));
-        }
-        // Standard path: mutations go through writer's global L0
-        let before = self.db.get_mutation_count().await;
-        self.db
-            .execute_ast_internal(
-                ast,
-                "<locy>",
-                params,
-                self.db.config.clone(),
-                self.cancel.clone(),
-            )
-            .await
-            .map_err(|e| LocyError::ExecutorError {
-                message: e.to_string(),
-            })?;
-        let after = self.db.get_mutation_count().await;
-        Ok(after.saturating_sub(before))
+        let before = self.mutation_count().await;
+        self.run_command(ast, params).await?;
+        Ok(self.mutation_count().await.saturating_sub(before))
     }
 
     async fn fork_l0(&self) -> std::result::Result<(), LocyError> {
@@ -2952,7 +2971,6 @@ impl NativeExecutionAdapter<'_> {
         // Pass the current locy_l0 so re-evaluation sees hypothetical state.
         let locy_l0 = self.locy_l0.lock().unwrap().clone();
         let engine = LocyEngine {
-            db: self.db,
             // Shared, not fresh: this re-entry's scans belong to the same
             // evaluation, and a second set would be harvested by nobody. The
             // adapter's graph context is where the evaluation's counters
@@ -2973,19 +2991,23 @@ impl NativeExecutionAdapter<'_> {
                 .unwrap_or_default(),
             tx_l0_override: locy_l0.clone(),
             locy_l0,
+            id_reservoir: self.id_reservoir.clone(),
             collect_derive: false,
             // The program's own pinned snapshot: the hypothetical state is
             // that state plus the fork's mutations, and reused strata were
             // derived from it.
             read_snapshot: self.read_snapshot.clone(),
-            cancel: self.cancel.clone(),
-            // The adapter carries no override of its own; the bound for this
-            // re-entry comes from the database config, as it did before.
-            max_memory: None,
-            // Runs strata of a program already authorized as a whole; it is
-            // not an entry point and does not reach the authorization.
-            principal: None,
-            handle: None,
+            max_memory: self.max_memory,
+            ..LocyEngine::new(
+                self.db,
+                // Already merged into the program.
+                &self.db.locy_rule_registry,
+                self.cancel.clone(),
+                // Runs strata of a program already authorized as a whole; it
+                // is not an entry point and does not reach the authorization.
+                // Its statements resolve plugins in the registries in scope.
+                uni_query::PluginContext::current().without_principal(),
+            )
         };
         // What remains of the program's budget; an exhausted one stops the
         // run before its first stratum, as an interruption.
@@ -3047,7 +3069,10 @@ impl NativeExecutionAdapter<'_> {
             strict_deadline,
             self.read_rules.as_deref(),
         )
-        .map_err(spent)?;
+        .map_err(|e| match e {
+            RowsError::DeadlinePassed => self.timeout_error(),
+            RowsError::Decode(e) => e,
+        })?;
         if let Some(log) = &self.phase_log {
             let facts = store.values().map(|r| r.rows.len()).sum();
             log.record(
@@ -3122,7 +3147,8 @@ impl NativeExecutionAdapter<'_> {
     }
 }
 
-/// Refuses a Cypher command calling a `Schema`- or `Dbms`-mode procedure
+/// Refuses a schema or administrative command (`CREATE LABEL`, `VACUUM`,
+/// `COPY`) and a Cypher command calling a `Schema`- or `Dbms`-mode procedure
 /// (`uni.schema.createLabel`, `uni.admin.snapshot.restore`, …) where its
 /// effect could not be contained: anywhere in a session-level program, whose
 /// writes are only collected for `tx.apply` and whose overlay is discarded,
@@ -3130,24 +3156,56 @@ impl NativeExecutionAdapter<'_> {
 /// act on the catalog or the storage directly, not on the overlay, so they
 /// would take effect at once — a session program ran
 /// `uni.admin.snapshot.create()` and `uni.schema.dropLabel()` for real.
+///
+/// A procedure declaring `SideEffects::ExternalIo` is refused in the same
+/// places for the same reason: what it does outside the database happens at
+/// once, and neither the discarded overlay nor the hypothetical state reaches
+/// it.
 fn refuse_undeferrable_procedures(
     commands: &[CompiledCommand],
     session_level: bool,
     in_assume: bool,
     registered_mode: impl Fn(&str) -> Option<uni_plugin::traits::procedure::ProcedureMode> + Copy,
+    registered_effects: impl Fn(&str) -> Option<uni_plugin::SideEffects> + Copy,
 ) -> Result<()> {
     use uni_plugin::traits::procedure::ProcedureMode;
     for command in commands {
         match command {
             CompiledCommand::Cypher(q) if session_level || in_assume => {
+                let place = if in_assume {
+                    "an ASSUME body"
+                } else {
+                    "a session-level Locy program"
+                };
+                if let Some(name) = uni_query::called_procedures(q).into_iter().find(|name| {
+                    registered_effects(name) == Some(uni_plugin::SideEffects::ExternalIo)
+                }) {
+                    return Err(UniError::Query {
+                        message: format!(
+                            "procedure '{name}' declares external side effects \
+                             (SideEffects::ExternalIo) and cannot run in {place}: what it does \
+                             outside the database is immediate and cannot be deferred or \
+                             discarded. Call it in a transaction (tx.locy / tx.execute) or a \
+                             plain query instead."
+                        ),
+                        query: None,
+                    });
+                }
+                if let Query::Schema(schema_command) = q
+                    && !schema_command.is_read_only()
+                {
+                    return Err(UniError::Query {
+                        message: format!(
+                            "a schema or administrative statement cannot run in {place}: its \
+                             effect is immediate and cannot be deferred or discarded. Run it \
+                             with session.run() or in a transaction (tx.locy / tx.execute)."
+                        ),
+                        query: None,
+                    });
+                }
                 let mode = uni_query::strongest_procedure_mode(q, &registered_mode);
                 if matches!(mode, Some(m) if !matches!(m, ProcedureMode::Read | ProcedureMode::Write))
                 {
-                    let place = if in_assume {
-                        "an ASSUME body"
-                    } else {
-                        "a session-level Locy program"
-                    };
                     return Err(UniError::Query {
                         message: format!(
                             "a schema or administrative procedure cannot run in {place}: its \
@@ -3164,6 +3222,7 @@ fn refuse_undeferrable_procedures(
                     session_level,
                     true,
                     registered_mode,
+                    registered_effects,
                 )?;
             }
             _ => {}
@@ -3391,7 +3450,8 @@ fn dispatch_native_command<'a>(
                     if ctx.tx_l0_override.is_some() {
                         for query in &output.queries {
                             footprint.extend(&uni_locy::incremental::query_footprint(query));
-                            ctx.execute_mutation(query.clone(), HashMap::new()).await?;
+                            ctx.execute_mutation(query.clone(), uni_common::Params::new())
+                                .await?;
                         }
                     }
 
@@ -3483,10 +3543,17 @@ fn dispatch_native_command<'a>(
                     .raw()
                     .and_then(|raw| raw.get(&cv.rule_name))
                     .map(|batches| record_batches_to_locy_rows(batches))
+                    .transpose()?
+                    .unwrap_or_default();
+                let ids = facts
+                    .raw()
+                    .and_then(|raw| raw.get(&cv.rule_name))
+                    .map(|batches| uni_query::query::df_graph::locy_validate::id_columns(batches))
                     .unwrap_or_default();
                 let result = uni_query::query::df_graph::locy_validate::run_validate(
                     cv,
                     &rule_key_cols,
+                    &ids,
                     &rule_facts,
                     target_rows,
                 )
@@ -4017,12 +4084,14 @@ struct SnapshotMaterializer {
     program: CompiledProgram,
     config: LocyConfig,
     read_snapshot: Option<uni_store::runtime::SnapshotView>,
+    /// The state the snapshot was taken of. An open snapshot keeps a restore
+    /// out, unless it was taken when one had looked for open ones already.
+    state_seen: SeenState,
     cancel: crate::api::impl_query::CancelScope,
     max_memory: Option<usize>,
-    principal: Option<Arc<uni_plugin::traits::connector::Principal>>,
-    /// The session's plugin registry the evaluation ran under, re-installed
-    /// for the derivation.
-    session_plugins: Option<Arc<uni_plugin::PluginRegistry>>,
+    /// The plugin context the evaluation ran under, re-installed for the
+    /// derivation.
+    plugins: uni_query::PluginContext,
 }
 
 #[async_trait]
@@ -4041,21 +4110,19 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
                       the database it was evaluated on is closed"
                 .to_string(),
         })?;
+        // Counters and a memory pool of its own: the derivation is a statement
+        // of its own, run after the evaluation's statement (and its pool) has
+        // finished, under the same memory limit.
         let engine = LocyEngine {
-            db: &db,
-            counters: Arc::new(uni_store::QueryCounters::new()),
-            // A pool of its own, like its counters: the derivation is a
-            // statement of its own, run after the evaluation's statement (and
-            // its pool) has finished, under the same `max_query_memory`.
-            statement_memory: Default::default(),
-            tx_l0_override: None,
-            locy_l0: None,
-            collect_derive: true,
             read_snapshot: self.read_snapshot.clone(),
-            cancel: self.cancel.clone(),
             max_memory: self.max_memory,
-            principal: self.principal.clone(),
-            handle: None,
+            ..LocyEngine::new(
+                &db,
+                // Already merged into the program.
+                &db.locy_rule_registry,
+                self.cancel.clone(),
+                self.plugins.clone(),
+            )
         };
         let run = async {
             tokio::select! {
@@ -4068,17 +4135,8 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
                 ) => res,
             }
         };
-        let result = match &self.session_plugins {
-            Some(plugins) => {
-                uni_query::scoped_with_session_context(
-                    Arc::clone(plugins),
-                    self.principal.clone(),
-                    run,
-                )
-                .await
-            }
-            None => uni_query::maybe_scope_with_principal(self.principal.clone(), run).await,
-        }?;
+        self.state_seen.check()?;
+        let result = whole(&self.state_seen, self.plugins.scope(run).await)?;
         let mut inner = result.into_inner();
         let warnings = std::mem::take(&mut inner.warnings);
         Ok(uni_locy::Materialized {
@@ -4151,6 +4209,24 @@ fn build_locy_result(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeadlinePassed;
 
+/// Why a store's facts could not be converted to rows.
+#[derive(Debug)]
+enum RowsError {
+    /// The budget ran out first.
+    DeadlinePassed,
+    /// A fact did not decode.
+    Decode(LocyError),
+}
+
+impl RowsError {
+    fn into_uni(self, limits: LocyLimits) -> UniError {
+        match self {
+            Self::DeadlinePassed => budget_spent(limits),
+            Self::Decode(e) => map_runtime_error(e, limits),
+        }
+    }
+}
+
 /// `native`'s facts as rows, for the commands and the result.
 ///
 /// With a `deadline` (a program that may not return partial facts), the
@@ -4166,7 +4242,7 @@ fn native_store_to_row_store(
     compiled: &CompiledProgram,
     deadline: Option<Instant>,
     only: Option<&HashSet<String>>,
-) -> std::result::Result<RowStore, DeadlinePassed> {
+) -> std::result::Result<RowStore, RowsError> {
     let mut result = RowStore::new();
     for name in native.rule_names() {
         if only.is_some_and(|rules| !rules.contains(name)) {
@@ -4176,9 +4252,12 @@ fn native_store_to_row_store(
             let mut rows = Vec::new();
             for batch in batches {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(DeadlinePassed);
+                    return Err(RowsError::DeadlinePassed);
                 }
-                rows.extend(record_batches_to_locy_rows(std::slice::from_ref(batch)));
+                rows.extend(
+                    record_batches_to_locy_rows(std::slice::from_ref(batch))
+                        .map_err(RowsError::Decode)?,
+                );
             }
             let rule = compiled.rule_catalog.get(name);
             let columns: Vec<String> = rule
@@ -4252,19 +4331,32 @@ fn map_runtime_error(e: LocyError, limits: LocyLimits) -> UniError {
         // A re-evaluation cut short: the same report the program's own
         // cut-short run gives.
         LocyError::Incomplete { detail } => UniError::LocyIncomplete { detail },
+        e @ LocyError::ModelCalibrationNotRegistered { .. } => calibration_contract_error(e),
+        // A typed engine error raised under the program: its own variant.
+        LocyError::Engine(engine) => match UniError::recover(engine.as_error()) {
+            Some(typed) => typed,
+            None => map_native_df_error(LocyError::Engine(engine), limits),
+        },
         other => map_native_df_error(other, limits),
     }
 }
 
 /// Map an error from the Locy executor to a `UniError`.
 ///
-/// A program refused for cost — deadline, cancellation, the operator memory
-/// pool, a derived relation's `max_derived_bytes` — gets the typed variant the
-/// Cypher path raises for the same condition. Everything else is a failed
-/// program and stays `UniError::Query`. This used to wrap every error as
-/// `Query`, so a caller could tell "too expensive" from "wrong" only by
-/// matching the message (#289).
-fn map_native_df_error(e: impl std::fmt::Display, limits: LocyLimits) -> UniError {
+/// A typed engine error behind `e` (a write's constraint violation, an option
+/// refusal, a policy denial) is returned as its own variant. A program
+/// refused for cost — deadline, cancellation, the operator memory pool, a
+/// derived relation's `max_derived_bytes` — gets the typed variant the
+/// Cypher path raises for the same condition; those conditions are raised as
+/// text by the operators. Everything else is a failed program and stays
+/// `UniError::Query` (#289).
+fn map_native_df_error<E>(e: E, limits: LocyLimits) -> UniError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    if let Some(typed) = uni_query::typed_error::recover(&e) {
+        return typed;
+    }
     let msg = e.to_string();
     if msg.contains(uni_query::query::df_graph::locy_errors::DERIVED_BYTES_LIMIT_MARKER) {
         return UniError::MemoryLimitExceeded {
@@ -4278,9 +4370,6 @@ fn map_native_df_error(e: impl std::fmt::Display, limits: LocyLimits) -> UniErro
         limits.max_query_memory,
     ) {
         return refusal;
-    }
-    if let Some(missing) = UniError::parameter_missing_from_message(&msg) {
-        return missing;
     }
     UniError::Query {
         message: format!("LocyRuntimeError: {msg}"),

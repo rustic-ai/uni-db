@@ -16,7 +16,7 @@
 // leaving the row present so `load_all` still returns it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -41,6 +41,17 @@ struct RecordingPersistence {
     rows: Mutex<Vec<SchedulerJobRecord>>,
     record_scheduled_calls: AtomicU64,
     cancel_calls: AtomicU64,
+    /// Whether every write fails.
+    broken: AtomicBool,
+}
+
+impl RecordingPersistence {
+    fn writable(&self) -> Result<(), SchedulerPersistenceError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(SchedulerPersistenceError::Backend("disk full".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 impl SchedulerPersistence for RecordingPersistence {
@@ -49,6 +60,7 @@ impl SchedulerPersistence for RecordingPersistence {
         id: &QName,
         schedule: &Schedule,
     ) -> Result<(), SchedulerPersistenceError> {
+        self.writable()?;
         self.record_scheduled_calls.fetch_add(1, Ordering::SeqCst);
         let mut rows = self.rows.lock();
         if let Some(r) = rows.iter_mut().find(|r| r.id == *id) {
@@ -81,6 +93,7 @@ impl SchedulerPersistence for RecordingPersistence {
     }
 
     fn cancel(&self, id: &QName) -> Result<(), SchedulerPersistenceError> {
+        self.writable()?;
         self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         self.rows.lock().retain(|r| r.id != *id);
         Ok(())
@@ -139,6 +152,42 @@ async fn host_cancel_does_not_persist_cancellation() {
         surviving.is_empty(),
         "cancelled job's durable row must be removed, got {surviving:?}"
     );
+
+    let _ = shutdown.shutdown_async().await;
+}
+
+/// A job whose schedule or cancellation cannot be stored is left as it was, so
+/// the caller can try again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_cannot_be_stored_is_not_made() {
+    let persistence = Arc::new(RecordingPersistence::default());
+    let shutdown = ShutdownHandle::new(Duration::from_secs(5));
+    let host = SchedulerHost::spawn(
+        Arc::new(PluginRegistry::new()),
+        Arc::clone(&persistence) as Arc<dyn SchedulerPersistence>,
+        &shutdown,
+        Duration::from_millis(50),
+    );
+    let id = QName::new("uni", "nightly");
+    let hourly = Schedule::Periodic(Duration::from_secs(3600));
+    let known = || SchedulerControl::list(&*host).len();
+
+    persistence.broken.store(true, Ordering::SeqCst);
+    SchedulerControl::add_scheduled_job(&*host, id.clone(), hourly.clone())
+        .expect_err("not stored");
+    assert_eq!(known(), 0, "a job that failed to be scheduled must not run");
+
+    persistence.broken.store(false, Ordering::SeqCst);
+    SchedulerControl::add_scheduled_job(&*host, id.clone(), hourly).unwrap();
+    persistence.broken.store(true, Ordering::SeqCst);
+    SchedulerControl::cancel(&*host, &id).expect_err("not stored");
+    let token = host.scheduler().cancel_token_for(&id).unwrap();
+    assert!(!token.is_cancelled(), "the job is still scheduled");
+
+    persistence.broken.store(false, Ordering::SeqCst);
+    assert!(SchedulerControl::cancel(&*host, &id).unwrap());
+    assert!(token.is_cancelled());
+    assert!(persistence.load_all().unwrap().is_empty());
 
     let _ = shutdown.shutdown_async().await;
 }

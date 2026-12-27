@@ -166,17 +166,16 @@ Edges connect vertices with typed, directed relationships.
 
 Edges are always directed (source → destination):
 
-<!-- doctest: skip -->
 ```cypher
 // Paper cites another Paper
-(paper1:Paper)-[:CITES]->(paper2:Paper)
+MATCH (paper1:Paper)-[:CITES]->(paper2:Paper) RETURN paper1, paper2
 
 // Paper is authored by Author
-(paper:Paper)-[:AUTHORED_BY]->(author:Author)
+MATCH (paper:Paper)-[:AUTHORED_BY]->(author:Author) RETURN paper, author
 
 // Query in either direction
-MATCH (a:Author)<-[:AUTHORED_BY]-(p:Paper)  // Incoming to Author
-MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author)  // Outgoing from Paper
+MATCH (a:Author)<-[:AUTHORED_BY]-(p:Paper) RETURN a, p  // Incoming to Author
+MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author) RETURN p, a  // Outgoing from Paper
 ```
 
 ### Edge Type Constraints
@@ -228,7 +227,7 @@ Uni supports a rich set of data types for properties:
 | `Float32` | 4 bytes | IEEE 754 single precision | `3.14159` |
 | `Float64` | 8 bytes | IEEE 754 double precision | `3.141592653589793` |
 | `Bool` | 1 byte | true / false | `true` |
-| `Timestamp` | 8 bytes | Nanosecond precision UTC | `"2024-01-15T10:30:00Z"` |
+| `Timestamp` | 8 bytes | Nanosecond precision UTC, 1677-09-21 to 2262-04-11 | `"2024-01-15T10:30:00Z"` |
 
 ### Temporal Types
 
@@ -238,6 +237,15 @@ Uni supports a rich set of data types for properties:
 | `Time` | Time of day | `10:30:00` |
 | `DateTime` | Date + time with timezone | `2024-01-15T10:30:00Z` |
 | `Duration` | Time duration | `P1Y2M3DT4H5M6S` |
+
+A `DateTime` or `Timestamp` property holds nanoseconds since 1970 in 64 bits,
+so it ranges from `1677-09-21T00:12:43.145224192Z` to
+`2262-04-11T23:47:16.854775807Z`. The instant counts, not the local time. A
+value outside is refused when it is written, on every route, with a type error
+that names the property, the value and the range. A `Date` has no such limit:
+years 1 to 9999 and beyond are fine. For an older or later point in time,
+declare a `Date` or a [`Btic`](../guides/temporal-intervals.md) property. See
+[Datetimes outside the supported range](../guides/cypher-querying.md#datetimes-outside-the-supported-range).
 
 ### Complex Types
 
@@ -401,7 +409,7 @@ Declaring one gives typed columns for performance and storage efficiency. Define
       "name": "paper_embeddings",
       "label": "Paper",
       "property": "embedding",
-      "index_type": { "Hnsw": { "m": 16, "ef_construction": 200, "ef_search": 100 } },
+      "index_type": { "HnswSq": { "m": 16, "ef_construction": 200 } },
       "metric": "Cosine"
     },
     {
@@ -459,19 +467,18 @@ MATCH (p1:Paper)-[:CITES]->(p2:Paper)-[:CITES]->(p3:Paper)
 
 ### Filtering
 
-<!-- doctest: skip -->
 ```cypher
 // Property comparisons
-WHERE p.year > 2020 AND p.year < 2025
+MATCH (p:Paper) WHERE p.year > 2020 AND p.year < 2025 RETURN p
 
 // String operations
-WHERE p.title CONTAINS 'Transformer'
+MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
 
 // Null checks
-WHERE a.email IS NOT NULL
+MATCH (a:Author) WHERE a.email IS NOT NULL RETURN a
 
 // List membership
-WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR']
+MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 ```
 
 ### Projections

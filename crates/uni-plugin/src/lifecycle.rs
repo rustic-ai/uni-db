@@ -7,8 +7,8 @@
 //! ```
 //!
 //! The state machine is encapsulated here so hot reload (M10 cutover)
-//! can drain in-flight references through `Arc::clone` semantics before
-//! swapping in the new instance.
+//! can move the old generation out of use while the operations that hold it
+//! through `Arc::clone` finish.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -34,7 +34,7 @@ pub enum LifecycleState {
     Active = 3,
     /// Removed from new operations; in-flight tx may still hold Arcs.
     Draining = 4,
-    /// All in-flight references released; resources freed.
+    /// Out of the registry; operations still holding it may be finishing.
     Removed = 5,
 }
 
@@ -144,22 +144,17 @@ pub type SharedLifecycle = Arc<PluginLifecycle>;
 ///    the old instance.
 /// 2. The host invokes the load path for the **new** plugin and walks
 ///    its lifecycle `Loaded → Linked → Initialized → Active`.
-/// 3. The host calls [`EpochFencedReload::wait_for_drain`], polling
-///    `Arc::strong_count` on the old plugin's lifecycle. When the
-///    only outstanding reference is the framework's bookkeeping `Arc`,
-///    every in-flight operation against the old plugin has completed.
-/// 4. The host advances the old plugin's lifecycle to `Removed` via
+/// 3. The host advances the old plugin's lifecycle to `Removed` via
 ///    [`EpochFencedReload::finalize`].
+///
+/// Nothing waits for the operations of step 1 to end: each holds its own
+/// `Arc` of the old provider and finishes on it, and `Plugin::shutdown` takes
+/// `&self`, so it may run while they do.
 ///
 /// The driver is decoupled from per-kind reload discipline (per
 /// proposal §11.2.1) — that lives in the host's storage / index /
 /// background-job specific code. This driver provides the general
 /// state-machine orchestration.
-///
-/// `EpochFencedReload` is intentionally synchronous (no `async fn`)
-/// so it can be called from any context. For long-drain scenarios
-/// (e.g., 10s wall-clock queries against a storage backend), the
-/// host wraps the polling loop in its own async runtime.
 #[derive(Debug)]
 pub struct EpochFencedReload {
     /// Lifecycle of the plugin being drained.
@@ -193,46 +188,8 @@ impl EpochFencedReload {
         Ok(())
     }
 
-    /// Wait until the old plugin has been fully drained.
-    ///
-    /// Polls `Arc::strong_count(&self.old)` with the supplied poll
-    /// interval. Returns when the count drops to `threshold` (the
-    /// number of bookkeeping `Arc`s the framework holds), or
-    /// `Err(DrainError::Timeout)` if `max_wait` elapses first.
-    ///
-    /// `threshold` is typically 1 (just the framework's own
-    /// `EpochFencedReload::old` Arc); pass 2 if the host also keeps
-    /// a side reference for diagnostics.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DrainError::Timeout`] if the strong-count doesn't
-    /// drop to `threshold` within `max_wait`.
-    pub fn wait_for_drain(
-        &self,
-        threshold: usize,
-        poll_interval: std::time::Duration,
-        max_wait: std::time::Duration,
-    ) -> Result<(), DrainError> {
-        let start = std::time::Instant::now();
-        loop {
-            let count = Arc::strong_count(&self.old);
-            if count <= threshold {
-                return Ok(());
-            }
-            if start.elapsed() >= max_wait {
-                return Err(DrainError::Timeout {
-                    waited: start.elapsed(),
-                    strong_count: count,
-                });
-            }
-            std::thread::sleep(poll_interval);
-        }
-    }
-
     /// Finalize the drain — advance to `Removed`.
     ///
-    /// Typically called only after [`Self::wait_for_drain`] succeeds.
     /// Safe to call multiple times (idempotent at `Removed`).
     pub fn finalize(&self) {
         // Drive forward to Removed regardless of where we are.
@@ -265,17 +222,6 @@ pub enum DrainError {
     UnexpectedTransition {
         /// State we landed in unexpectedly.
         reached: LifecycleState,
-    },
-
-    /// `wait_for_drain` timed out without the strong-count dropping.
-    #[error(
-        "drain timed out after {waited:?}; strong_count remained {strong_count} (threshold not reached)"
-    )]
-    Timeout {
-        /// Elapsed wait time.
-        waited: std::time::Duration,
-        /// Final observed Arc strong count.
-        strong_count: usize,
     },
 }
 
@@ -337,51 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_drain_returns_immediately_when_below_threshold() {
-        let l = Arc::new(PluginLifecycle::new(PluginId::new("x")));
-        l.set(LifecycleState::Active);
-        let driver = EpochFencedReload::new(Arc::clone(&l));
-        driver.begin_drain().unwrap();
-        // The driver holds one Arc; `l` here holds another. With
-        // threshold=2, count == threshold immediately.
-        driver
-            .wait_for_drain(
-                2,
-                std::time::Duration::from_millis(1),
-                std::time::Duration::from_millis(100),
-            )
-            .expect("should drain immediately");
-    }
-
-    #[test]
-    fn wait_for_drain_times_out_when_references_persist() {
-        let l = Arc::new(PluginLifecycle::new(PluginId::new("x")));
-        l.set(LifecycleState::Active);
-        let extra = Arc::clone(&l);
-        let driver = EpochFencedReload::new(Arc::clone(&l));
-        driver.begin_drain().unwrap();
-        // Now strong_count >= 3 (driver + l + extra). With threshold 1,
-        // wait_for_drain can't succeed.
-        let err = driver
-            .wait_for_drain(
-                1,
-                std::time::Duration::from_millis(1),
-                std::time::Duration::from_millis(20),
-            )
-            .unwrap_err();
-        match err {
-            DrainError::Timeout {
-                waited: _,
-                strong_count,
-            } => {
-                assert!(strong_count >= 3);
-            }
-            other => panic!("expected Timeout, got {other:?}"),
-        }
-        drop(extra); // release the captured ref
-    }
-
-    #[test]
     fn finalize_advances_to_removed() {
         let l = Arc::new(PluginLifecycle::new(PluginId::new("x")));
         l.set(LifecycleState::Active);
@@ -403,30 +304,13 @@ mod tests {
 
     #[test]
     fn epoch_fenced_reload_end_to_end() {
-        // Realistic flow: an old plugin is Active; the host begins
-        // draining, releases its non-bookkeeping references (simulated),
-        // wait_for_drain succeeds, finalize moves to Removed.
+        // The host begins draining an Active plugin, swaps its registry
+        // entries, and finalizes.
         let l = Arc::new(PluginLifecycle::new(PluginId::new("plugin.geo")));
         l.set(LifecycleState::Active);
 
-        // Host has its bookkeeping Arc + driver's Arc.
-        let host_arc = Arc::clone(&l);
         let driver = EpochFencedReload::new(Arc::clone(&l));
         driver.begin_drain().expect("drain begin");
-
-        // No extra references: strong_count is 3 (l, host_arc, driver.old).
-        // Drop host_arc to simulate the host releasing.
-        drop(host_arc);
-
-        // Now strong_count == 2 (l, driver.old). With threshold=2 the
-        // drain completes immediately.
-        driver
-            .wait_for_drain(
-                2,
-                std::time::Duration::from_millis(1),
-                std::time::Duration::from_secs(1),
-            )
-            .expect("wait_for_drain");
         driver.finalize();
         assert_eq!(l.state(), LifecycleState::Removed);
     }

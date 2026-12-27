@@ -20,6 +20,10 @@ mod cloud;
 mod cloud_integration_test;
 #[path = "common/crdt/mod.rs"]
 mod crdt;
+#[path = "common/edge_crdt_replay_recovery.rs"]
+mod edge_crdt_replay_recovery;
+#[path = "common/layer_order.rs"]
+mod layer_order;
 // Failing storage-race regression repros. Gated on `failpoints` (the file
 // itself carries `#![cfg(feature = "failpoints")]`) so the production seams it
 // drives are compiled in.
@@ -39,14 +43,21 @@ mod flush_resilience;
 mod fork_recovery;
 #[path = "common/property/mod.rs"]
 mod property;
+#[path = "common/property_cache_byte_budget.rs"]
+mod property_cache_byte_budget;
 #[cfg(feature = "failpoints")]
 #[path = "common/property_scan_failure_resilience.rs"]
 mod property_scan_failure_resilience;
+#[path = "common/refused_write_leaves_no_trace.rs"]
+mod refused_write_leaves_no_trace;
 #[path = "common/ssi_occ_test.rs"]
 mod ssi_occ_test;
+// Content UIDs and stored key columns, pinned by value.
 #[cfg(feature = "lance-backend")]
 #[path = "common/storage/mod.rs"]
 mod storage;
+#[path = "common/stored_encodings.rs"]
+mod stored_encodings;
 
 // --- consolidated from former standalone binaries (see docs/test_layout.md) ---
 #[path = "compaction_crdt_registry_dispatch.rs"]

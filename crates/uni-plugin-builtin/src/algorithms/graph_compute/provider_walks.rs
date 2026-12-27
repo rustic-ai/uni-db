@@ -61,42 +61,49 @@ fn gcwalks_args() -> Vec<NamedArgType> {
     vec![
         NamedArgType {
             name: "sourceVids".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: "Start vertex, array of start vertices, or [] for every vertex.".to_owned(),
         },
         NamedArgType {
             name: "walkLength".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Int64),
             default: Some(ScalarValue::Int64(Some(defaults[0]))),
             doc: "Steps per walk; defaults to 10.".to_owned(),
         },
         NamedArgType {
             name: "walksPerNode".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Int64),
             default: Some(ScalarValue::Int64(Some(defaults[1]))),
             doc: "Walks sampled per start vertex; defaults to 1.".to_owned(),
         },
         NamedArgType {
             name: "p".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Float64),
             default: Some(ScalarValue::Float64(Some(DEFAULT_BIAS))),
             doc: "node2vec return bias; defaults to 1.0 (unbiased).".to_owned(),
         },
         NamedArgType {
             name: "q".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Float64),
             default: Some(ScalarValue::Float64(Some(DEFAULT_BIAS))),
             doc: "node2vec in-out bias; defaults to 1.0 (unbiased).".to_owned(),
         },
         NamedArgType {
             name: "seed".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Int64),
             default: Some(ScalarValue::Int64(Some(0))),
             doc: "Deterministic RNG seed; defaults to 0.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes} projection filter.".to_owned(),
@@ -206,27 +213,10 @@ fn parse_config(config_json: &str) -> Result<WalksArgs, FnError> {
         _ => 0,
     };
 
-    // First-party provider: keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut spec = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    if let Some(serde_json::Value::Object(cfg)) = args.get(6) {
-        GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcwalks")?;
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            spec.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            spec.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-    }
+    let (spec, ()) =
+        crate::algorithms::bridge::read_provider_config("uni.algo.gcwalks", args.get(6), |_| {
+            Ok(())
+        })?;
     Ok(WalksArgs {
         seeds,
         walk_length,
@@ -264,7 +254,7 @@ impl AlgorithmProvider for GraphComputeWalksProvider {
         let stream = futures::stream::once(async move {
             let graph = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("gcwalks: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("gcwalks", e))?;
 
             // Install the native-work budget: an explicit grant is authoritative
             // and may raise the ceiling; otherwise the size-derived default (§9).
@@ -279,7 +269,7 @@ impl AlgorithmProvider for GraphComputeWalksProvider {
             // Walks emit their own `nodeId` data column, so — unlike gcpagerank —
             // the session installs NO expected-columns contract (the host does
             // not prepend a `nodeId` here).
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 super::next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("gcwalks: {e}")))?,
                 budget,

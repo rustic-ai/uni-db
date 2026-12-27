@@ -13,15 +13,18 @@ use datafusion::error::Result as DFResult;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::scalar::ScalarValue;
 use futures::stream;
 use uni_common::Value;
 use uni_plugin::traits::procedure::{
-    ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::{arg, columnar_args_to_values, require_host};
+use crate::procedures_plugin::host_args::{
+    arg, arg_with_default, columnar_args_to_values, naming_arg, require_host,
+};
 use crate::query::df_graph::search_procedures::run_vector_query;
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
@@ -31,9 +34,10 @@ fn signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
         args: vec![
-            arg(
+            naming_arg(
                 "label",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Labels,
                 "Vertex label to search.",
             ),
             arg(
@@ -51,28 +55,31 @@ fn signature() -> &'static ProcedureSignature {
                 ArgType::Primitive(DataType::Int64),
                 "Number of nearest neighbours to return.",
             ),
-            arg(
+            arg_with_default(
                 "filter",
                 ArgType::Primitive(DataType::Utf8),
+                ScalarValue::Null,
                 "Optional pushdown filter expression.",
             ),
-            arg(
+            arg_with_default(
                 "threshold",
                 ArgType::Primitive(DataType::Float64),
+                ScalarValue::Null,
                 "Optional minimum score threshold, on the scale of `score` (post-filter).",
             ),
-            arg(
+            arg_with_default(
                 "options",
                 ArgType::CypherValue,
+                ScalarValue::Null,
                 "Optional options map: ANN tuning (`nprobes`, `refine_factor`, \
                  `ef_search`), candidate `over_fetch`, and reranker keys.",
             ),
         ],
         yields: vector_query_yields(),
+        reads: GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs:
             "Approximate-nearest-neighbour over a vector index with optional cross-encoder rerank."
                 .to_owned(),
@@ -206,7 +213,7 @@ where
     Fut: Future<Output = DFResult<Option<RecordBatch>>> + Send + 'static,
 {
     let host = require_host(ctx, proc_name)?.clone();
-    let uni_args = columnar_args_to_values(args);
+    let uni_args = columnar_args_to_values(args)?;
     let fallback_schema = Arc::new(Schema::new(sig.yields.clone()));
     let (yield_items, output_schema) = resolve_yields_and_schema(&host, sig, &fallback_schema);
 

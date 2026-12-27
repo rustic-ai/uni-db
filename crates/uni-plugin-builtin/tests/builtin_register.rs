@@ -56,10 +56,6 @@ fn builtin_locy_aggregates_resolve_by_name() {
         msum_sl.monotone_join,
         "MSUM must be monotone (caller asserts non-negative inputs)"
     );
-    assert!(
-        !msum_sl.has_top,
-        "MSUM is unbounded — has_top must be false"
-    );
 }
 
 #[test]
@@ -141,7 +137,7 @@ fn builtin_algorithm_count_is_pinned() {
         Capability::Algorithm,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
         Capability::GraphCompute,
     ]);

@@ -45,7 +45,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::error::DataFusionError;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
@@ -55,6 +55,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
 use uni_common::core::id::Vid;
+use uni_plugin::metered::OperatorMeter;
 
 /// The column name carrying a hydrated endpoint for `rel`.
 ///
@@ -184,15 +185,15 @@ impl ExecutionPlan for EndpointHydrateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, context)?;
-        Ok(Box::pin(EndpointHydrateStream {
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
+        Ok(meter.output(Box::pin(EndpointHydrateStream {
             input: input_stream,
             rel_column: self.rel_column.clone(),
             schema: self.schema.clone(),
             graph_ctx: self.graph_ctx.clone(),
-            metrics: BaselineMetrics::new(&self.metrics, partition),
             pending: None,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -211,7 +212,6 @@ struct EndpointHydrateStream {
     rel_column: String,
     schema: SchemaRef,
     graph_ctx: Arc<GraphExecutionContext>,
-    metrics: BaselineMetrics,
     pending: Option<PendingPrefetch>,
 }
 
@@ -241,8 +241,7 @@ impl EndpointHydrateStream {
         for row in 0..batch.num_rows() {
             let value =
                 uni_store::storage::arrow_convert::arrow_to_value(column.as_ref(), row, hint)
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                    .canonical_entity();
+                    .map_err(crate::typed_error::df_error)?;
             out.push(match &value {
                 Value::List(items) => items
                     .iter()
@@ -328,22 +327,24 @@ impl EndpointHydrateStream {
     }
 }
 
-/// The path `value` denotes, in either encoding (native or map-encoded).
+/// The path `value` is.
 fn path_of(value: &Value) -> Option<uni_common::Path> {
     match value {
         Value::Path(p) => Some(p.clone()),
-        Value::Map(_) => uni_common::Path::try_from(value).ok(),
         _ => None,
     }
 }
 
-/// Read one endpoint VID out of a relationship value.
+/// One endpoint of a relationship value.
 ///
-/// Mirrors `extract_endpoint_vid` in the UDF layer: the struct form uses
-/// `_src` / `_dst`, and the traversal's flat columns use `_src_vid` / `_dst_vid`.
+/// Only of a relationship: a map spelling `_src` and `_dst` names no stored
+/// node, and reading one for it answered with a node the statement never
+/// matched.
 fn endpoint_vid(value: &Value, is_start: bool) -> Option<Vid> {
-    let (src, dst) = value.edge_endpoints()?;
-    if is_start { src } else { dst }
+    match value {
+        Value::Edge(edge) => Some(if is_start { edge.src } else { edge.dst }),
+        _ => None,
+    }
 }
 
 /// Build the node value for `vid`, with its labels and properties.
@@ -388,15 +389,11 @@ impl Stream for EndpointHydrateStream {
             if let Some((mut fut, batch)) = self.pending.take() {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(cache)) => {
-                        let _timer = self.metrics.elapsed_compute().timer();
                         let endpoints = match self.row_endpoints(&batch) {
                             Ok(e) => e,
                             Err(e) => return Poll::Ready(Some(Err(e))),
                         };
                         let result = self.process_batch(batch, &endpoints, &cache);
-                        if let Ok(ref b) = result {
-                            self.metrics.record_output(b.num_rows());
-                        }
                         return Poll::Ready(Some(result));
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),

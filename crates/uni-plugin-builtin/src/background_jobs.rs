@@ -14,15 +14,13 @@
 //! - **`uni.system.compaction`** — triggers Lance-level background
 //!   compaction so old fragments are coalesced.
 //!
-//! Each is implemented as a thin `BackgroundJobProvider` whose
-//! `execute()` body is currently a tracing-only stub. The real work
-//! lands progressively as the supporting host services come online
-//! (the M9 cutover unlocks write-mode Cypher for `ttl_sweep`; the
-//! planner statistics refresh is gated on the M5 statistics surface;
-//! Lance compaction is triggered through the storage manager). The
-//! registrations exist today so the scheduler driver wires them up
-//! end-to-end and so operators can `CALL uni.periodic.list()` and see
-//! the built-ins enumerated.
+//! Each is a thin `BackgroundJobProvider` that dispatches one host hook
+//! ([`JobHost`](uni_plugin::traits::background::JobHost)):
+//! `execute_write_cypher` for `ttl_sweep`, `refresh_statistics` for
+//! `statistics_refresh` (it counts every declared label and edge type whose
+//! cached row count a flush invalidated) and `compact_storage` for
+//! `compaction`. Without a host a run does nothing and reports a retryable
+//! failure, never `Done`.
 
 // Rust guideline compliant
 
@@ -130,16 +128,13 @@ fn ttl_sweep_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     tracing::debug!(job = "uni.system.ttl_sweep", "fire");
     // M11 A.4: dispatch through the host's `execute_write_cypher`
     // hook. Without a JobHost (test fixtures, pre-`Uni::build`
-    // registration), this is a tracing-debug no-op so the job
-    // remains schedulable. The Cypher body deletes any node whose
-    // `__ttl` numeric property is strictly less than the current
+    // registration) nothing can run, and the run reports that: a `Done`
+    // here recorded a sweep that never happened. The job stays
+    // schedulable (retryable failure). The Cypher body deletes any node
+    // whose `__ttl` numeric property is strictly less than the current
     // wall-clock millisecond timestamp.
     let Some(host) = ctx.host else {
-        tracing::debug!(
-            job = "uni.system.ttl_sweep",
-            "no JobHost attached; skipping"
-        );
-        return Ok(JobOutcome::Done);
+        return Ok(no_host("ttl_sweep"));
     };
     let cypher = "MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n";
     if let Err(e) = host.execute_write_cypher(cypher) {
@@ -156,23 +151,49 @@ fn ttl_sweep_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     Ok(JobOutcome::Done)
 }
 
-fn stats_refresh_execute(_ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
+/// The outcome of a job run with no `JobHost` attached: nothing ran.
+fn no_host(job: &str) -> JobOutcome {
+    JobOutcome::Failed {
+        reason: format!("{job}: no JobHost attached; nothing ran"),
+        retry: true,
+    }
+}
+
+fn stats_refresh_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     tracing::debug!(job = "uni.system.statistics_refresh", "fire");
-    Ok(JobOutcome::Done)
+    // The planner's statistics are the cached flushed row counts (EXPLAIN's
+    // estimates, scan sizing); every flush invalidates them. Without a host
+    // nothing can be counted, and the run reports that.
+    let Some(host) = ctx.host else {
+        return Ok(no_host("statistics_refresh"));
+    };
+    match host.refresh_statistics() {
+        Ok(counted) => {
+            tracing::debug!(job = "uni.system.statistics_refresh", counted, "refreshed");
+            Ok(JobOutcome::Done)
+        }
+        Err(e) => {
+            tracing::warn!(
+                job = "uni.system.statistics_refresh",
+                error = %e,
+                "refresh_statistics failed",
+            );
+            Ok(JobOutcome::Failed {
+                reason: format!("refresh_statistics: {e}"),
+                retry: true,
+            })
+        }
+    }
 }
 
 fn compaction_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     tracing::debug!(job = "uni.system.compaction", "fire");
     // M11 A.3: dispatch through the host's `compact_storage` hook
     // when a `JobHost` is wired. Without a host (test fixtures,
-    // pre-`Uni::build` registration), this is a no-op so the job
-    // remains schedulable.
+    // pre-`Uni::build` registration) nothing can run, and the run
+    // reports that (retryable), as for the TTL sweep.
     let Some(host) = ctx.host else {
-        tracing::debug!(
-            job = "uni.system.compaction",
-            "no JobHost attached; skipping"
-        );
-        return Ok(JobOutcome::Done);
+        return Ok(no_host("compaction"));
     };
     if let Err(e) = host.compact_storage() {
         tracing::warn!(
@@ -234,13 +255,31 @@ mod tests {
         assert_eq!(j.definition().id.local(), "system.compaction");
     }
 
+    /// Without a host nothing is counted, and the outcome says so.
     #[test]
-    fn execute_returns_done_outcome() {
+    fn stats_refresh_without_host_reports_failure() {
+        let j = BuiltinJob::StatsRefresh;
+        let cancel = uni_plugin::traits::background::CancellationToken::new();
+        let out = j
+            .execute(JobContext::new(cancel, None))
+            .expect("execute returns Ok");
+        assert!(
+            matches!(&out, JobOutcome::Failed { reason, retry: true } if reason.contains("no JobHost")),
+            "{out:?}"
+        );
+    }
+
+    /// Without a host nothing runs, and the outcome says so.
+    #[test]
+    fn ttl_sweep_without_host_reports_failure() {
         let j = BuiltinJob::TtlSweep;
         let cancel = uni_plugin::traits::background::CancellationToken::new();
         let ctx = JobContext::new(cancel, None);
         let out = j.execute(ctx).expect("execute returns Ok");
-        assert!(matches!(out, JobOutcome::Done));
+        assert!(
+            matches!(&out, JobOutcome::Failed { reason, retry: true } if reason.contains("no JobHost")),
+            "{out:?}"
+        );
     }
 
     /// Test fixture: a `JobHost` that records each `compact_storage` + `execute_write_cypher` call so we can verify the dispatch paths.
@@ -342,11 +381,14 @@ mod tests {
     }
 
     #[test]
-    fn compaction_job_no_op_without_host() {
+    fn compaction_job_without_host_reports_failure() {
         let j = BuiltinJob::Compaction;
         let cancel = uni_plugin::traits::background::CancellationToken::new();
         let ctx = JobContext::new(cancel, None);
         let out = j.execute(ctx).expect("execute returns Ok");
-        assert!(matches!(out, JobOutcome::Done));
+        assert!(
+            matches!(&out, JobOutcome::Failed { reason, retry: true } if reason.contains("no JobHost")),
+            "{out:?}"
+        );
     }
 }

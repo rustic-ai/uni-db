@@ -7,7 +7,8 @@
 //! Depth-First Search with backtracking.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
+use crate::algo::interrupt::checkpoint;
 use uni_common::core::id::Vid;
 
 pub struct AllSimplePaths;
@@ -54,7 +55,7 @@ impl Algorithm for AllSimplePaths {
         };
 
         let mut paths = Vec::new();
-        let mut current_path = Vec::with_capacity(config.max_depth + 1);
+        let mut current_path = Vec::new();
         let mut visited = vec![false; graph.vertex_count()];
 
         current_path.push(source_slot);
@@ -90,6 +91,7 @@ fn dfs(
     visited: &mut [bool],
     paths: &mut Vec<Vec<u32>>,
 ) {
+    checkpoint();
     if paths.len() >= config.limit {
         return;
     }
@@ -115,7 +117,7 @@ fn dfs(
         if !visited[v as usize] {
             visited[v as usize] = true;
             path.push(v);
-            dfs(graph, v, target, config, path, visited, paths);
+            on_growing_stack(|| dfs(graph, v, target, config, path, visited, paths));
             path.pop();
             visited[v as usize] = false;
         }

@@ -27,7 +27,7 @@ use uni_plugin::traits::procedure::{
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::arg;
+use crate::procedures_plugin::host_args::naming_arg;
 use crate::query::df_graph::common::exec_err;
 use crate::query::df_graph::procedure_call::build_typed_column;
 use crate::query::executor::procedure_host::QueryProcedureHost;
@@ -73,21 +73,45 @@ fn rows_to_batch(
     for field in schema.fields() {
         let name = field.name();
         let values_iter = rows.iter().map(|row| row.get(name));
-        columns.push(build_typed_column(values_iter, num_rows, field.data_type()));
+        columns.push(
+            build_typed_column("uni.schema", name, values_iter, num_rows, field)
+                .map_err(|e| FnError::new(0x600, e.to_string()))?,
+        );
     }
     RecordBatch::try_new(schema, columns)
         .map_err(|e| FnError::new(0x600, format!("uni.schema.*: build batch: {e}")))
+}
+
+/// A yield holding a list, in the engine's encoding of a dynamic value.
+///
+/// These columns were `Utf8` columns of the list's JSON text, which only the
+/// functions that parsed JSON-looking text saw as a list.
+fn list_field(name: &str) -> Field {
+    Field::new(name, DataType::LargeBinary, true).with_metadata(HashMap::from([(
+        "cv_encoded".to_owned(),
+        "true".to_owned(),
+    )]))
+}
+
+/// The list value of `items`.
+fn string_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Value {
+    Value::List(
+        items
+            .into_iter()
+            .map(|s| Value::String(s.as_ref().to_owned()))
+            .collect(),
+    )
 }
 
 /// Live `:label` nodes in the calling query's view, counted by an inner
 /// read query so it follows the caller's transaction, snapshot and fork.
 async fn label_node_count(host: &QueryProcedureHost, label: &str) -> anyhow::Result<i64> {
     let cypher = format!(
-        "MATCH (n:`{}`) RETURN count(n) AS c",
-        label.replace('`', "``")
+        "MATCH (n:{}) RETURN count(n) AS c",
+        uni_common::cypher_text::quote_identifier(label)
     );
     let rows = host
-        .execute_inner_query(&cypher, &HashMap::new(), ProcedureMode::Read)
+        .execute_inner_query(&cypher, &uni_common::Params::new(), ProcedureMode::Read)
         .await?;
     match rows.first().and_then(|r| r.get("c")) {
         Some(Value::Int(c)) => Ok(*c),
@@ -119,10 +143,10 @@ fn schema_labels_signature() -> &'static ProcedureSignature {
             Field::new("nodeCount", DataType::Int64, true),
             Field::new("indexCount", DataType::Int64, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Everything,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every label with property / node / index counts.".to_owned(),
     })
 }
@@ -190,14 +214,14 @@ fn schema_edge_types_signature() -> &'static ProcedureSignature {
         yields: vec![
             Field::new("type", DataType::Utf8, true),
             Field::new("relationshipType", DataType::Utf8, true),
-            Field::new("sourceLabels", DataType::Utf8, true),
-            Field::new("targetLabels", DataType::Utf8, true),
+            list_field("sourceLabels"),
+            list_field("targetLabels"),
             Field::new("propertyCount", DataType::Int64, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every edge type with source / target labels and property count.".to_owned(),
     })
 }
@@ -227,14 +251,8 @@ impl ProcedurePlugin for SchemaEdgeTypesProc {
                     "relationshipType".to_owned(),
                     Value::String(type_name.clone()),
                 ),
-                (
-                    "sourceLabels".to_owned(),
-                    Value::String(format!("{:?}", meta.src_labels)),
-                ),
-                (
-                    "targetLabels".to_owned(),
-                    Value::String(format!("{:?}", meta.dst_labels)),
-                ),
+                ("sourceLabels".to_owned(), string_list(&meta.src_labels)),
+                ("targetLabels".to_owned(), string_list(&meta.dst_labels)),
                 ("propertyCount".to_owned(), Value::Int(prop_count)),
             ]));
         }
@@ -260,12 +278,12 @@ fn schema_indexes_signature() -> &'static ProcedureSignature {
             Field::new("name", DataType::Utf8, true),
             Field::new("type", DataType::Utf8, true),
             Field::new("label", DataType::Utf8, true),
-            Field::new("properties", DataType::Utf8, true),
+            list_field("properties"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every index (Vector / FullText / Scalar / JsonFullText / Inverted).".to_owned(),
     })
 }
@@ -286,32 +304,14 @@ impl ProcedurePlugin for SchemaIndexesProc {
         let uni_schema = host.storage().schema_manager().schema();
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         for idx in &uni_schema.indexes {
-            let (type_name, properties_json) = match idx {
-                IndexDefinition::Vector(v) => (
-                    "VECTOR",
-                    serde_json::to_string(&[&v.property]).unwrap_or_default(),
-                ),
-                IndexDefinition::FullText(f) => (
-                    "FULLTEXT",
-                    serde_json::to_string(&f.properties).unwrap_or_default(),
-                ),
-                IndexDefinition::Scalar(s) => (
-                    "SCALAR",
-                    serde_json::to_string(&s.properties).unwrap_or_default(),
-                ),
-                IndexDefinition::JsonFullText(j) => (
-                    "JSON_FTS",
-                    serde_json::to_string(&[&j.column]).unwrap_or_default(),
-                ),
-                IndexDefinition::Inverted(inv) => (
-                    "INVERTED",
-                    serde_json::to_string(&[&inv.property]).unwrap_or_default(),
-                ),
-                IndexDefinition::Sparse(sp) => (
-                    "SPARSE",
-                    serde_json::to_string(&[&sp.property]).unwrap_or_default(),
-                ),
-                _ => ("UNKNOWN", String::new()),
+            let (type_name, properties) = match idx {
+                IndexDefinition::Vector(v) => ("VECTOR", string_list([&v.property])),
+                IndexDefinition::FullText(f) => ("FULLTEXT", string_list(&f.properties)),
+                IndexDefinition::Scalar(s) => ("SCALAR", string_list(&s.properties)),
+                IndexDefinition::JsonFullText(j) => ("JSON_FTS", string_list([&j.column])),
+                IndexDefinition::Inverted(inv) => ("INVERTED", string_list([&inv.property])),
+                IndexDefinition::Sparse(sp) => ("SPARSE", string_list([&sp.property])),
+                _ => ("UNKNOWN", Value::Null),
             };
             rows.push(HashMap::from([
                 (
@@ -321,7 +321,7 @@ impl ProcedurePlugin for SchemaIndexesProc {
                 ("name".to_owned(), Value::String(idx.name().to_owned())),
                 ("type".to_owned(), Value::String(type_name.to_owned())),
                 ("label".to_owned(), Value::String(idx.label().to_owned())),
-                ("properties".to_owned(), Value::String(properties_json)),
+                ("properties".to_owned(), properties),
             ]));
         }
         let schema = Arc::new(Schema::new(schema_indexes_signature().yields.clone()));
@@ -345,16 +345,16 @@ fn schema_constraints_signature() -> &'static ProcedureSignature {
             Field::new("name", DataType::Utf8, true),
             Field::new("enabled", DataType::Boolean, true),
             Field::new("type", DataType::Utf8, true),
-            Field::new("properties", DataType::Utf8, true),
+            list_field("properties"),
             Field::new("expression", DataType::Utf8, true),
             Field::new("label", DataType::Utf8, true),
             Field::new("relationshipType", DataType::Utf8, true),
             Field::new("target", DataType::Utf8, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every constraint (Unique / Exists / Check) per label or edge type.".to_owned(),
     })
 }
@@ -381,17 +381,11 @@ impl ProcedurePlugin for SchemaConstraintsProc {
             match &c.constraint_type {
                 ConstraintType::Unique { properties } => {
                     row.insert("type".to_owned(), Value::String("UNIQUE".to_owned()));
-                    row.insert(
-                        "properties".to_owned(),
-                        Value::String(serde_json::to_string(&properties).unwrap_or_default()),
-                    );
+                    row.insert("properties".to_owned(), string_list(properties));
                 }
                 ConstraintType::Exists { property } => {
                     row.insert("type".to_owned(), Value::String("EXISTS".to_owned()));
-                    row.insert(
-                        "properties".to_owned(),
-                        Value::String(serde_json::to_string(&[&property]).unwrap_or_default()),
-                    );
+                    row.insert("properties".to_owned(), string_list([property]));
                 }
                 ConstraintType::Check { expression } => {
                     row.insert("type".to_owned(), Value::String("CHECK".to_owned()));
@@ -399,10 +393,7 @@ impl ProcedurePlugin for SchemaConstraintsProc {
                 }
                 ConstraintType::NodeKey { properties } => {
                     row.insert("type".to_owned(), Value::String("NODE KEY".to_owned()));
-                    row.insert(
-                        "properties".to_owned(),
-                        Value::String(serde_json::to_string(&properties).unwrap_or_default()),
-                    );
+                    row.insert("properties".to_owned(), string_list(properties));
                 }
                 _ => {
                     row.insert("type".to_owned(), Value::String("UNKNOWN".to_owned()));
@@ -440,9 +431,10 @@ struct SchemaLabelInfoProc;
 fn schema_label_info_signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
-        args: vec![arg(
+        args: vec![naming_arg(
             "label",
             ArgType::Primitive(DataType::Utf8),
+            uni_plugin::traits::procedure::ArgNames::Labels,
             "Label name to introspect.",
         )],
         yields: vec![
@@ -452,10 +444,10 @@ fn schema_label_info_signature() -> &'static ProcedureSignature {
             Field::new("indexed", DataType::Boolean, true),
             Field::new("unique", DataType::Boolean, true),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Per-property metadata (type, nullable, indexed, unique) for a given label."
             .to_owned(),
     })
@@ -517,7 +509,10 @@ impl ProcedurePlugin for SchemaLabelInfoProc {
                         "dataType".to_owned(),
                         Value::String(format!("{:?}", prop_meta.r#type)),
                     ),
-                    ("nullable".to_owned(), Value::Bool(prop_meta.nullable)),
+                    (
+                        "nullable".to_owned(),
+                        Value::Bool(!prop_meta.required_on_write()),
+                    ),
                     ("indexed".to_owned(), Value::Bool(is_indexed)),
                     ("unique".to_owned(), Value::Bool(unique)),
                 ]));

@@ -125,19 +125,14 @@ CONFIG_NOT_BOUND = {
     "partial_lance_writes": "deprecated no-op; Python rejects it instead of implying it changes writes",
 }
 
-ERROR_NO_DEDICATED_EXCEPTION = {
-    "TransactionRollbackOnly": "collapses to UniError; no payload to lose",
-    "GraphComputeIncomplete": "not bound yet; LocyIncomplete has one, this does not",
-    "TriggerRejected": "legacy base exception for declared-trigger rejection; message carries the reason",
-    "AuthenticationFailed": "auth is not reachable through the Python entry points",
-    "AuthorizationDenied": "auth is not reachable through the Python entry points",
-    "EphemeralWriteAttempt": "legacy base exception; transient entity kind/id remain in the message",
-    "ForkNameInvalid": "collapses to UniError; message carries the reason",
-    "PendingFlushTimeout": "not bound yet; the only fork-lifecycle variant without one",
-    "ForkWritesNotYetSupported": "explicitly routed to base UniError",
-    "BulkLoadUnsupported": "only a backend that cannot stage raises it; none is reachable from Python",
-    "BulkLoadBlockedByTrigger": "legacy base exception when declared synchronous before-triggers block a bulk load",
-}
+# Errors take no allowlist. `uni_error_to_pyerr` names every variant (a
+# clippy lint refuses a wildcard over a known one), so the one way left for a
+# variant to reach Python as the bare `UniError` is an explicit arm to the base
+# class. Such an arm was allowlisted here with a reason, and the reasons rotted:
+# `BulkLoadBlockedByTrigger` was listed as raised by "declared synchronous
+# before-triggers", but a declared trigger is always after-commit. Every
+# variant gets its own exception class instead, reachable from Python or not.
+ERROR_NO_DEDICATED_EXCEPTION: dict[str, str] = {}
 
 
 # Keyed "RustType.method". Same contract as the two above: a gap has to be
@@ -150,10 +145,8 @@ BUILDER_NOT_BOUND = {
     "Uni.periodic_schedule": "native scheduler callback and job-record API; no Python scheduler trait adapter",
     'Uni.plugin': 'typed native plugin handle, no Python equivalent',
     'Uni.plugin_registry': 'native registry reference, no Python equivalent',
-    'Uni.plugins': 'native plugin introspection; Python has per-language load outcomes',
     'Uni.procedure_registry': 'native procedure registry reference; Python uses declared procedures via Cypher',
     'Uni.reload': 'generic native Plugin replacement; Python loaders use language-specific APIs',
-    'Uni.remove_plugin': 'native QName and plugin handles; no Python lifecycle adapter',
     'Uni.scheduler_host': 'native scheduler trait handle',
     'Uni.schema_manager': 'native catalog manager reference; Python schema() is the public view',
     'Uni.session_with_credentials': 'Rust service-embedder authentication context; no Python principal adapter',
@@ -161,6 +154,7 @@ BUILDER_NOT_BOUND = {
     'Uni.storage': 'feature-gated storage internals',
     'Uni.writer': 'native storage writer reference',
     'UniBuilder.build_sync': 'Python build() is the blocking adapter',
+    'UniBuilder.function': 'registers a Rust closure in the db.functions() registry, which Python does not bind (Uni.functions)',
     'UniBuilder.new': 'Python UniBuilder.open/create/temporary choose the open mode',
     'UniBuilder.plugin_trust': 'native trust-policy trait; Python plugin grants are per loader',
     'UniBuilder.remote_storage': 'Python hybrid(remote_url).cloud_config(dict)',
@@ -168,6 +162,7 @@ BUILDER_NOT_BOUND = {
     'UniBuilder.storage_option': 'Python storage_options(dict) sets one or more raw options',
     'UniBuilder.xervo_catalog': 'Python xervo_catalog_from_str/from_file parse the same model catalog',
     'Session.add_python_plugin': 'native PythonPluginBuilder adapter; Python plugin() decorator performs this',
+    'Session.cancel_handle': 'for a Rust caller that locks its Session; AsyncSession uses it, so its cancel() needs no lock',
     'Session.finalize_python_plugin': 'native PythonPluginBuilder adapter; Python decorator completion performs this',
     'Session.instance_plugin_registry': 'native plugin registry reference',
     'Session.plugin_registry': 'native plugin registry reference',
@@ -194,8 +189,7 @@ BUILDER_NOT_BOUND = {
     # mutators and iterator adaptors have no counterpart by design.
     "QueryResult.new": "constructor",
     "QueryResult.set_counters": "internal; populated inside the executor",
-    "QueryResult.set_frontend_timing": "internal; populated inside the executor",
-    "QueryResult.update_parse_timing": "internal; populated inside the executor",
+    "QueryResult.set_declined_reasons": "internal; populated inside the executor",
     "QueryResult.into_rows": "by-value Rust accessor; Python `rows` already owns its list",
     "QueryResult.iter": "Rust iterator; Python iterates the `rows` list",
     "QueryResult.len": "Python uses __len__",
@@ -269,6 +263,9 @@ NESTED_CONFIG = {
     "FileSandboxConfig": "FILE_SANDBOX_CONFIG_KEYS",
     "ObjectStoreConfig": "OBJECT_STORE_CONFIG_KEYS",
     "IndexRebuildConfig": "INDEX_REBUILD_CONFIG_KEYS",
+    "PluginLimits": "PLUGIN_LIMITS_CONFIG_KEYS",
+    "PluginRuntimeLimits": "PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS",
+    "RuntimeLimits": "PLUGIN_LIMITS_CONFIG_KEYS",
 }
 
 
@@ -469,7 +466,14 @@ def check(kind: str, rust_items: list[str], bound: set[str],
     problems: list[str] = []
 
     undeclared = [i for i in rust_items if i not in bound and i not in allowlist]
-    if undeclared:
+    if undeclared and kind == "error":
+        problems.append(
+            f"error: {len(undeclared)} UniError variant(s) reach Python as the bare\n"
+            f"  UniError (an arm to the base class). Give each its own exception\n"
+            f"  class in bindings/uni-db/src/exceptions.rs; errors take no allowlist:\n"
+            + "".join(f"    - {i}\n" for i in undeclared)
+        )
+    elif undeclared:
         problems.append(
             f"{kind}: {len(undeclared)} item(s) exist in Rust, are not reachable from\n"
             f"  Python, and are not allowlisted. Bind them, or add them to\n"
@@ -546,6 +550,11 @@ def main() -> int:
     if applied != set(keys):
         problems.append(f"config accepted keys and applied keys differ: {sorted(applied ^ set(keys))}")
 
+    if ERROR_NO_DEDICATED_EXCEPTION:
+        problems.append(
+            "error: ERROR_NO_DEDICATED_EXCEPTION must stay empty; map the variant(s) "
+            f"{sorted(ERROR_NO_DEDICATED_EXCEPTION)} to their own exception class"
+        )
     problems += check("error", variants, mapped, ERROR_NO_DEDICATED_EXCEPTION)
 
     # Third axis: named builders and result types, qualified "Type.method".

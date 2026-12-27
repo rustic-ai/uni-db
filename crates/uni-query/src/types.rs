@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use uni_common::core::names::NameKind;
 use uni_common::{Result, UniError};
 
 // Re-export core value types from uni-common.
@@ -42,11 +43,10 @@ pub struct QueryMetrics {
     pub bytes_read: usize,
     /// Whether the plan was served from cache.
     ///
-    /// **Write path only.** The sole assignment site is the transaction
-    /// execution path; on the read path (`Session::query`) this is permanently
-    /// `false`, because the read plan cache is session-local and reports its hits
-    /// on `SessionMetrics::plan_cache_hits` instead. Do not use this to detect a
-    /// warm cache on a read — use the session-metrics delta.
+    /// A statement of a session uses the session's cache and one of a
+    /// transaction the database's. `false` where no cache is consulted: a
+    /// cursor, a profile, a prepared statement (planned once, when it was
+    /// prepared) and a query with limits of its own.
     pub plan_cache_hit: bool,
     /// Number of rows served from an L0 buffer (in-memory, unflushed).
     pub l0_reads: usize,
@@ -115,7 +115,12 @@ pub struct QueryMetrics {
     /// wired — and this field is what separates those. Check it is nonzero
     /// whenever you rely on `index_scans` being zero.
     pub scans_reported: u64,
-    /// Sub-plan executions performed by per-row expression fallbacks.
+    /// Sub-plan executions performed per outer row.
+    ///
+    /// Every per-row subquery execution counts: an `EXISTS {}`, `COUNT {}` or
+    /// `COLLECT {}` evaluated per row, a correlated `CALL {}` per row it does
+    /// not serve from its cache, and the pattern-comprehension fallback. A
+    /// subquery planned as a join reads zero here.
     ///
     /// An unanchored pattern comprehension plans once and then executes per
     /// outer row. When its value does not depend on the outer row, every
@@ -173,6 +178,16 @@ pub struct QueryMetrics {
     /// the search records each hop's edge, so building the output reads no
     /// adjacency. Reported by the shortest-path operator only.
     pub shortest_path_adjacency_reads: u64,
+    /// Optimizer rewrites the planner tried and declined for this query.
+    ///
+    /// Each decline left a slower plan in place: a subquery evaluated per
+    /// outer row instead of joined, a filter over a cross join instead of a
+    /// hash join. Zero means no rewrite that was tried fell back.
+    pub rewrites_declined: u64,
+    /// [`Self::rewrites_declined`] by reason code (`rewrite.reason`, for
+    /// example `decorrelate.correlated_predicate`), the same codes
+    /// `EXPLAIN` lists among its warnings.
+    pub rewrites_declined_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 /// Single result row from a query.
@@ -296,7 +311,27 @@ pub enum QueryWarning {
     },
     /// RRF fusion was requested in point-computation context where no global
     /// ranking is available, so it degenerated to equal-weight fusion.
+    ///
+    /// No longer emitted: `similar_to`'s default fusion is `method: 'mean'`,
+    /// and an explicit `method: 'rrf'` over several sources is refused.
+    #[deprecated(
+        since = "7.0.0",
+        note = "never emitted: similar_to defaults to method 'mean' and refuses 'rrf' over several sources; removed in 8.0.0"
+    )]
     RrfPointContext,
+    /// A read names a label or relationship type the catalog lacks, and the
+    /// catalog has one that differs only in case.
+    ///
+    /// Case matters: the read finds what is stored under the name as written,
+    /// often nothing.
+    NameInOtherCase {
+        /// What the name stands for.
+        kind: NameKind,
+        /// The name as the statement writes it.
+        name: String,
+        /// The name the catalog has.
+        similar: String,
+    },
     /// Generic warning message.
     Other(String),
 }
@@ -322,12 +357,20 @@ impl std::fmt::Display for QueryWarning {
                     label, property
                 )
             }
+            #[expect(deprecated, reason = "kept for one release so matches keep compiling")]
             QueryWarning::RrfPointContext => {
                 write!(
                     f,
                     "RRF fusion degenerated to equal-weight fusion in point-computation context \
                      (no global ranking available). Consider using method: 'weighted' with explicit weights."
                 )
+            }
+            QueryWarning::NameInOtherCase {
+                kind,
+                name,
+                similar,
+            } => {
+                write!(f, "There is no {kind} `{name}`; did you mean `{similar}`?")
             }
             QueryWarning::Other(msg) => write!(f, "{}", msg),
         }
@@ -409,42 +452,20 @@ impl QueryResult {
         &self.metrics
     }
 
-    /// Update the parse timing and total time on the metrics.
-    ///
-    /// Used when the parse phase happens outside `execute_ast_internal` (e.g.,
-    /// in `execute_internal_with_config` which parses first, then delegates).
-    #[doc(hidden)]
-    pub fn update_parse_timing(
-        &mut self,
-        parse_time: std::time::Duration,
-        total_time: std::time::Duration,
-    ) {
-        self.metrics.parse_time = parse_time;
-        self.metrics.total_time = total_time;
-    }
-
-    /// Fill in parse and plan timing measured upstream of result assembly.
-    ///
-    /// The cached read path parses and plans in the session layer and only then
-    /// calls into execution, so the assembling function has no way to observe
-    /// either duration. Without this the two fields report zero on every cached
-    /// read — measurements taken and thrown away.
-    #[doc(hidden)]
-    pub fn set_frontend_timing(
-        &mut self,
-        parse_time: std::time::Duration,
-        plan_time: std::time::Duration,
-    ) {
-        self.metrics.parse_time = parse_time;
-        self.metrics.plan_time = plan_time;
-    }
-
     /// Attach execution counters harvested from the executor.
     ///
     /// Takes the shape `Executor::take_counters` returns.
     #[doc(hidden)]
     pub fn set_counters(&mut self, counters: uni_store::CounterSnapshot) {
         self.metrics.apply_counters(&counters);
+    }
+
+    /// Attach the per-reason breakdown of declined rewrites.
+    ///
+    /// Takes the shape `Executor::take_declined_reasons` returns.
+    #[doc(hidden)]
+    pub fn set_declined_reasons(&mut self, reasons: std::collections::BTreeMap<String, u64>) {
+        self.metrics.rewrites_declined_by_reason = reasons;
     }
 }
 
@@ -483,6 +504,7 @@ impl QueryMetrics {
         self.searches_reported = c.searches_reported;
         self.physical_plans = c.physical_plans;
         self.physical_plan_time = Duration::from_nanos(c.planning_nanos);
+        self.rewrites_declined = c.rewrites_declined;
         self.shortest_path_searches = c.shortest_path_searches;
         self.shortest_path_adjacency_reads = c.shortest_path_adjacency_reads;
     }
@@ -499,9 +521,9 @@ impl QueryMetrics {
 /// different value in both, and assigning the value it already has in
 /// neither. An entity created and changed by the same statement reports
 /// only its final state. The properties of a deleted node or relationship
-/// are not counted as removed, as in Neo4j's query statistics. Labels count
+/// are not counted as removed. Labels count
 /// per node they are added to or removed from, and only when the node's
-/// label set changes (Neo4j's `labelsAdded` / `labelsRemoved`). The TCK's
+/// label set changes (`labelsAdded` / `labelsRemoved`). The TCK's
 /// side effects are a graph diff taken by its harness, not these counters.
 #[derive(Debug)]
 pub struct ExecuteResult {

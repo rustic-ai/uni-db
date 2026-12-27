@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.text.*` analogue — text manipulation procedures.
 //!
-//! Mirrors Neo4j's `apoc.text.*` namespace. These are perf-critical
+//! Mirrors APOC's `apoc.text.*` namespace. These are perf-critical
 //! enough to live in `uni-plugin-apoc-core` (Rust) rather than the Lua
 //! `uni-plugin-apoc-ext` companion — string transformations called per
 //! row in large scans would be throughput-fatal across a Lua-host
@@ -12,10 +12,10 @@
 //! `text.distance`, `text.fuzzyMatch`, etc.) land as user demand surfaces.
 //!
 //! Index units are uniform across this module: every position and length is
-//! counted in Unicode scalar values (chars), matching Neo4j/Java. `text.length`
+//! counted in Unicode scalar values (chars), matching APOC/Java. `text.length`
 //! and `text.indexOf` are therefore interchangeable units — `indexOf` used to
 //! return a UTF-8 **byte** offset (Rust's `str::find`), which disagreed with
-//! both `text.length` and Neo4j (`indexOf('cafés','s')` gave 5, not 4).
+//! both `text.length` and APOC (`indexOf('cafés','s')` gave 5, not 4).
 
 use std::sync::OnceLock;
 
@@ -47,22 +47,24 @@ fn binary_str_bool_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("text"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Input string.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("substring"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "String to test against.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Boolean, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -71,15 +73,16 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("text"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: None,
             doc: "Input string.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -89,28 +92,31 @@ fn ternary_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("text"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Input string.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("search"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Substring to find.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("replacement"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Replacement string.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -119,15 +125,16 @@ fn length_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("text"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: None,
             doc: "Input string.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -137,22 +144,24 @@ fn repeat_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("text"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "Input string.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("count"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Int64),
                 default: None,
                 doc: "How many times to repeat.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -162,22 +171,24 @@ fn index_of_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("text"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "String to search in.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("substring"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: "String to find.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -310,6 +321,19 @@ impl ProcedurePlugin for TextProc {
                 let text = str_arg(0)?;
                 let search = str_arg(1)?;
                 let replacement = str_arg(2)?;
+                // The output is up to the product of two arguments. A text that
+                // is over the cap to begin with may keep its length.
+                let grown = text
+                    .matches(search.as_str())
+                    .count()
+                    .saturating_mul(replacement.len().saturating_sub(search.len()))
+                    .saturating_add(text.len());
+                support::reject_over_cap(
+                    "text.replace",
+                    "bytes",
+                    grown as u64,
+                    MAX_SYNTHESIZED_LEN.max(text.len()) as u64,
+                )?;
                 string_result(text.replace(&search, &replacement))
             }
             Self::Trim => string_result(str_arg(0)?.trim().to_owned()),
@@ -351,7 +375,7 @@ impl ProcedurePlugin for TextProc {
             Self::IndexOf => {
                 let haystack = str_arg(0)?;
                 let needle = str_arg(1)?;
-                // Neo4j's `apoc.text.indexOf` returns a CHARACTER index, and
+                // APOC's `apoc.text.indexOf` returns a CHARACTER index, and
                 // `text.length` here already counts characters. `str::find`
                 // reports a UTF-8 byte offset, so convert: count the chars in
                 // the prefix that precedes the match.
@@ -414,5 +438,22 @@ mod tests {
     async fn reverse_handles_unicode() {
         // Reversing by chars (Unicode scalars), not bytes.
         assert_eq!(invoke_one(TextProc::Reverse, vec!["café"]).await, "éfac");
+    }
+
+    #[test]
+    fn replace_over_the_cap_is_refused() {
+        let args = |text: usize, to: usize| {
+            [text, 1, to].map(|n| ColumnarValue::Scalar(ScalarValue::Utf8(Some("a".repeat(n)))))
+        };
+        let replace = |text, to| {
+            TextProc::Replace
+                .invoke(ProcedureContext::default(), &args(text, to))
+                .err()
+                .map(|e| e.code)
+        };
+        assert_eq!(replace(2_000, 2_000), Some(FnError::CODE_RESOURCE_LIMIT));
+        assert_eq!(replace(1_000, 1_000), None);
+        // Not grown, so not synthesized.
+        assert_eq!(replace(MAX_SYNTHESIZED_LEN + 1, 1), None);
     }
 }

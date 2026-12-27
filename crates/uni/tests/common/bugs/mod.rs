@@ -20,6 +20,8 @@ pub mod bytes_maps_projection;
 pub mod bytes_pipeline;
 pub mod collect_plan_vars_join_recovery;
 pub mod deleted_vertex_label_resurrection;
+pub mod distinct_order_by_spill;
+pub mod ephemeral_write_is_typed;
 pub mod graph_projection_tx_visibility;
 pub mod issue115_storage_path_contract;
 pub mod issue116_composite_key_flush;
@@ -53,6 +55,7 @@ pub mod issue_68_type_mismatch;
 pub mod issue_93_bytes_round_trip;
 pub mod locy_is_not_complement_recursion;
 pub mod multivector_search_filter;
+pub mod order_by_memory_limit;
 pub mod pattern_exists_unbound_param;
 pub mod relationship_uniqueness_invariant;
 pub mod repro_233_periodic_cancel_durability;
@@ -253,4 +256,101 @@ pub mod issue_310_fts_score_constant_before_index;
 pub mod locy_similarity_cross_join_scale;
 // #330: a pattern predicate on one side of a join ran once per joined pair.
 pub mod exists_join;
+pub mod expression_walks_reach_everything;
 pub mod pattern_predicate_join_side;
+pub mod predicate_placement;
+// K1 catalog half: a DDL that fails leaves no trace in the catalog.
+pub mod issue_366_catalog_draft;
+// #366: a commit rejected before its WAL segment was written resurrects on recovery.
+pub mod issue_366_rejected_commit_resurrected_resilience;
+// #366 class probes: fork WAL ghost and L0 merge after the WAL commit point.
+pub mod issue_366_class_probes;
+// K3 (#362-#365 class): planners and executors built from scratch lose configuration.
+pub mod issue_362_365_k3_probes;
+// #365: PROFILE's embedded EXPLAIN reads the same cardinality cache as EXPLAIN.
+pub mod issue_365_profile_cardinality;
+// K2 (#362-#365 class): read-only FOREACH, FOREACH-body MERGE, CALL {} write cache.
+pub mod issue_362_365_k2_probes;
+// #362: EXPLAIN index usage through DISTINCT / mutations / UNWIND.
+pub mod issue_362_explain_index_usage;
+// #367: keyed MERGE without ON MATCH reads unflushed props twice.
+pub mod issue_367_keyed_merge_double_read_resilience;
+// SET item visibility within and across clauses, pinned to the reference openCypher behaviour.
+pub mod set_item_visibility;
+// Writes across a per-row (apply) boundary: correlated CALL and its class.
+pub mod apply_write_visibility;
+// #369 class: a CRDT wire payload written from Cypher must be validated.
+pub mod crdt_wire_payload_from_cypher;
+// Catalog id integrity: fork overlay ids, load_schema, schemaless registry, lost pointer.
+pub mod catalog_id_integrity;
+// P3 probe: CRDT actor identity on real write paths.
+pub mod crdt_actor_identity;
+// UniConfig::crdt_decode_mode on a Cypher read of a flushed invalid CRDT.
+pub mod crdt_decode_mode_cypher;
+// #363/#364: PROFILE metrics honesty (unmeasured operators report None).
+pub mod issue_363_364_profile_metrics;
+// K4: #360 subqueries planned per outer row, #361 no TopK under SKIP, F1 probes.
+pub mod issues_360_361_optimizer;
+// K4: decorrelated subqueries against per-row evaluation on random graphs.
+pub mod decorrelation_differential;
+// Expressions that unify a CRDT property with another value (coalesce, CASE, lists, UNION).
+pub mod crdt_type_unification;
+// A declared CRDT property holds its declared form before a flush.
+pub mod crdt_declared_form_in_l0;
+// Timeouts and TTLs that are no point in time (`Duration::MAX`) mean "no limit".
+pub mod extreme_durations;
+pub mod string_storage_matrix;
+
+// Columns nothing above a row-multiplying operator reads are dropped below it (#373).
+pub mod row_evaluated_like_reads;
+pub mod unread_columns;
+
+// Only the engine makes nodes and relationships; a name is what it was bound to.
+pub mod only_the_engine_makes_elements;
+
+// A name that holds a separator is not taken for another name.
+pub mod names_with_separators;
+
+// A returned variable names its column, however it is quoted.
+pub mod quoted_variable_columns;
+
+// Case matters for labels and relationship types, on every route.
+pub mod names_differing_in_case;
+
+// Equal values are one to MERGE, DISTINCT, joins, windows and CASE.
+pub mod equal_values_are_one;
+// A crash between a flush's tables and its manifest, for names no file name holds.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod long_names_crash_recovery;
+
+// Vertex labels held in memory are those of the rows a handle reads.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod labels_follow_the_rows_read_resilience;
+
+// Rows, labels, edges and catalog are of one state across a snapshot restore.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod restore_is_one_step_resilience;
+
+// RENAME PROPERTY and DROP PROPERTY change the stored rows with the catalog.
+#[cfg(all(unix, feature = "failpoints"))]
+pub mod property_change_crash_resilience;
+pub mod property_changes_reach_the_rows;
+
+// A null is one group, however it was stored or computed.
+pub mod nulls_are_one_group;
+
+// Rows are grouped by which node, relationship or path they hold.
+pub mod elements_group_by_identity;
+
+// Every entry point runs a statement the same way: snapshot, rules, limits, clock.
+pub mod one_statement_runner;
+
+// An expression means the same in every clause and over every carrier.
+pub mod one_expression_one_meaning;
+
+// A property is never taken for the identity of an element, whatever its name.
+pub mod properties_named_like_identities;
+
+// The columns the engine derives (`_gen_..`, `__fde_..`) are written by it
+// alone, and follow the properties they are computed from.
+pub mod engine_columns_are_the_engines;

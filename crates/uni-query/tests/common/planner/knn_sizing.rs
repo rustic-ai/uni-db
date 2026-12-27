@@ -30,7 +30,7 @@ async fn planner() -> (QueryPlanner, tempfile::TempDir) {
     }
     sm.add_edge_type("R", vec!["N".into()], vec!["N".into()])
         .unwrap();
-    (QueryPlanner::new(sm.schema()), dir)
+    (uni_query::PlannerEnv::detached(sm.schema()).planner(), dir)
 }
 
 fn plan_debug(planner: &QueryPlanner, cypher: &str) -> String {

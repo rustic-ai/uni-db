@@ -53,8 +53,6 @@ Optimization strategies for queries, indexes, and storage.
 
 </div>
 
-</div>
-
 <div class="feature-card">
 
 ### [Sparse Vectors](sparse-vectors.md)
@@ -73,6 +71,8 @@ Dense + lexical + learned-sparse fusion end to end with BGE-M3.
 
 ### [AI Skill](ai-skill.md)
 Using the packaged `uni-db` skill to drive coding agents against this API.
+
+</div>
 
 </div>
 

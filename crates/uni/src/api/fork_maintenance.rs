@@ -192,7 +192,7 @@ async fn index_builder_tick(weak: &Weak<UniInner>, threshold: u64) -> anyhow::Re
             continue;
         };
         for (label, column, kind) in &index_targets {
-            let dataset_name = format!("vertices_{label}");
+            let dataset_name = uni_store::backend::table_names::vertex_table_name(label);
             let count = scope.fragment_count(&dataset_name);
             if count < threshold {
                 continue;

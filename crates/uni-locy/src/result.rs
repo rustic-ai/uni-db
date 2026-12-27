@@ -235,13 +235,15 @@ pub enum CommandResult {
 /// `metrics` maps each requested metric to its scalar value. The
 /// `n_samples` field reports how many `(prediction, label)` pairs
 /// were retained after joining the rule's PROB column with the
-/// TARGET expression. Bare `ECE` produces a `EceBinningBias`
+/// TARGET expression, and `n_unlabelled` how many joined rows were left
+/// out because their TARGET is null. Bare `ECE` produces a `EceBinningBias`
 /// compile-time warning (surfaced via `LocyResult.compile_warnings`).
 #[derive(Debug, Clone)]
 pub struct ValidationResult {
     pub rule_name: String,
     pub prob_column: String,
     pub n_samples: usize,
+    pub n_unlabelled: usize,
     pub metrics: Vec<(uni_cypher::locy_ast::ValidationMetric, f64)>,
 }
 
@@ -335,7 +337,10 @@ mod confidence_source_tests {
 pub struct CalibrationResult {
     pub model_name: String,
     pub method: crate::calibration::CalibrationMethodKind,
+    /// Labelled rows, split into the fitted part and the holdout.
     pub n_samples: usize,
+    /// Rows left out because their TARGET is null.
+    pub n_unlabelled: usize,
     pub holdout_size: usize,
     pub calibrator: std::sync::Arc<dyn crate::calibration::Calibrator>,
     pub raw_brier: f64,
@@ -359,6 +364,8 @@ pub struct CalibrationResult {
 #[derive(Debug, Clone)]
 pub struct NeuralProvenance {
     pub model_name: String,
+    /// The model's `CREATE MODEL ... VERSION 'string'`, if declared.
+    pub model_version: Option<String>,
     pub raw_probability: f64,
     pub calibrated_probability: Option<f64>,
     pub confidence_band: Option<ConfidenceBand>,

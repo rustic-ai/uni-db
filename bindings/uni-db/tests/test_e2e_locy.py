@@ -591,3 +591,26 @@ ASSUME { CREATE (:Marker {name: 'm'}) } THEN {
     assert _pairs(inner.results[0].rows) == [("A", "B"), ("B", "C")]
     assert _pairs(nested.rows) == [("A", "B"), ("B", "C")]
     assert _pairs(result.rows()) == [("A", "B"), ("B", "C")]
+
+
+def test_abduce_return_raises_parse_error(social_db_populated):
+    """ABDUCE returns candidate modifications, not rows: a RETURN clause is
+    refused at parse time with a message that says what to use instead."""
+    session = social_db_populated.session()
+    with pytest.raises(
+        uni_db.UniParseError, match="ABDUCE does not take a RETURN clause"
+    ):
+        session.locy(
+            FRIENDS_PROGRAM + "ABDUCE NOT friends WHERE a.name = 'Alice' RETURN b"
+        )
+
+
+def test_explain_rule_return_raises_parse_error(social_db_populated):
+    """EXPLAIN RULE returns a derivation tree, not rows: RETURN is refused."""
+    session = social_db_populated.session()
+    with pytest.raises(
+        uni_db.UniParseError, match="EXPLAIN RULE does not take a RETURN clause"
+    ):
+        session.locy(
+            FRIENDS_PROGRAM + "EXPLAIN RULE friends WHERE a.name = 'Alice' RETURN b"
+        )

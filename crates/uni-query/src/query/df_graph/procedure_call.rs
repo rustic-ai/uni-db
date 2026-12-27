@@ -13,12 +13,11 @@
 //! RETURN n.name, label
 //! ```
 
-use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -27,7 +26,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
+use uni_common::arrow_value::{CrdtCodec, encode_column};
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::common::{
@@ -35,6 +36,7 @@ use crate::query::df_graph::common::{
     labels_data_type,
 };
 use crate::query::df_graph::scan::{property_field, resolve_property_type};
+use crate::query::executor::procedure_host::{judge_call, judge_for};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 
 /// Maps a user-provided yield name to a canonical name.
@@ -153,14 +155,16 @@ fn expand_node_yield_fields(
     }
 }
 
-/// Build an output `Field` for a yield based on a signature field, using
-/// the user's output name (alias or yield name) and preserving the
-/// signature field's data type, nullability, and metadata.
-/// Whether a procedure output field carries an entity's identity (a vid or an
-/// eid) rather than a value: node-shaped yield metadata, or an id column name.
+/// Whether the `UInt64`s of a procedure output field are ids, not numbers.
+///
+/// They are in a field with node-shaped yield metadata, in one named as an id
+/// column, and in one whose type is that of a node, a relationship or a path
+/// ([`uni_common::arrow_value::is_element_type`]). The ids of elements a
+/// procedure makes up are past `i64::MAX`, which a number must not be.
 pub(crate) fn is_identity_field(field: &Field) -> bool {
     let name = field.name();
-    field.metadata().contains_key("_yield_kind")
+    uni_common::arrow_value::is_element_type(field.data_type())
+        || field.metadata().contains_key("_yield_kind")
         || matches!(name.as_str(), "_vid" | "_eid")
         || name.ends_with("._vid")
         || name.ends_with("._eid")
@@ -168,29 +172,54 @@ pub(crate) fn is_identity_field(field: &Field) -> bool {
 
 /// The planned field for a declared procedure output.
 ///
-/// A plain `UInt64` *value* yield is planned as a Cypher value
-/// (`LargeBinary`), and [`widen_unsigned_yields`] converts its column: Cypher
-/// has one, signed, integer type, so an unsigned value past `i64::MAX` is the
-/// float it is. Read with `as i64` it wrapped, and `u64::MAX` came back as
-/// `-1`. An identity field keeps `UInt64` (see [`is_identity_field`]).
+/// A yield the engine would read as something else than the procedure means
+/// ([`uni_plugin::convert::engine_type`]) is planned as a Cypher value
+/// (`LargeBinary`), and [`encode_yields`] converts its column. `Binary` is
+/// bytes, where the engine has a CRDT. A `UInt64` is a number, where the
+/// engine has an id: one past `i64::MAX`, which no Cypher integer holds, is
+/// refused; read as an id, `u64::MAX` came back as `-1`. An identity field
+/// keeps its type (see [`is_identity_field`]).
 fn field_from_signature(col_name: &str, sig_field: &Field) -> Field {
-    let data_type = match sig_field.data_type() {
-        DataType::UInt64 if !is_identity_field(sig_field) => DataType::LargeBinary,
-        other => other.clone(),
+    let data_type = if is_identity_field(sig_field) {
+        sig_field.data_type().clone()
+    } else {
+        uni_plugin::convert::engine_type(sig_field.data_type())
     };
     let mut new_field = Field::new(col_name, data_type, sig_field.is_nullable());
     if !sig_field.metadata().is_empty() {
-        new_field = new_field.with_metadata(sig_field.metadata().clone());
+        let mut metadata = sig_field.metadata().clone();
+        if new_field.data_type() != sig_field.data_type() {
+            // The bytes are encoded now.
+            metadata.remove("uni_raw_bytes");
+        }
+        new_field = new_field.with_metadata(metadata);
     }
     new_field
 }
 
-/// Converts each `UInt64` column the plan types as a Cypher value (a plain
-/// unsigned yield, see [`field_from_signature`]) into that Cypher value: an
-/// integer while it fits, the float it is past `i64::MAX`.
-fn widen_unsigned_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<RecordBatch> {
+/// Converts each column the plan types as a Cypher value, though its own type
+/// is another ([`field_from_signature`]), into those values.
+///
+/// `yield_items` are the projected yields, in the order of the columns; an
+/// error names the output by the name the procedure gives it.
+///
+/// # Errors
+///
+/// As [`uni_plugin::convert::engine_column`].
+fn encode_yields(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    procedure_name: &str,
+    yield_items: &[(String, Option<String>)],
+) -> DFResult<RecordBatch> {
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, engine_column};
+
+    let callee = Callee::new(CalleeKind::Procedure, procedure_name);
     let planned_as_value = |col: &ArrayRef, planned: &Field| {
-        col.data_type() == &DataType::UInt64 && planned.data_type() == &DataType::LargeBinary
+        planned.data_type() == &DataType::LargeBinary
+            && col.data_type() != &DataType::LargeBinary
+            && !uni_common::arrow_value::is_raw_bytes(planned)
+            && uni_plugin::convert::engine_type(col.data_type()) == DataType::LargeBinary
     };
     if batch.num_columns() != schema.fields().len()
         || !batch
@@ -204,30 +233,26 @@ fn widen_unsigned_yields(batch: RecordBatch, schema: &SchemaRef) -> DFResult<Rec
     let batch_schema = batch.schema();
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
-    for ((col, field), planned) in batch
+    for (index, ((col, field), planned)) in batch
         .columns()
         .iter()
         .zip(batch_schema.fields())
         .zip(schema.fields())
+        .enumerate()
     {
         if !planned_as_value(col, planned) {
             fields.push(field.as_ref().clone());
             columns.push(Arc::clone(col));
             continue;
         }
-        let unsigned = col
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| exec_err("UInt64 column is not a UInt64Array"))?;
-        let values: arrow_array::LargeBinaryArray = unsigned
-            .iter()
-            .map(|v| v.map(|v| uni_common::cypher_value_codec::encode(&Value::from(v))))
-            .collect();
         fields.push(
             Field::new(field.name(), DataType::LargeBinary, true)
-                .with_metadata(field.metadata().clone()),
+                .with_metadata(planned.metadata().clone()),
         );
-        columns.push(Arc::new(values));
+        let output = yield_items
+            .get(index)
+            .map_or(field.name(), |(name, _)| name);
+        columns.push(engine_column(col, &callee, Slot::Output(output))?);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_err)
 }
@@ -246,11 +271,15 @@ pub struct GraphProcedureCallExec {
     /// Argument expressions from the CALL clause.
     arguments: Vec<Expr>,
 
+    /// What of the call was authorized with the statement; the rest is judged
+    /// when it runs.
+    judged: crate::authz::CallJudged,
+
     /// Yield items: (original_name, optional_alias).
     yield_items: Vec<(String, Option<String>)>,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Outer values from correlated context (e.g. MATCH variables).
     outer_values: HashMap<String, Value>,
@@ -266,6 +295,10 @@ pub struct GraphProcedureCallExec {
 
     /// Execution metrics.
     metrics: ExecutionPlanMetricsSet,
+
+    /// The physical form of each argument the constant evaluator does not
+    /// cover (`None` for one it does); empty when every argument is covered.
+    compiled_arguments: Vec<Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>>,
 }
 
 impl fmt::Debug for GraphProcedureCallExec {
@@ -284,7 +317,7 @@ impl GraphProcedureCallExec {
         procedure_name: String,
         arguments: Vec<Expr>,
         yield_items: Vec<(String, Option<String>)>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         outer_values: HashMap<String, Value>,
         target_properties: HashMap<String, Vec<String>>,
     ) -> Self {
@@ -307,7 +340,30 @@ impl GraphProcedureCallExec {
             schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            compiled_arguments: Vec::new(),
+            judged: crate::authz::CallJudged::WithStatement {
+                constant: Vec::new(),
+            },
         }
+    }
+
+    /// Attach the physical form of the arguments the constant evaluator does
+    /// not cover (`None` for one it does), compiled by the physical planner.
+    #[must_use]
+    pub fn with_compiled_arguments(
+        mut self,
+        compiled: Vec<Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>>,
+    ) -> Self {
+        self.compiled_arguments = compiled;
+        self
+    }
+
+    /// Say what of the call was judged with the statement. Without it no
+    /// argument was, and each is judged when the call runs.
+    #[must_use]
+    pub fn with_judged(mut self, judged: crate::authz::CallJudged) -> Self {
+        self.judged = judged;
+        self
     }
 
     /// Build the output schema based on the procedure's plugin signature
@@ -461,13 +517,13 @@ pub(crate) fn value_type_to_arrow(vt: &uni_algo::algo::procedures::ValueType) ->
         | ValueType::Node
         | ValueType::Relationship
         | ValueType::Path
-        | ValueType::Any => DataType::Utf8,
+        | ValueType::Any => DataType::LargeBinary,
     }
 }
 
 /// The output field for an algorithm yield named `name` of type `vt`.
 ///
-/// A list, map or path yield is a `LargeBinary` CypherValue column tagged
+/// A list, map, path or untyped yield is a `LargeBinary` CypherValue column tagged
 /// `cv_encoded`, the engine's representation of a dynamic value, so every
 /// consumer (`size()`, `UNWIND`, indexing, `IN`, comparison) sees the value
 /// itself. A node or relationship yield carries the entity's id and is an
@@ -477,7 +533,7 @@ pub(crate) fn value_type_to_arrow(vt: &uni_algo::algo::procedures::ValueType) ->
 pub(crate) fn algo_yield_field(name: &str, vt: &uni_algo::algo::procedures::ValueType) -> Field {
     use uni_algo::algo::procedures::ValueType;
     match vt {
-        ValueType::List | ValueType::Map | ValueType::Path => {
+        ValueType::List | ValueType::Map | ValueType::Path | ValueType::Any => {
             Field::new(name.to_owned(), DataType::LargeBinary, true).with_metadata(HashMap::from([
                 ("cv_encoded".to_owned(), "true".to_owned()),
             ]))
@@ -498,7 +554,9 @@ fn procedure_value_type_to_arrow(
         ProcedureValueType::Integer => DataType::Int64,
         ProcedureValueType::Float | ProcedureValueType::Number => DataType::Float64,
         ProcedureValueType::Boolean => DataType::Boolean,
-        ProcedureValueType::String | ProcedureValueType::Any => DataType::Utf8,
+        ProcedureValueType::String => DataType::Utf8,
+        // An untyped output keeps each value as it is, tagged.
+        ProcedureValueType::Any => DataType::LargeBinary,
     }
 }
 
@@ -546,28 +604,69 @@ impl ExecutionPlan for GraphProcedureCallExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
-        // Evaluate arguments upfront (outer_values provides MATCH-bound variables)
+        // Evaluate arguments upfront (outer_values provides MATCH-bound
+        // variables). A function call resolves as in the row evaluator: a
+        // built-in, then a plugin scalar (the session registry in scope, then
+        // the instance registry), then a custom function.
+        let instance = self.graph_ctx.plugin_registry().cloned();
+        let custom = self
+            .graph_ctx
+            .parent_executor()
+            .and_then(|e| e.custom_function_registry.clone());
+        let functions = |name: &str, args: &[&Value]| {
+            crate::query::df_udfs_plugin::find_plugin_scalar(instance.as_ref(), name)
+                .map(|entry| {
+                    crate::query::df_udfs_plugin::invoke_plugin_scalar_row(&entry, name, args)
+                })
+                .or_else(|| {
+                    custom.as_ref().and_then(|r| r.get(name)).map(|f| {
+                        let args: Vec<Value> = args.iter().map(|&arg| arg.clone()).collect();
+                        f(&args).map_err(anyhow::Error::new)
+                    })
+                })
+        };
         let mut evaluated_args = Vec::with_capacity(self.arguments.len());
-        for arg in &self.arguments {
-            evaluated_args.push(evaluate_simple_expr(arg, &self.params, &self.outer_values)?);
+        for (i, arg) in self.arguments.iter().enumerate() {
+            let value = match self.compiled_arguments.get(i).and_then(Option::as_ref) {
+                // Compiled as a `RETURN` expression: evaluate it over one row
+                // with no columns.
+                Some(expr) => {
+                    let one_row = RecordBatch::try_new_with_options(
+                        Arc::new(Schema::empty()),
+                        Vec::new(),
+                        &arrow_array::RecordBatchOptions::new().with_row_count(Some(1)),
+                    )
+                    .map_err(arrow_err)?;
+                    let column = expr.evaluate(&one_row)?.into_array(1)?;
+                    uni_store::storage::arrow_convert::arrow_to_value(column.as_ref(), 0, None)
+                        .map_err(|e| {
+                            datafusion::error::DataFusionError::Execution(format!(
+                                "Procedure '{}': argument {}: {e}",
+                                self.procedure_name,
+                                i + 1
+                            ))
+                        })?
+                }
+                None => evaluate_simple_expr(arg, &self.params, &self.outer_values, &functions)?,
+            };
+            evaluated_args.push(value);
         }
 
-        Ok(Box::pin(ProcedureCallStream::new(
+        Ok(meter.output(Box::pin(ProcedureCallStream::new(
             self.graph_ctx.clone(),
             self.procedure_name.clone(),
-            evaluated_args,
+            (evaluated_args, self.judged.clone()),
             self.yield_items.clone(),
             self.target_properties.clone(),
             self.schema.clone(),
-            metrics,
             // #261. The buffered path holds every batch a plugin yields and
             // then concatenates them, so the parts and the whole are live at
             // once -- and a procedure's output size is the plugin's business,
             // not this operator's, which is exactly the case for counting it.
             Arc::clone(context.memory_pool()),
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -607,38 +706,52 @@ struct ProcedureCallStream {
     graph_ctx: Arc<GraphExecutionContext>,
     procedure_name: String,
     evaluated_args: Vec<Value>,
+    judged: crate::authz::CallJudged,
     yield_items: Vec<(String, Option<String>)>,
     target_properties: HashMap<String, Vec<String>>,
     schema: SchemaRef,
     state: ProcedureCallState,
-    metrics: BaselineMetrics,
     /// Pool the per-dispatch reservation is registered against (#261). Held as
     /// the pool rather than a reservation because the dispatch future is
     /// `'static` and cannot borrow one from the stream.
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
 
+/// Warns of the names a reading procedure is given that the catalog has only in
+/// another case.
+///
+/// Such a procedure answers for an unknown label with no rows.
+fn warn_of_unknown_names(graph_ctx: &GraphExecutionContext, procedure: &str, args: &[Value]) {
+    let storage = graph_ctx.storage();
+    let names = judge_for(graph_ctx.procedure_registry(), storage).read_by_call(procedure, args);
+    let schema = storage.schema_manager().schema();
+    for name in names.labels() {
+        graph_ctx.warn_of_unknown_label(&schema, name);
+    }
+    for name in names.rel_types() {
+        graph_ctx.warn_of_unknown_edge_type(&schema, name);
+    }
+}
+
 impl ProcedureCallStream {
-    #[expect(clippy::too_many_arguments, reason = "threading the pool for #261")]
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
         procedure_name: String,
-        evaluated_args: Vec<Value>,
+        (evaluated_args, judged): (Vec<Value>, crate::authz::CallJudged),
         yield_items: Vec<(String, Option<String>)>,
         target_properties: HashMap<String, Vec<String>>,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Self {
         Self {
             graph_ctx,
             procedure_name,
             evaluated_args,
+            judged,
             yield_items,
             target_properties,
             schema,
             state: ProcedureCallState::Init,
-            metrics,
             pool,
         }
     }
@@ -648,8 +761,13 @@ impl Stream for ProcedureCallStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
+        let plugins = self.graph_ctx.plugin_context().clone();
+        plugins.sync_scope(|| self.poll_call(cx))
+    }
+}
+
+impl ProcedureCallStream {
+    fn poll_call(&mut self, cx: &mut Context<'_>) -> Poll<Option<DFResult<RecordBatch>>> {
         loop {
             let state = std::mem::replace(&mut self.state, ProcedureCallState::Done);
 
@@ -658,6 +776,7 @@ impl Stream for ProcedureCallStream {
                     let graph_ctx = self.graph_ctx.clone();
                     let procedure_name = self.procedure_name.clone();
                     let evaluated_args = self.evaluated_args.clone();
+                    let judged = self.judged.clone();
                     let yield_items = self.yield_items.clone();
                     let target_properties = self.target_properties.clone();
                     let schema = self.schema.clone();
@@ -667,6 +786,20 @@ impl Stream for ProcedureCallStream {
                         let reservation =
                             MemoryConsumer::new("GraphProcedureCallExec").register(&pool);
                         graph_ctx.check_timeout().map_err(exec_err)?;
+                        judge_call(
+                            graph_ctx.procedure_registry(),
+                            graph_ctx.storage(),
+                            &procedure_name,
+                            &judged,
+                            &evaluated_args,
+                        )
+                        .map_err(|e| {
+                            crate::typed_error::df_error_with(
+                                format!("Procedure '{procedure_name}': {e}"),
+                                e,
+                            )
+                        })?;
+                        warn_of_unknown_names(&graph_ctx, &procedure_name, &evaluated_args);
 
                         // DF-4 streaming lift: an algorithm provider (procedure-
                         // table miss + algorithm-registry hit) is forwarded
@@ -705,8 +838,6 @@ impl Stream for ProcedureCallStream {
                 ProcedureCallState::Executing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(ProcStep::Single(batch))) => {
                         self.state = ProcedureCallState::Done;
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         return Poll::Ready(batch.map(Ok));
                     }
                     Poll::Ready(Ok(ProcStep::Stream(stream))) => {
@@ -723,7 +854,6 @@ impl Stream for ProcedureCallStream {
                 },
                 ProcedureCallState::Draining(mut stream) => match stream.as_mut().poll_next(cx) {
                     Poll::Ready(Some(Ok(batch))) => {
-                        self.metrics.record_output(batch.num_rows());
                         self.state = ProcedureCallState::Draining(stream);
                         return Poll::Ready(Some(Ok(batch)));
                     }
@@ -853,7 +983,7 @@ async fn execute_algorithm_provider(
     schema: &SchemaRef,
     reservation: MemoryReservation,
 ) -> DFResult<Option<RecordBatch>> {
-    let stream = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args)?;
+    let stream = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args, yield_items)?;
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
 }
 
@@ -862,19 +992,24 @@ async fn execute_algorithm_provider(
 /// Shared by the buffered path ([`execute_algorithm_provider`]) and the
 /// streaming path ([`execute_algorithm_provider_streaming`], proposal §6 DF-4):
 /// builds the positional `config_json`, snapshots L0 for read-your-writes
-/// visibility, and starts the provider. Neither finalization nor projection is
+/// visibility, starts the provider and holds its batches to the outputs it
+/// declares ([`DeclaredOutputs`]). Neither finalization nor projection is
 /// applied here.
 fn run_algorithm_provider_raw(
     graph_ctx: &GraphExecutionContext,
     procedure_name: &str,
     entry: &uni_plugin::registry::AlgorithmEntry,
     args: &[Value],
+    yield_items: &[(String, Option<String>)],
 ) -> DFResult<SendableRecordBatchStream> {
     // Positional JSON array — the provider `config_json` contract.
-    let json_args: Vec<serde_json::Value> = args
+    let json_args = args
         .iter()
-        .map(|v| serde_json::Value::from(v.clone()))
-        .collect();
+        .map(|v| uni_plugin::convert::value_json(v.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e)
+        })?;
     let config_json = serde_json::Value::Array(json_args).to_string();
 
     // L0 snapshot for read-your-writes visibility, mirroring the
@@ -886,7 +1021,7 @@ fn run_algorithm_provider_raw(
     let resolver = Some(crate::procedures_plugin::algo::guest_graph_resolver(
         crate::query::executor::procedure_host::QueryProcedureHost::from_graph_ctx(graph_ctx),
     ));
-    crate::procedures_plugin::algo::run_algorithm_provider(
+    let stream = crate::procedures_plugin::algo::run_algorithm_provider(
         entry,
         Arc::clone(graph_ctx.storage()),
         l0_mgr,
@@ -895,8 +1030,15 @@ fn run_algorithm_provider_raw(
         resolver,
     )
     .map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Algorithm '{procedure_name}': {e}"))
-    })
+        crate::typed_error::df_error_with(format!("Algorithm '{procedure_name}': {e}"), e)
+    })?;
+    let named = yield_items.iter().map(|(name, _)| name);
+    Ok(DeclaredOutputs::new(
+        procedure_name,
+        &entry.provider.signature().output_fields,
+        named,
+    )
+    .convert_stream(stream))
 }
 
 /// Streams an [`AlgorithmProvider`]'s batches **incrementally** (proposal §6,
@@ -918,13 +1060,13 @@ fn execute_algorithm_provider_streaming(
 ) -> DFResult<SendableRecordBatchStream> {
     use futures::StreamExt;
 
-    let raw = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args)?;
+    let raw = run_algorithm_provider_raw(graph_ctx, procedure_name, entry, args, yield_items)?;
     let yield_items = yield_items.to_vec();
     let procedure_name = procedure_name.to_string();
     let planned = schema.clone();
     let projected = raw.map(move |item| {
         item.and_then(|batch| project_procedure_batch(batch, &yield_items, &procedure_name))
-            .and_then(|batch| widen_unsigned_yields(batch, &planned))
+            .and_then(|batch| encode_yields(batch, &planned, &procedure_name, &yield_items))
     });
     Ok(Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema.clone(), projected),
@@ -954,20 +1096,10 @@ async fn execute_plugin_procedure(
     schema: &SchemaRef,
     reservation: MemoryReservation,
 ) -> DFResult<Option<RecordBatch>> {
-    use datafusion::logical_expr::ColumnarValue;
-
-    // Convert Cypher values into ColumnarValue scalars per the plugin's
-    // declared signature. Currently a straightforward 1:1 mapping over
-    // primitive types; richer Cypher types (Node/Edge/Path/Vector) flow
-    // through `ArgType::CypherValue` once those plugin authoring forms
-    // land.
-    let mut columnar_args: Vec<ColumnarValue> = Vec::with_capacity(args.len());
-    for v in args {
-        columnar_args.push(value_to_columnar(v).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Procedure '{procedure_name}': argument conversion failed: {e}"
-            ))
-        })?);
+    let columnar_args = procedure_call_args(entry, args, procedure_name)?;
+    if let Some(none) = skipped_for_null(entry, &columnar_args) {
+        return finalize_procedure_stream(none, procedure_name, yield_items, schema, reservation)
+            .await;
     }
 
     let mut host =
@@ -991,12 +1123,177 @@ async fn execute_plugin_procedure(
     // The host + principal -> ProcedureContext construction is
     // consolidated in `uni_plugin::host::build_procedure_context`.
     let principal = crate::current_principal();
-    let ctx = uni_plugin::host::build_procedure_context(&host, principal.as_deref());
+    let ctx = caller_procedure_context(
+        uni_plugin::host::build_procedure_context(&host, principal.as_deref()),
+        graph_ctx.deadline_for_host(),
+    );
     let stream = entry.procedure.invoke(ctx, &columnar_args).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Procedure '{procedure_name}': {e}"))
+        crate::typed_error::df_error_with(format!("Procedure '{procedure_name}': {e}"), e)
     })?;
+    let named = yield_items.iter().map(|(name, _)| name);
+    let stream =
+        DeclaredOutputs::new(procedure_name, &entry.signature.yields, named).convert_stream(stream);
 
     finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
+}
+
+/// Completes a procedure's context with the rest of the caller's session
+/// context: its session-scoped plugin registry and the time left before
+/// `deadline`.
+///
+/// A procedure that runs Cypher on the caller's behalf (`uni.periodic.*`)
+/// passes these on with the principal, so those statements resolve the
+/// caller's plugins and finish within the caller's deadline.
+pub(crate) fn caller_procedure_context(
+    mut ctx: uni_plugin::traits::procedure::ProcedureContext<'_>,
+    deadline: Option<std::time::Instant>,
+) -> uni_plugin::traits::procedure::ProcedureContext<'_> {
+    if let Some(registry) = crate::PluginContext::current().session {
+        ctx = ctx.with_session_registry(registry);
+    }
+    if let Some(deadline) = deadline {
+        ctx = ctx.with_deadline(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+    ctx
+}
+
+/// The outputs a procedure or an algorithm declares, and which of them a call
+/// reads.
+///
+/// The one check of what a callee returns against what it declares, for the
+/// vectorized and the row engine alike ([`uni_plugin::convert`]).
+#[derive(Clone)]
+pub(crate) struct DeclaredOutputs {
+    procedure: String,
+    fields: Vec<Field>,
+    /// The outputs the call names; empty for all of them.
+    named: Vec<String>,
+}
+
+impl DeclaredOutputs {
+    /// The declared outputs `fields` of `procedure`, of which a call reads
+    /// `named`, or all when it names none.
+    pub(crate) fn new<'a>(
+        procedure: &str,
+        fields: &[Field],
+        named: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        Self {
+            procedure: procedure.to_owned(),
+            fields: fields.to_vec(),
+            named: named.into_iter().cloned().collect(),
+        }
+    }
+
+    fn declared(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|y| y.name() == name)
+    }
+
+    /// Whether the callee expands a yield into the columns of an entity, which
+    /// then have other names than the declaration (the search procedures).
+    fn expands_entities(&self) -> bool {
+        self.fields.iter().any(|f| {
+            f.metadata()
+                .get("_yield_kind")
+                .is_some_and(|kind| kind == "node_vid_source")
+        })
+    }
+
+    /// `batch` with every declared column in its declared type.
+    ///
+    /// A narrower integer is widened, an integral float converted to a declared
+    /// integer; a value the declared type cannot represent exactly (a fractional
+    /// float under a declared `Int64`) or of a type that never converts is a
+    /// `TypeError` naming the procedure and the output, never truncated or turned
+    /// into NULL. Columns the signature does not declare (a search procedure's
+    /// expanded entity columns) and yields declared `LargeBinary` (a dynamic
+    /// value) pass through.
+    ///
+    /// # Errors
+    ///
+    /// The conversion error of the first output that does not convert;
+    /// `TypeError: InvalidReturnValue` for a declared output the call reads
+    /// and `batch` has no column for, which would read as NULL.
+    pub(crate) fn convert(&self, batch: RecordBatch) -> DFResult<RecordBatch> {
+        use uni_plugin::convert::{Callee, CalleeKind, convert_output_array};
+
+        let callee = Callee::new(CalleeKind::Procedure, &self.procedure);
+        let schema = batch.schema();
+        if !self.expands_entities() {
+            let absent = self.fields.iter().map(Field::name).find(|name| {
+                (self.named.is_empty() || self.named.contains(name))
+                    && schema.index_of(name).is_err()
+            });
+            if let Some(absent) = absent {
+                let returned: Vec<&str> =
+                    schema.fields().iter().map(|f| f.name().as_str()).collect();
+                return Err(uni_plugin::convert::refusal_error(format!(
+                    "TypeError: InvalidReturnValue - {callee} declares the output `{absent}` but \
+                     returned no column of that name; it returned: {}",
+                    returned.join(", ")
+                )));
+            }
+        }
+        let mut changed = false;
+        let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+        for (field, column) in schema.fields().iter().zip(batch.columns()) {
+            let declared = self
+                .declared(field.name())
+                .map(|y| y.data_type())
+                .filter(|t| *t != field.data_type() && **t != DataType::LargeBinary);
+            match declared {
+                Some(target) => {
+                    let converted = convert_output_array(column, target, field.name(), &callee)?;
+                    fields.push(field.as_ref().clone().with_data_type(target.clone()));
+                    columns.push(converted);
+                    changed = true;
+                }
+                None => {
+                    fields.push(field.as_ref().clone());
+                    columns.push(Arc::clone(column));
+                }
+            }
+        }
+        if !changed {
+            return Ok(batch);
+        }
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )
+        .map_err(arrow_err)
+    }
+
+    /// [`Self::convert`] over every batch of the callee's result stream.
+    fn convert_stream(self, stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        use futures::StreamExt;
+
+        let input_schema = stream.schema();
+        // The stream's schema with every declared yield at its declared type.
+        let fields: Vec<Field> = input_schema
+            .fields()
+            .iter()
+            .map(|f| {
+                match self
+                    .declared(f.name())
+                    .map(|y| y.data_type())
+                    .filter(|t| **t != DataType::LargeBinary)
+                {
+                    Some(t) => f.as_ref().clone().with_data_type(t.clone()),
+                    None => f.as_ref().clone(),
+                }
+            })
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            input_schema.metadata().clone(),
+        ));
+        let converted = stream.map(move |item| item.and_then(|batch| self.convert(batch)));
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, converted),
+        )
+    }
 }
 
 /// Drain a plugin's result stream into a single, yield-projected batch.
@@ -1032,9 +1329,10 @@ async fn finalize_procedure_stream(
     let mut footprint = crate::query::df_graph::common::BatchFootprint::new();
     while let Some(item) = stream.next().await {
         let batch = item.map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Procedure '{procedure_name}' stream error: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Procedure '{procedure_name}' stream error: {e}"),
+                e,
+            )
         })?;
         reservation.try_grow(footprint.add(&batch))?;
         batches.push(batch);
@@ -1067,10 +1365,15 @@ async fn finalize_procedure_stream(
     }
 
     let projected = project_procedure_batch(combined, yield_items, procedure_name)?;
-    widen_unsigned_yields(projected, schema).map(Some)
+    encode_yields(projected, schema, procedure_name, yield_items).map(Some)
 }
 
-/// Projects one procedure-output batch onto the requested `YIELD` columns.
+/// Projects one procedure-output batch onto the requested `YIELD` columns,
+/// each under the name the `YIELD` gives it.
+///
+/// A caller that reads columns by name finds an aliased one only under its
+/// alias: `CALL uni.schema.labels() YIELD label AS l` after another clause read
+/// NULL for every `l` while the column was still called `label`.
 ///
 /// Deterministic per-batch (the provider's output schema is constant), so it is
 /// reused by both the buffered [`finalize_procedure_stream`] and the streaming
@@ -1078,6 +1381,10 @@ async fn finalize_procedure_stream(
 /// planner schema or the yields are the identity, otherwise a by-name column
 /// reprojection. Factoring it out lets the streaming path apply the same
 /// projection to each batch without buffering the whole result.
+///
+/// Each column takes its output name, the alias when there is one: a per-row
+/// call (`Apply`) reads the batch by column name, so `YIELD type AS t` left
+/// under the name `type` was NULL there.
 fn project_procedure_batch(
     batch: RecordBatch,
     yield_items: &[(String, Option<String>)],
@@ -1086,230 +1393,197 @@ fn project_procedure_batch(
     // Identity passthrough: the yields already name the batch's columns in order.
     if yield_items.is_empty()
         || (yield_items.len() == batch.num_columns()
-            && yield_items
-                .iter()
-                .zip(batch.schema().fields().iter())
-                .all(|((name, _alias), field)| name == field.name()))
+            && yield_items.iter().zip(batch.schema().fields().iter()).all(
+                |((name, alias), field)| {
+                    name == field.name() && alias.as_ref().is_none_or(|a| a == name)
+                },
+            ))
     {
         return Ok(batch);
     }
 
     let mut projected_cols: Vec<ArrayRef> = Vec::with_capacity(yield_items.len());
     let mut projected_fields: Vec<Field> = Vec::with_capacity(yield_items.len());
-    for (name, _alias) in yield_items {
+    for (name, alias) in yield_items {
         let idx = batch.schema().index_of(name).map_err(|_| {
             datafusion::error::DataFusionError::Execution(format!(
                 "Procedure '{procedure_name}': YIELD column `{name}` not in plugin output schema"
             ))
         })?;
         projected_cols.push(batch.column(idx).clone());
-        projected_fields.push(batch.schema().field(idx).clone());
+        let field = batch.schema().field(idx).clone();
+        projected_fields.push(match alias {
+            Some(alias) => field.with_name(alias),
+            None => field,
+        });
     }
     let projected_schema = Arc::new(Schema::new(projected_fields));
     RecordBatch::try_new(projected_schema, projected_cols).map_err(arrow_err)
 }
 
-/// Convert a [`uni_common::Value`] into a DataFusion
-/// [`datafusion::logical_expr::ColumnarValue`] scalar, suitable for
-/// passing to a plugin procedure's `invoke()`.
-pub(crate) fn value_to_columnar(
-    v: &Value,
-) -> Result<datafusion::logical_expr::ColumnarValue, String> {
+/// Convert evaluated procedure arguments to the scalars the procedure's
+/// `invoke()` receives, under the plugin-boundary contract
+/// ([`uni_plugin::convert`]).
+///
+/// An argument declared `Primitive(T)` arrives as a `T` scalar: an integer
+/// where a float is declared is widened, an integral float where an integer is
+/// declared is converted, and a value `T` cannot represent exactly (2.5 for an
+/// integer, an integer past 2^53 for a float) or of a type that never converts
+/// (a string, a list) is a `TypeError` naming the procedure and the argument.
+/// An argument declared `CypherValue` (or `Vector`, or past the declared list)
+/// travels as [`dynamic_scalar`](uni_plugin::convert::dynamic_scalar) encodes it.
+///
+/// # Errors
+///
+/// The conversion error of the first argument that does not convert.
+fn procedure_args_to_columnar(
+    signature: &uni_plugin::traits::procedure::ProcedureSignature,
+    args: &[Value],
+    procedure_name: &str,
+) -> DFResult<Vec<datafusion::logical_expr::ColumnarValue>> {
     use datafusion::logical_expr::ColumnarValue;
-    use datafusion::scalar::ScalarValue;
+    use uni_plugin::convert::{Callee, CalleeKind, Slot, dynamic_scalar, value_to_declared};
+    use uni_plugin::traits::scalar::ArgType;
 
-    let scalar = match v {
-        Value::Null => ScalarValue::Null,
-        Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
-        Value::Int(i) => ScalarValue::Int64(Some(*i)),
-        Value::Float(f) => ScalarValue::Float64(Some(*f)),
-        Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
-        Value::Bytes(b) => ScalarValue::Binary(Some(b.clone())),
-        other => {
-            // Encode complex Cypher values (List, Map, Vector, Node,
-            // Edge, …) as LargeBinary JSON bytes so the plugin path can
-            // forward them losslessly. Plugins that need to consume
-            // these (e.g., the `uni.algo.*` adapter) deserialize back
-            // to `serde_json::Value`. Scalars take the direct path
-            // above so primitive-typed plugins stay zero-copy.
-            let json = serde_json::to_vec(other)
-                .map_err(|e| format!("plugin arg encoding failed for {other:?}: {e}"))?;
-            ScalarValue::LargeBinary(Some(json))
-        }
-    };
-    Ok(ColumnarValue::Scalar(scalar))
+    let callee = Callee::new(CalleeKind::Procedure, procedure_name);
+    args.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            // A trailing variadic argument declares every argument past it.
+            let declared = signature.args.get(i).or_else(|| {
+                signature
+                    .args
+                    .last()
+                    .filter(|a| matches!(a.ty, ArgType::Variadic(_)))
+            });
+            let ty = declared.map(|a| match &a.ty {
+                ArgType::Variadic(inner) => inner.as_ref(),
+                other => other,
+            });
+            match (declared, ty) {
+                (Some(a), Some(ArgType::Primitive(target))) => {
+                    value_to_declared(v, target, &callee, Slot::NamedArg(i, a.name.as_str()))
+                        .map(ColumnarValue::Scalar)
+                }
+                _ => Ok(ColumnarValue::Scalar(dynamic_scalar(v))),
+            }
+        })
+        .collect()
+}
+
+/// The arguments the procedure of `entry` is invoked with for a call written
+/// with `args`: each converted to its declared type, an omitted one as its
+/// declared default.
+///
+/// Both the vectorized and the row engine call this, so a procedure sees the
+/// same scalars from either.
+///
+/// # Errors
+///
+/// A number of arguments the signature excludes (the planner has refused it
+/// before, for a statement it knew the procedure of); the conversion error of
+/// the first argument that does not convert.
+pub(crate) fn procedure_call_args(
+    entry: &uni_plugin::registry::ProcedureEntry,
+    args: &[Value],
+    procedure_name: &str,
+) -> DFResult<Vec<datafusion::logical_expr::ColumnarValue>> {
+    use uni_plugin::convert::{Callee, CalleeKind};
+
+    let declared = &entry.signature.args;
+    let checked = !entry.procedure.checks_argument_count();
+    if checked {
+        let callee = Callee::new(CalleeKind::Procedure, procedure_name);
+        uni_plugin::call::check_named_count(&callee, declared, args.len())
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+    }
+    let mut columnar = procedure_args_to_columnar(&entry.signature, args, procedure_name)?;
+    if checked {
+        columnar.extend(uni_plugin::call::omitted_arguments(declared, args.len())?);
+    }
+    Ok(columnar)
+}
+
+/// The result of a call the null policy of `entry` leaves out, if it does:
+/// no rows, in the declared yields.
+///
+/// Under [`NullHandling::PropagateNulls`] a procedure is not invoked with a
+/// `NULL` argument.
+///
+/// [`NullHandling::PropagateNulls`]: uni_plugin::traits::scalar::NullHandling::PropagateNulls
+pub(crate) fn skipped_for_null(
+    entry: &uni_plugin::registry::ProcedureEntry,
+    args: &[datafusion::logical_expr::ColumnarValue],
+) -> Option<SendableRecordBatchStream> {
+    let signature = &entry.signature;
+    let skipped = signature.null_handling
+        == uni_plugin::traits::scalar::NullHandling::PropagateNulls
+        && uni_plugin::call::any_null(args, &signature.args);
+    skipped.then(|| {
+        let schema = Arc::new(Schema::new(signature.yields.clone()));
+        Box::pin(datafusion::physical_plan::EmptyRecordBatchStream::new(
+            schema,
+        )) as SendableRecordBatchStream
+    })
 }
 
 /// Build a typed Arrow column from an iterator of optional `Value`s.
 ///
-/// Dispatches on `data_type` to build the appropriate Arrow array. For types
-/// not explicitly handled (Utf8 fallback), values are stringified.
+/// A number or boolean crosses into its declared column under the
+/// plugin-boundary contract ([`uni_plugin::convert`]); every other type takes
+/// the values its column can hold ([`encode_column`]).
 ///
-/// **M5g — Node/Edge logical types.** A `Value::Node` input encodes
-/// into the planner's canonical Node-column tuple by way of the
-/// procedure-call dispatcher's `expand_node_yield_fields` (plugins
-/// drive that path directly — the dispatcher never funnels
-/// `Value::Node` through this builder). Top-level `Struct(...)` outputs
-/// (the canonical Edge struct) are emitted as `StructArray` rows by
-/// decoding `Value::Edge` against the requested field set; foreign
-/// struct shapes fall through to the Utf8 stringification.
+/// # Errors
+///
+/// A value the column cannot hold, naming the procedure and the output.
 pub(crate) fn build_typed_column<'a>(
+    procedure: &str,
+    output: &str,
     values: impl Iterator<Item = Option<&'a Value>>,
     num_rows: usize,
-    data_type: &DataType,
-) -> ArrayRef {
+    field: &Field,
+) -> DFResult<ArrayRef> {
+    let data_type = field.data_type();
     match data_type {
-        DataType::UInt64 => {
-            let mut builder = arrow_array::builder::UInt64Builder::with_capacity(num_rows);
-            for val in values {
-                match val.and_then(uni_common::Value::as_u64) {
-                    Some(u) => builder.append_value(u),
-                    None => builder.append_null(),
-                }
+        // A number or boolean crosses into its declared column under the
+        // plugin-boundary contract (`uni_plugin::convert`): exactly, or a
+        // `TypeError` naming the procedure and the output. A value of another
+        // kind used to become NULL (a float under `Int64`, a negative integer
+        // under `UInt64`, a string under `Float64`).
+        DataType::UInt64 | DataType::Int64 | DataType::Float64 | DataType::Boolean => {
+            let callee = uni_plugin::convert::Callee::new(
+                uni_plugin::convert::CalleeKind::Procedure,
+                procedure,
+            );
+            let typed_null = datafusion::scalar::ScalarValue::try_from(data_type)?;
+            let scalars = values
+                .map(|v| match v {
+                    None | Some(Value::Null) => Ok(typed_null.clone()),
+                    Some(v) => uni_plugin::convert::value_to_declared(
+                        v,
+                        data_type,
+                        &callee,
+                        uni_plugin::convert::Slot::Output(output),
+                    ),
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            if scalars.is_empty() {
+                return Ok(arrow_array::new_empty_array(data_type));
             }
-            Arc::new(builder.finish())
-        }
-        DataType::Struct(fields) if is_edge_struct_shape(fields) => {
-            build_edge_struct_column(values, num_rows, fields)
-        }
-        DataType::Int64 => {
-            let mut builder = Int64Builder::with_capacity(num_rows);
-            for val in values {
-                match val.and_then(|v| v.as_i64()) {
-                    Some(i) => builder.append_value(i),
-                    None => builder.append_null(),
-                }
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Float64 => {
-            let mut builder = Float64Builder::with_capacity(num_rows);
-            for val in values {
-                match val.and_then(|v| v.as_f64()) {
-                    Some(f) => builder.append_value(f),
-                    None => builder.append_null(),
-                }
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Boolean => {
-            let mut builder = BooleanBuilder::with_capacity(num_rows);
-            for val in values {
-                match val.and_then(|v| v.as_bool()) {
-                    Some(b) => builder.append_value(b),
-                    None => builder.append_null(),
-                }
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::LargeBinary => {
-            // A dynamic value: the CypherValue encoding every consumer decodes.
-            let mut builder =
-                arrow_array::builder::LargeBinaryBuilder::with_capacity(num_rows, num_rows * 16);
-            for val in values {
-                match val {
-                    Some(Value::Null) | None => builder.append_null(),
-                    Some(v) => builder.append_value(uni_common::cypher_value_codec::encode(v)),
-                }
-            }
-            Arc::new(builder.finish())
+            debug_assert_eq!(scalars.len(), num_rows);
+            datafusion::scalar::ScalarValue::iter_to_array(scalars)
         }
         _ => {
-            // Utf8 fallback: stringify values
-            let mut builder = StringBuilder::with_capacity(num_rows, num_rows * 32);
-            for val in values {
-                match val {
-                    Some(Value::String(s)) => builder.append_value(s),
-                    Some(v) => builder.append_value(format!("{v}")),
-                    None => builder.append_null(),
-                }
-            }
-            Arc::new(builder.finish())
+            let cells: Vec<Option<&Value>> = values.collect();
+            debug_assert_eq!(cells.len(), num_rows);
+            encode_column(&cells, field, CrdtCodec::NONE).map_err(|e| {
+                crate::typed_error::df_error_with(
+                    format!("procedure `{procedure}`: output `{output}`: {e}"),
+                    e,
+                )
+            })
         }
     }
-}
-
-/// Returns `true` if `fields` matches the canonical edge-struct shape
-/// declared by `df_graph::common::edge_struct_fields()` — i.e. the
-/// `(_eid, _type_name, _src, _dst, properties)` tuple emitted by
-/// `uni.create.vEdge`. Recognised by field-name set so older callers
-/// that pass the fields in a different order still match.
-fn is_edge_struct_shape(fields: &arrow_schema::Fields) -> bool {
-    let names: std::collections::HashSet<&str> = fields.iter().map(|f| f.name().as_str()).collect();
-    names.contains("_eid")
-        && names.contains("_type_name")
-        && names.contains("_src")
-        && names.contains("_dst")
-        && names.contains("properties")
-}
-
-/// Build a `StructArray` column matching the canonical edge struct
-/// shape from an iterator of `Option<&Value>`. Each input `Value::Edge`
-/// supplies one row; non-Edge or null inputs become null rows in every
-/// child field.
-fn build_edge_struct_column<'a>(
-    values: impl Iterator<Item = Option<&'a Value>>,
-    _num_rows: usize,
-    fields: &arrow_schema::Fields,
-) -> ArrayRef {
-    use arrow_array::builder::{LargeBinaryBuilder, StringBuilder, UInt64Builder};
-    use uni_common::Value as V;
-
-    let mut eid_b = UInt64Builder::new();
-    let mut type_b = StringBuilder::new();
-    let mut src_b = UInt64Builder::new();
-    let mut dst_b = UInt64Builder::new();
-    let mut props_b = LargeBinaryBuilder::new();
-    let mut validity: Vec<bool> = Vec::new();
-
-    for val in values {
-        match val {
-            Some(V::Edge(e)) => {
-                eid_b.append_value(e.eid.as_u64());
-                type_b.append_value(&e.edge_type);
-                src_b.append_value(e.src.as_u64());
-                dst_b.append_value(e.dst.as_u64());
-                let props_value = V::Map(e.properties.clone());
-                let bytes = uni_common::cypher_value_codec::encode(&props_value);
-                props_b.append_value(&bytes);
-                validity.push(true);
-            }
-            _ => {
-                eid_b.append_null();
-                type_b.append_null();
-                src_b.append_null();
-                dst_b.append_null();
-                props_b.append_null();
-                validity.push(false);
-            }
-        }
-    }
-
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(eid_b.finish()),
-        Arc::new(type_b.finish()),
-        Arc::new(src_b.finish()),
-        Arc::new(dst_b.finish()),
-        Arc::new(props_b.finish()),
-    ];
-    // Reorder arrays to match the field order declared by the caller.
-    // The canonical order is (_eid, _type_name, _src, _dst, properties);
-    // any caller that declared a different field order needs the
-    // corresponding column re-aligned.
-    let canonical: [&str; 5] = ["_eid", "_type_name", "_src", "_dst", "properties"];
-    let mut ordered: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-    for f in fields.iter() {
-        let idx = canonical
-            .iter()
-            .position(|n| *n == f.name().as_str())
-            .expect("is_edge_struct_shape vetted these field names");
-        ordered.push(arrays[idx].clone());
-    }
-    let nulls = arrow::buffer::NullBuffer::from(validity);
-    Arc::new(
-        arrow_array::StructArray::try_new(fields.clone(), ordered, Some(nulls))
-            .expect("StructArray construction with vetted shape"),
-    )
 }
 
 /// Create an empty RecordBatch for the given schema.
@@ -1382,7 +1656,7 @@ async fn execute_registered_procedure(
         .filter(|row| {
             for (param, arg_val) in proc_def.params.iter().zip(args) {
                 if let Some(row_val) = row.get(&param.name)
-                    && !proc_values_match(row_val, arg_val)
+                    && !crate::query::executor::procedure::values_match(row_val, arg_val)
                 {
                     return false;
                 }
@@ -1408,7 +1682,13 @@ async fn execute_registered_procedure(
     for (idx, (name, _alias)) in yield_items.iter().enumerate() {
         let field = schema.field(idx);
         let values = filtered.iter().map(|row| row.get(name.as_str()));
-        columns.push(build_typed_column(values, num_rows, field.data_type()));
+        columns.push(build_typed_column(
+            procedure_name,
+            name,
+            values,
+            num_rows,
+            field,
+        )?);
     }
 
     let batch = RecordBatch::try_new(schema.clone(), columns).map_err(arrow_err)?;
@@ -1431,53 +1711,56 @@ fn check_proc_type_compatible(
     }
 }
 
-/// Checks whether two values match for input-column filtering (DF engine version).
-fn proc_values_match(row_val: &Value, arg_val: &Value) -> bool {
-    if arg_val.is_null() || row_val.is_null() {
-        return arg_val.is_null() && row_val.is_null();
-    }
-    // Compare numbers by f64 to handle int/float cross-comparison
-    if let (Some(a), Some(b)) = (row_val.as_f64(), arg_val.as_f64()) {
-        return (a - b).abs() < f64::EPSILON;
-    }
-    row_val == arg_val
-}
-
-/// Convert a `serde_json::Value` to a `uni_common::Value` for column building.
-pub(crate) fn json_to_value(jv: &serde_json::Value) -> Value {
-    match jv {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                Value::Float(f)
-            } else {
-                Value::Null
-            }
-        }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        other => Value::String(other.to_string()),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shared search argument helpers
 // ---------------------------------------------------------------------------
 
 /// Extract a required string argument from the argument list at a given position.
+///
+/// # Errors
+///
+/// [`positional_arg_error`] when the argument is missing or not a string.
 pub(crate) fn require_string_arg(
     args: &[Value],
     index: usize,
-    description: &str,
+    procedure: &str,
+    name: &str,
 ) -> DFResult<String> {
-    args.get(index)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!("{description} must be a string"))
-        })
+    let arg = args.get(index);
+    arg.and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| positional_arg_error(procedure, name, index, "a string", arg))
+}
+
+/// The refusal of a mistyped positional procedure argument.
+///
+/// It carries the `InvalidOption:` tag with the procedure as its context, so
+/// the API reports `UniError::InvalidArgument { arg: procedure }` (Python:
+/// `UniInvalidArgumentError`), as it does for a bad option-map key.
+pub(crate) fn positional_arg_error(
+    procedure: &str,
+    name: &str,
+    index: usize,
+    expected: &str,
+    got: Option<&Value>,
+) -> datafusion::error::DataFusionError {
+    let got = match got {
+        None => "nothing (the argument is missing)".to_owned(),
+        Some(Value::Int(i)) => format!("the integer {i}"),
+        Some(Value::Float(f)) => format!("the float {f}"),
+        Some(Value::String(s)) => format!("the string {s:?}"),
+        Some(v) => v.type_name().to_owned(),
+    };
+    let err = uni_common::options::OptionError::new(
+        procedure,
+        Some(name),
+        uni_common::options::OptionErrorKind::WrongType,
+        format!(
+            "argument '{name}' (position {}) must be {expected}, got {got}",
+            index + 1
+        ),
+    );
+    crate::typed_error::df_error(err)
 }
 
 /// Extract an optional filter string from the argument list.
@@ -1490,4 +1773,106 @@ pub(crate) fn extract_optional_filter(args: &[Value], index: usize) -> Option<St
             v.as_str().map(|s| s.to_string())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A built-in procedure's numeric and boolean output columns follow the
+    /// plugin-boundary contract: a value of another kind is a typed error,
+    /// not the NULL it used to become.
+    #[test]
+    fn built_in_output_columns_convert_or_refuse() {
+        let ok = [Value::Float(3.0), Value::Null, Value::Int(4)];
+        let col = build_typed_column(
+            "p",
+            "n",
+            ok.iter().map(Some),
+            ok.len(),
+            &Field::new("n", DataType::Int64, true),
+        )
+        .unwrap();
+        let col = col
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(col.iter().collect::<Vec<_>>(), vec![Some(3), None, Some(4)]);
+        for (value, ty, code) in [
+            (Value::Float(2.5), DataType::Int64, "InvalidReturnValue"),
+            (Value::Int(-1), DataType::UInt64, "InvalidReturnValue"),
+            (
+                Value::String("x".into()),
+                DataType::Float64,
+                "InvalidReturnType",
+            ),
+            (Value::Int(1), DataType::Boolean, "InvalidReturnType"),
+        ] {
+            let err = build_typed_column(
+                "p",
+                "n",
+                std::iter::once(Some(&value)),
+                1,
+                &Field::new("n", ty, true),
+            )
+            .expect_err("not representable")
+            .to_string();
+            assert!(
+                err.contains(code) && err.contains("output `n`"),
+                "{value:?}: {err}"
+            );
+        }
+    }
+
+    /// Procedure arguments convert to their declared types; a `CypherValue`
+    /// argument travels as before.
+    #[test]
+    fn procedure_arguments_convert_to_declared_types() {
+        use uni_plugin::traits::procedure::{NamedArgType, ProcedureMode, ProcedureSignature};
+        use uni_plugin::traits::scalar::ArgType;
+        let arg = |name: &str, ty: ArgType| NamedArgType {
+            name: name.into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
+            ty,
+            default: None,
+            doc: String::new(),
+        };
+        let sig = ProcedureSignature {
+            args: vec![
+                arg("x", ArgType::Primitive(DataType::Float64)),
+                arg("any", ArgType::CypherValue),
+            ],
+            yields: vec![],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
+            mode: ProcedureMode::Read,
+            side_effects: uni_plugin::SideEffects::ReadOnly,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
+            docs: String::new(),
+        };
+        let out = procedure_args_to_columnar(
+            &sig,
+            &[Value::Int(2), Value::List(vec![Value::Int(1)])],
+            "p",
+        )
+        .unwrap();
+        assert!(matches!(
+            &out[0],
+            datafusion::logical_expr::ColumnarValue::Scalar(
+                datafusion::scalar::ScalarValue::Float64(Some(f))
+            ) if (*f - 2.0).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            &out[1],
+            datafusion::logical_expr::ColumnarValue::Scalar(
+                datafusion::scalar::ScalarValue::LargeBinary(Some(_))
+            )
+        ));
+        let err = procedure_args_to_columnar(&sig, &[Value::Int((1 << 53) + 1)], "p")
+            .expect_err("not exact as a float")
+            .to_string();
+        assert!(
+            err.contains("InvalidArgumentValue") && err.contains("`x`"),
+            "{err}"
+        );
+    }
 }

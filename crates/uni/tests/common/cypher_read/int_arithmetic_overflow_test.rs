@@ -11,9 +11,9 @@
 //! an error. This is a third arithmetic path, distinct from the interpreted
 //! `expr_eval.rs` path and the `apply_int_arithmetic` UDF path, both of which
 //! already error on overflow. The correct contract — matching the rest of the
-//! engine and Neo4j — is that integer overflow raises an error.
+//! engine — is that integer overflow raises an error.
 //!
-//! `sum` is the exception, in Neo4j as here: an integer sum that overflows
+//! `sum` is the exception: an integer sum that overflows
 //! continues as a float (`overflowSafeAdd`) rather than raising. A typed
 //! `Int64` column's `sum` ran on DataFusion's own, which wraps instead; the
 //! `sum` tests below cover every path that reaches it.
@@ -77,7 +77,7 @@ const TWO_POW_53: i64 = 9_007_199_254_740_992;
 const MAX_PLUS_ONE: f64 = 9.223_372_036_854_776e18;
 
 /// Groups of the typed `T` and schemaless `S` labels: each group's `v` values
-/// and the sum Cypher (Neo4j) gives for them.
+/// and the sum Cypher gives for them.
 fn sum_groups() -> Vec<(i64, Vec<i64>, Value)> {
     vec![
         // Exact above 2^53, where a float sum rounds to 2^53.
@@ -176,7 +176,7 @@ async fn check_sums(db: &Uni, stage: &str, failures: &mut Vec<String>) -> Result
 }
 
 /// `sum` over integers stays an exact integer, and on 64-bit overflow
-/// continues as a float, as Neo4j's `sum` does (`overflowSafeAdd`). A typed
+/// continues as a float (`overflowSafeAdd`). A typed
 /// `Int64` column went to DataFusion's own `sum`, which wraps: `i64::MAX + 1`
 /// summed to `i64::MIN`.
 ///

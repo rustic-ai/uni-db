@@ -8,22 +8,22 @@
 //! is consumed and removed from the output schema.
 
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_accounted, compute_plan_properties, concat_accounted,
-    extract_scalar_key, operator_reservation,
+    arrow_err, collect_accounted, compute_plan_properties, concat_accounted, operator_reservation,
 };
+use crate::query::df_graph::locy_keys::{KeyColumns, KeyIndex};
 use arrow::compute::filter as arrow_filter;
 use arrow_array::{BooleanArray, Int64Array, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
-use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 
 /// DataFusion `ExecutionPlan` that applies PRIORITY filtering.
 ///
@@ -123,8 +123,8 @@ impl ExecutionPlan for PriorityExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let priority_col_index = self.priority_col_index;
         let output_schema = Arc::clone(&self.schema);
@@ -161,25 +161,29 @@ impl ExecutionPlan for PriorityExec {
                 })?;
 
             // Group by key columns → find max priority per group
-            let mut group_max: HashMap<Vec<ScalarKey>, i64> = HashMap::new();
+            let keys = KeyColumns::new(&batch, &key_indices);
+            let mut index = KeyIndex::default();
+            let mut group_max: Vec<i64> = Vec::new();
+            let mut group_of = Vec::with_capacity(batch.num_rows());
+            let mut key = Vec::new();
             for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(&batch, &key_indices, row_idx);
+                key.clear();
+                keys.push(row_idx, &mut key)?;
+                let (group, new) = index.insert(&key);
                 let prio = priority_col.value(row_idx);
-                let entry = group_max.entry(key).or_insert(i64::MIN);
-                if prio > *entry {
-                    *entry = prio;
+                if new {
+                    group_max.push(prio);
+                } else {
+                    group_max[group] = group_max[group].max(prio);
                 }
+                group_of.push(group);
             }
 
             // Build filter mask: keep rows where priority == max for their group
-            let keep: Vec<bool> = (0..batch.num_rows())
-                .map(|row_idx| {
-                    let key = extract_scalar_key(&batch, &key_indices, row_idx);
-                    let prio = priority_col.value(row_idx);
-                    group_max
-                        .get(&key)
-                        .is_some_and(|&max_prio| prio == max_prio)
-                })
+            let keep: Vec<bool> = group_of
+                .iter()
+                .enumerate()
+                .map(|(row_idx, &group)| priority_col.value(row_idx) == group_max[group])
                 .collect();
 
             let filter_mask = BooleanArray::from(keep);
@@ -199,11 +203,10 @@ impl ExecutionPlan for PriorityExec {
             RecordBatch::try_new(output_schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(PriorityStream {
+        Ok(meter.output(Box::pin(PriorityStream {
             state: PriorityStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -223,19 +226,15 @@ enum PriorityStreamState {
 struct PriorityStream {
     state: PriorityStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for PriorityStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             PriorityStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = PriorityStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

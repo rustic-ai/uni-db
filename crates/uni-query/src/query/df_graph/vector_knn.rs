@@ -18,7 +18,7 @@ use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array,
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ use uni_common::Value;
 use uni_common::core::id::Vid;
 use uni_common::core::schema::{DistanceMetric, PropertyMeta};
 use uni_cypher::ast::Expr;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::index::{IndexHandle, IndexKind};
 
 use crate::query::df_graph::GraphExecutionContext;
@@ -37,7 +38,7 @@ use crate::query::df_graph::common::{
     arrow_err, calculate_score, compute_plan_properties, evaluate_simple_expr, exec_err,
     labels_data_type,
 };
-use crate::query::df_graph::scan::{property_field, resolve_property_type};
+use crate::query::df_graph::scan::{BlobEncoding, property_field, resolve_property_type};
 
 /// Vector-retrieval source for a [`GraphVectorKnnExec`].
 ///
@@ -112,7 +113,7 @@ pub struct GraphVectorKnnExec {
     optional: bool,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Target vertex properties to materialize.
     target_properties: Vec<String>,
@@ -167,7 +168,7 @@ impl GraphVectorKnnExec {
         property: impl Into<String>,
         query_expr: Expr,
         k: usize,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         target_properties: Vec<String>,
     ) -> Self {
         let variable = variable.into();
@@ -176,7 +177,7 @@ impl GraphVectorKnnExec {
 
         // Resolve property types from schema
         let uni_schema = graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(label_name.as_str());
+        let label_props = uni_schema.label_properties(label_name.as_str());
 
         let schema = Self::build_schema(&variable, &target_properties, label_props, false);
         let properties = compute_plan_properties(schema.clone());
@@ -215,7 +216,7 @@ impl GraphVectorKnnExec {
         property: impl Into<String>,
         query_expr: Expr,
         k: usize,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         target_properties: Vec<String>,
         kind: IndexKind,
         handle: Arc<dyn IndexHandle>,
@@ -253,7 +254,7 @@ impl GraphVectorKnnExec {
     pub fn with_optional(mut self, optional: bool) -> Self {
         if optional != self.optional {
             let uni_schema = self.graph_ctx.storage().schema_manager().schema();
-            let label_props = uni_schema.properties.get(self.label_name.as_str());
+            let label_props = uni_schema.label_properties(self.label_name.as_str());
             self.schema = Self::build_schema(
                 &self.variable,
                 &self.target_properties,
@@ -303,7 +304,12 @@ impl GraphVectorKnnExec {
 
     /// Evaluate the query expression to extract the query vector.
     fn evaluate_query_vector(&self) -> DFResult<Vec<f32>> {
-        let value = evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new())?;
+        // The planner admits only `is_simple_evaluable` query vectors, whose
+        // functions are all built-ins: nothing else to resolve.
+        let value =
+            evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new(), &|_, _| {
+                None
+            })?;
 
         match value {
             Value::Vector(vec) => Ok(vec),
@@ -328,7 +334,12 @@ impl GraphVectorKnnExec {
 
     /// Evaluate the query expression to a multi-vector (a list of token vectors).
     fn evaluate_query_multivector(&self) -> DFResult<Vec<Vec<f32>>> {
-        let value = evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new())?;
+        // The planner admits only `is_simple_evaluable` query vectors, whose
+        // functions are all built-ins: nothing else to resolve.
+        let value =
+            evaluate_simple_expr(&self.query_expr, &self.params, &HashMap::new(), &|_, _| {
+                None
+            })?;
         let Value::List(tokens) = value else {
             return Err(datafusion::error::DataFusionError::Execution(
                 "Multi-vector query must be a list of vectors".to_string(),
@@ -358,7 +369,7 @@ impl GraphVectorKnnExec {
     /// Whether the queried property is a multi-vector (`List<FixedSizeList>`) column.
     fn is_multivector_property(&self) -> bool {
         let uni_schema = self.graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(self.label_name.as_str());
+        let label_props = uni_schema.label_properties(self.label_name.as_str());
         matches!(
             resolve_property_type(&self.property, label_props),
             DataType::List(ref inner)
@@ -416,7 +427,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         // Evaluate the query upfront: a multi-vector (ColBERT) property takes a
         // list of token vectors and routes to MaxSim retrieval; a dense property
@@ -427,7 +438,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
             (self.evaluate_query_vector()?, None)
         };
 
-        Ok(Box::pin(VectorKnnStream::new(
+        Ok(meter.output(Box::pin(VectorKnnStream::new(
             self.graph_ctx.clone(),
             self.label_name.clone(),
             self.variable.clone(),
@@ -442,8 +453,7 @@ impl ExecutionPlan for GraphVectorKnnExec {
             self.target_properties.clone(),
             self.schema.clone(),
             self.source.clone(),
-            metrics,
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -507,9 +517,6 @@ struct VectorKnnStream {
 
     /// Stream state.
     state: VectorKnnState,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 }
 
 impl VectorKnnStream {
@@ -525,7 +532,6 @@ impl VectorKnnStream {
         target_properties: Vec<String>,
         schema: SchemaRef,
         source: VectorSource,
-        metrics: BaselineMetrics,
     ) -> Self {
         Self {
             graph_ctx,
@@ -539,7 +545,6 @@ impl VectorKnnStream {
             schema,
             source,
             state: VectorKnnState::Init,
-            metrics,
         }
     }
 }
@@ -548,8 +553,6 @@ impl Stream for VectorKnnStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             let state = std::mem::replace(&mut self.state, VectorKnnState::Done);
 
@@ -592,8 +595,6 @@ impl Stream for VectorKnnStream {
                 VectorKnnState::Executing(mut fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
                         self.state = VectorKnnState::Done;
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         return Poll::Ready(batch.map(Ok));
                     }
                     Poll::Ready(Err(e)) => {
@@ -671,7 +672,7 @@ async fn execute_vector_search(
     let metric = storage
         .schema_manager()
         .schema()
-        .vector_index_for_property(label_name, property)
+        .declared_vector_index(label_name, property)
         .map(|cfg| cfg.metric.clone())
         .unwrap_or(default_metric);
 
@@ -751,7 +752,7 @@ async fn retrieve_vid_scores(
                 let metric = storage
                     .schema_manager()
                     .schema()
-                    .vector_index_for_property(label_name, property)
+                    .declared_vector_index(label_name, property)
                     .map(|cfg| cfg.metric.clone())
                     .unwrap_or(DistanceMetric::Cosine);
                 let retrieval_k = k
@@ -816,9 +817,7 @@ async fn retrieve_vid_scores(
                 RecordBatch::try_new(query_schema, vec![Arc::new(fsl)]).map_err(arrow_err)?;
 
             let result = handle.probe(&query_batch, k).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "IndexHandle::probe failed: {e:?}"
-                ))
+                crate::typed_error::df_error_with(format!("IndexHandle::probe failed: {e:?}"), e)
             })?;
 
             // Result schema is `[vid: Int64, distance: Float32]` per the
@@ -942,12 +941,16 @@ async fn build_result_batch(
             .map_err(exec_err)?;
 
         let uni_schema = graph_ctx.storage().schema_manager().schema();
-        let label_props = uni_schema.properties.get(label_name);
+        let label_props = uni_schema.label_properties(label_name);
 
         for prop_name in target_properties {
             let data_type = resolve_property_type(prop_name, label_props);
             let column = crate::query::df_graph::scan::build_property_column_static(
-                vids, &props_map, prop_name, &data_type,
+                vids,
+                &props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, label_props),
             )
             .map_err(exec_err)?;
             columns.push(column);
@@ -981,7 +984,13 @@ mod tests {
             Expr::Literal(CypherLiteral::Float(0.3)),
         ]);
 
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new()).unwrap();
+        let result = evaluate_simple_expr(
+            &expr,
+            &uni_common::Params::new(),
+            &HashMap::new(),
+            &|_, _| None,
+        )
+        .unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 3);
@@ -993,13 +1002,13 @@ mod tests {
     #[test]
     fn test_evaluate_parameter() {
         let expr = Expr::Parameter("query".to_string());
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert(
             "query".to_string(),
             Value::List(vec![Value::Float(0.1), Value::Float(0.2)]),
         );
 
-        let result = evaluate_simple_expr(&expr, &params, &HashMap::new()).unwrap();
+        let result = evaluate_simple_expr(&expr, &params, &HashMap::new(), &|_, _| None).unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 2);
@@ -1037,7 +1046,9 @@ mod tests {
             Value::List(vec![Value::Float(0.5), Value::Float(0.6)]),
         );
 
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &variables).unwrap();
+        let result =
+            evaluate_simple_expr(&expr, &uni_common::Params::new(), &variables, &|_, _| None)
+                .unwrap();
         match result {
             Value::List(arr) => {
                 assert_eq!(arr.len(), 2);
@@ -1071,7 +1082,13 @@ mod tests {
             neg(Expr::Literal(CypherLiteral::Integer(2))),
         ]);
         assert!(crate::query::df_graph::common::is_simple_evaluable(&expr));
-        let result = evaluate_simple_expr(&expr, &HashMap::new(), &HashMap::new()).unwrap();
+        let result = evaluate_simple_expr(
+            &expr,
+            &uni_common::Params::new(),
+            &HashMap::new(),
+            &|_, _| None,
+        )
+        .unwrap();
         assert_eq!(
             result,
             Value::List(vec![Value::Float(-1.0), Value::Float(-0.5), Value::Int(-2)])
@@ -1081,10 +1098,10 @@ mod tests {
     /// Negating `i64::MIN` overflows: an error, never a wrapped value.
     #[test]
     fn test_evaluate_negation_overflow_errors() {
-        let mut params = HashMap::new();
+        let mut params = uni_common::Params::new();
         params.insert("m".to_string(), Value::Int(i64::MIN));
         let expr = neg(Expr::Parameter("m".to_string()));
-        assert!(evaluate_simple_expr(&expr, &params, &HashMap::new()).is_err());
+        assert!(evaluate_simple_expr(&expr, &params, &HashMap::new(), &|_, _| None).is_err());
     }
 
     /// A row-dependent expression is not a constant query vector.

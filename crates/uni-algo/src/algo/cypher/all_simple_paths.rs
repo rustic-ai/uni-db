@@ -4,8 +4,10 @@
 //! uni.algo.allSimplePaths procedure implementation.
 
 use crate::algo::ProjectionBuilder;
-use crate::algo::algorithms::{Algorithm, AllSimplePaths, AllSimplePathsConfig};
-use crate::algo::procedure_template::{arg_string_list, arg_u64, err_stream, parse_vid_arg};
+use crate::algo::algorithms::{AllSimplePaths, AllSimplePathsConfig};
+use crate::algo::procedure_template::{
+    arg_string_list, arg_u64, err_stream, parse_vid_arg, run_blocking,
+};
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -43,7 +45,7 @@ impl AlgoProcedure for AllSimplePathsProcedure {
         args: Vec<Value>,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
         let signature = self.signature();
-        let args = match signature.validate_args(args) {
+        let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return err_stream(e),
         };
@@ -73,14 +75,14 @@ impl AlgoProcedure for AllSimplePathsProcedure {
 
             if !node_labels.is_empty() {
                 for label in &node_labels {
-                    if !schema.labels.contains_key(label) {
-                        Err(anyhow::anyhow!("Label '{}' not found", label))?;
+                    if schema.resolve_label(label).is_none() {
+                        Err(anyhow::anyhow!("Label '{label}' not found{}", schema.label_hint(label)))?;
                     }
                 }
             }
             for etype in &edge_types {
-                if !schema.edge_types.contains_key(etype) {
-                    Err(anyhow::anyhow!("Edge type '{}' not found", etype))?;
+                if schema.resolve_edge_type(etype).is_none() {
+                    Err(anyhow::anyhow!("Edge type '{etype}' not found{}", schema.edge_type_hint(etype)))?;
                 }
             }
 
@@ -103,9 +105,7 @@ impl AlgoProcedure for AllSimplePathsProcedure {
                 min_depth: 0,
             };
 
-            let result = tokio::task::spawn_blocking(move || {
-                AllSimplePaths::run(&projection, config)
-            }).await?;
+            let result = run_blocking::<AllSimplePaths>(projection, config).await?;
 
             for path in result.paths {
                 let path_json: Vec<Value> = path.into_iter().map(|v| json!(v.as_u64())).collect();

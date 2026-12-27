@@ -1,6 +1,6 @@
 # Python API Reference
 
-Complete reference for the `uni_db` Python bindings (v6.0.0). All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
+Complete reference for the `uni_db` Python bindings (v7.0.0). All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
 
 ## Installation
 
@@ -92,8 +92,8 @@ The main synchronous entry point. Exposed as `uni_db.Uni` in Python.
 | Method | Description |
 |--------|-------------|
 | `Uni.open(path)` | Open or create a database at the given path |
-| `Uni.create(path)` | Create a new database (fails if it already exists) |
-| `Uni.open_existing(path)` | Open an existing database (fails if it does not exist) |
+| `Uni.create(path)` | Create a new database (fails if a database is already stored there; an empty directory or prefix is fine) |
+| `Uni.open_existing(path)` | Open an existing database (fails with `UniNotFoundError` when none is stored there: a missing or empty directory, or an empty object-store prefix) |
 | `Uni.temporary()` | Create an ephemeral database in a scratch directory that is removed on shutdown |
 | `Uni.in_memory()` | Alias for `temporary()` |
 | `Uni.builder()` | Return a `UniBuilder` for advanced configuration |
@@ -124,7 +124,7 @@ with uni_db.Uni.open("./my_graph") as db:
 | `db.compaction()` | `Compaction` | Access compaction operations |
 | `db.metrics()` | `DatabaseMetrics` | Database-wide metrics snapshot |
 | `db.config()` | `dict` | Current database configuration |
-| `db.flush()` | `None` | Flush uncommitted changes to persistent storage |
+| `db.flush()` | `None` | Flush committed in-memory (L0) data to persistent storage |
 | `db.shutdown()` | `None` | Flush, stop background tasks and release the writer lock or lease. Raises if the final flush failed (the commits stay in the WAL); the tasks stop and the lease is released either way. On a `with` block's exit the failure is raised, or, when the block is already raising, issued as a `RuntimeWarning` |
 | `db.label_exists(name)` | `bool` | Check if a label exists |
 | `db.edge_type_exists(name)` | `bool` | Check if an edge type exists |
@@ -163,8 +163,8 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 | Method | Description |
 |--------|-------------|
 | `UniBuilder.open(path)` | Open or create |
-| `UniBuilder.create(path)` | Create new (fail if exists) |
-| `UniBuilder.open_existing(path)` | Open existing (fail if missing) |
+| `UniBuilder.create(path)` | Create new (fails if a database is stored there) |
+| `UniBuilder.open_existing(path)` | Open existing (fails if no database is stored there) |
 | `UniBuilder.temporary()` | Ephemeral, in a scratch directory removed on shutdown |
 | `UniBuilder.in_memory()` | Alias for `temporary()` |
 
@@ -174,12 +174,12 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 |--------|-------------|
 | `.cache_size(bytes)` | Maximum cache size in bytes |
 | `.parallelism(n)` | Number of worker threads |
-| `.schema_file(path)` | Load schema from JSON on init |
+| `.schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens; decoded strictly, so a misspelled key fails `build()`. Refused on a read-only handle |
 | `.xervo_catalog_from_file(path)` | Configure Xervo models from a JSON file |
 | `.xervo_catalog_from_str(json)` | Configure Xervo models from a JSON string |
 | `.xervo_runtime(runtime)` | Reuse an existing `ModelRuntime` instead of building one ([sharing models](#sharing-models-across-databases)) |
 | `.cloud_config(config_dict)` | Cloud storage credentials (`s3`, `gcs`, `azure`). Applies to remote-only and hybrid stores; unset fields fall back to the environment |
-| `.storage_options(dict)` | Raw `object_store` options (`aws_endpoint`, `azure_storage_use_emulator`, …) for both storage clients; override `cloud_config` and the environment |
+| `.storage_options(dict)` | Raw storage options (`aws_endpoint`, `azure_storage_use_emulator`, …) for both storage clients of an object-store URI; override `cloud_config` and the environment. A key that is neither an `object_store` option of the provider nor a Lance storage option is refused; `lance.<key>` passes `<key>` to Lance unchecked |
 | `.config(config_dict)` | Database options (`query_timeout`, `max_query_memory`, `lance_metadata_cache_bytes`, `lance_index_cache_bytes`, etc.) |
 | `.batch_size(n)` | Rows per page a query cursor hands back (default 1024) |
 | `.wal_enabled(bool)` | Enable/disable write-ahead log (default `True`) |
@@ -269,17 +269,20 @@ fields as Rust (including `None`) and reject unknown provider-specific keys.
 | `ssi_enabled` | `bool` |
 | `ec_flush_interval` | seconds or `timedelta` |
 | `ec_flush_threshold` | non-negative `int` |
+| `crdt_decode_mode` | `"strict"` (default) or `"lenient"`: how reads treat a stored CRDT that fails validation (typed error, or quarantine: logged and returned unchanged) |
 
 Nested dictionaries accept only the following fields, merging fields individually:
 
 | Nested config | Fields |
 |---|---|
-| `compaction` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `worker_threads`, `frozen_segments_compact_threshold`, `version_retention` |
+| `compaction` | `enabled`, `max_l1_runs`, `max_l1_size_bytes`, `max_l1_age`, `check_interval`, `worker_threads` (deprecated; only `1` is accepted, anything else fails at build), `frozen_segments_compact_threshold`, `version_retention` |
 | `throttle` | `soft_limit`, `hard_limit`, `base_delay` |
 | `file_sandbox` | `enabled`, `allowed_paths` |
 | `object_store` | `connect_timeout`, `read_timeout`, `write_timeout`, `max_retries`, `retry_backoff_base`, `retry_backoff_max` |
 | `index_rebuild` | `max_retries`, `retry_delay`, `worker_check_interval`, `growth_trigger_ratio`, `max_index_age`, `auto_rebuild_enabled` |
 | `writer_lease` | `ttl`, `renew_interval`, `acquire_grace`, `clock_skew` (seconds; `renew_interval` must be below `ttl`, and for an object store `clock_skew + renew_interval` too) |
+| `plugin_limits` | `call_timeout`, `fuel_per_call`, `max_memory_bytes`, `max_output_bytes`, `max_call_depth`, `max_concurrent_calls`: the default and the ceiling of every guest plugin load; `None` leaves the runtime's default ([Quotas](../plugins/trust-and-capabilities.md#quotas)) |
+| `plugin_runtime_limits` | `rhai`, `wasm`, `extism`, `python`, each a dict of the `plugin_limits` keys: the exceptions of one runtime. A key left out inherits, `None` lifts the limit for that runtime ([One runtime apart](../plugins/trust-and-capabilities.md#one-runtime-apart)) |
 
 Disabling `ssi_enabled` is suitable only for single-writer workloads or callers
 that coordinate concurrent read-modify-write operations themselves, matching the
@@ -318,9 +321,26 @@ For Python callbacks or custom retry settings, use the existing
 `uni_db.transact_with_retry` / `async_transact_with_retry` helpers.
 Transaction execute and Locy builders both accept `.params({...})`.
 
-`db.load_python_plugin(source, module_name, grants=None)` registers for every
+`db.load_python_plugin(module_src, module_name, grants=None)` registers for every
 session of that database. `session.load_python_plugin(...)` retains its
 session-local scope. Async database and session methods are awaitable.
+`grants` is a list of capability names (`ScalarFn`, `Procedure`, `Network`, …;
+default `ScalarFn`, `AggregateFn`, `Procedure`). Every loader (Python, WASM,
+Extism, Rhai, `finalize_plugin`) raises `ValueError` naming a grant that is not
+a grantable capability; such a name used to be dropped. A bare quota name, such as
+`"FuelPerCall"`, stands for the default of the runtime and is refused where there is
+none; `limits` gives a number.
+
+`limits` is a dict of the `plugin_limits` keys, for this plugin only:
+`db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000, "call_timeout": 60.0})`.
+Every loader takes it, sync and async, and returns the limits in force under
+`"limits"`. A value above `plugin_limits`, zero, or a limit the runtime cannot
+enforce raises `UniInvalidArgumentError`.
+
+`db.plugins()` returns `[(plugin_id, generation, state)]` for every plugin loaded
+on the database (state lowercase, e.g. `"active"`), and
+`db.remove_plugin(plugin_id)` unloads one. On `AsyncUni` both are awaitable.
+Loading an id that is already installed raises `UniPluginError`.
 
 ---
 
@@ -354,7 +374,8 @@ result = session.query(
     {"min": 21}
 )
 
-# Builder pattern with timeout
+# Builder pattern with timeout (seconds; negative, NaN, infinite or
+# unrepresentable values raise ValueError)
 result = (
     session.query_with("MATCH (n:Person) WHERE n.age > $min RETURN n")
     .param("min", 21)
@@ -446,7 +467,7 @@ stream = session.watch_with().labels(["Person"]).build()
 | `session.list_hooks()` | List all registered hook names |
 | `session.clear_hooks()` | Remove all hooks |
 
-Hooks can implement `before_query(ctx)`, `after_query(ctx, metrics)`, `before_commit(ctx)`, and `after_commit(ctx, result)`.
+Hooks can implement `before_query(ctx)`, `after_query(ctx, metrics)`, `before_commit(ctx)`, and `after_commit(ctx, result)`. See [Session Hooks](#session-hooks).
 
 ```python
 class AuditHook:
@@ -467,7 +488,7 @@ session.add_hook("audit", AuditHook())
 | `session.capabilities()` | `SessionCapabilities` | Session capabilities snapshot |
 | `session.id()` | `str` | Session identifier |
 | `session.cancellation_token()` | `CancellationToken` | Cooperative cancellation token |
-| `session.cancel()` | `None` | Cancel in-progress operations |
+| `session.cancel()` | `None` | Cancel in-progress operations; does not wait for them |
 
 Context manager support cancels in-progress operations on exit:
 
@@ -560,7 +581,7 @@ Returned by `session.query_with(cypher)`. Supports chaining.
 | `.max_memory(bytes)` | self | Set memory limit |
 | `.cancellation_token(token)` | self | Attach cancellation token |
 | `.fetch_all()` | `QueryResult` | Execute and return all rows |
-| `.fetch_one()` | `dict \| None` | Execute and return first row |
+| `.fetch_one()` | `Row \| None` | Execute and return first row |
 | `.cursor()` | `QueryCursor` | Open a streaming cursor |
 | `.explain()` | `ExplainOutput` | Explain without executing |
 | `.profile()` | `(QueryResult, ProfileOutput)` | Execute with profiling |
@@ -608,7 +629,7 @@ Returned by `tx.query_with(cypher)`.
 | `.max_memory(bytes)` | self | Set memory limit |
 | `.cancellation_token(token)` | self | Attach cancellation token |
 | `.fetch_all()` | `QueryResult` | Execute and return all rows |
-| `.fetch_one()` | `dict \| None` | Execute and return first row |
+| `.fetch_one()` | `Row \| None` | Execute and return first row |
 | `.execute()` | `ExecuteResult` | Execute as a mutation |
 | `.cursor()` | `QueryCursor` | Open a streaming cursor |
 | `.profile()` | `(QueryResult, ProfileOutput)` | Execute with profiling |
@@ -716,13 +737,21 @@ Returned by `schema.label(name)`.
 | `.property_nullable(name, data_type)` | self | Add a nullable property |
 | `.vector(name, dimensions)` | self | Add a required (NOT NULL) vector property; use `.property_nullable(name, "vector:N")` for an optional one |
 | `.index(property, index_type)` | self | Add an index on a property |
+| `.unique(properties)` | self | Declare a UNIQUE constraint over a property name or a list of names, named `{label}_{properties}_unique`; `apply()` raises `UniConstraintError` and records nothing when existing vertices break it; applying it again is a no-op |
 | `.done()` | `SchemaBuilder` | Return to parent builder |
 | `.apply()` | `None` | Apply schema changes immediately |
 
 The `index_type` parameter can be a string (`"btree"`, `"vector"`, `"fulltext"`, `"inverted"`) or a dict with detailed configuration:
 
 ```python
-builder = db.schema().label("Document")
+# Indexed properties must be declared on the label first
+builder = (
+    db.schema().label("Document")
+    .property("name", "string")
+    .vector("embedding", 768)               # VECTOR(768)
+    .property("tokens", "list:vector:128")  # multi-vector, for MUVERA
+    .property("content", "string")
+)
 
 # Simple index
 builder.index("name", "btree")
@@ -732,7 +761,7 @@ builder.index("embedding", {
     "type": "vector",
     "algorithm": "ivf_pq",
     "partitions": 256,
-    "sub_vectors": 16,
+    "sub_vectors": 16,  # must divide the dimension; omit it for a fitting default
     "metric": "cosine"
 })
 
@@ -764,6 +793,12 @@ builder.index("content", {
 })
 ```
 
+`"tokenizer"` is one of `"standard"` (default), `"whitespace"`, `"ngram"` or `"custom"`
+(with `"custom_name"`); any other name raises `ValueError`. `ngram_min` defaults to 3 and
+`ngram_max` to `max(ngram_min, 3)`. Each name builds the same index as Cypher's
+`OPTIONS {tokenizer: ...}` with no other option (see
+[Full-text tokenizers](../concepts/indexing.md#tokenizers)).
+
 ### EdgeTypeBuilder
 
 Returned by `schema.edge_type(name, from_labels, to_labels)`.
@@ -772,6 +807,7 @@ Returned by `schema.edge_type(name, from_labels, to_labels)`.
 |--------|---------|-------------|
 | `.property(name, data_type)` | self | Add a required property |
 | `.property_nullable(name, data_type)` | self | Add a nullable property |
+| `.unique(properties)` | self | Declare a UNIQUE constraint over edge properties, named `{edge_type}_{properties}_unique`; checked against existing edges as for labels |
 | `.done()` | `SchemaBuilder` | Return to parent builder |
 | `.apply()` | `None` | Apply schema changes immediately |
 
@@ -815,12 +851,12 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | Method | Description |
 |--------|-------------|
 | `.batch_size(n)` | Set batch size for writes |
-| `.defer_vector_indexes(bool)` | Defer vector index rebuilds (default `True`) |
-| `.defer_scalar_indexes(bool)` | Defer scalar index rebuilds (default `True`) |
-| `.async_indexes(bool)` | Build indexes asynchronously |
+| `.defer_vector_indexes(bool)` | `True`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `False`: rebuilt before `commit()` returns. Unset: follows `async_indexes` |
+| `.defer_scalar_indexes(bool)` | The same for every other index |
+| `.async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background (default `False`) |
 | `.validate_constraints(bool)` | Enable/disable constraint validation |
 | `.max_buffer_size_bytes(n)` | Maximum in-memory buffer size |
-| `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`) |
+| `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`). It runs inside the insert or commit: calling the same writer from it raises `RuntimeError`, and an exception it raises goes to `sys.unraisablehook` while the load goes on |
 | `.skip_before_triggers(bool)` | Load even though a synchronous before-trigger subscribes to what it writes, without running that trigger (by default such a load is refused) |
 | `.build()` | Build the `BulkWriter` |
 
@@ -828,7 +864,7 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `.insert_vertices(label, props_list)` | `list[int]` | Insert vertices, returns VIDs |
+| `.insert_vertices(label, props_list)` | `list[int]` | Insert vertices, returns VIDs. Each row gets defaults, its declared form and its auto-embedded columns (as a Cypher `CREATE`); raises if auto-embedding fails (e.g. no embedding runtime), a CRDT is invalid or a vector has the wrong length |
 | `.insert_edges(edge_type, edges)` | `None` | Insert edges as `(src, dst, props)` tuples |
 | `.stats()` | `BulkStats` | Current load statistics |
 | `.touched_labels()` | `list[str]` | Labels written to |
@@ -836,6 +872,11 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | `.commit()` | `BulkStats` | Commit data and rebuild indexes (see the outcomes below) |
 | `.abort()` | `None` | Discard uncommitted changes |
 | `.load_id` *(property)* | `str` | The load's id; readable before and after `commit()`/`abort()` |
+
+Threads (and, on `AsyncBulkWriter`, tasks) may share one writer or streaming appender; their
+calls run one after the other. On the async classes `stats()`, `touched_labels()`,
+`touched_edge_types()` and `buffered_count()` are plain methods: called while an insert is
+running, they block the calling thread, and so an event loop, until the insert has ended.
 
 `BulkStats` carries `load_id` and `warnings` (steps after the commit point that
 failed without affecting the load). What `commit()` raising means:
@@ -845,6 +886,7 @@ failed without affecting the load). What `commit()` raising means:
 | nothing | yes | inspect `stats.warnings` if you like |
 | `UniBulkCommitIncompleteError` | yes (committed) | **do not retry**; the next open completes it |
 | `UniBulkCommitOutcomeUnknownError` | unknown | reopen, then retry only if `db.bulk_load_applied(e.load_id)` is `False` |
+| `UniBulkLoadFailedError` | no | an earlier call failed after taking rows (`e.reason`); start a new load |
 | any other `UniError` | no | nothing is visible; retrying is safe |
 
 `Uni.bulk_load_applied(load_id) -> bool` (and `await AsyncUni.bulk_load_applied(load_id)`)
@@ -887,7 +929,8 @@ Returned by `tx.appender_builder(label)`. Configurable variant of `tx.appender()
 | Method | Description |
 |--------|-------------|
 | `.batch_size(n)` | Set batch size |
-| `.defer_vector_indexes(bool)` | Defer vector index rebuilds |
+| `.defer_vector_indexes(bool)` | `True`: the label's vector indexes are rebuilt in the background after `finish()` (default: before `finish()` returns) |
+| `.defer_scalar_indexes(bool)` | The same for every other index |
 | `.max_buffer_size_bytes(n)` | Maximum buffer size |
 | `.skip_before_triggers(bool)` | As on `TxBulkWriterBuilder` |
 | `.build()` | Build the `StreamingAppender` |
@@ -967,6 +1010,7 @@ session.is_forked()      # False on the primary session
 |---|---|---|
 | `list_forks()` | `list[ForkInfo]` | Every known fork |
 | `fork_info(name)` | `ForkInfo \| None` | One fork's metadata |
+| `check_forks(name=None)` | `list[ForkCheck]` | Whether one fork, or every fork, finds the files it inherited: `sound`, `at_risk`, `copied`, `moved` or `damaged`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store) |
 | `drop_fork(name)` | `None` | Drop a leaf fork. **Refuses a fork with children or tags** |
 | `drop_fork_cascade(name)` | `None` | Drop a fork and its whole subtree; refuses if any fork in it has tags |
 
@@ -978,6 +1022,8 @@ unflushed writes are in the tagged version, and raises `UniForkLifecycleError`
 dropped: `drop_fork` raises `UniForkTaggedError` (with `name` and `tags`) and
 leaves the fork as it was, so `untag_fork` each tag first. Tags belong to their
 fork: two forks can use the same tag name, and each lists and removes only its own.
+A tag name has ASCII letters, digits, `.`, `-` and `_`, 64 bytes at least; another one
+raises `UniInvalidArgumentError`.
 
 | Method | Returns | Description |
 |---|---|---|
@@ -1025,6 +1071,8 @@ in a single call when edges need their endpoints promoted alongside them —
 otherwise fork-only endpoints surface as `edges_skipped_no_endpoint`.
 
 ```python
+from uni_db import PromotePattern
+
 report = db.promote_from_fork("scenario_1", [
     PromotePattern.label("Person"),
     PromotePattern.edge_type("KNOWS"),
@@ -1100,6 +1148,8 @@ result = session.locy(program)
 with session.tx() as tx:
     apply_result = tx.apply(result.derived_fact_set)
     print(f"Applied {apply_result.facts_applied} facts")
+    for warning in apply_result.warnings:  # e.g. changes that matched nothing
+        print(warning.message)
     tx.commit()
 ```
 
@@ -1372,6 +1422,10 @@ result = prepared.bind().param("start", "Bob").execute()
 
 Prepared statements are also available on Transactions via `tx.prepare()` and `tx.prepare_locy()`. A Locy program prepared on a transaction runs as `tx.locy()` does: it reads the transaction's uncommitted writes and snapshot, and its writes land in the transaction.
 
+A statement prepared on a transaction is a statement of it. Once the transaction committed or rolled back, `execute()` raises `UniTransactionAlreadyCompletedError`, and a failed `execute()` makes the transaction rollback-only (a Locy program only if it had written something).
+
+A statement prepared on a session resolves procedures and functions as `session.query()` and `session.locy()` do: plugins loaded on that session first (`session.load_python_plugin(...)`, the session's `@session.scalar_fn` / `@session.procedure` decorators), then the database's. A session's plugins are not visible to statements prepared on another session.
+
 ---
 
 ## Notifications & Hooks
@@ -1380,31 +1434,30 @@ Prepared statements are also available on Transactions via `tx.prepare()` and `t
 
 Subscribe to real-time commit notifications from any session.
 
-:::note Best-effort delivery, not a change feed
+!!! note "Best-effort delivery, not a change feed"
 
-`watch()` runs over a bounded broadcast channel
-(`commit_channel_capacity`, default 256). A consumer that falls behind loses
-the **oldest** commits and always still receives the newest — which is correct
-for the intended use, invalidate-and-re-read, and is why `debounce()` also
-drops notifications on purpose.
+    `watch()` runs over a bounded broadcast channel
+    (`commit_channel_capacity`, default 256). A consumer that falls behind loses
+    the **oldest** commits and always still receives the newest — which is correct
+    for the intended use, invalidate-and-re-read, and is why `debounce()` also
+    drops notifications on purpose.
 
-If you do **non-idempotent per-commit work** (an audit mirror, a counter),
-check `notification.dropped_before`: it reports how many commits were lost
-immediately before this one. Filter skips are never counted there, so
-`labels()` or `debounce()` cannot raise a false alarm.
+    If you do **non-idempotent per-commit work** (an audit mirror, a counter),
+    check `notification.dropped_before`: it reports how many commits were lost
+    immediately before this one. Filter skips are never counted there, so
+    `labels()` or `debounce()` cannot raise a false alarm.
 
-```python
-for notification in stream:
-    if notification.dropped_before:
-        raise RuntimeError(
-            f"lost {notification.dropped_before} commits before v{notification.version}"
-        )
-    audit_log.append(notification)
-```
+    ```python
+    for notification in stream:
+        if notification.dropped_before:
+            raise RuntimeError(
+                f"lost {notification.dropped_before} commits before v{notification.version}"
+            )
+        audit_log.append(notification)
+    ```
 
-**If you need a contiguous feed, use CDC instead** — it guarantees contiguity,
-checkpoints, and halts on a gap rather than continuing past one.
-:::
+    **If you need a contiguous feed, use CDC instead** — it guarantees contiguity,
+    checkpoints, and halts on a gap rather than continuing past one.
 
 ```python
 session = db.session()
@@ -1444,12 +1497,14 @@ Register Python callbacks for query and commit lifecycle events:
 ```python
 class MyHook:
     def before_query(self, ctx):
-        """Called before each query. Raise to reject."""
+        """Called before each statement. Raise to reject."""
         if "DROP" in ctx["query_text"]:
             raise ValueError("DROP queries are forbidden")
 
     def after_query(self, ctx, metrics):
-        """Called after each query with metrics."""
+        """Called when a statement ends, also by failing."""
+        if ctx["outcome"] == "failed":
+            print(f"Failed: {ctx['query_text']}")
         if metrics.total_time_ms > 1000:
             print(f"Slow query: {ctx['query_text']}")
 
@@ -1463,6 +1518,16 @@ class MyHook:
 
 session.add_hook("my_hook", MyHook())
 ```
+
+`before_query` and `after_query` run once for every statement of the session and
+its transactions: queries, writes, cursors, `explain`, `profile`, prepared
+statements and Locy programs. `apply` is one statement with the text
+`<locy-apply>`. `after_query` finds `"completed"`, `"failed"` or `"cancelled"` in
+`ctx["outcome"]`. For a statement that fails or is cancelled, `metrics` holds its
+duration only.
+
+`after_query` and `after_commit` may also take `ctx` alone. What they raise changes
+nothing any more and is passed to `sys.unraisablehook`.
 
 ---
 
@@ -1485,9 +1550,90 @@ When defining properties with strings in `SchemaBuilder`:
 | `"date"` | `date` | Calendar date |
 | `"time"` | `time` | Time of day |
 | `"datetime"` | `datetime` | Date and time |
-| `"duration"` | `timedelta` | Duration |
+| `"duration"` | `timedelta` or `Duration` | Duration |
 | `"json"` | `Any` | Arbitrary JSON-like value |
-| `"bytes"` / `"blob"` / `"binary"` | `bytes` | Raw byte buffer |
+| `"bytes"` | `bytes` | Raw byte buffer |
+
+### Value Limits
+
+A Python value is stored as it is or refused; it is never rounded or wrapped.
+
+| Python value | Result |
+|--------------|--------|
+| `int` beyond 64 bits | `OverflowError` |
+| `Decimal`, `Fraction` or another number with an exact 64-bit float, such as `Decimal("1.5")` | stored as a float |
+| The same with no exact 64-bit float, such as `Decimal("0.1")` | `ValueError`; pass `float(x)` to round it or `str(x)` to keep every digit |
+| `datetime` before 1677-09-21 or after 2262-04-11 | `OverflowError` |
+| `datetime` or `time` whose UTC offset has a fraction of a second | `ValueError` |
+| `datetime` in a zone with rules but no name (`key` or `zone`), or one the database does not know | `ValueError`; use `zoneinfo.ZoneInfo(name)`, or a fixed offset with `astimezone()` |
+| Lists and dicts nested more than 200 levels deep, or one that holds itself | `UniInvalidArgumentError` |
+
+A string is always a string, whatever it looks like: `"123"` and `"[1,2]"` are text.
+
+### Dates, times and durations
+
+A value comes back as Python's own type if that holds it exactly. A finer one is of
+a subclass of that type, so code written for a `datetime` or a `timedelta` works
+with every value. Nothing is rounded.
+
+| Value | Python type | Is a |
+|-------|-------------|------|
+| Date, time or datetime of whole microseconds | `date`, `time`, `datetime` | |
+| Time or datetime with nanoseconds | `uni_db.Time`, `uni_db.DateTime` | `time`, `datetime` |
+| Duration of days and less than a day of whole microseconds, of one sign | `timedelta` | |
+| Any other duration without months: `PT24H`, `P1DT-1H`, nanoseconds | `uni_db.Duration` | `timedelta` |
+| Duration with months, or longer than a `timedelta` (2.7 million years) | `uni_db.CalendarDuration` | |
+| Date before year 1 or after 9999 | `uni_db.WideDate` | |
+
+```python
+from datetime import datetime, timedelta
+from uni_db import CalendarDuration, DateTime, Duration
+
+day = session.query("RETURN duration('PT24H') AS d")[0]["d"]
+isinstance(day, timedelta)       # True
+day == timedelta(days=1)         # True: Python goes by the length
+day.parts                        # (months=0, days=0, seconds=86400, nanoseconds=0)
+
+at = session.query("RETURN datetime('2024-05-06T12:30:00.123456789Z') AS t")[0]["t"]
+isinstance(at, datetime)         # True
+at.microsecond, at.nanosecond    # (123456, 789)
+at.isoformat()                   # '2024-05-06T12:30:00.123456789+00:00'
+
+month = CalendarDuration(months=1)
+session.query("RETURN date('2024-01-31') + $m AS d", {"m": month})   # 2024-02-29
+```
+
+**Durations.** To the database 24 hours are not a day, and `parts` of a `Duration`
+has the counts as they were written; those are what goes back to the database.
+Everything Python does with it goes by the length, as with a `timedelta`:
+comparison, `hash`, `total_seconds()`, `days`, `seconds`. `nanoseconds` is what lies
+past `microseconds`, 0 to 999. A sum, a difference and a multiple by an integer keep
+the counts apart. A month has no fixed length, so a `CalendarDuration` has no order
+and no `total_seconds()`; add it to a date in a query.
+
+**Times and datetimes.** `nanosecond` is 0 to 999, past `microsecond`. A value with
+`nanosecond=0` equals the plain one and has its hash. Adding a `Duration` keeps the
+nanoseconds, and the difference of two is a `Duration`. Python itself does the sum
+when a *plain* `datetime` comes first, and rounds it down to the microsecond: write
+`duration + at`, or `DateTime.of(at) + duration`.
+
+**One type for every value.** `of` takes Python's own type, the finer one or ISO 8601
+text: `Duration.of(d)`, `DateTime.of(t)`, `Time.of(t)`, `CalendarDuration.of(d)`,
+`WideDate.of(d)`. `fromisoformat` and `isoformat` read and write text. All of them
+can be parameters, and can be copied and pickled. A constructor takes the arguments
+of Python's own type, and `nanosecond` or `nanoseconds`.
+
+A `CalendarDuration` never equals a `timedelta`, so one you pass without months
+comes back as a type it is not equal to: compare `CalendarDuration.of(result)`.
+
+A `datetime` in a `zoneinfo.ZoneInfo` keeps the zone's name both ways. One with a
+fixed offset (`datetime.timezone`) keeps the offset; its label is not stored. If this
+Python has no rules for a stored zone, or others than the database used, the `tzinfo`
+is a `uni_db.ZoneOffset`: the zone's name in `key`, and the offset of that value.
+
+A datetime outside 1677 to 2262 is text to the database
+([why](../guides/cypher-querying.md#datetimes-outside-the-supported-range)), and
+arrives as a `str`.
 
 ### DataType Class
 
@@ -1496,7 +1642,7 @@ For programmatic type definitions, use `uni_db.DataType`:
 ```python
 from uni_db import DataType
 
-schema.label("Person") \
+db.schema().label("Person") \
     .property("name", DataType.STRING()) \
     .property("age", DataType.INT64()) \
     .property("score", DataType.FLOAT64()) \
@@ -1504,7 +1650,7 @@ schema.label("Person") \
     .property("embedding", DataType.vector(128)) \
     .property("tags", DataType.list(DataType.STRING())) \
     .property("metadata", DataType.map(DataType.STRING(), DataType.JSON())) \
-    .done()
+    .apply()
 ```
 
 Available constructors:
@@ -1540,7 +1686,7 @@ Returned by `session.query()` and `tx.query()`. Implements the sequence protocol
 ```python
 result = session.query("MATCH (n:Person) RETURN n.name AS name, n.age AS age")
 
-# Iterate rows (each row is a dict)
+# Iterate rows (each row is a Row; index it by column name or position)
 for row in result:
     print(row["name"], row["age"])
 
@@ -1588,11 +1734,13 @@ if result:
 | `.vector_index_scans` | `int` | Vector searches that consulted a vector index |
 | `.fts_index_scans` | `int` | Full-text searches that consulted an inverted index |
 | `.searches_reported` | `int` | Vector/FTS searches that reported stats (denominator for the two above) |
-| `.subquery_executions` | `int` | Sub-plan executions by per-row fallbacks (a correlated pattern comprehension runs once per outer row) |
+| `.subquery_executions` | `int` | Sub-plan executions per outer row: a correlated `EXISTS {}` / `COUNT {}` / `COLLECT {}` / `CALL {}` evaluated per row, or a correlated pattern comprehension; 0 for a subquery planned as a join |
 | `.physical_plans` | `int` | Physical plans built: one for the query plus one per execution-time sub-plan |
 | `.physical_plan_time_ms` | `float` | Time building those plans; part of `exec_time_ms`, distinct from `plan_time_ms` |
 | `.shortest_path_searches` | `int` | BFS searches started by `shortestPath`/`allShortestPaths`, one per distinct source |
 | `.shortest_path_adjacency_reads` | `int` | Per-vertex adjacency lookups by `shortestPath`/`allShortestPaths`; bounded by the vertices searched, not the paths emitted |
+| `.rewrites_declined` | `int` | Optimizer rewrites the planner tried and declined (EXPLAIN lists the reasons) |
+| `.rewrites_declined_by_reason` | `dict[str, int]` | `rewrites_declined` by reason code, e.g. `decorrelate.correlated_predicate` |
 
 A counter that grows with the data where it should not is the signal these
 exist for: `physical_plans` growing with the row count is a re-plan per row,
@@ -1612,7 +1760,7 @@ Returned by `tx.execute()`.
 | `.relationships_created` | `int` | Relationships created |
 | `.relationships_deleted` | `int` | Relationships deleted |
 | `.properties_set` | `int` | Properties added, or overwritten with a different value (`+properties`) |
-| `.properties_removed` | `int` | Properties removed by `REMOVE`, set to null, or overwritten; not the properties of a deleted node or relationship (as in Neo4j) |
+| `.properties_removed` | `int` | Properties removed by `REMOVE`, set to null, or overwritten; not the properties of a deleted node or relationship |
 | `.labels_added` | `int` | Labels added, counted per node (see [Write Counters](../guides/cypher-querying.md#write-counters)) |
 | `.labels_removed` | `int` | Labels removed, counted per node |
 | `.metrics` | `dict` | Execution metrics, with the same keys as `QueryMetrics` |
@@ -1638,8 +1786,10 @@ Returned by `tx.apply()`.
 
 | Attribute | Type | Description |
 |-----------|------|-------------|
-| `.facts_applied` | `int` | Number of facts materialized |
+| `.facts_applied` | `int` | Changes applied, without the unmatched ones |
+| `.facts_unmatched` | `int` | Changes that did nothing, because what they match is not in the transaction's snapshot |
 | `.version_gap` | `int` | Version gap at apply time |
+| `.warnings` | `list[QueryWarning]` | Warnings of the replayed statements, and one that says how many changes matched nothing |
 
 ### Graph Element Types
 
@@ -1687,10 +1837,14 @@ Streaming cursor for large result sets. Created via `session.query_with(cypher).
 ```python
 with session.query_with("MATCH (n) RETURN n").cursor() as cursor:
     print(cursor.columns)           # Column names
-    row = cursor.fetch_one()        # Single row or None
-    batch = cursor.fetch_many(100)  # Up to 100 rows
-    rest = cursor.fetch_all()       # All remaining rows
+    row = cursor.fetch_one()        # Single Row or None
+    batch = cursor.fetch_many(100)  # Up to 100 Rows
+    rest = cursor.fetch_all()       # All remaining Rows
 ```
+
+Every read returns `Row`, the type a `QueryResult` holds and the builders'
+`fetch_one()` returns (`row["col"]`, `row[0]`, `row.get("col")`,
+`row.to_dict()` for a plain dict), on the sync and the async cursor alike.
 
 Also supports Python iterator protocol:
 
@@ -1711,7 +1865,7 @@ Analyze query execution plans without (or with) running the query.
 explain = session.query_with("MATCH (n:Person) RETURN n").explain()
 
 print(explain.plan_text)       # Human-readable plan
-print(explain.warnings)        # Planner warnings
+print(explain.warnings)        # Declined rewrites, filters no index serves, unavailable indexes
 print(explain.cost_estimates)  # Estimated rows and cost
 print(explain.index_usage)     # Index usage details
 print(explain.suggestions)     # Index suggestions
@@ -1725,12 +1879,13 @@ result, profile = session.query_with("MATCH (n:Person) RETURN n").profile()
 print(f"Total time: {profile.total_time_ms}ms")
 print(f"Peak memory: {profile.peak_memory_bytes} bytes")
 print(profile.plan_text)   # Plan with actual row counts
-print(profile.operators)   # Per-operator statistics
+print(profile.operators)   # Per-operator statistics; actual_rows / time_ms are None when unmeasured
 
 # Planning cost. Logical planning happens before execution and is not part of
 # total_time_ms; physical planning (including execution-time sub-plans) is.
 print(profile.logical_planning_ms, profile.physical_planning_ms)
 print(profile.physical_plans)  # 1 + one per execution-time sub-plan
+print(profile.warnings)  # EXPLAIN's warnings plus rewrites declined at physical planning
 ```
 
 ### Locy EXPLAIN
@@ -1832,6 +1987,13 @@ except uni_db.UniError as e:
 
 ### Exception Hierarchy
 
+An error raised behind a boundary raises the class of the error itself, not
+`UniQueryError`: a constraint violation inside a `CALL { }` subquery, a
+procedure, a batch of `uni.periodic.iterate` or a Locy program's Cypher
+command raises `UniConstraintError`, an option a nested procedure refuses
+raises `UniInvalidArgumentError`, and so on. `UniQueryError` is for errors
+with no more specific class.
+
 **Base:**
 
 | Exception | Description |
@@ -1871,6 +2033,8 @@ except uni_db.UniError as e:
 | `UniParseError` | Cypher or Locy parse error |
 | `UniQueryError` | Query execution error |
 | `UniParameterMissingError` | Subclass of `UniQueryError`: the query refers to a `$parameter` the call did not supply; `names` |
+| `UniEphemeralWriteError` | Subclass of `UniQueryError`: a write targeted an ephemeral (in-query, return-only) node or edge such as `uni.create.vNode` mints; `kind` (`node` / `edge`), `id` |
+| `UniTriggerRejectedError` | A synchronous before-mutation or before-commit trigger rejected the commit; `trigger`, `reason` |
 | `UniTypeError` | Type mismatch error |
 
 **Transaction:**
@@ -1879,12 +2043,14 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniTransactionError` | General transaction error |
 | `UniUncommittedWritesError` | Subclass of `UniTransactionError`: the operation cannot run in a transaction holding uncommitted writes; `operation`, `reason` |
+| `UniTransactionRollbackOnlyError` | Subclass of `UniTransactionError`: a previous statement in the transaction failed, so every further statement and `commit()` is refused; roll back and retry in a fresh transaction |
 | `UniTransactionConflictError` | Transaction serialization conflict |
 | `UniTransactionAlreadyCompletedError` | Transaction already committed or rolled back |
 | `UniTransactionExpiredError` | Transaction exceeded its deadline |
 | `UniCommitTimeoutError` | Commit timed out waiting for writer lock |
 | `UniConstraintConflictError` | Commit-time uniqueness race (e.g. concurrent `MERGE` on the same key); retriable |
 | `UniLockTimeoutError` | Timed out waiting for a `FOR UPDATE` row lock; retriable |
+| `UniStoreRestoredError` | A snapshot was restored, or a property renamed or dropped, since the statement, transaction or bulk load began; nothing of it was applied; retriable |
 
 **Resource Limits:**
 
@@ -1894,6 +2060,7 @@ except uni_db.UniError as e:
 | `UniTimeoutError` | Operation timed out |
 | `UniWriteStalledError` | Writes stopped at the write throttle's hard limit with compaction disabled; `l1_runs`, `hard_limit` |
 | `UniRegexBacktrackLimitError` | A `=~` match exceeded `regex_backtrack_limit`; carries `pattern` and `limit` |
+| `UniGraphComputeIncompleteError` | A graph algorithm stopped before completing; `reason` (`timeout`, `iteration_limit`, `exhausted`), `algorithm`, `elapsed_ms`, `iterations`, `work_charged`, `work_budget` |
 
 **Access Control:**
 
@@ -1901,6 +2068,8 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniReadOnlyError` | Write on a read-only database |
 | `UniPermissionDeniedError` | Permission denied |
+| `UniAuthorizationDeniedError` | Subclass of `UniPermissionDeniedError`: an authorization policy denied the operation for the session's principal; `reason` |
+| `UniAuthenticationError` | The credentials matched no authentication provider, or it rejected them; `reason` |
 
 **Storage & I/O:**
 
@@ -1946,22 +2115,41 @@ except uni_db.UniError as e:
 |-----------|-------------|
 | `UniBulkCommitIncompleteError` | The load is committed but its publish was not finished; it completes in the background or on the next open. Do not retry. `load_id`, `reason` |
 | `UniBulkCommitOutcomeUnknownError` | Whether the load committed is unknown; reopen and check `bulk_load_applied(load_id)` before retrying. `load_id`, `reason` |
+| `UniBulkLoadFailedError` | An insert or append failed after it had taken rows, so the load cannot be committed; nothing of it was stored. Raised by every later call except `abort()`. `load_id`, `reason` |
+| `UniBulkLoadBlockedByTriggerError` | A synchronous before-trigger watches what the load writes; nothing was written. Load with `skip_before_triggers(True)` to load without running it. Only a Rust trigger plugin can be such a trigger. `trigger`, `target` |
+| `UniBulkLoadUnsupportedError` | The storage backend cannot stage a bulk load (no backend a Python database opens). `reason` |
 
 **Forks:**
 
 | Exception | Description |
 |-----------|-------------|
 | `UniForkNotFoundError` | No fork with that name; `name` |
+| `UniForkNameInvalidError` | Subclass of `UniInvalidArgumentError`: the fork name is empty, all whitespace, too long, or has control characters; nothing was created. `reason` |
 | `UniForkAlreadyExistsError` | A fork with that name already exists; `name` |
 | `UniForkInUseError` | Drop refused while forked sessions are alive; `name`, `holder_count` |
 | `UniForkInflightTxError` | Drop refused while a transaction on the fork has uncommitted mutations; `name` |
 | `UniForkHasChildrenError` | `drop_fork` refused because the fork has nested children; `name`, `children` |
 | `UniForkSubtreeInUseError` | `drop_fork_cascade` refused because the subtree has live sessions or open transactions; `blockers` |
 | `UniForkTaggedError` | `drop_fork` / `drop_fork_cascade` refused because a fork has tags; nothing is dropped. `name`, `tags` |
+| `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them; `name`, `state` (`damaged`, `moved` or `copied`), `tables`, `missing` |
 | `UniForkBudgetExceededError` | Fork creation refused at the `max_forks` cap; `current`, `max` |
 | `UniForkCorruptRegistryError` | The fork registry on disk is malformed |
 | `UniForkLifecycleError` | A step of a fork create, open or drop failed; `name`, `stage` |
+| `UniForkWritesNotYetSupportedError` | A write through a fork was refused because the fork cannot take writes (no current fork raises it) |
 | `UniRestoreBlockedByForksError` | `restore_snapshot` refused because the database has forks; `forks` lists them |
+| `UniRestoreBlockedError` | `restore_snapshot` refused because of an open transaction, a publishing bulk load or a failed flush; `reason` |
+| `UniPropertyChangeBlockedError` | `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused because of what uses the property or the new name; `entity`, `property`, `change`, `blockers` |
+
+**Plugins:**
+
+| Exception | Description |
+|-----------|-------------|
+| `UniPluginError` | A plugin load, removal or reload was refused; `plugin`, `reason` (snake_case tag such as `already_installed`, `not_installed`, `in_use`) |
+| `UniPluginInitError` | Subclass of `UniPluginError`: the plugin's init failed |
+| `UniPluginInUseError` | Subclass of `UniPluginError`: another installed plugin depends on it |
+| `UniPluginDependencyError` | Subclass of `UniPluginError`: a required dependency is not installed |
+| `UniPluginAbiError` | Subclass of `UniPluginError`: the plugin's ABI range is not supported |
+| `UniPluginLimitError` | A call into a guest plugin went over a limit and was stopped; `plugin`, `limit` (the `plugin_limits` key) |
 
 ---
 

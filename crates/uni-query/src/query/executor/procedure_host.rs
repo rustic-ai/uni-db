@@ -14,10 +14,13 @@
 //! `session` / `tx` plumbing waits on the M6 ABI freeze.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use uni_common::core::names::as_written;
 
 use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +116,28 @@ pub struct QueryProcedureHost {
     /// produces stamps the incremented depth onto the host it builds for
     /// its own triggers.
     trigger_depth: u32,
+    /// The executor of the statement this host runs inside, when there is
+    /// one. [`Self::execute_inner_query`] derives the inner query's executor
+    /// from it ([`Executor::child`]), so the inner query inherits the
+    /// database's configuration (`strict_schema`, the file sandbox, limits),
+    /// custom functions and planning environment instead of starting from
+    /// built-in defaults.
+    parent_executor: Option<Arc<crate::query::executor::Executor>>,
+}
+
+/// `row` with its columns called as in the statement.
+fn columns_as_written(
+    row: HashMap<String, uni_common::Value>,
+) -> HashMap<String, uni_common::Value> {
+    if row
+        .keys()
+        .all(|key| matches!(as_written(key), Cow::Borrowed(_)))
+    {
+        return row;
+    }
+    row.into_iter()
+        .map(|(key, value)| (as_written(&key).into_owned(), value))
+        .collect()
 }
 
 impl QueryProcedureHost {
@@ -165,6 +190,7 @@ impl QueryProcedureHost {
             transient_counter: graph_ctx.transient_ids(),
             writer: None,
             trigger_depth: 0,
+            parent_executor: graph_ctx.parent_executor().cloned(),
         }
     }
 
@@ -194,7 +220,45 @@ impl QueryProcedureHost {
             transient_counter: Arc::new(AtomicU64::new(0)),
             writer: None,
             trigger_depth: 0,
+            parent_executor: None,
         }
+    }
+
+    /// The host of a procedure `executor` calls itself, without a
+    /// [`GraphExecutionContext`]: the counterpart of [`Self::from_graph_ctx`].
+    ///
+    /// `ctx` is what the calling statement reads through. The host has all of
+    /// the statement's state: its storage view (version-pinned in a
+    /// transaction), L0 view, configuration, functions, writer, counters,
+    /// memory pool, deadline and cancellation token.
+    ///
+    /// # Errors
+    ///
+    /// An error building the statement's memory pool.
+    pub(crate) fn from_executor(
+        executor: &crate::query::executor::Executor,
+        ctx: Option<&QueryContext>,
+    ) -> anyhow::Result<Self> {
+        let (deadline, cancellation_token) = executor.procedure_budget(ctx);
+        Ok(Self {
+            storage: executor.effective_storage(),
+            algo_registry: Some(Arc::clone(&executor.algo_registry)),
+            procedure_registry: executor.procedure_registry.clone(),
+            xervo_runtime: executor.xervo_runtime.clone(),
+            property_manager: Some(executor.live_property_manager()),
+            l0_context: ctx.map_or_else(L0Context::empty, L0Context::from_query_context),
+            deadline: Some(deadline),
+            counters: Some(Arc::clone(&executor.counters)),
+            memory_pool: Some(Arc::clone(&executor.query_runtime()?.memory_pool)),
+            cancellation_token,
+            target_properties: HashMap::new(),
+            yield_items: Vec::new(),
+            expected_schema: None,
+            transient_counter: Arc::new(AtomicU64::new(0)),
+            writer: executor.writer.clone(),
+            trigger_depth: 0,
+            parent_executor: Some(Arc::new(executor.child())),
+        })
     }
 
     /// Construct a write-enabled host from the transaction commit path
@@ -237,6 +301,7 @@ impl QueryProcedureHost {
             transient_counter: Arc::new(AtomicU64::new(0)),
             writer: None,
             trigger_depth,
+            parent_executor: None,
         }
     }
 
@@ -248,6 +313,19 @@ impl QueryProcedureHost {
         self.trigger_depth
     }
 
+    /// Derive inner queries' executors from `parent`; see
+    /// [`Self::execute_inner_query`].
+    ///
+    /// A host built from a graph context takes the statement's executor from
+    /// it. A host built from components (the commit path's trigger host)
+    /// should be given the database's executor template here, or its inner
+    /// queries run without the database's configuration.
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Arc<crate::query::executor::Executor>) -> Self {
+        self.parent_executor = Some(parent);
+        self
+    }
+
     /// Attach the outer transaction's writer handle to this host.
     ///
     /// Required for `Write`/`Schema`/`Dbms`-mode invocations of
@@ -257,45 +335,6 @@ impl QueryProcedureHost {
     #[must_use]
     pub fn with_writer(mut self, writer: Arc<Writer>) -> Self {
         self.writer = Some(writer);
-        self
-    }
-
-    /// Read property values through the outer query's property manager.
-    ///
-    /// [`Self::from_components`] starts without one, and the inner query of
-    /// [`Self::execute_inner_query`] then builds one over this host's
-    /// storage. Inside a transaction that storage is version-pinned, and a
-    /// property manager over it skips the transaction's own buffer.
-    #[must_use]
-    pub fn with_property_manager(mut self, property_manager: Arc<PropertyManager>) -> Self {
-        self.property_manager = Some(property_manager);
-        self
-    }
-
-    /// Attach statement resources on paths without a GraphExecutionContext.
-    #[must_use]
-    pub(crate) fn with_statement_resources(
-        mut self,
-        counters: Arc<uni_store::QueryCounters>,
-        memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Self {
-        self.counters = Some(counters);
-        self.memory_pool = Some(memory_pool);
-        self
-    }
-
-    /// Attach the outer query's L0 visibility snapshot to this host.
-    ///
-    /// [`Self::from_components`] starts from [`L0Context::empty`] because the
-    /// simple-executor path holds no `GraphExecutionContext`. Any call site that
-    /// has a `QueryContext` in hand must thread it through here, or this host's
-    /// inner queries ([`Self::execute_inner_query`]) read flushed storage only
-    /// and silently miss committed-but-unflushed rows — while the *outer* query
-    /// that built them sees the full state. That asymmetry is a wrong answer
-    /// that depends on which projection mode the caller happened to use.
-    #[must_use]
-    pub fn with_l0_context(mut self, l0_context: L0Context) -> Self {
-        self.l0_context = l0_context;
         self
     }
 
@@ -443,113 +482,53 @@ impl QueryProcedureHost {
     /// `session.query(cypher, params)` would for a top-level Cypher
     /// query.
     ///
+    /// The statement may do no more than `mode` covers
+    /// ([`crate::authz::check_body_within_mode`]): the call that led here was
+    /// authorized under that mode. The writer alone did not bound it, since
+    /// DDL, `COPY … TO` and `VACUUM` need none.
+    ///
     /// # Errors
     ///
     /// Returns any parse / plan / execution error from the inner
-    /// query. Write-attempt errors in `Read` mode propagate as the
-    /// host's "Database is in read-only mode" string. Write-mode
+    /// query, and [`uni_common::UniError::ReadOnly`] or `InvalidArgument` for
+    /// a statement `mode` does not cover. Write-mode
     /// invocations without a writer attached return a clear error
     /// rather than silently downgrading to read-only.
     pub async fn execute_inner_query(
         &self,
         cypher: &str,
-        params: &HashMap<String, uni_common::Value>,
+        params: &uni_common::Params,
         mode: ProcedureMode,
     ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
-        use uni_store::runtime::l0_manager::L0Manager;
         use uni_store::runtime::property_manager::PropertyManager as PM;
 
-        use crate::query::executor::Executor;
-        use crate::query::planner::QueryPlanner;
+        let ast = uni_cypher::parse(cypher)?;
+        let judge = self.judge();
+        crate::authz::check_body_within_mode(&ast, mode, &|name| judge.procedure_mode(name))?;
 
         let needs_writer = !matches!(mode, ProcedureMode::Read);
-        let mut executor = if needs_writer {
-            let writer = self.writer.as_ref().ok_or_else(|| {
+        let writer = if needs_writer {
+            Some(Arc::clone(self.writer.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "inner write requires a writer-enabled procedure host \
                      (mode = {mode:?}); call QueryProcedureHost::with_writer \
                      at construction time"
                 )
-            })?;
-            Executor::new_with_writer(Arc::clone(&self.storage), Arc::clone(writer))
+            })?))
         } else {
-            Executor::new(Arc::clone(&self.storage))
+            None
         };
-
-        // These are parts of one statement, including nested/per-row calls.
-        // Share the atomics rather than merging snapshots after execution.
-        if let Some(counters) = &self.counters {
-            executor.set_counters(Arc::clone(counters));
-        }
-        // A nested declared CALL must resolve against the caller's registry,
-        // not the new executor's built-in-only default.
-        if let Some(registry) = &self.procedure_registry {
-            executor.set_procedure_registry(Arc::clone(registry));
-        }
-        // Model-backed procedures in the inner query (`uni.nlp.*`, query-text
-        // embedding in `uni.vector.query`) resolve through the caller's
-        // runtime. Without it a trigger action or declared procedure body saw
-        // "Uni-Xervo runtime not configured" on a database that has one.
-        if let Some(runtime) = &self.xervo_runtime {
-            executor.set_xervo_runtime(Some(Arc::clone(runtime)));
-        }
-
-        // The inner query runs inside the outer one's poll -- and, for a
-        // declared procedure, under `block_in_place` -- so the outer
-        // `tokio::time::timeout` and cancellation race cannot interrupt it.
-        // Only its own checks can, and they must spend the caller's budget.
-        if let Some(clock) = &self.deadline {
-            executor.inherit_deadline(clock.clone());
-        }
-        if let Some(token) = &self.cancellation_token {
-            executor.set_cancellation_token(token.clone());
-        }
-        // The inner query is part of the outer statement, so it spends the
-        // outer statement's memory budget. It used to build a pool of its own
-        // from `UniConfig::default()` -- 1 GiB whatever the statement's
-        // `max_memory` -- once per call, so a procedure called per row held a
-        // second budget beside the outer plan's reservations.
-        if let Some(pool) = &self.memory_pool {
-            executor.set_statement_memory(
-                crate::query::executor::core::StatementMemory::with_pool(Arc::clone(pool)),
-            );
-        }
-
-        // Inside a transaction the inner query is part of it: its writes go to
-        // the transaction's private L0 (discarded by rollback, published only
-        // by commit, conflict-checked like the transaction's own writes) and
-        // its reads see that buffer. Without this a WRITE procedure mutated
-        // the shared main L0 directly, bypassing the transaction.
-        if let Some(tx_l0) = &self.l0_context.transaction_l0 {
-            executor.set_transaction_l0(Arc::clone(tx_l0));
-        }
-
-        // Read the outer query's L0 view, not the live tier. The transaction
-        // buffer is not added here: it is already read as the transaction L0.
-        // A writer-less executor reads `l0_manager`; one with a writer reads
-        // its writer's live L0 unless a read snapshot is set, so it gets the
-        // same view as one. Without that a WRITE procedure's body inside a
-        // transaction saw rows other sessions committed after it began.
-        if let Some(current) = self.l0_context.current_l0.as_ref() {
-            let pending = self.l0_context.pending_flush_l0s.clone();
-            let view = Arc::new(L0Manager::from_snapshot(current.clone(), pending));
-            executor.set_read_snapshot(Some(view.pin_snapshot()));
-            executor.l0_manager = Some(view);
-        }
-
+        let mut executor = self.inner_executor(writer);
         let schema_manager_arc = self.storage.schema_manager_arc();
-        let schema = self.storage.schema_manager().schema();
-        let mut planner = QueryPlanner::new(schema);
-        if let Some(registry) = self
-            .procedure_registry
-            .as_ref()
-            .and_then(|r| r.plugin_registry())
-        {
-            planner = planner.with_plugin_registry(registry);
-        }
-        let ast = uni_cypher::parse(cypher)?;
-        let plan = planner.plan(ast)?;
-        let plan = crate::query::planner::rewrite_for_fork_fusion(plan, self.storage.as_ref());
+        // The statement's environment over the current schema, with the inner
+        // query's own parameters bound: its `LIMIT $k` folds as a top-level
+        // query's does.
+        let env = executor
+            .planner_env()
+            .with_schema(self.storage.schema_manager().schema())
+            .with_params(crate::query::planner::ParamBinding::bound(params.clone()));
+        let plan = env.finish(env.planner().plan(ast)?);
+        executor.set_planner_env(Arc::new(env));
 
         let prop_manager = if let Some(pm) = &self.property_manager {
             Arc::clone(pm)
@@ -557,23 +536,181 @@ impl QueryProcedureHost {
             Arc::new(PM::new(Arc::clone(&self.storage), schema_manager_arc, 100))
         };
 
-        executor.execute(plan, &prop_manager, params).await
+        let rows = executor.execute(plan, &prop_manager, params).await?;
+        Ok(rows.into_iter().map(columns_as_written).collect())
     }
 
-    /// Bound this host's checks, and its inner queries, by the caller's
-    /// deadline and cancellation token.
+    /// The executor of a query this host's procedure or trigger runs, which
+    /// may write through `writer`.
     ///
-    /// For a host built from components rather than a graph context, which
-    /// otherwise carries neither and runs every inner query on a fresh budget.
+    /// The only handover from a host to its inner queries. Every field is
+    /// named, so one added later does not compile until it is decided here
+    /// whether an inner query has it.
+    fn inner_executor(&self, writer: Option<Arc<Writer>>) -> crate::query::executor::Executor {
+        use uni_store::runtime::l0_manager::L0Manager;
+
+        use crate::query::executor::Executor;
+        use crate::query::executor::core::StatementMemory;
+
+        let Self {
+            storage,
+            algo_registry,
+            procedure_registry,
+            xervo_runtime,
+            // Handed to the execution itself.
+            property_manager: _,
+            l0_context,
+            deadline,
+            counters,
+            memory_pool,
+            cancellation_token,
+            // What the call asked of the procedure, not of its queries.
+            target_properties: _,
+            yield_items: _,
+            expected_schema: _,
+            transient_counter: _,
+            // Only what the caller let through.
+            writer: _,
+            // Travels with the commit the query leads to, if any.
+            trigger_depth: _,
+            parent_executor,
+        } = self;
+        // A child of the statement's executor has the database's configuration
+        // (`strict_schema`, the file sandbox, every limit), its custom functions
+        // and its planning environment.
+        let mut executor = match parent_executor {
+            Some(parent) => parent.child(),
+            None => Executor::root(Arc::clone(storage)),
+        };
+        // The host's view decides what the inner query reads and may write:
+        // the storage the outer plan reads, this host's writer (none for a
+        // read-only procedure), and below, the outer query's L0 view.
+        executor.storage = Arc::clone(storage);
+        executor.writer = writer;
+        executor.transaction_l0_override = None;
+        executor.read_snapshot = None;
+
+        if let Some(registry) = algo_registry {
+            executor.algo_registry = Arc::clone(registry);
+        }
+        // A nested declared CALL must resolve against the caller's registry,
+        // not the new executor's built-in-only default.
+        if let Some(registry) = procedure_registry {
+            executor.set_procedure_registry(Arc::clone(registry));
+        }
+        // Model-backed procedures in the inner query (`uni.nlp.*`, query-text
+        // embedding in `uni.vector.query`) resolve through the caller's
+        // runtime. Without it a trigger action or declared procedure body saw
+        // "Uni-Xervo runtime not configured" on a database that has one.
+        if let Some(runtime) = xervo_runtime {
+            executor.set_xervo_runtime(Some(Arc::clone(runtime)));
+        }
+        // These are parts of one statement, including nested/per-row calls.
+        // Share the atomics rather than merging snapshots after execution.
+        if let Some(counters) = counters {
+            executor.set_counters(Arc::clone(counters));
+        }
+        // The inner query runs inside the outer one's poll, so the outer
+        // `tokio::time::timeout` and cancellation race cannot interrupt it
+        // between two of its waits.
+        // Only its own checks can, and they must spend the caller's budget.
+        if let Some(clock) = deadline {
+            executor.inherit_deadline(clock.clone());
+        }
+        if let Some(token) = cancellation_token {
+            executor.set_cancellation_token(token.clone());
+        }
+        // The inner query is part of the outer statement, so it spends the
+        // outer statement's memory budget. It used to build a pool of its own
+        // from `UniConfig::default()` -- 1 GiB whatever the statement's
+        // `max_memory` -- once per call, so a procedure called per row held a
+        // second budget beside the outer plan's reservations.
+        if let Some(pool) = memory_pool {
+            executor.set_statement_memory(StatementMemory::with_pool(Arc::clone(pool)));
+        }
+
+        // Inside a transaction the inner query is part of it: its writes go to
+        // the transaction's private L0 (discarded by rollback, published only
+        // by commit, conflict-checked like the transaction's own writes) and
+        // its reads see that buffer. Without this a WRITE procedure mutated
+        // the shared main L0 directly, bypassing the transaction.
+        if let Some(tx_l0) = &l0_context.transaction_l0 {
+            executor.set_transaction_l0(Arc::clone(tx_l0));
+        }
+        // Read the outer query's L0 view, not the live tier. The transaction
+        // buffer is not added here: it is already read as the transaction L0.
+        // A writer-less executor reads `l0_manager`; one with a writer reads
+        // its writer's live L0 unless a read snapshot is set, so it gets the
+        // same view as one. Without that a WRITE procedure's body inside a
+        // transaction saw rows other sessions committed after it began.
+        if let Some(current) = l0_context.current_l0.as_ref() {
+            let pending = l0_context.pending_flush_l0s.clone();
+            let view = Arc::new(L0Manager::from_snapshot(current.clone(), pending));
+            executor.set_read_snapshot(Some(view.pin_snapshot()));
+            executor.l0_manager = Some(view);
+        }
+        executor
+    }
+
+    /// The policies, procedure declarations and principal the running
+    /// statement acts under.
+    ///
+    /// Judges for them, over the catalog of the storage this host reads.
     #[must_use]
-    pub(crate) fn with_budget(
-        mut self,
-        deadline: DeadlineClock,
-        token: Option<CancellationToken>,
-    ) -> Self {
-        self.deadline = Some(deadline);
-        self.cancellation_token = token;
-        self
+    pub fn judge(&self) -> crate::authz::Judge {
+        judge_for(self.procedure_registry.as_ref(), &self.storage)
+    }
+
+    /// Run read-only Cypher the caller passed as an argument, such as a
+    /// projection's `nodeQuery`.
+    ///
+    /// Unlike a declared body, whose author was authorized when it was
+    /// declared, this text is the caller's own: it is authorized as a
+    /// statement of the caller's before it runs, so an argument reads nothing
+    /// the caller could not read directly.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it,
+    /// and as [`Self::execute_inner_query`] in `Read` mode.
+    pub async fn execute_caller_query(
+        &self,
+        cypher: &str,
+        params: &uni_common::Params,
+    ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
+        let judge = self.judge();
+        if judge.is_active() {
+            judge.statement(cypher, &uni_cypher::parse(cypher)?)?;
+        }
+        self.execute_inner_query(cypher, params, ProcedureMode::Read)
+            .await
+    }
+
+    /// The stored projection `name`, for the procedure `user` to use, once the
+    /// caller may read what it was built from.
+    ///
+    /// The call was judged by the projection of that name when it began; this
+    /// judges the one taken, which may have replaced it.
+    ///
+    /// # Errors
+    ///
+    /// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it.
+    pub(crate) fn stored_projection(
+        &self,
+        user: &str,
+        name: &str,
+    ) -> Result<Option<crate::projection_store::ProjectionEntry>, uni_common::UniError> {
+        let entry = crate::projection_store::for_storage(&self.storage).get(name);
+        if let Some(entry) = &entry {
+            let mut fields = entry.built_from.clone();
+            fields.add_operation("call");
+            self.judge().request(
+                crate::authz::AuthzVerb::Read,
+                &format!("CALL {user}"),
+                &fields,
+            )?;
+        }
+        Ok(entry)
     }
 
     /// Check whether the query has timed out or been cancelled.
@@ -593,6 +730,39 @@ impl QueryProcedureHost {
     fn effective_deadline(&self) -> Option<Instant> {
         self.deadline.as_ref().and_then(DeadlineClock::effective)
     }
+}
+
+/// The judge of the running statement: the registries and principal in scope,
+/// with `registry`'s as the instance fallback, over `storage`'s catalog.
+pub(crate) fn judge_for(
+    registry: Option<&Arc<ProcedureRegistry>>,
+    storage: &Arc<StorageManager>,
+) -> crate::authz::Judge {
+    crate::authz::Judge::new(
+        crate::PluginContext::current_or(registry.and_then(|r| r.plugin_registry())),
+        Some(storage.schema_manager().schema()),
+    )
+}
+
+/// Judges a procedure call as it runs ([`crate::authz::Judge::call`]), before
+/// the procedure is invoked. Every engine that dispatches a `CALL` calls this
+/// first.
+///
+/// # Errors
+///
+/// [`uni_common::UniError::AuthorizationDenied`] when a policy refuses it.
+pub(crate) fn judge_call(
+    registry: Option<&Arc<ProcedureRegistry>>,
+    storage: &Arc<StorageManager>,
+    name: &str,
+    judged: &crate::authz::CallJudged,
+    values: &[uni_common::Value],
+) -> Result<(), uni_common::UniError> {
+    judge_for(registry, storage).call(name, judged, values, &|projection| {
+        crate::projection_store::for_storage(storage)
+            .get(projection)
+            .map(|entry| entry.built_from)
+    })
 }
 
 impl ProcedureHost for QueryProcedureHost {
@@ -624,13 +794,16 @@ mod tests {
         let property_manager = Arc::new(PropertyManager::new(
             Arc::clone(&storage),
             schema_manager,
-            100,
+            uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
         ));
         let l0 = Arc::new(parking_lot::RwLock::new(L0Buffer::new(0, None)));
         let past = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("the clock is more than a second past its origin");
-        GraphExecutionContext::new(storage, l0, property_manager).with_deadline(past)
+        let env = Arc::new(crate::query::planner::PlannerEnv::detached(
+            storage.schema_manager().schema(),
+        ));
+        GraphExecutionContext::new(storage, l0, property_manager, env).with_deadline(past)
     }
 
     /// Idle credit granted after the host was built still reaches its checks.

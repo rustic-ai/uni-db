@@ -11,8 +11,6 @@ from typing import (
     Annotated,
     Any,
     ForwardRef,
-    Generic,
-    TypeVar,
     Union,
     get_args,
     get_origin,
@@ -32,6 +30,24 @@ try:
 except ImportError:
     _PyBtic = None
 
+# The types uni_db has for what Python's own dates, times and durations cannot
+# hold (optional, like Btic above). Each reads its values with ``of``.
+try:
+    from uni_db import CalendarDuration, DateTime, Duration, Time, WideDate
+
+    _EXACT_TYPES: dict[type, str] = {
+        CalendarDuration: "duration",
+        Duration: "duration",
+        DateTime: "datetime",
+        Time: "time",
+        WideDate: "date",
+    }
+    # Neither is a ``timedelta`` or a ``date``.
+    _WIDER_THAN: dict[type, type] = {timedelta: CalendarDuration, date: WideDate}
+except ImportError:
+    _EXACT_TYPES = {}
+    _WIDER_THAN = {}
+
 # Import the Rust SparseVector binding (optional, like Btic above).
 try:
     from uni_db import SparseVector as _RustSparseVector
@@ -41,7 +57,6 @@ except ImportError:
     _PySparseVector = None
 
 # Type variable for vector dimensions
-N = TypeVar("N", bound=int)
 
 
 class VectorMeta(type):
@@ -68,7 +83,7 @@ class VectorMeta(type):
         return new_cls
 
 
-class Vector(Generic[N], metaclass=VectorMeta):
+class Vector[N: int](metaclass=VectorMeta):
     """
     A vector type with fixed dimensions for embeddings.
 
@@ -193,7 +208,7 @@ class SparseVectorMeta(type):
         return new_cls
 
 
-class SparseVector(Generic[N], metaclass=SparseVectorMeta):
+class SparseVector[N: int](metaclass=SparseVectorMeta):
     """
     A learned-sparse (SPLADE / BGE-M3) vector over a fixed-size vocabulary.
 
@@ -429,7 +444,7 @@ def is_optional(type_hint: Any) -> tuple[bool, Any]:
         if len(non_none_args) == 1 and type(None) in args:
             return True, non_none_args[0]
 
-    # Python 3.10+ uses types.UnionType for X | Y syntax
+    # `X | Y` is a types.UnionType
     if isinstance(type_hint, types.UnionType):
         args = get_args(type_hint)
         non_none_args = [arg for arg in args if arg is not type(None)]
@@ -468,7 +483,14 @@ def unwrap_annotated(type_hint: Any) -> tuple[Any, tuple[Any, ...]]:
 
 
 # Datetime types that need special round-trip handling
-DATETIME_TYPES: set[type] = {datetime, date, time, timedelta, Btic}
+DATETIME_TYPES: set[type] = {
+    datetime,
+    date,
+    time,
+    timedelta,
+    Btic,
+    *_EXACT_TYPES,
+}
 
 
 def python_to_db_value(value: Any, type_hint: Any) -> Any:
@@ -500,20 +522,23 @@ def python_to_db_value(value: Any, type_hint: Any) -> Any:
             )
         return _PySparseVector(value.indices, value.values)
 
-    # Btic → unwrap to the Rust PyBtic for py_object_to_value
+    # Btic → unwrap to the Rust value for py_object_to_value
     if isinstance(value, Btic):
         return value._inner
 
-    # datetime/date/time/timedelta pass through — the Rust py_object_to_value
-    # handles conversion to Value::Temporal with proper type information.
+    # datetime/date/time/timedelta and uni_db's types for them pass through — the
+    # Rust py_object_to_value converts them to Value::Temporal, exactly.
     return value
 
 
 def db_to_python_value(value: Any, type_hint: Any) -> Any:
     """Convert a database value back to a Python value.
 
-    The Rust layer now returns proper Python datetime/date/time objects
-    via Value::Temporal, so in most cases values pass through directly.
+    The Rust layer returns datetime/date/time/timedelta or a subclass that adds
+    what those cannot hold, so in most cases values pass through directly.
+
+    Raises:
+        TypeMappingError: If the field's type cannot hold the stored value.
     """
     if value is None:
         return None
@@ -540,12 +565,18 @@ def db_to_python_value(value: Any, type_hint: Any) -> Any:
     if type_hint is Btic and _PyBtic is not None and isinstance(value, _PyBtic):
         return Btic(value)
 
-    # Handle struct dict from Arrow deserialization (e.g. datetime struct)
-    if type_hint is datetime and isinstance(value, dict):
-        nanos = value.get("nanos_since_epoch")
-        if nanos is not None:
-            return datetime.fromtimestamp(nanos / 1_000_000_000)
-        return None
+    # A field of one of uni_db's own types has that type for every value.
+    if type_hint in _EXACT_TYPES:
+        return type_hint.of(value)
+
+    # No timedelta has months, and no date a year past 9999.
+    wider = _WIDER_THAN.get(type_hint)
+    if wider is not None and isinstance(value, wider):
+        raise TypeMappingError(
+            type_hint,
+            f"the stored value {value} is no {type_hint.__name__}; "
+            f"declare the field as uni_db.{wider.__name__}",
+        )
 
     # list[Vector[N]] fields: list[list[float]] → list[Vector[N]] (multi-vector)
     is_lst, elem_type = is_list_type(type_hint)
@@ -576,6 +607,7 @@ TYPE_MAP: dict[type, str] = {
     bytes: "bytes",  # raw binary, stored as DataType::Bytes (LargeBinary)
     dict: "json",
     Btic: "btic",
+    **_EXACT_TYPES,
 }
 
 

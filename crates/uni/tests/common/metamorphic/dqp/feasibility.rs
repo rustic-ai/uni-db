@@ -453,41 +453,26 @@ async fn dqp_audit_witness_observability() -> anyhow::Result<()> {
         "`cache_hits` is documented as unpopulated; see `bytes_read` above"
     );
 
-    // The read path still does not set `plan_cache_hit` — it is a write-path
-    // field. Pinned here so a change to that becomes a deliberate decision.
+    // Set on every path that consults a plan cache, a session's included.
     assert!(
-        !repeat.plan_cache_hit,
-        "`plan_cache_hit` is set only on the transaction path; the read-path \
-         plan-cache witness is the `SessionMetrics::plan_cache_hits` delta"
+        !after_flush.plan_cache_hit && repeat.plan_cache_hit,
+        "`plan_cache_hit` tells the repeated query from the first"
     );
     Ok(())
 }
 
-/// Characterizes where a plan-cache hit is actually observable on the **read**
-/// path, which is the only path a read-only differential oracle uses.
+/// Where a plan-cache hit is observable on the **read** path, which is the only
+/// path a read-only differential oracle uses.
 ///
-/// This started as a guard asserting `QueryResult.metrics().plan_cache_hit`
-/// becomes `true` on a repeated query — the witness the proposal's §3.3 table
-/// names. It failed, and the cause is not a test bug:
-///
-/// **`plan_cache_hit` is populated only on the transaction/write path.** The
-/// single assignment site is `execute_internal_with_tx_l0`
-/// (`api/impl_query.rs:808`, surfaced at :920); the read path never sets it, so
-/// on `Session::query` it is permanently `false`. The existing coverage
-/// (`cypher_write/tx_plan_cache_test.rs`) is a *write*-path test, which is why
-/// the gap went unnoticed.
-///
-/// The read-path plan cache is real — it is the subject of that same file's
-/// stale-plan regression — but its hits are counted on
-/// `SessionMetrics::plan_cache_hits` (`session.rs:1276`), a per-session
-/// cumulative counter rather than a per-query flag. So the plan-cache lever's
-/// witness must be a **delta on `Session::metrics()` across the two sides**, not
-/// the `QueryResult` field.
+/// Both on `QueryResult::metrics().plan_cache_hit`, per query, and on
+/// `SessionMetrics::plan_cache_hits`, a cumulative counter of the session. The
+/// flag used to be set on the transaction path alone and was `false` for every
+/// read, so the plan-cache lever's witness is a **delta on
+/// `Session::metrics()` across the two sides**.
 ///
 /// Non-ignored: cheap, and it pins a fact the oracle design depends on.
 #[tokio::test(flavor = "multi_thread")]
-async fn plan_cache_hit_is_observable_only_via_session_metrics_on_the_read_path()
--> anyhow::Result<()> {
+async fn plan_cache_hit_is_observable_on_the_read_path() -> anyhow::Result<()> {
     let db = Uni::temporary().build().await?;
     db.schema()
         .label("Person")
@@ -504,14 +489,9 @@ async fn plan_cache_hit_is_observable_only_via_session_metrics_on_the_read_path(
     let second = session.query(q).await?;
     let after_second = session.metrics().plan_cache_hits;
 
-    // The QueryResult flag is dead on this path — asserted so a future change
-    // that starts populating it breaks this test loudly rather than silently
-    // changing what the DQP witness means.
     assert!(
-        !first.metrics().plan_cache_hit && !second.metrics().plan_cache_hit,
-        "QueryResult.plan_cache_hit is set only by execute_internal_with_tx_l0 \
-         (impl_query.rs:808), so the read path must report false on both calls; \
-         if this now fires, the plan-cache witness can move back to QueryResult"
+        !first.metrics().plan_cache_hit && second.metrics().plan_cache_hit,
+        "the flag of a query's own metrics says whether its plan was cached"
     );
 
     assert_eq!(

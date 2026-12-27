@@ -387,9 +387,11 @@ pub struct OracleProgram {
 pub enum WireKind {
     /// A node, decoded to its seeded `id` property.
     Node,
-    /// An integer: `Value::Int` only.
+    /// An integer: `Value::Int` only. A graph that spells some integers as
+    /// floats makes its columns [`IntegralFloat`](Self::IntegralFloat).
     Int,
-    /// A `SUM`/`MSUM` result: an integral `Value::Float`, or a `Value::Int`.
+    /// A `SUM`/`MSUM` result, or a number of a graph with both spellings: an
+    /// integral `Value::Float`, or a `Value::Int`.
     IntegralFloat,
     /// A string, decoded through [`Generated::strings`].
     Str,
@@ -432,6 +434,9 @@ pub enum Feature {
     NegPrefixForm,
     /// A negation in the `x IS NOT r` form.
     NegSuffixForm,
+    /// One fact derived twice, once with an integer and once with the equal
+    /// float.
+    MixedNumbers,
 }
 
 /// The single-source-of-truth triple emitted by a generator builder.

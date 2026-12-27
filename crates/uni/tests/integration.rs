@@ -13,10 +13,21 @@
 #![recursion_limit = "256"]
 #![allow(dead_code, unused_imports, clippy::all)]
 
+#[path = "common/adjacency_budget.rs"]
+mod adjacency_budget;
+// Inputs accepted and then ignored: each is now honoured or refused.
+#[path = "common/accepted_inputs/mod.rs"]
+mod accepted_inputs;
 #[path = "common/algo/mod.rs"]
 mod algo;
+// API-path differential (K3): every query through every API path.
+#[path = "common/api_paths/mod.rs"]
+mod api_paths;
 #[path = "common/bugs/mod.rs"]
 mod bugs;
+// Runs a test in a child process: hangs, stack overflows and memory exhaustion.
+#[path = "common/child_run.rs"]
+mod child_run;
 #[path = "common/crdt/mod.rs"]
 mod crdt;
 // Order-insensitive row-bag comparator shared by the metamorphic oracles.
@@ -38,6 +49,9 @@ mod fork;
 // (`gen` is a reserved keyword in edition 2024, hence `querygen`.)
 #[path = "common/emulator_smoke.rs"]
 mod emulator_smoke;
+// Inputs a caller controls that ran code, hung or aborted the process.
+#[path = "common/hostile_input/mod.rs"]
+mod hostile_input;
 #[path = "common/hybrid_localstack_e2e.rs"]
 mod hybrid_localstack_e2e;
 #[path = "common/index/mod.rs"]
@@ -48,6 +62,9 @@ mod l0_snapshot_e2e;
 mod locy;
 #[path = "common/metamorphic/mod.rs"]
 mod metamorphic;
+// What statements and databases cost in memory; installs the counting allocator.
+#[path = "common/memory/mod.rs"]
+mod memory;
 #[path = "common/perf/mod.rs"]
 mod perf;
 #[path = "common/querygen/mod.rs"]
@@ -65,6 +82,8 @@ mod session_tx;
 mod arch_entity_identity;
 #[path = "common/arch_fail_open.rs"]
 mod arch_fail_open;
+#[path = "common/bulk_autoembed.rs"]
+mod bulk_autoembed;
 #[path = "common/bulk_dual_write_resilience.rs"]
 mod bulk_dual_write_resilience;
 #[path = "common/bulk_isolation_resilience.rs"]
@@ -75,6 +94,11 @@ mod compaction_resilience;
 mod crash_harness;
 #[path = "common/dense_resilience.rs"]
 mod dense_resilience;
+// Fault-model state machine (K1): seeded ops, real crashes, model check.
+#[path = "common/failed_lookup_resilience.rs"]
+mod failed_lookup_resilience;
+#[path = "common/fault_model/mod.rs"]
+mod fault_model;
 #[path = "common/first_flush_resilience.rs"]
 mod first_flush_resilience;
 #[path = "common/fixture_shape/mod.rs"]
@@ -85,6 +109,8 @@ mod multivector_resilience;
 mod plan_shape;
 #[path = "common/sparse_resilience.rs"]
 mod sparse_resilience;
+#[path = "common/ssi_edge_history.rs"]
+mod ssi_edge_history;
 #[path = "common/ssi_edge_pinning.rs"]
 mod ssi_edge_pinning;
 #[path = "common/ssi_for_update.rs"]
@@ -219,3 +245,21 @@ mod xervo_provider_registration;
 
 #[path = "common/review_regressions.rs"]
 mod review_regressions;
+// Writes reported done and then lost, or committed in part.
+#[path = "common/lost_writes/mod.rs"]
+mod lost_writes;
+// UNIQUE, NODE KEY, EXISTS and CHECK give one verdict on every write path.
+#[path = "common/constraint_keys/mod.rs"]
+mod constraint_keys;
+#[path = "common/value_semantics/mod.rs"]
+mod value_semantics;
+// A typed error crosses the executor, plugin-host and Locy boundaries as
+// the same `UniError` variant.
+#[path = "common/typed_error_boundaries.rs"]
+mod typed_error_boundaries;
+// `uni.system.statistics_refresh` refreshes the planner's row counts.
+#[path = "common/statistics_refresh_job.rs"]
+mod statistics_refresh_job;
+// A catalog saved before `required_for_writes` warns once at open.
+#[path = "common/not_null_unrecorded_catalog.rs"]
+mod not_null_unrecorded_catalog;

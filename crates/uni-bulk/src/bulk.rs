@@ -34,19 +34,24 @@ use std::time::{Duration, Instant};
 use uni_common::UniConfig;
 use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::SchemaManager;
+use uni_common::core::names::{self, MayShow, NameKind};
+use uni_common::core::schema::{Schema, SchemaManager};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_common::{Properties, UniError};
 use uni_plugin_host::shutdown::ShutdownHandle;
 use uni_store::backend::table_names;
 use uni_store::backend::traits::{StagedAppend, StagedFilesHold};
+use uni_store::runtime::constraints::{BatchCheck, HeldKeys, Owner, SeenKeys};
+use uni_store::runtime::l0_manager::BulkVersionReservation;
+use uni_store::runtime::load_keys::LoadEntry;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::bulk_gate::GateHold;
 use uni_store::storage::delta::{L1Entry, Op};
 use uni_store::storage::main_edge::MainEdgeDataset;
 use uni_store::storage::main_vertex::MainVertexDataset;
 use uni_store::storage::manager::StorageManager;
-use uni_store::storage::{IndexManager, IndexRebuildManager};
+use uni_store::storage::store_state::{Announced, SeenState};
+use uni_store::storage::{IndexKinds, IndexManager, IndexRebuildManager};
 use uuid::Uuid;
 
 use crate::events::EventDelivery;
@@ -99,13 +104,92 @@ pub struct BulkBackend {
     /// it asks before staging rows a synchronous before-trigger would see
     /// (see [`crate::events`]). `None` emits nothing and refuses nothing.
     pub events: Option<Arc<dyn crate::events::BulkEventSink>>,
+    /// Asked before rows of a label or edge type are staged. `None` allows
+    /// every load.
+    pub authorize: Option<Arc<dyn AuthorizeLoad>>,
+}
+
+/// What an insert of a bulk load writes, for [`BulkBackend::authorize`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkTarget<'a> {
+    /// Vertices of this label.
+    Label(&'a str),
+    /// Edges of `edge_type`, joining vertices with `endpoint_labels`.
+    Edges {
+        /// The edge type.
+        edge_type: &'a str,
+        /// The labels of the endpoints, each once: this load's own vertices'
+        /// and the database's.
+        endpoint_labels: &'a [String],
+        /// The endpoints neither gave a label.
+        unlabelled: &'a [Vid],
+    },
+}
+
+/// Decides what a load may write; see [`BulkBackend::authorize`].
+pub trait AuthorizeLoad: Send + Sync {
+    /// Whether anything is refused at all. When not, the load skips
+    /// [`Self::check`] and the lookup of its edges' endpoint labels.
+    fn is_active(&self) -> bool;
+
+    /// Which names of the catalog an error may show whoever runs the load.
+    fn may_show(&self) -> MayShow;
+
+    /// Allows or refuses rows of `target`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal; the insert fails with it and stages nothing.
+    fn check(&self, target: BulkTarget<'_>) -> std::result::Result<(), UniError>;
 }
 
 /// Tracks a spawned task until the database shuts down; see
 /// [`BulkBackend::track_task`].
-pub type TaskTracker = Arc<dyn Fn(tokio::task::JoinHandle<()>) + Send + Sync>;
+pub type TaskTracker = uni_store::runtime::TaskTracker;
 
 impl BulkBackend {
+    /// What decides about this load's writes, when anything does.
+    fn authorizer(&self) -> Option<&dyn AuthorizeLoad> {
+        self.authorize.as_deref().filter(|a| a.is_active())
+    }
+
+    /// Refuse a write of `target` that [`Self::authorize`] refuses.
+    fn check_authorized(&self, target: BulkTarget<'_>) -> Result<()> {
+        match self.authorizer() {
+            Some(authorizer) => Ok(authorizer.check(target)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `f`, which makes the error for a name the catalog lacks, with
+    /// hints kept to what the load's caller may be shown.
+    fn with_hints<R>(&self, f: impl FnOnce() -> R) -> R {
+        names::sync_scope(self.may_show(), f)
+    }
+
+    /// Why nothing can be loaded into the undeclared `name`.
+    ///
+    /// That a plugin serves it, or that nobody knows it.
+    fn unknown_target(&self, kind: NameKind, name: &str, schema: &Schema) -> anyhow::Error {
+        if let Err(claimed) = self
+            .schema
+            .refuse_claimed([(kind, name)], "bulk insert into")
+        {
+            return claimed.into();
+        }
+        self.with_hints(|| match kind {
+            NameKind::Label => schema.label_not_found(name),
+            NameKind::EdgeType => schema.edge_type_not_found(name),
+        })
+        .into()
+    }
+
+    /// Which names of the catalog an error may show the load's caller.
+    fn may_show(&self) -> MayShow {
+        self.authorizer()
+            .map_or_else(MayShow::all, AuthorizeLoad::may_show)
+    }
+
     /// Track `handle` as [`Self::track_task`] says: so the database's shutdown
     /// waits for it.
     fn track(&self, handle: tokio::task::JoinHandle<()>) {
@@ -218,15 +302,29 @@ impl BulkWriterBuilder {
         }
     }
 
-    /// Set whether to defer vector index building until commit.
+    /// Defer the vector indexes of the labels this load writes past commit.
+    ///
+    /// The vector kind is dense, multi-vector and sparse-vector indexes
+    /// ([`IndexKinds`]). With `true`, `commit()` marks them `Stale` and
+    /// schedules their rebuild on the database's background index worker
+    /// (the task ids are in [`BulkStats::index_task_ids`]); queries do not use
+    /// them until the rebuild finishes. With `false` they are rebuilt before
+    /// `commit()` returns.
+    ///
+    /// Unset, the kind follows [`Self::async_indexes`]. An explicit value
+    /// wins over `async_indexes`, in whichever order the two are called.
     pub fn defer_vector_indexes(mut self, defer: bool) -> Self {
-        self.config.defer_vector_indexes = defer;
+        self.config.defer_vector_indexes = Some(defer);
         self
     }
 
-    /// Set whether to defer scalar index building until commit.
+    /// Defer the scalar indexes of the labels this load writes past commit.
+    ///
+    /// The scalar kind is every index that is not a vector index: scalar,
+    /// full-text, JSON full-text and inverted indexes ([`IndexKinds`]).
+    /// Otherwise as [`Self::defer_vector_indexes`].
     pub fn defer_scalar_indexes(mut self, defer: bool) -> Self {
-        self.config.defer_scalar_indexes = defer;
+        self.config.defer_scalar_indexes = Some(defer);
         self
     }
 
@@ -247,6 +345,10 @@ impl BulkWriterBuilder {
     /// When enabled, `commit()` returns immediately after data is written,
     /// and indexes are rebuilt in the background. The data is queryable
     /// immediately but queries may use full scans until indexes are ready.
+    ///
+    /// This is the default for each index kind whose own flag
+    /// ([`Self::defer_vector_indexes`], [`Self::defer_scalar_indexes`]) is
+    /// not set; a kind's own flag wins.
     ///
     /// Use `Uni::index_rebuild_status()` to check progress.
     ///
@@ -304,9 +406,10 @@ impl BulkWriterBuilder {
     /// `UniError::BulkLoadUnsupported` if its storage backend cannot stage
     /// rows invisibly until commit (`StorageBackend::stages_invisibly`).
     pub fn build(self) -> Result<BulkWriter> {
-        if self.backend.writer.is_none() {
+        let Some(writer) = &self.backend.writer else {
             return Err(anyhow!("BulkWriter requires a writable database instance"));
-        }
+        };
+        let entry = writer.open_load();
         // Without staging every write is visible as it lands, so the load
         // would be neither isolated nor atomic, and the only undo -- for an
         // abort or a crash -- would roll each table back by version, dropping
@@ -320,6 +423,7 @@ impl BulkWriterBuilder {
             .into());
         }
 
+        let state_seen = self.backend.storage.store_states().seen();
         let load_id = Uuid::new_v4().to_string();
         Ok(BulkWriter {
             backend: self.backend,
@@ -337,10 +441,13 @@ impl BulkWriterBuilder {
             initial_table_versions: HashMap::new(),
             staged: HashMap::new(),
             written_vids: HashMap::new(),
+            uid_mappings: HashMap::new(),
             load_vid_labels: std::collections::BTreeMap::new(),
-            seen_unique_keys: HashMap::new(),
+            entry: Some(entry),
+            held_keys: HeldKeys::default(),
             buffer_size_bytes: 0,
             committed: false,
+            failed: None,
             write_version: None,
             version_reservation: None,
             load_id,
@@ -348,19 +455,53 @@ impl BulkWriterBuilder {
             unit: None,
             staged_holds: HashMap::new(),
             external_endpoints: std::collections::BTreeMap::new(),
+            state_seen,
+            publishing: None,
         })
     }
 }
 
+/// The `(_uid, _vid)` pairs of a per-label vertex batch.
+fn uid_mappings_of(
+    batch: &arrow_array::RecordBatch,
+) -> Result<Vec<(uni_common::core::id::UniId, Vid)>> {
+    use arrow_array::{Array, FixedSizeBinaryArray, UInt64Array};
+    let uids = batch
+        .column_by_name("_uid")
+        .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+        .ok_or_else(|| anyhow!("vertex batch has no `_uid` column"))?;
+    let vids = batch
+        .column_by_name("_vid")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| anyhow!("vertex batch has no `_vid` column"))?;
+    (0..batch.num_rows())
+        .filter(|&i| !uids.is_null(i))
+        .map(|i| {
+            let bytes: [u8; 32] = uids
+                .value(i)
+                .try_into()
+                .map_err(|_| anyhow!("`_uid` is not 32 bytes"))?;
+            Ok((
+                uni_common::core::id::UniId::from_bytes(bytes),
+                Vid::new(vids.value(i)),
+            ))
+        })
+        .collect()
+}
+
 /// Configuration for bulk loading operations.
 pub struct BulkConfig {
-    /// Whether to defer vector index building until commit.
-    pub defer_vector_indexes: bool,
-    /// Whether to defer scalar index building until commit.
-    pub defer_scalar_indexes: bool,
+    /// Whether vector indexes are rebuilt in the background after commit
+    /// (`Some(true)`) or before `commit()` returns (`Some(false)`). `None`
+    /// follows [`Self::async_indexes`]. See
+    /// [`BulkWriterBuilder::defer_vector_indexes`].
+    pub defer_vector_indexes: Option<bool>,
+    /// As [`Self::defer_vector_indexes`], for every non-vector index.
+    pub defer_scalar_indexes: Option<bool>,
     /// Number of rows to buffer before flushing to storage.
     pub batch_size: usize,
-    /// Whether to build indexes asynchronously after commit.
+    /// Whether to build indexes asynchronously after commit: the default for
+    /// each index kind whose own flag is `None`.
     pub async_indexes: bool,
     /// Whether to validate constraints (NOT NULL, UNIQUE, CHECK) during bulk load.
     ///
@@ -377,11 +518,22 @@ pub struct BulkConfig {
     pub skip_before_triggers: bool,
 }
 
+impl BulkConfig {
+    /// The index kinds whose rebuild this load defers past commit.
+    #[must_use]
+    pub fn deferred_index_kinds(&self) -> IndexKinds {
+        IndexKinds {
+            vector: self.defer_vector_indexes.unwrap_or(self.async_indexes),
+            scalar: self.defer_scalar_indexes.unwrap_or(self.async_indexes),
+        }
+    }
+}
+
 impl Default for BulkConfig {
     fn default() -> Self {
         Self {
-            defer_vector_indexes: true,
-            defer_scalar_indexes: true,
+            defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             batch_size: 10_000,
             async_indexes: false,
             validate_constraints: true,
@@ -500,26 +652,35 @@ pub struct BulkWriter {
     // VIDs written per label, registered in `VidLabelsIndex` once the rows are
     // visible — registering them earlier would outlive an abort.
     written_vids: HashMap<String, Vec<Vid>>,
+    // Content UID, VID and version of every row staged per label, written to
+    // the UID index once the load is committed; see `register_uids`.
+    uid_mappings: HashMap<String, Vec<(uni_common::core::id::UniId, Vid, u64)>>,
     // The label of every vertex this load inserted, as runs of consecutive
     // VIDs (`start -> (end exclusive, label)`), so declared edge endpoints can
     // be checked against vertices the load has not published yet.
     load_vid_labels: std::collections::BTreeMap<u64, (u64, String)>,
-    // UNIQUE-constraint keys accepted over the WHOLE load (not just the current
-    // buffer, which `flush_vertices_buffer` drains): without this, a duplicate
-    // spanning two flushes slipped through. Keyed by constraint identity
-    // (label + unique props), value = set of value-keys seen. (review H8)
-    seen_unique_keys: HashMap<String, HashSet<String>>,
+    // Keys and `ext_id`s accepted over the WHOLE load, not just the current
+    // buffer, which a flush drains: a duplicate may span two flushes. The
+    // writer compares them with every commit beside the load. `None` once the
+    // load is shown, discarded or handed to a re-drive.
+    entry: Option<LoadEntry>,
+    // The same keys by entity id, handed to the writer's candidate maps around
+    // the publish: storage cannot be asked who holds them.
+    held_keys: HeldKeys,
     // Current buffer size in bytes (approximate)
     buffer_size_bytes: usize,
     committed: bool,
+    /// Why this load can no longer be committed, once a call failed after it
+    /// had taken rows; see [`Self::flush_full_buffers`].
+    failed: Option<String>,
     /// MVCC version stamped on every row this writer produces, reserved from
     /// the live counter on first use. See [`BulkWriter::write_version`].
     write_version: Option<u64>,
     /// Keeps `write_version` recorded as not yet visible, so every version
     /// ceiling captured before the load is visible excludes it for good;
-    /// released once the load is shown (or discarded). See
+    /// released as the load is shown ([`show_load`]) or discarded. See
     /// [`L0Manager::reserve_bulk_version`](uni_store::runtime::l0_manager::L0Manager::reserve_bulk_version).
-    version_reservation: Option<uni_store::runtime::l0_manager::BulkVersionReservation>,
+    version_reservation: Option<BulkVersionReservation>,
     /// Names this load's crash-recovery marker, so concurrent loads each keep
     /// their own and never overwrite or delete another's.
     load_id: String,
@@ -536,6 +697,12 @@ pub struct BulkWriter {
     /// the load, as checked when the edges were inserted; checked again once
     /// the load is published (see `crate::endpoint_check`).
     external_endpoints: std::collections::BTreeMap<String, crate::endpoint_check::TypeEndpoints>,
+    /// The state of the store the load began in: its rows were checked, and
+    /// its edges joined, against that one.
+    state_seen: SeenState,
+    /// Keeps a snapshot restore out from before the commit point until the load
+    /// is finalized, by `commit` or by the re-drive that takes it over.
+    publishing: Option<Announced>,
 }
 
 /// The order a commit publishes its tables in, and the commit record.
@@ -550,6 +717,16 @@ pub(crate) struct PublishPlan {
     /// Vertex labels the load wrote, sorted.
     labels: Vec<String>,
 }
+
+/// The buffer a call just added rows to.
+#[derive(Clone, Copy)]
+enum BufferOf<'a> {
+    Label(&'a str),
+    EdgeType(&'a str),
+}
+
+/// Why a load is refused when a call on it was dropped before it returned.
+const CALL_DROPPED: &str = "a call that was adding rows was dropped before it finished";
 
 /// Which side of its commit point a commit ended on.
 pub(crate) enum CommitPoint {
@@ -583,6 +760,14 @@ fn injected_marker_fault() -> Option<String> {
     None
 }
 
+/// Test seam before each table a buffer is staged into.
+fn injected_stage_failure() -> Result<()> {
+    fail::fail_point!("bulk::stage-table", |_| Err(anyhow!(
+        "bulk::stage-table injected failure"
+    )));
+    Ok(())
+}
+
 /// The store error [`injected_marker_fault`] stands for.
 fn injected_store_error(fault: &str) -> anyhow::Error {
     let source: Box<dyn std::error::Error + Send + Sync> =
@@ -598,18 +783,6 @@ fn injected_store_error(fault: &str) -> anyhow::Error {
             source,
         })
     }
-}
-
-/// Stable identity for a UNIQUE constraint's seen-key namespace: its label plus
-/// its property list. `compute_unique_key` encodes only VALUES, so two different
-/// UNIQUE constraints on the same label must not share a key namespace.
-fn unique_set_key(label: &str, unique_props: &[String]) -> String {
-    let mut s = String::from(label);
-    for p in unique_props {
-        s.push('\u{1f}'); // unit separator — won't appear in a label/prop name
-        s.push_str(p);
-    }
-    s
 }
 
 impl BulkWriter {
@@ -678,33 +851,58 @@ impl BulkWriter {
 
     /// Insert vertices in bulk.
     ///
-    /// The vertices are buffered until `batch_size` is reached, then written to storage.
-    /// When constraint validation is enabled, constraints are checked before each flush.
-    /// When the buffer size exceeds `max_buffer_size_bytes`, a checkpoint is triggered.
+    /// Each row gets the label's DDL defaults, is put in its declared form
+    /// (a float list in a `VECTOR` column becomes a vector, a CRDT the
+    /// validated CRDT), and has its auto-embedded columns filled by the
+    /// database's embedding runtime, as a Cypher `CREATE` of the row would;
+    /// a vector the row supplies is kept. Vector dimensions are checked on
+    /// every call; NOT NULL, UNIQUE and CHECK constraints when constraint
+    /// validation is on.
+    ///
+    /// The vertices are buffered until `batch_size` is reached, then written
+    /// to storage. When the buffer size exceeds `max_buffer_size_bytes`, a
+    /// checkpoint is triggered. Nothing is visible before
+    /// [`commit`](Self::commit).
+    ///
+    /// A call refused before it took its rows (every error below but the last)
+    /// has no effect: no row of it is buffered, and rows of earlier successful
+    /// calls stay in the load, which can go on. A storage write that fails ends
+    /// the load instead: some of its rows may be staged in one table and not in
+    /// another, so everything it staged is discarded and every later call,
+    /// [`commit`](Self::commit) included, returns `UniError::BulkLoadFailed`
+    /// naming the failure. A call dropped before it finished ends the load too.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The label is not found in the schema
+    /// - The label is not found in the schema, or a catalog or replacement
+    ///   scan serves it
     /// - A synchronous before-trigger subscribes to the label's creates
     ///   (`UniError::BulkLoadBlockedByTrigger`; see
     ///   [`BulkWriterBuilder::skip_before_triggers`])
+    /// - A declared CRDT property holds an invalid payload or another variant
+    /// - Auto-embedding fails: no embedding runtime is configured, the model
+    ///   fails, or its output width differs from the declared column
+    /// - A vector property has the wrong number of dimensions
     /// - Constraint validation fails (when enabled)
-    /// - Storage write fails
+    /// - An earlier call ended the load (`UniError::BulkLoadFailed`)
+    /// - A storage write fails, which ends the load
     pub async fn insert_vertices(
         &mut self,
         label: &str,
         vertices: impl IntoArrow,
     ) -> Result<Vec<Vid>> {
+        self.check_not_failed()?;
+        self.backend.check_authorized(BulkTarget::Label(label))?;
         let mut vertices = vertices.into_property_maps()?;
         let schema = self.backend.schema.schema();
         // Validate label exists in schema
-        schema
-            .labels
-            .get(label)
-            .ok_or_else(|| UniError::LabelNotFound {
-                label: label.to_string(),
-            })?;
+        if schema.resolve_label(label).is_none() {
+            return Err(self.backend.unknown_target(NameKind::Label, label, &schema));
+        }
+        if let Some(refusal) = self.backend.storage.plugin_storage_write_refusal([label]) {
+            return Err(refusal.into());
+        }
         // DDL `DEFAULT`s for properties a row does not name, before the
         // NOT NULL check, as on every other insert path.
         if schema.has_property_defaults([label]) {
@@ -731,23 +929,62 @@ impl BulkWriter {
         // constraint validation is on: it is a storage collision, not a
         // constraint (see `RESERVED_PROPERTY_NAMES`).
         for props in &vertices {
-            uni_common::core::schema::check_written_property_names(props.keys(), &schema)?;
+            uni_common::core::schema::check_written_property_names(props.keys())?;
         }
+
+        // Every declared value in the form a Cypher write stores (a float
+        // list in a vector column is a `Vector`, a CRDT the validated map),
+        // so the content UID the flush hashes matches the same row written
+        // any other way. Refuses an invalid CRDT.
+        for props in vertices.iter_mut() {
+            Writer::put_in_declared_form(&schema, [label], props)?;
+        }
+
+        // Auto-embedded columns the rows lack, before the type and
+        // constraint checks see the rows and before any id is allocated: a
+        // failure leaves this call without effect.
+        let writer = Arc::clone(
+            self.backend
+                .writer
+                .as_ref()
+                .expect("build() refuses a backend without a writer"),
+        );
+        writer
+            .fill_auto_embeddings(std::slice::from_ref(&label.to_string()), &mut vertices)
+            .await?;
+        // The columns the engine computes from the others, after the name check
+        // above refused a caller's.
+        writer.fill_generated_columns(std::slice::from_ref(&label.to_string()), &mut vertices)?;
+
+        // Vector dimensions are a type check, not a constraint: a
+        // wrong-length vector would be nulled by the Arrow converters at
+        // flush (issue #137), so it is refused whether or not constraint
+        // validation is on.
+        Self::check_vector_dims(&schema, label, vertices.iter())?;
 
         // Validate constraints before buffering (if enabled)
-        if self.config.validate_constraints {
-            self.validate_vertex_batch_constraints(label, &vertices)
-                .await?;
-        }
-
-        // Allocate VIDs (batched for performance)
-        let vids = {
-            let writer = self.backend.writer.as_ref().unwrap();
-            writer
-                .allocate_vids(vertices.len())
-                .await
-                .map_err(UniError::Internal)?
+        self.begin_batch();
+        let unique_keys = if self.config.validate_constraints {
+            let rows: Vec<&Properties> = vertices.iter().collect();
+            self.validate_batch_constraints(Owner::Label(label), &rows)
+                .await?
+        } else {
+            SeenKeys::default()
         };
+
+        fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
+            "bulk::insert::allocate-ids injected failure"
+        )));
+        // Allocate VIDs (batched for performance)
+        let vids = writer
+            .allocate_vids(vertices.len())
+            .await
+            .map_err(UniError::Internal)?;
+
+        self.hold_keys(
+            Owner::Label(label),
+            vids.iter().map(|v| v.as_u64()).zip(&vertices),
+        );
 
         // Track buffer size and add to buffer
         let added_size: usize = vertices.iter().map(Self::estimate_properties_size).sum();
@@ -759,14 +996,8 @@ impl BulkWriter {
 
         self.touched_labels.insert(label.to_string());
         self.record_load_vid_labels(&vids, label);
-
-        // Check if we need to checkpoint based on buffer size
-        if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
-            self.checkpoint().await?;
-        } else {
-            // Otherwise, check batch size threshold for this label only
-            self.check_flush_vertices(label).await?;
-        }
+        self.accept_keys(unique_keys);
+        self.flush_full_buffers(BufferOf::Label(label)).await?;
 
         self.stats.vertices_inserted += vids.len();
         self.report_progress(
@@ -776,6 +1007,50 @@ impl BulkWriter {
         );
 
         Ok(vids)
+    }
+
+    /// Refuse a call on a load that an earlier one ended.
+    fn check_not_failed(&self) -> Result<()> {
+        match &self.failed {
+            None => Ok(()),
+            Some(reason) => Err(UniError::BulkLoadFailed {
+                load_id: self.load_id.clone(),
+                reason: reason.clone(),
+            }
+            .into()),
+        }
+    }
+
+    /// Stage what the buffers hold once they are full: all of them past
+    /// `max_buffer_size_bytes`, else the one just added to past `batch_size`.
+    ///
+    /// Staging empties a buffer and then writes its rows to several tables, so
+    /// neither an error nor a dropped future can be undone or repeated: both
+    /// end the load. It is marked failed for the duration, which is what a
+    /// dropped future leaves behind.
+    async fn flush_full_buffers(&mut self, added_to: BufferOf<'_>) -> Result<()> {
+        self.failed = Some(CALL_DROPPED.to_string());
+        let flushed = if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
+            self.checkpoint().await
+        } else {
+            match added_to {
+                BufferOf::Label(label) => self.check_flush_vertices(label).await,
+                BufferOf::EdgeType(edge_type) => self.check_flush_edges(edge_type).await,
+            }
+        };
+        match flushed {
+            Ok(()) => {
+                self.failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = Some(format!("{e:#}"));
+                // Nothing of the load can be used any more, so its staged files
+                // go now rather than when the caller gets to `abort`.
+                self.discard_after_failure().await;
+                Err(e)
+            }
+        }
     }
 
     /// Estimate the size of a properties map in bytes.
@@ -808,275 +1083,118 @@ impl BulkWriter {
         }
     }
 
-    /// Validate constraints for a batch of vertices before insertion.
+    /// Refuse a declared vector or multi-vector property of `owner` whose
+    /// value has the wrong number of dimensions.
     ///
-    /// Checks NOT NULL, UNIQUE, and CHECK constraints. For UNIQUE constraints,
-    /// validates both within the batch and against already-buffered data.
-    async fn validate_vertex_batch_constraints(
-        &mut self,
-        label: &str,
-        vertices: &[Properties],
+    /// Runs on every insert, with or without constraint validation: the
+    /// Arrow converters would store such a value as NULL (issue #137).
+    fn check_vector_dims<'p>(
+        schema: &uni_common::core::schema::Schema,
+        owner: &str,
+        rows: impl Iterator<Item = &'p Properties>,
     ) -> Result<()> {
-        let schema = self.backend.schema.schema();
-
-        // UNIQUE keys to commit to the writer-lifetime set once EVERY constraint
-        // on this batch has passed. (review H8)
-        let mut pending_unique_records: Vec<(String, Vec<String>)> = Vec::new();
-
-        // Check NOT NULL and CHECK constraints for each vertex
-        if let Some(props_meta) = schema.properties.get(label) {
-            for (idx, props) in vertices.iter().enumerate() {
-                // NOT NULL constraints
-                for (prop_name, meta) in props_meta {
-                    // Declared vector/multi-vector columns: enforce dimensions so a
-                    // wrong-length vector fails the bulk write instead of being nulled
-                    // by the Arrow converters at flush (issue #137).
-                    if let Some(value) = props.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch at row {}: property '{}' for label '{}': {}",
-                            idx,
-                            prop_name,
-                            label,
-                            e
-                        ));
-                    }
-                    if !meta.nullable && props.get(prop_name).is_none_or(|v| v.is_null()) {
-                        return Err(anyhow!(
-                            "NOT NULL constraint violation at row {}: property '{}' cannot be null for label '{}'",
-                            idx,
-                            prop_name,
-                            label
-                        ));
-                    }
+        let Some(props_meta) = schema.properties.get(owner) else {
+            return Ok(());
+        };
+        for (idx, props) in rows.enumerate() {
+            for (prop_name, meta) in props_meta {
+                if let Some(value) = props.get(prop_name)
+                    && let Err(e) = meta.r#type.check_vector_dims(value)
+                {
+                    return Err(anyhow!(
+                        "vector dimension mismatch at row {idx}: property '{prop_name}' of \
+                         '{owner}': {e}; supply a vector of the declared length"
+                    ));
                 }
             }
         }
-
-        // Check explicit constraints (UNIQUE, CHECK)
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                uni_common::core::schema::ConstraintTarget::Label(l) if l == label => {}
-                _ => continue,
-            }
-
-            // Unique and NodeKey share the uniqueness machinery; NodeKey adds a
-            // NOT-NULL pre-check on every key property (a missing/null key is a
-            // violation, whereas Unique simply skips enforcement for that row).
-            match &constraint.constraint_type {
-                ct if ct.unique_properties().is_some() => {
-                    let unique_props = ct.unique_properties().expect("guarded by is_some");
-                    let is_node_key =
-                        matches!(ct, uni_common::core::schema::ConstraintType::NodeKey { .. });
-                    let kind = if is_node_key { "NODE KEY" } else { "UNIQUE" };
-
-                    // NodeKey NOT-NULL half.
-                    if is_node_key {
-                        for (idx, props) in vertices.iter().enumerate() {
-                            for prop in unique_props {
-                                if props.get(prop).is_none_or(|v| v.is_null()) {
-                                    return Err(anyhow!(
-                                        "NODE KEY constraint '{}' violated at row {}: property '{}' must exist and be non-null",
-                                        constraint.name,
-                                        idx,
-                                        prop
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    // Check for duplicates within the batch
-                    let mut seen_keys: HashSet<String> = HashSet::new();
-                    for (idx, props) in vertices.iter().enumerate() {
-                        let key = self.compute_unique_key(unique_props, props);
-                        if let Some(k) = key
-                            && !seen_keys.insert(k.clone())
-                        {
-                            return Err(anyhow!(
-                                "{} constraint violation at row {}: duplicate key '{}' in batch",
-                                kind,
-                                idx,
-                                k
-                            ));
-                        }
-                    }
-
-                    // Check against EVERY vertex accepted so far in this load,
-                    // not just the current buffer (`pending_vertices` is drained
-                    // on each flush, so a duplicate spanning two flushes used to
-                    // slip through). (review H8)
-                    let set_key = unique_set_key(label, unique_props);
-                    let mut batch_keys = Vec::with_capacity(vertices.len());
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if let Some(k) = self.compute_unique_key(unique_props, props) {
-                            if self
-                                .seen_unique_keys
-                                .get(&set_key)
-                                .is_some_and(|seen| seen.contains(&k))
-                            {
-                                return Err(anyhow!(
-                                    "{} constraint violation at row {}: key '{}' conflicts with an already-loaded vertex",
-                                    kind,
-                                    idx,
-                                    k
-                                ));
-                            }
-
-                            // Also consult the main Writer's full write horizon
-                            // (current L0 + pending-flush buffers + committed
-                            // storage). The seen_unique_keys set only covers this
-                            // bulk writer's lifetime, so a key committed on the
-                            // main channel — flushed OR still in an unflushed L0
-                            // buffer — was invisible and silently twinned.
-                            // Delegates to the same lookup surface the
-                            // single-vertex path uses. (findings uni-bulk[4] / D6)
-                            if self
-                                .unique_key_exists_full_horizon(label, unique_props, props)
-                                .await?
-                            {
-                                return Err(anyhow!(
-                                    "{} constraint violation at row {}: key '{}' conflicts with a committed row",
-                                    kind,
-                                    idx,
-                                    k
-                                ));
-                            }
-                            batch_keys.push(k);
-                        }
-                    }
-                    pending_unique_records.push((set_key, batch_keys));
-                }
-                uni_common::core::schema::ConstraintType::Exists { property } => {
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if props.get(property).is_none_or(|v| v.is_null()) {
-                            return Err(anyhow!(
-                                "EXISTS constraint violation at row {}: property '{}' must exist",
-                                idx,
-                                property
-                            ));
-                        }
-                    }
-                }
-                uni_common::core::schema::ConstraintType::Check { expression } => {
-                    for (idx, props) in vertices.iter().enumerate() {
-                        if !uni_common::core::check_constraint::evaluate(expression, props)? {
-                            return Err(anyhow!(
-                                "CHECK constraint '{}' violated at row {}: expression '{}' evaluated to false",
-                                constraint.name,
-                                idx,
-                                expression
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // All constraints passed — commit the UNIQUE keys to the writer-lifetime
-        // set so a later batch (after a buffer flush) still sees them. (review H8)
-        for (set_key, keys) in pending_unique_records {
-            self.seen_unique_keys
-                .entry(set_key)
-                .or_default()
-                .extend(keys);
-        }
-
         Ok(())
     }
 
-    /// Compute a unique key string from properties for UNIQUE constraint checking.
-    fn compute_unique_key(&self, unique_props: &[String], props: &Properties) -> Option<String> {
-        // Build the key from length-prefixed, type-tagged codec bytes rather than
-        // a lossy `Display` join. `to_string()` collided distinct values —
-        // Int(1) vs Float(1.0) both render "1", ("x:y","z") vs ("x","y:z") both
-        // render "x:y:z", and equal-length Bytes rendered alike. The codec tags
-        // the type and the length prefix makes field boundaries unambiguous.
-        // (finding uni-bulk[3])
-        let mut buf: Vec<u8> = Vec::new();
-        for prop in unique_props {
-            let v = match props.get(prop) {
-                Some(v) if !v.is_null() => v,
-                _ => return None, // Missing property means can't enforce uniqueness
-            };
-            let enc = uni_common::cypher_value_codec::encode(v);
-            buf.extend_from_slice(&(enc.len() as u64).to_le_bytes());
-            buf.extend_from_slice(&enc);
-        }
-        // Hex so the (binary) key stays a String for the dedup sets.
-        Some(
-            buf.iter()
-                .fold(String::with_capacity(buf.len() * 2), |mut s, b| {
-                    use std::fmt::Write as _;
-                    let _ = write!(s, "{b:02x}");
-                    s
-                }),
-        )
-    }
-
-    /// Whether a committed row (L1/L2) already holds this UNIQUE key.
+    /// Validate the constraints of `owner` over a batch of rows before they are
+    /// buffered, with the checks every write path uses
+    /// ([`uni_store::runtime::constraints`]).
     ///
-    /// Mirrors the storage step of the single-vertex
-    /// `Writer::check_unique_constraint_multi`: build a typed `prop = value`
-    /// filter over the unique properties and count live rows. Returns `false`
-    /// when any unique property is missing/null (can't enforce), or when the
-    /// label's vertex table isn't flushed yet.
+    /// These rows go straight to storage, so nothing downstream checks them. A
+    /// key or an `ext_id` must not repeat within the batch, within this load, or
+    /// against what the database holds, flushed or not.
+    ///
+    /// Returns the batch's keys, for [`Self::accept_keys`] once the rows are
+    /// buffered: recorded here, a call that failed afterwards left them behind
+    /// and its retry was refused as a duplicate of itself.
     ///
     /// # Errors
     ///
-    /// Propagates backend scan/count errors rather than failing open.
-    /// Reports whether a UNIQUE key already exists on the main write channel.
-    ///
-    /// Delegates to [`Writer::unique_key_exists_full_horizon`] so the bulk path
-    /// sees the same layers the single-vertex path does — the main Writer's
-    /// current L0, its pending-flush buffers, and committed storage — closing the
-    /// cross-channel window where a committed-but-unflushed key was invisible to
-    /// the bulk loader (finding D6).
-    ///
-    /// Non-scalar or null key values are not representable as a constraint key
-    /// here and return `false`, deferring to the in-load/L0 dedup checks rather
-    /// than erroring — matching the prior storage-probe behavior.
-    ///
-    /// # Errors
-    /// Returns an error if the Writer's horizon probe (e.g. a storage backend
-    /// query) fails.
-    async fn unique_key_exists_full_horizon(
+    /// `UniError::Constraint` naming the constraint, the row and the reason; a
+    /// failed read.
+    async fn validate_batch_constraints(
         &self,
-        label: &str,
-        unique_props: &[String],
-        props: &Properties,
-    ) -> Result<bool> {
-        let mut key_values = Vec::with_capacity(unique_props.len());
-        for prop in unique_props {
-            let val = match props.get(prop) {
-                // Non-scalar unique keys aren't representable as a constraint
-                // key; fall back to the in-load/L0 checks rather than error.
-                Some(v @ (Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))) => {
-                    v.clone()
-                }
-                _ => return Ok(false),
-            };
-            key_values.push((prop.clone(), val));
-        }
-
-        // The bulk vertex has no allocated VID at validation time (VIDs are
-        // assigned later, in `insert_vertices`), so `exclude_vid = None` — there
-        // is no self to exclude, and every genuine hit counts as a violation.
-        // `tx_l0 = None`: a preexisting committed row lives in the main Writer's
-        // L0, not the bulk transaction's L0, which the bulk path bypasses.
+        owner: Owner<'_>,
+        rows: &[&Properties],
+    ) -> Result<SeenKeys> {
+        let schema = self.backend.schema.schema();
         let writer = self
             .backend
             .writer
             .as_ref()
-            .expect("BulkWriter always holds a Writer (build() enforces it)");
-        writer
-            .unique_key_exists_full_horizon(label, &key_values, None, None)
-            .await
+            .expect("build() refuses a backend without a writer");
+        let entry = self
+            .entry
+            .as_ref()
+            .expect("an open load has an entry: a load that ended takes no rows");
+        let probe = writer.horizon_probe(None);
+        // The rows have no ids yet, so there is nothing to exclude.
+        let exclude = HashSet::new();
+        let mut check = BatchCheck::new("at row").beside(entry.keys());
+        let checked = check.check_rows(&schema, owner, rows.iter().copied(), &probe, &exclude);
+        names::scope(self.backend.may_show(), checked).await?;
+        if matches!(owner, Owner::Label(_)) {
+            check
+                .check_ext_ids(rows.iter().copied(), &probe, &exclude)
+                .await?;
+        }
+        Ok(check.into_seen())
+    }
+
+    /// Starts checking a batch. Called before its first probe: a commit a probe
+    /// misses is one the entry hears of.
+    fn begin_batch(&self) {
+        if let Some(entry) = &self.entry {
+            entry.keys().begin_batch();
+        }
+    }
+
+    /// Adds the keys of a batch the load has taken.
+    fn accept_keys(&self, batch: SeenKeys) {
+        if let Some(entry) = &self.entry {
+            entry.keys().accept(batch);
+        }
+    }
+
+    /// Remember which of the rows just given ids hold a UNIQUE or NODE KEY key,
+    /// for [`Self::offer_held_keys`]. Unvalidated rows count too: a later write
+    /// is compared with them.
+    fn hold_keys<'r>(
+        &mut self,
+        owner: Owner<'_>,
+        rows: impl Iterator<Item = (u64, &'r Properties)>,
+    ) {
+        let Some(writer) = self.backend.writer.as_ref() else {
+            return;
+        };
+        let schema = self.backend.schema.schema();
+        let candidates = writer.l0_manager.key_candidates();
+        for (id, props) in rows {
+            self.held_keys
+                .add_row(candidates, &schema, owner, id, props);
+        }
+    }
+
+    /// Let the writer find the holders of this load's keys.
+    fn offer_held_keys(&self) {
+        if let Some(writer) = self.backend.writer.as_ref() {
+            writer.l0_manager.key_candidates().add_held(&self.held_keys);
+        }
     }
 
     /// Checkpoint: flush all pending data to storage.
@@ -1193,6 +1311,17 @@ impl BulkWriter {
                 )
                 .map_err(UniError::Internal)?;
 
+            // Kept until the load is committed (`register_uids`): written now,
+            // the entries would outlive an abort.
+            self.uid_mappings
+                .entry(label.to_string())
+                .or_default()
+                .extend(
+                    uid_mappings_of(&batch)?
+                        .into_iter()
+                        .map(|(uid, vid)| (uid, vid, write_version)),
+                );
+
             self.write_rows(&table_name, batch).await?;
 
             // Dual-write to main vertices table, at the load's version like the
@@ -1232,6 +1361,7 @@ impl BulkWriter {
 
     /// Stage `batch` for `table`, invisible until `commit` publishes it.
     async fn write_rows(&mut self, table: &str, batch: arrow_array::RecordBatch) -> Result<()> {
+        injected_stage_failure()?;
         self.hold_staged(table);
         let backend = self.backend.storage.head_backend();
         let staged = uni_store::storage::manager::stage_batch(backend, table, batch)
@@ -1255,13 +1385,18 @@ impl BulkWriter {
     /// Returns `UniError::BulkLoadBlockedByTrigger` if a synchronous
     /// before-trigger subscribes to the type's creates (see
     /// [`BulkWriterBuilder::skip_before_triggers`]), and an error if the edge
-    /// type is not found in the schema or if
-    /// storage write fails.
+    /// type is not found in the schema, a catalog serves it, or a row is
+    /// refused: such a call has no
+    /// effect. A failed storage write ends the load, as in
+    /// [`insert_vertices`](Self::insert_vertices), and every later call returns
+    /// `UniError::BulkLoadFailed`.
     pub async fn insert_edges(
         &mut self,
         edge_type: &str,
         mut edges: Vec<EdgeData>,
     ) -> Result<Vec<Eid>> {
+        self.check_not_failed()?;
+        self.check_edges_authorized(edge_type, &edges).await?;
         let schema = self.backend.schema.schema();
         if schema.has_property_defaults([edge_type]) {
             for edge in edges.iter_mut() {
@@ -1270,12 +1405,10 @@ impl BulkWriter {
         }
         // Validate the edge type exists, but its id is no longer needed:
         // `allocate_eids` does not partition by type.
-        let meta = schema
-            .edge_types
-            .get(edge_type)
-            .ok_or_else(|| UniError::EdgeTypeNotFound {
-                edge_type: edge_type.to_string(),
-            })?;
+        let meta = schema.resolve_edge_type(edge_type).ok_or_else(|| {
+            self.backend
+                .unknown_target(NameKind::EdgeType, edge_type, &schema)
+        })?;
         // Before anything of this edge type is staged or recorded.
         if !edges.is_empty() {
             self.check_before_triggers(crate::events::BulkWriteKind::Edge, edge_type)?;
@@ -1283,17 +1416,10 @@ impl BulkWriter {
         // Declared endpoints are enforced here as on every other write path:
         // these rows go straight to storage, so nothing downstream checks
         // them, and the planner narrows on a type whose edges all conform.
-        let external = self
+        self.begin_batch();
+        let (external, joined) = self
             .check_edge_endpoints(edge_type, &meta.src_labels, &meta.dst_labels, &edges)
             .await?;
-        if !(external.sources.is_empty() && external.targets.is_empty()) {
-            let seen = self
-                .external_endpoints
-                .entry(edge_type.to_string())
-                .or_default();
-            seen.sources.extend(external.sources);
-            seen.targets.extend(external.targets);
-        }
 
         // Empty insert is a no-op -- see the note in `insert_vertices`. The edge
         // count loop in `commit` happens to tolerate a missing table (`if let
@@ -1303,14 +1429,27 @@ impl BulkWriter {
             return Ok(Vec::new());
         }
 
-        // Unconditional, as for vertices.
-        for edge in &edges {
-            uni_common::core::schema::check_written_property_names(
-                edge.properties.keys(),
-                &schema,
-            )?;
+        // Unconditional, as for vertices: reserved names, the declared form
+        // and vector dimensions.
+        for edge in edges.iter_mut() {
+            uni_common::core::schema::check_written_property_names(edge.properties.keys())?;
+            Writer::put_in_declared_form(&schema, [edge_type], &mut edge.properties)?;
         }
+        // Dimensions are checked on every load; the constraint check that
+        // follows sees the rows in their declared form.
+        Self::check_vector_dims(&schema, edge_type, edges.iter().map(|e| &e.properties))?;
+        let unique_keys = if self.config.validate_constraints {
+            let rows: Vec<&Properties> = edges.iter().map(|e| &e.properties).collect();
+            self.validate_batch_constraints(Owner::EdgeType(edge_type), &rows)
+                .await?
+        } else {
+            SeenKeys::default()
+        }
+        .with_endpoints(joined);
 
+        fail::fail_point!("bulk::insert::allocate-ids", |_| Err(anyhow!(
+            "bulk::insert::allocate-ids injected failure"
+        )));
         // Allocate EIDs in one IdAllocator mutex acquisition.
         let eids = {
             let writer = self.backend.writer.as_ref().unwrap();
@@ -1319,6 +1458,13 @@ impl BulkWriter {
                 .await
                 .map_err(UniError::Internal)?
         };
+
+        self.hold_keys(
+            Owner::EdgeType(edge_type),
+            eids.iter()
+                .map(|e| e.as_u64())
+                .zip(edges.iter().map(|e| &e.properties)),
+        );
 
         // Convert to L1Entry format and track buffer size
         let now = Self::get_current_timestamp_micros();
@@ -1351,13 +1497,17 @@ impl BulkWriter {
             .extend(entries);
 
         self.touched_edge_types.insert(edge_type.to_string());
-
-        // Check if we need to checkpoint based on buffer size
-        if self.buffer_size_bytes >= self.config.max_buffer_size_bytes {
-            self.checkpoint().await?;
-        } else {
-            self.check_flush_edges(edge_type).await?;
+        if !(external.sources.is_empty() && external.targets.is_empty()) {
+            let seen = self
+                .external_endpoints
+                .entry(edge_type.to_string())
+                .or_default();
+            seen.sources.extend(external.sources);
+            seen.targets.extend(external.targets);
         }
+        self.accept_keys(unique_keys);
+        self.flush_full_buffers(BufferOf::EdgeType(edge_type))
+            .await?;
 
         self.stats.edges_inserted += eids.len();
         self.report_progress(
@@ -1387,69 +1537,118 @@ impl BulkWriter {
         }
     }
 
-    /// Labels of an edge endpoint: this load's own vertices first, then the
-    /// database's.
-    async fn endpoint_labels(&self, vid: Vid) -> Result<Vec<String>> {
+    /// The label `vid` has in this load, when the load inserted it.
+    fn load_label(&self, vid: Vid) -> Option<&String> {
         let raw = vid.as_u64();
-        if let Some((_, (end, label))) = self.load_vid_labels.range(..=raw).next_back()
-            && raw < *end
-        {
-            return Ok(vec![label.clone()]);
-        }
-        let Some(writer) = self.backend.writer.as_ref() else {
-            return Ok(Vec::new());
-        };
-        Ok(writer
-            .get_vertex_labels(vid, None)
-            .await?
-            .unwrap_or_default())
+        self.load_vid_labels
+            .range(..=raw)
+            .next_back()
+            .and_then(|(_, (end, label))| (raw < *end).then_some(label))
     }
 
-    /// Refuse an edge whose endpoint carries none of its type's declared labels.
+    /// Refuse edges [`BulkBackend::authorize`] refuses, by their type and the
+    /// labels of the vertices they join.
     ///
-    /// An empty declaration accepts any endpoint, as on the transactional
-    /// write path.
+    /// A vertex that does not exist is among the unlabelled ones; the endpoint
+    /// check that follows refuses it.
+    async fn check_edges_authorized(&self, edge_type: &str, edges: &[EdgeData]) -> Result<()> {
+        if self.backend.authorizer().is_none() {
+            return Ok(());
+        }
+        let endpoints: std::collections::BTreeSet<Vid> = edges
+            .iter()
+            .flat_map(|edge| [edge.src_vid, edge.dst_vid])
+            .collect();
+        let mut labels = std::collections::BTreeSet::new();
+        let mut outside = HashSet::new();
+        for vid in &endpoints {
+            match self.load_label(*vid) {
+                Some(label) => {
+                    labels.insert(label.clone());
+                }
+                None => {
+                    outside.insert(*vid);
+                }
+            }
+        }
+        let existing = match self.backend.writer.as_ref() {
+            Some(writer) => writer.labels_of_existing(&outside, None).await?,
+            None => HashMap::new(),
+        };
+        let mut unlabelled = Vec::new();
+        for vid in outside {
+            match existing.get(&vid) {
+                Some(found) if !found.is_empty() => labels.extend(found.iter().cloned()),
+                _ => unlabelled.push(vid),
+            }
+        }
+        self.backend.check_authorized(BulkTarget::Edges {
+            edge_type,
+            endpoint_labels: &labels.into_iter().collect::<Vec<_>>(),
+            unlabelled: &unlabelled,
+        })
+    }
+
+    /// Refuse an edge whose endpoint does not exist, or carries none of its
+    /// type's declared labels.
+    ///
+    /// An empty declaration accepts any endpoint that exists, as on the
+    /// transactional write path.
     ///
     /// Returns the checked endpoints that are not this load's own vertices:
     /// they existed before the load, so their labels can change before the
-    /// load is published, and [`Self::finalize`] checks them again.
+    /// load is published, and [`Self::finalize`] checks them again. With them,
+    /// the same vertices of an undeclared type too: none may be deleted before
+    /// then (`load_keys`).
     ///
     /// # Errors
-    /// `UniError::EdgeEndpointViolation` for the first endpoint that fails.
+    /// `UniError::EdgeEndpointViolation` for the first endpoint without a
+    /// declared label, `UniError::Constraint` for one that does not exist; a
+    /// failed read.
     async fn check_edge_endpoints(
         &self,
         edge_type: &str,
         src_allowed: &[String],
         dst_allowed: &[String],
         edges: &[EdgeData],
-    ) -> Result<crate::endpoint_check::TypeEndpoints> {
+    ) -> Result<(crate::endpoint_check::TypeEndpoints, HashSet<Vid>)> {
         let mut external = crate::endpoint_check::TypeEndpoints::default();
-        if src_allowed.is_empty() && dst_allowed.is_empty() {
-            return Ok(external);
-        }
-        let mut labels_of: HashMap<Vid, Vec<String>> = HashMap::new();
+        let outside: HashSet<Vid> = edges
+            .iter()
+            .flat_map(|e| [e.src_vid, e.dst_vid])
+            .filter(|vid| self.load_label(*vid).is_none())
+            .collect();
+        let existing = match self.backend.writer.as_ref() {
+            Some(writer) => writer.labels_of_existing(&outside, None).await?,
+            None => HashMap::new(),
+        };
         for edge in edges {
             for (vid, allowed, endpoint) in [
                 (edge.src_vid, src_allowed, "source"),
                 (edge.dst_vid, dst_allowed, "target"),
             ] {
+                let own = self.load_label(vid);
+                let labels = match own {
+                    Some(label) => std::slice::from_ref(label),
+                    None => match existing.get(&vid) {
+                        Some(labels) => labels.as_slice(),
+                        // It cannot carry a declared label either.
+                        None if !allowed.is_empty() => &[],
+                        None => {
+                            return Err(uni_store::runtime::writer::missing_endpoint(
+                                edge_type, endpoint, vid,
+                            ));
+                        }
+                    },
+                };
                 if allowed.is_empty() {
                     continue;
                 }
-                if let std::collections::hash_map::Entry::Vacant(slot) = labels_of.entry(vid) {
-                    slot.insert(self.endpoint_labels(vid).await?);
-                }
-                let labels = &labels_of[&vid];
                 if !labels.iter().any(|l| allowed.contains(l)) {
-                    return Err(UniError::EdgeEndpointViolation {
-                        edge_type: edge_type.to_string(),
-                        endpoint: endpoint.to_string(),
-                        labels: labels.clone(),
-                        allowed: allowed.to_vec(),
-                    }
-                    .into());
+                    let error = || UniError::edge_endpoint(edge_type, endpoint, labels, allowed);
+                    return Err(self.backend.with_hints(error).into());
                 }
-                if !self.is_load_vertex(vid) {
+                if own.is_none() {
                     if endpoint == "source" {
                         external.sources.insert(vid);
                     } else {
@@ -1458,16 +1657,7 @@ impl BulkWriter {
                 }
             }
         }
-        Ok(external)
-    }
-
-    /// Whether `vid` is a vertex this load inserted.
-    fn is_load_vertex(&self, vid: Vid) -> bool {
-        let raw = vid.as_u64();
-        self.load_vid_labels
-            .range(..=raw)
-            .next_back()
-            .is_some_and(|(_, (end, _))| raw < *end)
+        Ok((external, outside))
     }
 
     /// Check and flush edge buffer if full.
@@ -1559,6 +1749,7 @@ impl BulkWriter {
                     self.staged_holds
                         .insert(table_name.clone(), backend.hold_staged_files(table_name));
                 }
+                injected_stage_failure()?;
                 let run = ds
                     .stage_run(backend, batch)
                     .await
@@ -1796,6 +1987,30 @@ impl BulkWriter {
         Ok(())
     }
 
+    /// Write the load's rows to the UID index, as a flush does for its own.
+    ///
+    /// Fork diff and promote find a primary vertex by its content UID through
+    /// this index, so a vertex missing from it is promoted as a duplicate.
+    /// Runs after the commit point, so a load that fails before it leaves no
+    /// entry, and before the publish, so no reader sees a row the index
+    /// lacks. A failure or a crash here is made good by whatever completes
+    /// the publish ([`flush_intent::publish_records`]).
+    async fn register_uids(&mut self) -> Result<()> {
+        fail::fail_point!("bulk::commit::register-uids", |_| Err(anyhow!(
+            "injected failure registering the load's UIDs"
+        )));
+        for (label, mappings) in std::mem::take(&mut self.uid_mappings) {
+            self.backend
+                .storage
+                .uid_index(&label)
+                .map_err(UniError::Internal)?
+                .write_mappings_at_versions(&mappings)
+                .await
+                .map_err(UniError::Internal)?;
+        }
+        Ok(())
+    }
+
     /// Make every staged row visible. Runs after the commit point, so it is
     /// essential: it either finishes or the load is reported incomplete.
     ///
@@ -1808,7 +2023,11 @@ impl BulkWriter {
     ///
     /// [`StorageBackend::publish_staged_record`]: uni_store::backend::traits::StorageBackend::publish_staged_record
     async fn complete_publish(&mut self, plan: &PublishPlan) -> Result<()> {
-        let first = match self.publish_staged_runs(plan).await {
+        let first = async {
+            self.register_uids().await?;
+            self.publish_staged_runs(plan).await
+        };
+        let first = match first.await {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
@@ -1835,9 +2054,13 @@ impl BulkWriter {
                 fail::fail_point!("bulk::commit::complete-publish", |_| Err(anyhow!(
                     "injected failure completing the publish"
                 )));
-                flush_intent::publish_records(&self.backend.storage, &tables, &plan.records, |_| {
-                    Ok(())
-                })
+                flush_intent::publish_records(
+                    &self.backend.storage,
+                    &tables,
+                    &plan.records,
+                    &plan.labels,
+                    |_| Ok(()),
+                )
                 .await
             }
             .await;
@@ -1864,34 +2087,13 @@ impl BulkWriter {
         Err(last)
     }
 
-    /// Bring the published tables' fixed indexes and in-memory label index up
-    /// to date with the rows this load made visible.
+    /// Bring the published tables' fixed indexes up to date with the rows this
+    /// load made visible. Their labels were registered by [`show_load`].
     async fn index_published_rows(&mut self) -> Result<()> {
         let backend = self.backend.storage.head_backend();
 
         let mut labels: Vec<String> = self.written_vids.keys().cloned().collect();
         labels.sort();
-
-        // Register the labels of the rows just made visible (#269).
-        //
-        // `VidLabelsIndex` is populated at startup from the main vertex table
-        // and thereafter only by `flush_to_l1`. Bulk rows go straight to Lance
-        // and reach neither, so on the inserting handle every one of them
-        // missed the index — and `get_batch_vertex_props` answers a miss by
-        // scanning *every declared label* (#264). Correct, and a fan-out
-        // proportional to the schema. A reopen hid it, because the startup
-        // rebuild reads the table these rows are already in. Registering here
-        // is what makes the inserting handle agree with a reopened one; doing
-        // it only now, after the rows are visible, keeps an aborted load from
-        // leaving entries behind. In memory and infallible, so it comes before
-        // the index builds that can fail.
-        for (label, vids) in self.written_vids.drain() {
-            for vid in vids {
-                self.backend
-                    .storage
-                    .update_vid_labels_index(vid, vec![label.clone()]);
-            }
-        }
 
         for label in &labels {
             // Create default scalar indexes (_vid, _uid), which are critical
@@ -1938,75 +2140,120 @@ impl BulkWriter {
     /// builds the fixed _vid/_uid/ext_id indexes. So this must run regardless
     /// of the defer flags; gating it on `defer_* == true` meant a load with
     /// both flags false (build eagerly) silently built no user index at all.
-    /// The defer flags only select the BACKGROUND (deferred) path; an eager
-    /// load rebuilds synchronously at commit.
+    ///
+    /// Each index kind is deferred or built on its own
+    /// ([`BulkConfig::deferred_index_kinds`]): a deferred kind is marked
+    /// `Stale` and scheduled on the background worker, the other kind is
+    /// rebuilt before this returns. The two flags used to be OR'd and read
+    /// only under `async_indexes`, so `defer_vector_indexes(true)` alone did
+    /// nothing and also deferred scalar indexes under `async_indexes`.
     async fn rebuild_user_indexes(&mut self) -> Result<()> {
-        let labels_to_rebuild: Vec<String> = self.touched_labels.iter().cloned().collect();
-        let use_async = self.config.async_indexes
-            && (self.config.defer_vector_indexes || self.config.defer_scalar_indexes);
+        let mut labels_to_rebuild: Vec<String> = self.touched_labels.iter().cloned().collect();
+        labels_to_rebuild.sort();
+        let deferred = self.config.deferred_index_kinds();
+        let eager = deferred.complement();
 
-        if use_async && !labels_to_rebuild.is_empty() {
-            // Async mode: mark affected indexes as Stale before scheduling
-            let schema = self.backend.schema.schema();
-            for label in &labels_to_rebuild {
-                for idx in &schema.indexes {
-                    if idx.label() == label.as_str() {
-                        // #233 Tier 1: `let _ =` left the index reporting
-                        // `Online` while this load has just grown the table
-                        // and the rebuild is only SCHEDULED. The planner
-                        // trusts `Online`, consults the stale index, and rows
-                        // go missing from query results with no log and no
-                        // metric. Reported, as every step after the commit
-                        // point is; the commit marker is then kept, so the
-                        // next open marks the index Stale itself.
-                        self.backend
-                            .schema
-                            .update_index_metadata(idx.name(), |m| {
-                                m.status = uni_common::core::schema::IndexStatus::Stale;
-                            })
-                            .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "could not mark index `{}` Stale before scheduling its \
-                                     rebuild; leaving it Online would make the planner consult \
-                                     a stale index: {e}",
-                                    idx.name()
-                                )
-                            })?;
-                    }
-                }
-            }
-
-            let manager = match &self.backend.rebuild_manager {
-                Some(source) => source().await.map_err(UniError::Internal)?,
-                None => {
-                    let manager = Arc::new(
-                        IndexRebuildManager::new(
-                            self.backend.storage.clone(),
-                            self.backend.schema.clone(),
-                            self.backend.config.index_rebuild.clone(),
-                        )
-                        .await
-                        .map_err(UniError::Internal)?,
-                    );
-                    let handle = Arc::clone(&manager)
-                        .start_background_worker(self.backend.shutdown.subscribe());
-                    self.backend.shutdown.track_task(handle);
-                    manager
-                }
-            };
-
-            let task_ids = manager
-                .schedule(labels_to_rebuild)
-                .await
-                .map_err(UniError::Internal)?;
-
-            self.stats.index_task_ids = task_ids;
-            self.stats.indexes_pending = true;
+        if !deferred.is_empty() && !labels_to_rebuild.is_empty() {
+            self.schedule_deferred_indexes(&labels_to_rebuild, deferred)
+                .await?;
+        }
+        if eager.is_empty() {
             return Ok(());
         }
+        self.rebuild_indexes_now(&labels_to_rebuild, eager).await
+    }
 
+    /// Mark the `kinds` indexes of `labels` `Stale` and schedule their
+    /// rebuild on the background worker. A label with no index of `kinds`
+    /// schedules nothing when only some kinds are deferred.
+    async fn schedule_deferred_indexes(
+        &mut self,
+        labels: &[String],
+        kinds: IndexKinds,
+    ) -> Result<()> {
+        let schema = self.backend.schema.schema();
+        let scheduled: Vec<String> = labels
+            .iter()
+            .filter(|label| {
+                kinds == IndexKinds::ALL
+                    || schema
+                        .indexes
+                        .iter()
+                        .any(|idx| idx.label() == label.as_str() && kinds.covers(idx))
+            })
+            .cloned()
+            .collect();
+        if scheduled.is_empty() {
+            return Ok(());
+        }
+        for label in &scheduled {
+            for idx in &schema.indexes {
+                if idx.label() == label.as_str() && kinds.covers(idx) {
+                    // #233 Tier 1: `let _ =` left the index reporting
+                    // `Online` while this load has just grown the table
+                    // and the rebuild is only SCHEDULED. The planner
+                    // trusts `Online`, consults the stale index, and rows
+                    // go missing from query results with no log and no
+                    // metric. Reported, as every step after the commit
+                    // point is; the commit marker is then kept, so the
+                    // next open marks the index Stale itself.
+                    self.backend
+                        .schema
+                        .update_index_metadata(idx.name(), |m| {
+                            m.status = uni_common::core::schema::IndexStatus::Stale;
+                        })
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "could not mark index `{}` Stale before scheduling its \
+                                 rebuild; leaving it Online would make the planner consult \
+                                 a stale index: {e}",
+                                idx.name()
+                            )
+                        })?;
+                }
+            }
+        }
+
+        let manager = match &self.backend.rebuild_manager {
+            Some(source) => source().await.map_err(UniError::Internal)?,
+            None => {
+                let manager = Arc::new(
+                    IndexRebuildManager::new(
+                        self.backend.storage.clone(),
+                        self.backend.schema.clone(),
+                        self.backend.config.index_rebuild.clone(),
+                    )
+                    .await
+                    .map_err(UniError::Internal)?,
+                );
+                let handle =
+                    Arc::clone(&manager).start_background_worker(self.backend.shutdown.subscribe());
+                self.backend.shutdown.track_task(handle);
+                manager
+            }
+        };
+
+        let task_ids = manager
+            .schedule_kinds(scheduled, kinds)
+            .await
+            .map_err(UniError::Internal)?;
+
+        self.stats.index_task_ids = task_ids;
+        self.stats.indexes_pending = true;
+        Ok(())
+    }
+
+    /// Rebuild the `kinds` indexes of `labels` before returning, and record
+    /// them built.
+    ///
+    /// One index that fails stops neither the others nor the other labels. A
+    /// vector index the storage engine refuses is left `Stale`, for a rebuild
+    /// to try again, and does not fail the load; any other failure is returned
+    /// at the end.
+    async fn rebuild_indexes_now(&mut self, labels: &[String], kinds: IndexKinds) -> Result<()> {
         // Sync mode: rebuild indexes blocking
-        for label in &labels_to_rebuild {
+        let mut first_error = None;
+        for label in labels {
             self.report_progress(
                 BulkPhase::RebuildingIndexes {
                     label: label.clone(),
@@ -2020,14 +2267,16 @@ impl BulkWriter {
             )
             .with_backend(self.backend.storage.head_backend_arc())
             .with_read_cut(std::sync::Arc::clone(self.backend.storage.read_cut()));
-            if let Err(e) = idx_mgr.rebuild_indexes_for_label(label).await {
-                // The label's indexes do not cover the rows just published:
-                // keep the planner off them, and let the rebuild trigger pick
-                // them up.
-                self.mark_label_indexes_stale(label);
-                return Err(e);
+            let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
+            // Those not built do not cover the rows just published. They are
+            // `Stale`, which keeps the planner off them and lets the rebuild
+            // trigger pick them up, and stay so below.
+            match uni_store::storage::index_manager::first_fault(failed) {
+                Ok(()) => self.stats.indexes_rebuilt += 1,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
-            self.stats.indexes_rebuilt += 1;
 
             // Update index metadata after successful sync rebuild
             let now = Utc::now();
@@ -2058,7 +2307,12 @@ impl BulkWriter {
 
             let schema = self.backend.schema.schema();
             for idx in &schema.indexes {
-                if idx.label() == label.as_str() {
+                let built = !matches!(
+                    idx.metadata().status,
+                    uni_common::core::schema::IndexStatus::Stale
+                        | uni_common::core::schema::IndexStatus::Failed
+                );
+                if idx.label() == label.as_str() && kinds.covers(idx) && built {
                     // #233: unlike the Stale write above, failing to record a
                     // SUCCESSFUL build is conservative — the index stays
                     // `Stale` and the rebuild manager picks it up again — so
@@ -2083,19 +2337,9 @@ impl BulkWriter {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Mark every user index on `label` `Stale` in memory. A failure means the
-    /// index is gone, which leaves nothing to keep the planner off.
-    fn mark_label_indexes_stale(&self, label: &str) {
-        let schema = self.backend.schema.schema();
-        for idx in schema.indexes.iter().filter(|i| i.label() == label) {
-            if let Err(e) = self.backend.schema.update_index_metadata(idx.name(), |m| {
-                m.status = uni_common::core::schema::IndexStatus::Stale;
-            }) {
-                tracing::warn!(index = %idx.name(), error = %e, "bulk commit: could not mark index Stale");
-            }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -2176,17 +2420,22 @@ impl BulkWriter {
                     .or_insert(LabelSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.count = count as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
         }
 
         // Update counts and versions for touched edge types
         for edge_type in &self.touched_edge_types {
             let delta_name = uni_store::backend::table_names::delta_table_name(edge_type, "fwd");
-            if let Ok(count) = backend.count_rows(&delta_name, None).await {
+            if backend
+                .table_exists(&delta_name)
+                .await
+                .map_err(UniError::Internal)?
+            {
+                let count = backend
+                    .count_rows(&delta_name, None)
+                    .await
+                    .map_err(UniError::Internal)?;
                 let current_snap =
                     manifest
                         .edges
@@ -2194,11 +2443,8 @@ impl BulkWriter {
                         .or_insert(EdgeSnapshot {
                             version: 0,
                             count: 0,
-                            lance_version: 0,
                         });
                 current_snap.count = count as u64;
-                // LanceDB tables don't expose Lance version directly
-                current_snap.lance_version = 0;
             }
         }
 
@@ -2380,7 +2626,7 @@ impl BulkWriter {
         // so that subsequent traversal queries can find the edges.
         let schema = self.backend.storage.schema_manager().schema();
         for edge_type_name in &self.touched_edge_types {
-            if let Some(meta) = schema.edge_types.get(edge_type_name.as_str()) {
+            if let Some(meta) = schema.resolve_edge_type(edge_type_name.as_str()) {
                 let type_id = meta.id;
                 for &dir in uni_store::storage::direction::Direction::Both.expand() {
                     // #233 P3: pure prewarm. `uni-query`'s
@@ -2393,6 +2639,9 @@ impl BulkWriter {
                         .storage
                         .warm_adjacency(type_id, dir, None)
                         .await
+                        // Nothing reads it yet: the lease goes at once and the
+                        // cache may evict the CSR like any other.
+                        .map(drop)
                     {
                         tracing::debug!(
                             edge_type = type_id,
@@ -2488,29 +2737,55 @@ impl BulkWriter {
     ///
     /// # Errors
     ///
-    /// As listed above, and `UniError::BulkLoadBlockedByTrigger`.
+    /// As listed above, `UniError::BulkLoadBlockedByTrigger`,
+    /// `UniError::ConstraintConflict` when a transaction or another load
+    /// committed a key or `ext_id` of this one after its rows were checked,
+    /// `UniError::SerializationConflict` when a transaction deleted a vertex
+    /// that one of its edges joins, `UniError::StoreRestored` when a snapshot
+    /// was restored since the load began (a restore running now is waited
+    /// for, and one that starts later is refused until the load is done), and
+    /// `UniError::BulkLoadFailed` when an earlier call ended the load: nothing
+    /// of it is stored.
     pub async fn commit(mut self) -> Result<BulkStats> {
+        // Rows of the failed call are missing, or staged in one table of two.
+        if let Err(e) = self.check_not_failed() {
+            self.discard_after_failure().await;
+            return Err(e);
+        }
         // A handle that lost its writer lease, or was closed, loads nothing.
         if let Err(e) = self.backend.storage.write_fence().check() {
-            self.discard_after_failed_commit().await;
+            self.discard_after_failure().await;
             return Err(e);
         }
         if let Err(e) = self.check_before_triggers_for_load() {
-            self.discard_after_failed_commit().await;
+            self.discard_after_failure().await;
             return Err(e);
+        }
+        let states = Arc::clone(self.backend.storage.store_states());
+        match states.begin_load(&self.state_seen).await {
+            Ok(publishing) => self.publishing = Some(publishing),
+            Err(e) => {
+                self.discard_after_failure().await;
+                return Err(e.into());
+            }
         }
         let plan = match self.prepare_commit().await {
             Ok(plan) => plan,
             Err(e) => {
-                self.discard_after_failed_commit().await;
+                self.discard_after_failure().await;
                 return Err(e);
             }
         };
 
+        if let Err(e) = self.claim_keys().await {
+            self.discard_after_failure().await;
+            return Err(e);
+        }
+
         match self.reach_commit_point(&plan).await {
             CommitPoint::Reached => {}
             CommitPoint::NotReached(e) => {
-                self.discard_after_failed_commit().await;
+                self.discard_after_failure().await;
                 return Err(e);
             }
             CommitPoint::Unknown(message) => {
@@ -2531,6 +2806,7 @@ impl BulkWriter {
         // published: Lance commits each table on its own, and a reader between
         // two of them saw part of the load.
         let hold = self.hide_load().await;
+        self.offer_held_keys();
         // The publish is a read-cut unit (a fork's load writes its branches,
         // which the cut does not cover). It takes no stream lock: a flush may
         // run while a load publishes (a snapshot taken then excludes the
@@ -2572,9 +2848,17 @@ impl BulkWriter {
             .into());
         }
         let visible = hold.is_some();
-        show_load(&self.backend.storage, hold, &self.touched_edge_types);
-        // Visible now: a ceiling captured from here on includes the load.
-        self.version_reservation = None;
+        // Again, for a map that was asked for since: its scan missed the tables
+        // not published then. One asked for from now on finds them all.
+        self.offer_held_keys();
+        show_load(
+            &self.backend.storage,
+            hold,
+            &self.touched_edge_types,
+            &mut self.written_vids,
+            self.version_reservation.take(),
+            self.entry.take(),
+        );
         // Every staged file is referenced by a table version now.
         self.staged_holds.clear();
         // Announce the load and stream its events to after-phase triggers and
@@ -2601,14 +2885,23 @@ impl BulkWriter {
         Ok(self.stats.clone())
     }
 
-    /// Discard the load after a failure before its commit point, as
+    /// Reserves the load's keys until it is visible; see
+    /// [`uni_store::runtime::load_keys`].
+    async fn claim_keys(&self) -> Result<()> {
+        match (&self.backend.writer, &self.entry) {
+            (Some(writer), Some(entry)) => writer.claim_load(entry).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Discard the load after a failure, before its commit point, as
     /// [`Self::abort`] does; the caller returns the original error.
-    async fn discard_after_failed_commit(&mut self) {
+    async fn discard_after_failure(&mut self) {
         if let Err(e) = self.discard_load().await {
             tracing::warn!(
                 load_id = %self.load_id,
                 error = %e,
-                "bulk commit failed before its commit point and discarding the load failed too; \
+                "bulk load failed before its commit point and discarding it failed too; \
                  its unreferenced files are reclaimed by version cleanup"
             );
         }
@@ -2730,6 +3023,7 @@ impl BulkWriter {
             // The re-drive's publish continues the load's unit, so what both
             // commit is named together, by a manifest published after them.
             unit: self.unit.take(),
+            _publishing: self.publishing.take(),
             manifest_id: self.manifest_id.clone(),
             version: self.write_version,
             storage: Arc::clone(&self.backend.storage),
@@ -2748,6 +3042,7 @@ impl BulkWriter {
             events: self.backend.events.clone(),
             load_rows: self.stats.vertices_inserted + self.stats.edges_inserted,
             vertex_labels: self.touched_labels.iter().cloned().collect(),
+            entry: self.entry.take(),
         }
     }
 
@@ -2795,7 +3090,11 @@ impl BulkWriter {
         self.pending_vertices.clear();
         self.pending_edges.clear();
         self.written_vids.clear();
+        self.uid_mappings.clear();
         self.buffer_size_bytes = 0;
+        if let Some(entry) = self.entry.take() {
+            entry.withdraw();
+        }
 
         let storage = Arc::clone(&self.backend.storage);
         let backend = storage.head_backend();
@@ -2862,21 +3161,55 @@ async fn flush_l0_if_buffered(writer: &Writer) -> Result<()> {
     Ok(())
 }
 
-/// Show a load hidden by [`BulkWriter::hide_load`], dropping -- under the
-/// gate's lock, so no reader sees the load without them dropped -- the cached
-/// adjacency CSRs of its edge types, which were built without its edges.
+/// Show a load hidden by [`BulkWriter::hide_load`], in one step for every
+/// reader: under the gate's lock, which each read of a table takes, it also
+///
+/// - drops the cached adjacency CSRs of the load's edge types, which were built
+///   without its edges;
+/// - drops `reservation`. While it is held, a transaction or a flush excludes
+///   the load for good, so a transaction begun after other statements saw the
+///   load would not find it;
+/// - tells the transactions begun until then, through `entry`, that they did
+///   not see the load. Last, so that a transaction which excludes the load is
+///   always told; one begun in between is told needlessly.
+///
+/// The locks these take are leaves: nobody asks for the gate while holding one.
+///
+/// First it registers the labels of the load's vertices, `written_vids` by
+/// label, which it empties. `VidLabelsIndex` learns of vertices from
+/// `flush_to_l1`, and bulk rows go straight to storage (#269): a traversal of
+/// an undeclared type drops an end it knows no labels for, and
+/// `get_batch_vertex_props` scans every declared label for it (#264). Every
+/// table is published by now, so nothing can fail between this and the
+/// release, and an entry for a vertex that no reader sees yet changes nothing.
+/// After the release it could overwrite the labels someone gave the vertex.
 pub(crate) fn show_load(
     storage: &StorageManager,
     hold: Option<GateHold>,
     edge_types: &HashSet<String>,
+    written_vids: &mut HashMap<String, Vec<Vid>>,
+    reservation: Option<BulkVersionReservation>,
+    entry: Option<LoadEntry>,
 ) {
+    let shown = move || {
+        drop(reservation);
+        if let Some(entry) = entry {
+            entry.shown();
+        }
+    };
+    for (label, vids) in written_vids.iter_mut() {
+        for vid in vids.drain(..) {
+            storage.update_vid_labels_index(vid, vec![label.clone()]);
+        }
+    }
     let Some(hold) = hold else {
+        shown();
         return;
     };
     let schema = storage.schema_manager().schema();
     let ids: Vec<u32> = edge_types
         .iter()
-        .filter_map(|name| schema.edge_types.get(name).map(|meta| meta.id))
+        .filter_map(|name| schema.resolve_edge_type(name).map(|meta| meta.id))
         .collect();
     hold.release(|| {
         for &id in &ids {
@@ -2884,7 +3217,10 @@ pub(crate) fn show_load(
                 storage.invalidate_adjacency_csr(id, dir);
             }
         }
+        shown();
     });
+    // Test-only seam: the load is visible, and nothing after it has run.
+    fail::fail_point!("bulk::after-show");
 }
 
 /// The background completion of a committed load whose publish `commit` could
@@ -2892,13 +3228,15 @@ pub(crate) fn show_load(
 ///
 /// Retries [`flush_intent::publish_records`] -- the exactly-once path recovery
 /// takes at open -- with exponential backoff, keeping the load hidden until
-/// every table is published. Then it does what recovery would: shows the load,
-/// registers its vertices' labels, marks the labels' user indexes `Stale`,
+/// every table is published. Then it does what recovery would: shows the load
+/// with its vertices' labels, marks the labels' user indexes `Stale`,
 /// writes the receipt and deletes the marker. It stops when the database shuts
 /// down, leaving the load hidden and its marker for the next open.
 pub(crate) struct Redrive {
     /// The load's read-cut unit, kept open until its publish completes.
     unit: Option<uni_store::storage::read_cut::UnitGuard>,
+    /// Keeps a snapshot restore out; see [`BulkWriter::publishing`].
+    _publishing: Option<Announced>,
     manifest_id: String,
     /// The load's `_version`, which the snapshot ceiling is raised to.
     version: Option<u64>,
@@ -2916,8 +3254,8 @@ pub(crate) struct Redrive {
     edge_types: HashSet<String>,
     written_vids: HashMap<String, Vec<Vid>>,
     hold: Option<GateHold>,
-    /// Released once the load is shown; see `BulkWriter::version_reservation`.
-    version_reservation: Option<uni_store::runtime::l0_manager::BulkVersionReservation>,
+    /// Released as the load is shown; see `BulkWriter::version_reservation`.
+    version_reservation: Option<BulkVersionReservation>,
     staged_holds: Vec<StagedFilesHold>,
     /// Receives the load's events once it is shown; see [`crate::events`].
     events: Option<Arc<dyn crate::events::BulkEventSink>>,
@@ -2925,6 +3263,8 @@ pub(crate) struct Redrive {
     load_rows: usize,
     /// Labels the load wrote vertices under, for its announcement.
     vertex_labels: Vec<String>,
+    /// The load's keys, released once it is shown.
+    entry: Option<LoadEntry>,
 }
 
 impl Redrive {
@@ -2987,6 +3327,7 @@ impl Redrive {
             &self.storage,
             &self.tables,
             &self.records,
+            &self.labels,
             |_| Ok(()),
         ));
         if self.unit.is_some() {
@@ -3010,8 +3351,18 @@ impl Redrive {
 
     async fn finish(mut self) {
         let visible = self.hold.is_some();
-        show_load(&self.storage, self.hold.take(), &self.edge_types);
-        self.version_reservation = None;
+        if let Some(writer) = &self.writer {
+            // A map built while the load was published lacks some of its rows.
+            writer.l0_manager.key_candidates().invalidate();
+        }
+        show_load(
+            &self.storage,
+            self.hold.take(),
+            &self.edge_types,
+            &mut self.written_vids,
+            self.version_reservation.take(),
+            self.entry.take(),
+        );
         // The load is visible from here: announce it and deliver its events,
         // as `BulkWriter::commit` does for a load it publishes itself.
         let mut events = EventDelivery::Finished;
@@ -3037,12 +3388,6 @@ impl Redrive {
                 })
                 .await;
             events = delivery;
-        }
-        for (label, vids) in std::mem::take(&mut self.written_vids) {
-            for vid in vids {
-                self.storage
-                    .update_vid_labels_index(vid, vec![label.clone()]);
-            }
         }
         // Every staged file is referenced by a table version now.
         self.staged_holds.clear();

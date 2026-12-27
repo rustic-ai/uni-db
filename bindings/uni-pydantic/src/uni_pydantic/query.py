@@ -6,41 +6,36 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
-import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     Literal,
     TypeVar,
     cast,
 )
 
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 
+from ._identifiers import IDENTIFIER_RE
 from .base import SearchScores, UniEdge, UniNode
-from .exceptions import CypherInjectionError, QueryError
-from .fields import RelationshipDescriptor
+from .exceptions import (
+    CypherInjectionError,
+    NotRegisteredError,
+    QueryError,
+    RelationshipError,
+    ValidationError,
+)
+from .fields import RelationshipConfig, RelationshipDescriptor
 
 if TYPE_CHECKING:
     from .session import UniSession
 
 NodeT = TypeVar("NodeT", bound=UniNode)
-T = TypeVar("T")
-
-
-def _edge_pattern(edge_type: str, direction: str) -> str:
-    """Build a Cypher edge pattern from an edge type and direction."""
-    if direction == "outgoing":
-        return f"-[:{edge_type}]->"
-    elif direction == "incoming":
-        return f"<-[:{edge_type}]-"
-    else:  # both
-        return f"-[:{edge_type}]-"
 
 
 def _node_return_clause(var: str, *, distinct: bool = False) -> str:
@@ -61,30 +56,173 @@ def _opt_float(value: Any) -> float | None:
     return float(value) if value is not None else None
 
 
-def _warn_unhydratable(
+def _unhydratable(
     model: type[Any],
     vid: int | None,
-    exc: ValidationError,
-) -> None:
-    """Report a stored row that does not satisfy its model, then skip it.
+    exc: PydanticValidationError,
+) -> ValidationError:
+    """The error for a stored row that does not satisfy its model.
 
-    Skipping is the right behaviour -- one unmappable row should not fail a
-    whole query -- but it used to happen in complete silence, so a result set
-    that quietly lost rows was indistinguishable from one that matched fewer.
-    Naming the label and vid makes the offending row findable.
+    A row that cannot be hydrated is reported, not skipped: skipping made a
+    result set that lost rows indistinguishable from one that matched fewer
+    (``all()`` shorter than ``count()``). The message names the label and vid
+    so the offending row can be found; the pydantic error is chained by the
+    caller.
 
-    Only a genuine :class:`ValidationError` reaches here. Anything else raised
-    during hydration is a defect in the mapping layer, not a property of the
-    data, and is deliberately left to propagate.
+    Only a genuine pydantic ``ValidationError`` reaches here. Anything else
+    raised during hydration is a defect in the mapping layer and propagates
+    as-is.
     """
-    label = getattr(model, "__label__", model.__name__)
-    where = f"vid={vid}" if vid is not None else "no vid"
-    warnings.warn(
-        f"skipping {label} row ({where}): stored properties do not satisfy "
-        f"{model.__name__}: {exc}",
-        UserWarning,
-        stacklevel=3,
+    label = getattr(model, "__label__", None) or getattr(
+        model, "__edge_type__", model.__name__
     )
+    where = f"vid={vid}" if vid is not None else "no vid"
+    return ValidationError(
+        f"{label} row ({where}) does not satisfy {model.__name__}: {exc}. "
+        "Fix the stored row or make the model accept it.",
+        model=model,
+        vid=vid,
+    )
+
+
+def resolve_relationship_target(
+    owner: type[Any],
+    field_name: str,
+    descriptor: RelationshipDescriptor[Any] | None,
+    node_models: dict[str, type[UniNode]],
+) -> type[UniNode]:
+    """The registered model a relationship field points at.
+
+    The descriptor carries the target as a class or, for an annotation that
+    was not evaluated, as source text (``"Book"``); text is matched against
+    registered models by class name or label.
+
+    Raises:
+        NotRegisteredError: the target is not registered with the session,
+            or the annotation names no registered model.
+    """
+    target = getattr(descriptor, "target_type", None)
+    if isinstance(target, str):
+        noise = {"None", "Optional", "Union", "list", "List", "tuple", "Tuple"}
+        for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", target):
+            if token in noise:
+                continue
+            for label, candidate in node_models.items():
+                if candidate.__name__ == token or label == token:
+                    return candidate
+        raise NotRegisteredError(target, f"target of {owner.__name__}.{field_name}")
+    if isinstance(target, type) and issubclass(target, UniNode):
+        registered = node_models.get(target.__label__)
+        if registered is None or not issubclass(registered, target):
+            raise NotRegisteredError(target, f"target of {owner.__name__}.{field_name}")
+        return target
+    raise NotRegisteredError(
+        repr(target), f"target of {owner.__name__}.{field_name} is not a UniNode"
+    )
+
+
+def relationship_query(
+    owner_label: str,
+    config: RelationshipConfig,
+    *,
+    batch: bool,
+) -> str:
+    """Cypher loading a relationship for one source vid or a batch of them.
+
+    Every row carries the target node triple; with an ``edge_model`` it also
+    carries the edge's properties, id and endpoints, which give the edge's
+    true source and destination for a ``direction="both"`` relationship.
+    """
+    rel = f"[r:{config.edge_type}]"
+    if config.direction == "outgoing":
+        pattern = f"-{rel}->"
+    elif config.direction == "incoming":
+        pattern = f"<-{rel}-"
+    else:
+        pattern = f"-{rel}-"
+    where = "id(a) IN $vids" if batch else "id(a) = $vid"
+    cols = (
+        "id(a) AS src_vid, properties(b) AS _props, id(b) AS _vid, labels(b) AS _labels"
+    )
+    if config.edge_model is not None:
+        cols += (
+            ", properties(r) AS _edge_props, id(r) AS _eid, "
+            "id(startNode(r)) AS _edge_src, id(endNode(r)) AS _edge_dst"
+        )
+    return f"MATCH (a:{owner_label}){pattern}(b) WHERE {where} RETURN {cols}"
+
+
+def hydrate_relationship_rows(
+    session: Any,
+    owner: type[Any],
+    field_name: str,
+    config: RelationshipConfig,
+    rows: list[dict[str, Any]],
+) -> dict[int, list[Any]]:
+    """Group relationship rows by source vid, hydrated as model instances.
+
+    The target model must be registered (``NotRegisteredError`` otherwise).
+    A row whose label maps to the target model or a registered subclass of it
+    is hydrated with that model; rows of other labels are not this
+    relationship's targets and are left out. With an ``edge_model`` each
+    entry is a ``(node, edge)`` pair.
+    """
+    node_models = session._schema_gen._node_models
+    descriptor = getattr(owner, field_name, None)
+    target = resolve_relationship_target(owner, field_name, descriptor, node_models)
+    by_source: dict[int, list[Any]] = {}
+    for row in rows:
+        node_data = _row_to_node_dict(row)
+        if node_data is None:
+            continue
+        node_label = node_data.get("_label")
+        model = node_models.get(node_label) if node_label else None
+        if model is None or not issubclass(model, target):
+            continue
+        instance = session._result_to_model(node_data, model)
+        if instance is None:
+            continue
+        item: Any = instance
+        if config.edge_model is not None:
+            item = (instance, _hydrate_edge(session, config.edge_model, row))
+        by_source.setdefault(row["src_vid"], []).append(item)
+    return by_source
+
+
+def _hydrate_edge(session: Any, edge_model: type[UniEdge], row: dict[str, Any]) -> Any:
+    props = row.get("_edge_props") or {}
+    eid = row.get("_eid")
+    try:
+        return edge_model.from_properties(
+            props,
+            eid=eid,
+            src_vid=row.get("_edge_src"),
+            dst_vid=row.get("_edge_dst"),
+            session=session,
+        )
+    except PydanticValidationError as exc:
+        raise _unhydratable(edge_model, eid, exc) from exc
+
+
+def eager_relationship_names(model: type[Any], requested: list[str]) -> list[str]:
+    """``requested`` plus the model's ``eager=True`` relationships, in order."""
+    names = list(requested)
+    for name, cfg in model.get_relationship_fields().items():
+        if cfg.eager and name not in names:
+            names.append(name)
+    return names
+
+
+def check_relationship_names(model: type[Any], names: list[str]) -> None:
+    """Refuse relationship names the model does not declare."""
+    known = model.get_relationship_fields()
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise RelationshipError(
+            f"{model.__name__} has no relationship field(s) "
+            f"{', '.join(repr(n) for n in unknown)}; its relationships are: "
+            f"{', '.join(sorted(known)) or '(none)'}."
+        )
 
 
 def _row_to_node_dict(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -102,21 +240,20 @@ def _row_to_node_dict(row: dict[str, Any]) -> dict[str, Any] | None:
     return data
 
 
-# Valid property name pattern (alphanumeric + underscore, must start with letter/underscore)
-_VALID_PROPERTY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-
 # Known system properties that are always valid
 _SYSTEM_PROPERTIES = {"_id", "_label", "_type", "_src", "_dst"}
 
 
-def _validate_property(name: str, model: type[UniNode] | None = None) -> None:
+def _validate_property(
+    name: str, model: type[UniNode] | type[UniEdge] | None = None
+) -> None:
     """Validate a property name to prevent Cypher injection.
 
     Raises CypherInjectionError for invalid names.
     """
     if name in _SYSTEM_PROPERTIES:
         return
-    if not _VALID_PROPERTY_RE.match(name):
+    if not IDENTIFIER_RE.fullmatch(name):
         raise CypherInjectionError(
             name, f"Invalid property name {name!r}: must be alphanumeric/underscore"
         )
@@ -125,6 +262,27 @@ def _validate_property(name: str, model: type[UniNode] | None = None) -> None:
             name,
             f"Property {name!r} is not defined on model {model.__name__!r}",
         )
+
+
+def _require_number(where: str, name: str, value: Any, *, integer: bool) -> None:
+    """Refuse a value the builder would write into the Cypher text as a number.
+
+    ``k``, thresholds and fusion options are written as literals, so a string
+    (or a bool, which is an ``int`` subclass) would change the statement.
+
+    Raises:
+        QueryError: ``value`` is not an ``int`` (``integer``) or not a finite
+            ``int`` / ``float``.
+    """
+    if isinstance(value, bool):
+        ok = False
+    elif integer:
+        ok = isinstance(value, int)
+    else:
+        ok = isinstance(value, (int, float)) and math.isfinite(value)
+    if not ok:
+        kind = "an integer" if integer else "a finite number"
+        raise QueryError(f"{where}: {name} must be {kind}, got {value!r}")
 
 
 class FilterOp(Enum):
@@ -153,6 +311,15 @@ class FilterExpr:
     property_name: str
     op: FilterOp
     value: Any = None
+    # The model the property was read from (``Book`` in ``Book.title == "x"``);
+    # ``filter()`` uses it to choose which node of a traversal is meant.
+    model: type[UniNode] | type[UniEdge] | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        # The property name is written into the WHERE clause.
+        _validate_property(self.property_name)
 
     def to_cypher(self, node_var: str, param_name: str) -> tuple[str, dict[str, Any]]:
         """Convert to Cypher WHERE clause fragment."""
@@ -178,7 +345,7 @@ class FilterExpr:
             return f"{prop} {self.op.value} ${param_name}", {param_name: self.value}
 
 
-class PropertyProxy(Generic[T]):
+class PropertyProxy[T]:
     """
     Proxy for model properties that enables filter expressions.
 
@@ -195,62 +362,66 @@ class PropertyProxy(Generic[T]):
         self._property_name = property_name
         self._model = model
 
+    def _expr(self, op: FilterOp, value: Any = None) -> FilterExpr:
+        """A filter on this property that remembers its model."""
+        return FilterExpr(self._property_name, op, value, model=self._model)
+
     def __eq__(self, other: Any) -> FilterExpr:  # type: ignore[override]
-        return FilterExpr(self._property_name, FilterOp.EQ, other)
+        return self._expr(FilterOp.EQ, other)
 
     def __ne__(self, other: Any) -> FilterExpr:  # type: ignore[override]
-        return FilterExpr(self._property_name, FilterOp.NE, other)
+        return self._expr(FilterOp.NE, other)
 
     def __lt__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.LT, other)
+        return self._expr(FilterOp.LT, other)
 
     def __le__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.LE, other)
+        return self._expr(FilterOp.LE, other)
 
     def __gt__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.GT, other)
+        return self._expr(FilterOp.GT, other)
 
     def __ge__(self, other: Any) -> FilterExpr:
-        return FilterExpr(self._property_name, FilterOp.GE, other)
+        return self._expr(FilterOp.GE, other)
 
     def in_(self, values: Sequence[T]) -> FilterExpr:
         """Check if value is in a list."""
-        return FilterExpr(self._property_name, FilterOp.IN, list(values))
+        return self._expr(FilterOp.IN, list(values))
 
     def not_in(self, values: Sequence[T]) -> FilterExpr:
         """Check if value is not in a list."""
-        return FilterExpr(self._property_name, FilterOp.NOT_IN, list(values))
+        return self._expr(FilterOp.NOT_IN, list(values))
 
     def like(self, pattern: str) -> FilterExpr:
         """Match a regex pattern against the whole value (Cypher ``=~``).
 
-        The pattern must match the entire string, as in Neo4j: use
+        The pattern must match the entire string (whole-string match): use
         ``".*foo.*"`` to find ``foo`` anywhere.
         """
-        return FilterExpr(self._property_name, FilterOp.LIKE, pattern)
+        return self._expr(FilterOp.LIKE, pattern)
 
     def is_null(self) -> FilterExpr:
         """Check if value is null."""
-        return FilterExpr(self._property_name, FilterOp.IS_NULL)
+        return self._expr(FilterOp.IS_NULL)
 
     def is_not_null(self) -> FilterExpr:
         """Check if value is not null."""
-        return FilterExpr(self._property_name, FilterOp.IS_NOT_NULL)
+        return self._expr(FilterOp.IS_NOT_NULL)
 
     def starts_with(self, prefix: str) -> FilterExpr:
         """Check if string starts with prefix."""
-        return FilterExpr(self._property_name, FilterOp.STARTS_WITH, prefix)
+        return self._expr(FilterOp.STARTS_WITH, prefix)
 
     def ends_with(self, suffix: str) -> FilterExpr:
         """Check if string ends with suffix."""
-        return FilterExpr(self._property_name, FilterOp.ENDS_WITH, suffix)
+        return self._expr(FilterOp.ENDS_WITH, suffix)
 
     def contains(self, substring: str) -> FilterExpr:
         """Check if string contains substring."""
-        return FilterExpr(self._property_name, FilterOp.CONTAINS, substring)
+        return self._expr(FilterOp.CONTAINS, substring)
 
 
-class ModelProxy(Generic[NodeT]):
+class ModelProxy[NodeT: UniNode]:
     """
     Proxy for model classes that provides property proxies.
 
@@ -276,6 +447,8 @@ class OrderByClause:
 
     property_name: str
     descending: bool = False
+    # The query variable ordered by: the node ``order_by()`` was called on.
+    var: str = "n"
 
 
 @dataclass
@@ -285,6 +458,13 @@ class TraversalStep:
     edge_type: str
     direction: Literal["outgoing", "incoming", "both"]
     target_label: str | None = None
+    # The model results are hydrated as: the ``target_model`` argument, else
+    # the relationship's annotated target (resolved at execution).
+    target_model: type[UniNode] | None = None
+    # A RelationshipDescriptor; typed ``Any`` because a descriptor-typed
+    # dataclass field would be read through its ``__get__`` by type checkers.
+    descriptor: Any = None
+    owner: type[UniNode] | None = None
 
 
 @dataclass
@@ -315,25 +495,91 @@ class HybridSearchConfig:
     """Configuration for three-way fused hybrid search (``uni.search``).
 
     Each ``*_property`` is ``None`` when that retrieval arm is off. ``query_text``
-    is the shared string that drives both FTS matching and dense auto-embed;
+    is the shared string that drives both FTS matching and dense auto-embed
+    (``None`` when no text was given: it binds ``null``, which the engine
+    refuses only when an arm needs a text);
     ``query_vector`` holds a precomputed dense vector (``None`` ⇒ auto-embed from
     ``query_text``). ``sparse_query`` is the coerced ``(indices, values)`` pair
     (``None`` ⇒ sparse arm off).
     """
 
-    query_text: str
+    query_text: str | None
     k: int
     vector_property: str | None = None
     fts_property: str | None = None
     sparse_property: str | None = None
     query_vector: list[float] | None = None
     sparse_query: tuple[list[int], list[float]] | None = None
-    method: str = "rrf"
+    method: str | None = None
     alpha: float | None = None
     weights: list[float] | None = None
     rrf_k: int | None = None
     over_fetch: float | None = None
     filter: str | None = None
+
+
+HybridMethod = Literal["rrf", "weighted", "relative_score", "rsf", "dbsf"]
+"""Fusion methods ``uni.search`` accepts."""
+
+_HYBRID_METHODS: tuple[str, ...] = ("rrf", "weighted", "relative_score", "rsf", "dbsf")
+_WEIGHTS_METHODS: tuple[str, ...] = ("weighted", "relative_score", "rsf", "dbsf")
+
+
+def _check_hybrid_options(
+    *,
+    method: str | None,
+    weights: list[float] | None,
+    alpha: float | None,
+    rrf_k: int | None,
+    has_sparse: bool,
+) -> None:
+    """Refuse a fusion option the chosen ``method`` would not read.
+
+    Mirrors the engine's ``uni.search`` rules so the mistake surfaces when the
+    query is built rather than when it runs.
+
+    Raises:
+        QueryError: An option outside ``method``'s set, or ``weights`` of the
+            wrong length.
+    """
+    if method is not None and method not in _HYBRID_METHODS:
+        raise QueryError(
+            f"hybrid_search: unknown method {method!r}; "
+            f"expected one of {', '.join(_HYBRID_METHODS)}"
+        )
+    shown = method if method is not None else "rrf (the default)"
+    if weights is not None and method not in _WEIGHTS_METHODS:
+        raise QueryError(
+            f"hybrid_search: weights apply only to method 'weighted', "
+            f"'relative_score', 'rsf' or 'dbsf', not {shown}; pass method= as well"
+        )
+    if alpha is not None:
+        if method != "weighted":
+            raise QueryError(
+                f"hybrid_search: alpha applies only to method 'weighted', not {shown}"
+            )
+        if has_sparse:
+            raise QueryError(
+                "hybrid_search: alpha is the two-way (vector + fts) knob; with a "
+                "sparse arm use weights=[vector, fts, sparse]"
+            )
+        if weights is not None:
+            raise QueryError(
+                "hybrid_search: give alpha or weights, not both "
+                "(two-way weights [w_v, w_f] mean alpha = w_v / (w_v + w_f))"
+            )
+    if rrf_k is not None and method not in (None, "rrf"):
+        raise QueryError(
+            f"hybrid_search: rrf_k applies only to method 'rrf', not {shown}"
+        )
+    if weights is not None:
+        want = 3 if has_sparse else 2
+        if len(weights) != want:
+            layout = "[vector, fts, sparse]" if has_sparse else "[vector, fts]"
+            raise QueryError(
+                f"hybrid_search: weights must have {want} entries {layout}, "
+                f"got {len(weights)}"
+            )
 
 
 def _coerce_sparse_query(query: Any) -> tuple[list[int], list[float]]:
@@ -359,7 +605,15 @@ def _coerce_sparse_query(query: Any) -> tuple[list[int], list[float]]:
 SelfT = TypeVar("SelfT", bound="_QueryBuilderBase[Any]")
 
 
-class _QueryBuilderBase(Generic[NodeT]):
+def _same_node_model(node: type[Any], model: type[Any]) -> bool:
+    """Whether a property of ``model`` can be read from a node of model ``node``."""
+    if issubclass(node, model) or issubclass(model, node):
+        return True
+    label = getattr(model, "__label__", None)
+    return label is not None and label == node.__label__
+
+
+class _QueryBuilderBase[NodeT: UniNode]:
     """Shared state, cloning, and Cypher-building logic for query builders.
 
     Both ``QueryBuilder`` (sync) and ``AsyncQueryBuilder`` (async) inherit
@@ -368,7 +622,8 @@ class _QueryBuilderBase(Generic[NodeT]):
 
     _session: Any  # UniSession or AsyncUniSession
     _model: type[NodeT]
-    _filters: list[FilterExpr]
+    # Each filter with the query variable it restricts.
+    _filters: list[tuple[str, FilterExpr]]
     _order_by: list[OrderByClause]
     _limit: int | None
     _skip: int | None
@@ -428,17 +683,38 @@ class _QueryBuilderBase(Generic[NodeT]):
     # ---- Immutable builder methods (shared) ----
 
     def filter(self: SelfT, expr: FilterExpr) -> SelfT:
-        """Add a filter condition. Returns a new builder."""
+        """Add a filter condition. Returns a new builder.
+
+        A filter written on a model's property (``Book.title == "x"``)
+        restricts the node of that model: the one the query has reached, else
+        the closest one before it. Two nodes of one model are told apart by
+        position: ``query(Person).filter(Person.age > 30)`` followed by
+        ``.traverse(Person.friends).filter(Person.age < 20)`` restricts the
+        person first and the friend second. An expression without a model
+        restricts the node the query has reached.
+
+        Raises:
+            QueryError: the query has no node of the expression's model, or a
+                ``traverse()`` step whose target model is unknown leaves it
+                open which node is meant.
+        """
         new = self._clone()
-        new._filters.append(expr)
+        new._filters.append((self._var_of(expr.model, "filter"), expr))
         return new
 
     def filter_by(self: SelfT, **kwargs: Any) -> SelfT:
-        """Add equality filters by keyword arguments. Returns a new builder."""
+        """Add equality filters by keyword arguments. Returns a new builder.
+
+        They restrict the node the query has reached: the queried model, or
+        the target of the last ``traverse()``.
+        """
         new = self._clone()
+        model = self._node_model(len(self._traversals))
         for prop, value in kwargs.items():
-            _validate_property(prop, self._model)
-            new._filters.append(FilterExpr(prop, FilterOp.EQ, value))
+            _validate_property(prop, model)
+            new._filters.append(
+                (self._get_final_var(), FilterExpr(prop, FilterOp.EQ, value))
+            )
         return new
 
     def order_by(
@@ -446,10 +722,22 @@ class _QueryBuilderBase(Generic[NodeT]):
         prop: PropertyProxy[Any] | str,
         descending: bool = False,
     ) -> SelfT:
-        """Add an ORDER BY clause. Returns a new builder."""
+        """Add an ORDER BY clause. Returns a new builder.
+
+        Orders by a property of the node ``prop`` belongs to, chosen as
+        :meth:`filter` chooses it; a property given by name belongs to the
+        node the query has reached.
+
+        Raises:
+            QueryError: as for :meth:`filter`.
+        """
         new = self._clone()
-        name = prop._property_name if isinstance(prop, PropertyProxy) else prop
-        new._order_by.append(OrderByClause(name, descending))
+        if isinstance(prop, PropertyProxy):
+            name, var = prop._property_name, self._var_of(prop._model, "order_by")
+        else:
+            name, var = prop, self._get_final_var()
+        _validate_property(name)
+        new._order_by.append(OrderByClause(name, descending, var))
         return new
 
     def limit(self: SelfT, n: int) -> SelfT:
@@ -475,29 +763,152 @@ class _QueryBuilderBase(Generic[NodeT]):
         relationship: RelationshipDescriptor[Any] | str,
         target_model: type[UniNode] | None = None,
     ) -> SelfT:
-        """Traverse a relationship to related nodes. Returns a new builder."""
+        """Traverse a relationship to related nodes. Returns a new builder.
+
+        Results are the nodes at the end of the traversal, hydrated as
+        ``target_model`` when given, else as the relationship's target model.
+        Later ``filter_by()`` and ``order_by("name")`` calls refer to those
+        nodes; :meth:`filter` says how a model's property is matched to a node.
+        ``distinct()``, ``skip()`` and ``limit()`` always apply to the results,
+        wherever they are called.
+
+        Raises:
+            QueryError: the builder already has a search (a search ranks the
+                start label's nodes; it has no traversal form).
+        """
+        if self._is_search():
+            raise QueryError(
+                "traverse() cannot be combined with vector_search / "
+                "sparse_search / hybrid_search: a search ranks the queried "
+                "label's own nodes. Run the search, then query the related "
+                "nodes separately."
+            )
         new = self._clone()
+        descriptor: RelationshipDescriptor[Any] | None = None
         if isinstance(relationship, RelationshipDescriptor):
             edge_type = relationship.config.edge_type
             direction = relationship.config.direction
+            descriptor = relationship
         else:
+            _validate_property(relationship)
             edge_type = relationship
             direction = "outgoing"
+        owner = self._result_model()
         target_label = target_model.__label__ if target_model else None
-        new._traversals.append(TraversalStep(edge_type, direction, target_label))
+        new._traversals.append(
+            TraversalStep(
+                edge_type,
+                direction,
+                target_label,
+                target_model=target_model,
+                descriptor=descriptor,
+                owner=owner,
+            )
+        )
         return new
 
     def eager_load(
         self: SelfT, *relationships: RelationshipDescriptor[Any] | str
     ) -> SelfT:
-        """Eager load relationships to avoid N+1 queries. Returns a new builder."""
+        """Eager load relationships to avoid N+1 queries. Returns a new builder.
+
+        Raises:
+            RelationshipError: a name is not a relationship field of the
+                model the results are hydrated as.
+        """
         new = self._clone()
-        for rel in relationships:
-            if isinstance(rel, RelationshipDescriptor):
-                new._eager_load.append(rel.field_name)
-            else:
-                new._eager_load.append(rel)
+        names = [
+            rel.field_name if isinstance(rel, RelationshipDescriptor) else rel
+            for rel in relationships
+        ]
+        result_model = self._result_model()
+        if result_model is not None:
+            check_relationship_names(result_model, names)
+        new._eager_load.extend(names)
         return new
+
+    def _result_model(self) -> type[UniNode] | None:
+        """The model results hydrate as, when known before execution."""
+        return self._node_model(len(self._traversals))
+
+    def _node_model(self, index: int) -> type[UniNode] | None:
+        """The model of the query's ``index``-th node (0 is the queried one).
+
+        ``None`` when ``traverse()`` was given an edge type without a
+        ``target_model``, or a relationship whose target is not registered yet
+        (which execution refuses).
+        """
+        if index == 0:
+            return self._model
+        step = self._traversals[index - 1]
+        if step.target_model is not None or step.descriptor is None:
+            return step.target_model
+        try:
+            return self._descriptor_target(step)
+        except NotRegisteredError:
+            return None
+
+    def _descriptor_target(self, step: TraversalStep) -> type[UniNode]:
+        """The registered model ``step``'s relationship points at."""
+        return resolve_relationship_target(
+            step.owner or self._model,
+            step.descriptor.field_name,
+            step.descriptor,
+            self._session._schema_gen._node_models,
+        )
+
+    def _var_of(self, model: type[Any] | None, method: str) -> str:
+        """The query variable of the node a property of ``model`` refers to.
+
+        The closest node of that model, counting back from the one the query
+        has reached. A node of unknown model in between might be meant as
+        well, so that is refused rather than guessed.
+        """
+        if model is None:
+            return self._get_final_var()
+        unknown: list[int] = []
+        for index in range(len(self._traversals), -1, -1):
+            candidate = self._node_model(index)
+            if candidate is None:
+                unknown.append(index)
+            elif _same_node_model(candidate, model):
+                if unknown:
+                    break
+                return self._node_var(index)
+        else:
+            if len(unknown) == 1:
+                return self._node_var(unknown[0])
+            if not unknown:
+                names = ", ".join(
+                    getattr(self._node_model(i), "__name__", "?")
+                    for i in range(len(self._traversals) + 1)
+                )
+                raise QueryError(
+                    f"{method}(): {model.__name__} is not a node of this query "
+                    f"(its nodes are: {names})"
+                )
+        raise QueryError(
+            f"{method}(): which node {model.__name__} refers to is not known, "
+            "because a traverse() step does not say which model it reaches; "
+            "pass target_model= to that traverse()"
+        )
+
+    @staticmethod
+    def _node_var(index: int) -> str:
+        """The variable of the query's ``index``-th node."""
+        return f"n{index}" if index else "n"
+
+    def _refuse_second_search(self, method: str) -> None:
+        if self._is_search():
+            raise QueryError(
+                f"{method}() on a builder that already has a search: a query "
+                "runs one search. Use hybrid_search() to fuse several sources."
+            )
+        if self._traversals:
+            raise QueryError(
+                f"{method}() cannot be combined with traverse(): a search ranks "
+                "the queried label's own nodes."
+            )
 
     def vector_search(
         self: SelfT,
@@ -514,6 +925,10 @@ class _QueryBuilderBase(Generic[NodeT]):
         bare name (``"age >= 18"``, not ``"n.age >= 18"``). ``.filter()``, by
         contrast, trims the ``k`` rows the search already chose.
         """
+        self._refuse_second_search("vector_search")
+        _require_number("vector_search", "k", k, integer=True)
+        if threshold is not None:
+            _require_number("vector_search", "threshold", threshold, integer=False)
         new = self._clone()
         name = prop._property_name if isinstance(prop, PropertyProxy) else prop
         _validate_property(name)
@@ -543,6 +958,10 @@ class _QueryBuilderBase(Generic[NodeT]):
         ``pre_filter`` scopes the search before the top-``k`` cut, as in
         :meth:`vector_search`.
         """
+        self._refuse_second_search("sparse_search")
+        _require_number("sparse_search", "k", k, integer=True)
+        if threshold is not None:
+            _require_number("sparse_search", "threshold", threshold, integer=False)
         new = self._clone()
         name = prop._property_name if isinstance(prop, PropertyProxy) else prop
         _validate_property(name)
@@ -571,7 +990,7 @@ class _QueryBuilderBase(Generic[NodeT]):
         sparse: tuple[PropertyProxy[Any] | str, Any] | None = None,
         query_text: str | None = None,
         k: int = 10,
-        method: Literal["rrf", "weighted"] = "rrf",
+        method: HybridMethod | None = None,
         weights: list[float] | None = None,
         alpha: float | None = None,
         rrf_k: int | None = None,
@@ -595,9 +1014,27 @@ class _QueryBuilderBase(Generic[NodeT]):
         override kwarg (which also supplies text when ``fts`` is omitted but dense
         auto-embed is wanted).
 
+        ``method`` selects the fusion; ``None`` (the default) leaves it to the
+        engine, which uses ``'rrf'``. Each fusion option belongs to particular
+        methods, and one given to another method raises :class:`QueryError`
+        (the engine refuses it the same way):
+
+        - ``rrf_k``: ``'rrf'`` only.
+        - ``alpha``: ``'weighted'`` with no sparse arm (two-way).
+        - ``weights``: ``'weighted'``, ``'relative_score'`` / ``'rsf'``,
+          ``'dbsf'``. Length 3 ``[vector, fts, sparse]`` when a sparse arm is
+          configured, else length 2 ``[vector, fts]``; two-way ``'weighted'``
+          weights ``[w_v, w_f]`` mean ``alpha = w_v / (w_v + w_f)``.
+          ``alpha`` and ``weights`` together are refused.
+
         Results carry relevance scores via :attr:`UniNode.search_scores`.
         Returns a new builder.
+
+        Raises:
+            QueryError: No source is given, or a fusion option does not apply
+                to ``method`` or has the wrong shape.
         """
+        self._refuse_second_search("hybrid_search")
         vector_property: str | None = None
         query_vector: list[float] | None = None
         if vector is not None:
@@ -635,8 +1072,21 @@ class _QueryBuilderBase(Generic[NodeT]):
             raise QueryError(
                 "hybrid_search requires at least one of vector=, fts=, sparse="
             )
-        if weights is not None and len(weights) != 3:
-            raise QueryError("weights must be length-3 [vector, fts, sparse]")
+        _require_number("hybrid_search", "k", k, integer=True)
+        if rrf_k is not None:
+            _require_number("hybrid_search", "rrf_k", rrf_k, integer=True)
+        for _opt, _val in (("alpha", alpha), ("over_fetch", over_fetch)):
+            if _val is not None:
+                _require_number("hybrid_search", _opt, _val, integer=False)
+        for _w in weights or ():
+            _require_number("hybrid_search", "each weight", _w, integer=False)
+        _check_hybrid_options(
+            method=method,
+            weights=weights,
+            alpha=alpha,
+            rrf_k=rrf_k,
+            has_sparse=sparse_property is not None,
+        )
 
         # Format-only validation of the interpolated property names (they are
         # f-string'd into the properties map); rejects injection attempts.
@@ -644,11 +1094,9 @@ class _QueryBuilderBase(Generic[NodeT]):
             if _name is not None:
                 _validate_property(_name)
 
-        resolved_text = (
-            query_text
-            if query_text is not None
-            else (fts_text if fts_text is not None else "")
-        )
+        # No text binds null: the engine refuses a text nothing reads (a
+        # precomputed vector with no fts arm) and a missing text an arm needs.
+        resolved_text = query_text if query_text is not None else fts_text
 
         new = self._clone()
         new._hybrid_search = HybridSearchConfig(
@@ -696,9 +1144,9 @@ class _QueryBuilderBase(Generic[NodeT]):
 
         if self._filters:
             where_parts = []
-            for f in self._filters:
+            for var, f in self._filters:
                 param_name = self._next_param()
-                clause, clause_params = f.to_cypher("n", param_name)
+                clause, clause_params = f.to_cypher(var, param_name)
                 where_parts.append(clause)
                 params.update(clause_params)
             cypher += " WHERE " + " AND ".join(where_parts)
@@ -718,22 +1166,43 @@ class _QueryBuilderBase(Generic[NodeT]):
 
         return_var = "n" if not self._traversals else self._get_final_var()
         cypher += " " + _node_return_clause(return_var, distinct=self._distinct)
-
-        if self._order_by:
-            order_parts = []
-            for o in self._order_by:
-                order_str = f"{return_var}.{o.property_name}"
-                if o.descending:
-                    order_str += " DESC"
-                order_parts.append(order_str)
-            cypher += " ORDER BY " + ", ".join(order_parts)
-
-        if self._skip is not None:
-            cypher += f" SKIP {self._skip}"
-        if self._limit is not None:
-            cypher += f" LIMIT {self._limit}"
-
+        cypher += self._order_skip_limit(return_var)
         return cypher, params
+
+    def _order_skip_limit(self, var: str, default_order: str = "") -> str:
+        """`` ORDER BY .. SKIP .. LIMIT ..`` for this builder, over ``var``.
+
+        ``default_order`` (a search's score order) applies when no
+        ``order_by()`` was given. A search yields its one node as ``var``;
+        otherwise each ``order_by()`` names its own.
+        """
+        out = ""
+        if self._order_by:
+            search = self._is_search()
+            parts = [
+                f"{var if search else o.var}.{o.property_name}"
+                + (" DESC" if o.descending else "")
+                for o in self._order_by
+            ]
+            out += " ORDER BY " + ", ".join(parts)
+        elif default_order:
+            out += f" ORDER BY {default_order}"
+        if self._skip is not None:
+            out += f" SKIP {int(self._skip)}"
+        if self._limit is not None:
+            out += f" LIMIT {int(self._limit)}"
+        return out
+
+    def _scope(self, var: str) -> str:
+        """``WITH`` clause applying distinct / order / skip / limit to ``var``.
+
+        Empty when none is set, so an unscoped write keeps its plain form.
+        """
+        tail = self._order_skip_limit(var)
+        if not tail and not self._distinct:
+            return ""
+        prefix = "DISTINCT " if self._distinct else ""
+        return f" WITH {prefix}{var}{tail}"
 
     def _build_traversal_pattern(self) -> str:
         """Build MATCH pattern for relationship traversals."""
@@ -741,7 +1210,7 @@ class _QueryBuilderBase(Generic[NodeT]):
         parts = [f"(n:{label})"]
 
         for i, step in enumerate(self._traversals):
-            var = f"n{i + 1}"
+            var = self._node_var(i + 1)
             edge_var = f"r{i}"
 
             if step.direction == "outgoing":
@@ -751,18 +1220,19 @@ class _QueryBuilderBase(Generic[NodeT]):
             else:  # both
                 edge_pat = f"-[{edge_var}:{step.edge_type}]-"
 
-            node_pat = (
-                f"({var}:{step.target_label})" if step.target_label else f"({var})"
-            )
+            target_label = step.target_label
+            if target_label is None and step.descriptor is not None:
+                # The relationship's annotated target: match only its label,
+                # since the rows are hydrated as that model.
+                target_label = self._descriptor_target(step).__label__
+            node_pat = f"({var}:{target_label})" if target_label else f"({var})"
             parts.append(edge_pat + node_pat)
 
         return "".join(parts)
 
     def _get_final_var(self) -> str:
         """Get the variable name for the final node in traversals."""
-        if self._traversals:
-            return f"n{len(self._traversals)}"
-        return "n"
+        return self._node_var(len(self._traversals))
 
     def _build_vector_search_cypher(self) -> tuple[str, dict[str, Any]]:
         """Build Cypher for vector search using uni.vector.query."""
@@ -791,7 +1261,8 @@ class _QueryBuilderBase(Generic[NodeT]):
             where_parts.append(f"distance <= {vs.threshold}")
 
         if self._filters:
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -805,12 +1276,9 @@ class _QueryBuilderBase(Generic[NodeT]):
         # alongside for the ``.search_scores`` sidecar.
         cypher += (
             " RETURN properties(node) AS _props, id(node) AS _vid, "
-            "labels(node) AS _labels, distance, score ORDER BY distance"
+            "labels(node) AS _labels, distance, score"
         )
-
-        if self._limit:
-            cypher += f" LIMIT {self._limit}"
-
+        cypher += self._order_skip_limit("node", "distance")
         return cypher, params
 
     def _build_sparse_search_cypher(self) -> tuple[str, dict[str, Any]]:
@@ -845,7 +1313,8 @@ class _QueryBuilderBase(Generic[NodeT]):
             where_parts.append(f"score >= {ss.threshold}")
 
         if self._filters:
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -857,12 +1326,9 @@ class _QueryBuilderBase(Generic[NodeT]):
         # See ``_build_vector_search_cypher`` for why we return the triple.
         cypher += (
             " RETURN properties(node) AS _props, id(node) AS _vid, "
-            "labels(node) AS _labels, score ORDER BY score DESC"
+            "labels(node) AS _labels, score"
         )
-
-        if self._limit:
-            cypher += f" LIMIT {self._limit}"
-
+        cypher += self._order_skip_limit("node", "score DESC")
         return cypher, params
 
     def _build_hybrid_search_cypher(self) -> tuple[str, dict[str, Any]]:
@@ -890,7 +1356,7 @@ class _QueryBuilderBase(Generic[NodeT]):
             prop_entries.append(f"sparse: '{hs.sparse_property}'")
         properties_map = "{" + ", ".join(prop_entries) + "}"
 
-        # query_text (arg 2) — always bound.
+        # query_text (arg 2) — always bound; None binds null.
         params["qtext"] = hs.query_text
 
         # query_vector (arg 3) — $qvec when precomputed, else null (auto-embed).
@@ -908,7 +1374,10 @@ class _QueryBuilderBase(Generic[NodeT]):
             filter_arg = "null"
 
         # options map (arg 6).
-        opt_entries: list[str] = [f"method: '{hs.method}'"]
+        # `method` is omitted when unset so the engine's default applies.
+        opt_entries: list[str] = []
+        if hs.method is not None:
+            opt_entries.append(f"method: '{hs.method}'")
         if hs.alpha is not None:
             opt_entries.append(f"alpha: {hs.alpha}")
         if hs.weights is not None:
@@ -933,7 +1402,8 @@ class _QueryBuilderBase(Generic[NodeT]):
         # Model-level filters as a trailing WHERE over the returned node.
         if self._filters:
             where_parts: list[str] = []
-            for f in self._filters:
+            # A search has one node, yielded as `node`.
+            for _, f in self._filters:
                 param_name = self._next_param()
                 clause, clause_params = f.to_cypher("node", param_name)
                 where_parts.append(clause)
@@ -944,35 +1414,59 @@ class _QueryBuilderBase(Generic[NodeT]):
             " RETURN properties(node) AS _props, id(node) AS _vid, "
             "labels(node) AS _labels, score, vector_score, fts_score, sparse_score"
         )
-        cypher += " ORDER BY score DESC"
-
-        if self._limit:
-            cypher += f" LIMIT {self._limit}"
-
+        cypher += self._order_skip_limit("node", "score DESC")
         return cypher, params
 
     def _build_count_cypher(self) -> tuple[str, dict[str, Any]]:
-        """Build a COUNT query."""
+        """Build a COUNT query honouring distinct / skip / limit."""
         cypher, params = self._build_match_where()
-        return_var = self._get_final_var()
-        cypher += f" RETURN count({return_var}) as count"
+        var = self._get_final_var()
+        prefix = "DISTINCT " if self._distinct else ""
+        tail = ""
+        if self._skip is not None:
+            tail += f" SKIP {int(self._skip)}"
+        if self._limit is not None:
+            tail += f" LIMIT {int(self._limit)}"
+        if tail or self._distinct:
+            cypher += f" WITH {prefix}{var}{tail}"
+        cypher += f" RETURN count({var}) AS count"
         return cypher, params
 
-    def _build_exists_cypher(self) -> tuple[str, dict[str, Any]]:
-        """Build an EXISTS query."""
-        cypher, params = self._build_match_where()
-        cypher += " RETURN true LIMIT 1"
-        return cypher, params
+    def _exists_builder(self: SelfT) -> SelfT:
+        """A clone whose count is non-zero exactly when a row exists."""
+        clone = self._clone()
+        clone._limit = 1 if self._limit is None else min(int(self._limit), 1)
+        return clone
+
+    def _refuse_bulk_write(self, op: str) -> None:
+        """Refuse a delete()/update() whose target set is not well defined."""
+        if self._is_search():
+            raise QueryError(
+                f"{op}() cannot be combined with a search: run the search with "
+                f"all(), then {op} the returned instances."
+            )
+        if self._traversals:
+            raise QueryError(
+                f"{op}() cannot be combined with traverse(): it is ambiguous "
+                "whether the start or the traversed nodes are meant. Query the "
+                f"nodes to {op} directly."
+            )
 
     def _build_delete_cypher(self) -> tuple[str, dict[str, Any]]:
-        """Build a DETACH DELETE query."""
+        """Build a DETACH DELETE query over the scoped matches."""
+        self._refuse_bulk_write("delete")
         cypher, params = self._build_match_where()
-        cypher += " DETACH DELETE n RETURN count(n) as count"
+        cypher += self._scope("n")
+        cypher += " DETACH DELETE n RETURN count(n) AS count"
         return cypher, params
 
     def _build_update_cypher(self, **kwargs: Any) -> tuple[str, dict[str, Any]]:
-        """Build an UPDATE (SET) query."""
+        """Build an UPDATE (SET) query over the scoped matches."""
+        self._refuse_bulk_write("update")
+        if not kwargs:
+            raise QueryError("update() needs at least one property=value")
         cypher, params = self._build_match_where()
+        cypher += self._scope("n")
         set_parts = []
         for prop, value in kwargs.items():
             _validate_property(prop, self._model)
@@ -980,12 +1474,51 @@ class _QueryBuilderBase(Generic[NodeT]):
             set_parts.append(f"n.{prop} = ${param_name}")
             params[param_name] = value
         cypher += " SET " + ", ".join(set_parts)
-        cypher += " RETURN count(n) as count"
+        cypher += " RETURN count(n) AS count"
         return cypher, params
+
+    def _tx_query(self, tx: Any, cypher: str, params: dict[str, Any]) -> Any:
+        """Run a write in ``tx``, passing timeout / max_memory when set.
+
+        Returns the result, or an awaitable of it for an async transaction.
+        """
+        if self._timeout is None and self._max_memory is None:
+            return tx.query(cypher, params)
+        builder = tx.query_with(cypher)
+        for name, value in params.items():
+            builder = builder.param(name, value)
+        if self._timeout is not None:
+            builder = builder.timeout(self._timeout)
+        if self._max_memory is not None:
+            builder = builder.max_memory(self._max_memory)
+        return builder.fetch_all()
 
     def _is_search(self) -> bool:
         """Whether this builder is a vector/sparse/hybrid search query."""
         return bool(self._vector_search or self._sparse_search or self._hybrid_search)
+
+    def _row_model(self, node_data: dict[str, Any]) -> type[Any]:
+        """The model a result row hydrates as.
+
+        Without traversals, the queried model. After a traversal, the last
+        step's ``target_model``, else the traversed relationship's target, else
+        the registered model of the row's label.
+        """
+        if not self._traversals:
+            return self._model
+        step = self._traversals[-1]
+        if step.target_model is not None:
+            return step.target_model
+        if step.descriptor is not None:
+            return self._descriptor_target(step)
+        node_models = self._session._schema_gen._node_models
+        label = node_data.get("_label")
+        model = node_models.get(label) if label else None
+        if model is None:
+            raise NotRegisteredError(
+                str(label), "label reached by traverse(); pass target_model="
+            )
+        return cast("type[Any]", model)
 
     def _rows_to_instances(self, results: list[dict[str, Any]]) -> list[NodeT]:
         """Convert result rows to model instances."""
@@ -994,10 +1527,28 @@ class _QueryBuilderBase(Generic[NodeT]):
             node_data = _row_to_node_dict(row)
             if node_data is None:
                 continue
-            instance = self._session._result_to_model(node_data, self._model)
+            model = self._row_model(node_data)
+            instance = self._session._result_to_model(node_data, model)
             if instance is not None:
                 instances.append(instance)
         return instances
+
+    def _eager_plan(self, instances: list[Any]) -> list[tuple[list[Any], list[str]]]:
+        """Group instances by class with the relationships to load for each.
+
+        Each class gets the ``eager_load()`` names plus its own
+        ``eager=True`` relationships (one level).
+        """
+        groups: dict[type[Any], list[Any]] = {}
+        for inst in instances:
+            groups.setdefault(type(inst), []).append(inst)
+        plan = []
+        for model, members in groups.items():
+            check_relationship_names(model, self._eager_load)
+            names = eager_relationship_names(model, self._eager_load)
+            if names:
+                plan.append((members, names))
+        return plan
 
     def _rows_to_scored_instances(self, results: list[dict[str, Any]]) -> list[NodeT]:
         """Convert search result rows to instances carrying ``.search_scores``.
@@ -1069,15 +1620,19 @@ class QueryBuilder(_QueryBuilderBase[NodeT]):
         return [row.to_dict() for row in result]
 
     def all(self) -> list[NodeT]:
-        """Execute the query and return all results."""
+        """Execute the query and return all results.
+
+        Relationships named in ``eager_load()`` and those declared
+        ``eager=True`` are loaded for every result (one level).
+        """
         cypher, params = self._build_cypher()
         results = self._execute_query(cypher, params)
         if self._is_search():
             instances = self._rows_to_scored_instances(results)
         else:
             instances = self._rows_to_instances(results)
-        if self._eager_load and instances:
-            self._session._eager_load_relationships(instances, self._eager_load)
+        for members, names in self._eager_plan(instances):
+            self._session._eager_load_relationships(members, names)
         return instances
 
     def first(self) -> NodeT | None:
@@ -1102,29 +1657,48 @@ class QueryBuilder(_QueryBuilderBase[NodeT]):
         return results[0]
 
     def count(self) -> int:
-        """Execute the query and return the count of results."""
+        """Count the results ``all()`` would return.
+
+        Honours ``distinct()``, ``skip()`` and ``limit()``; for a search, the
+        number of search rows.
+        """
+        if self._is_search():
+            cypher, params = self._build_cypher()
+            return len(self._execute_query(cypher, params))
         cypher, params = self._build_count_cypher()
         results = self._execute_query(cypher, params)
         return cast(int, results[0]["count"]) if results else 0
 
     def exists(self) -> bool:
-        """Check if any matching records exist."""
-        cypher, params = self._build_exists_cypher()
-        results = self._execute_query(cypher, params)
-        return len(results) > 0
+        """Whether ``all()`` would return at least one result."""
+        return self._exists_builder().count() > 0
 
     def delete(self) -> int:
-        """Delete all matching records (DETACH DELETE)."""
+        """Delete the matching records (DETACH DELETE) in one transaction.
+
+        Honours ``order_by()``, ``skip()``, ``limit()``, ``timeout()`` and
+        ``max_memory()``: ``.order_by(M.age).limit(1).delete()`` deletes one
+        node. Returns the number deleted.
+
+        Raises:
+            QueryError: the builder has a search or a traversal.
+        """
         cypher, params = self._build_delete_cypher()
         with self._session._db_session.tx() as tx:
-            results = tx.query(cypher, params)
+            results = self._tx_query(tx, cypher, params)
             tx.commit()
         return results[0].to_dict()["count"] if results else 0
 
     def update(self, **kwargs: Any) -> int:
-        """Update all matching records."""
+        """Set properties on the matching records in one transaction.
+
+        Honours the same scope as :meth:`delete`. Returns the number updated.
+
+        Raises:
+            QueryError: the builder has a search or a traversal.
+        """
         cypher, params = self._build_update_cypher(**kwargs)
         with self._session._db_session.tx() as tx:
-            results = tx.query(cypher, params)
+            results = self._tx_query(tx, cypher, params)
             tx.commit()
         return results[0].to_dict()["count"] if results else 0

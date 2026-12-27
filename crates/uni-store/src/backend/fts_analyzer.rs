@@ -43,23 +43,6 @@ fn lance_language_name(language: FtsLanguage) -> &'static str {
     }
 }
 
-/// Whether Lance ships a built-in stop-word list for `language`.
-///
-/// Lance's `StopWordFilter::new` returns `None` (a hard build error) for the
-/// languages below. Callers must supply `custom_stop_words` or disable
-/// stop-word removal for these.
-fn language_has_builtin_stop_words(language: FtsLanguage) -> bool {
-    !matches!(
-        language,
-        // StopWordFilter::new(..) returns None for these five languages.
-        FtsLanguage::Arabic
-            | FtsLanguage::Greek
-            | FtsLanguage::Romanian
-            | FtsLanguage::Tamil
-            | FtsLanguage::Turkish
-    )
-}
-
 /// Map a [`TokenizerConfig`] onto Lance's `InvertedIndexParams`.
 ///
 /// `with_positions` requests position postings (needed for phrase queries);
@@ -70,8 +53,9 @@ fn language_has_builtin_stop_words(language: FtsLanguage) -> bool {
 ///
 /// Returns an error when the configuration is invalid for Lance:
 /// - N-gram `min == 0` or `min > max`.
-/// - Stop-word removal requested for a language without a built-in list and
-///   without an explicit `custom_stop_words` override.
+///
+/// Every language has a built-in stop-word list; `custom_stop_words` replaces
+/// it.
 pub fn to_inverted_params(
     cfg: &TokenizerConfig,
     with_positions: bool,
@@ -163,27 +147,19 @@ fn analyzer_to_params(a: &AnalyzerConfig, with_positions: bool) -> Result<Invert
         false
     };
 
-    // Stop-word handling: reject an unsupported language unless the caller
-    // supplied an explicit list.
-    let remove_stop_words = a.remove_stop_words;
-    if remove_stop_words
-        && a.custom_stop_words.is_none()
-        && !language_has_builtin_stop_words(a.language)
-    {
-        return Err(anyhow!(
-            "stop-word removal is not supported for language {:?}: Lance ships no built-in \
-             stop-word list. Provide `custom_stop_words` or disable `remove_stop_words`.",
-            a.language
-        ));
-    }
-
     params = params
         .lower_case(a.lower_case)
         .stem(a.stem)
-        .remove_stop_words(remove_stop_words)
+        .remove_stop_words(a.remove_stop_words)
         .custom_stop_words(a.custom_stop_words.clone())
-        .ascii_folding(a.ascii_folding)
-        .max_token_length(a.max_token_length.map(|n| n as usize));
+        .ascii_folding(a.ascii_folding);
+    // An unset limit keeps the backend default, as the field documents and as
+    // the plain `Standard` / `Whitespace` / `Ngram` tokenizers do; overriding
+    // it with "no limit" made `tokenizer: 'standard'` index tokens the plain
+    // standard tokenizer drops.
+    if let Some(limit) = a.max_token_length {
+        params = params.max_token_length(Some(limit as usize));
+    }
 
     // Positions: forced off for ngram, otherwise honor the request.
     params = params.with_position(if is_ngram { false } else { with_positions });
@@ -194,6 +170,37 @@ fn analyzer_to_params(a: &AnalyzerConfig, with_positions: bool) -> Result<Invert
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tokenizer name means one index: the plain configuration and the
+    /// analyzer a name alone builds (`OPTIONS {tokenizer: ...}`) map onto the
+    /// same backend parameters.
+    #[test]
+    fn a_plain_tokenizer_equals_its_default_analyzer() {
+        use uni_common::core::schema::{AnalyzerConfig, BaseTokenizer};
+        let pairs = [
+            (TokenizerConfig::Standard, BaseTokenizer::Simple),
+            (TokenizerConfig::Whitespace, BaseTokenizer::Whitespace),
+            (
+                TokenizerConfig::Ngram { min: 3, max: 3 },
+                BaseTokenizer::Ngram { min: 3, max: 3 },
+            ),
+            (
+                TokenizerConfig::Ngram { min: 2, max: 4 },
+                BaseTokenizer::Ngram { min: 2, max: 4 },
+            ),
+        ];
+        for (plain, base) in pairs {
+            for positions in [true, false] {
+                let analyzer = TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&base));
+                let plain_json =
+                    serde_json::to_value(to_inverted_params(&plain, positions).unwrap()).unwrap();
+                let analyzer_json =
+                    serde_json::to_value(to_inverted_params(&analyzer, positions).unwrap())
+                        .unwrap();
+                assert_eq!(plain_json, analyzer_json, "{plain:?} vs {base:?}");
+            }
+        }
+    }
 
     #[test]
     fn standard_maps_to_simple() {
@@ -275,20 +282,57 @@ mod tests {
         assert_eq!(json["with_position"], true);
     }
 
+    /// Every language drops a word of its own built-in list and keeps others.
     #[test]
-    fn analyzer_unsupported_stopword_language_rejected() {
-        let cfg = TokenizerConfig::Analyzer(AnalyzerConfig {
-            language: FtsLanguage::Turkish,
-            remove_stop_words: true,
-            custom_stop_words: None,
-            ..AnalyzerConfig::default()
-        });
-        let err = to_inverted_params(&cfg, false).unwrap_err().to_string();
-        assert!(err.contains("not supported for language"), "{err}");
+    fn every_language_drops_its_built_in_stop_words() {
+        use FtsLanguage::*;
+        for (language, stop_word) in [
+            (Arabic, "إلى"),
+            (Danish, "og"),
+            (Dutch, "de"),
+            (English, "the"),
+            (Finnish, "ja"),
+            (French, "et"),
+            (German, "und"),
+            (Greek, "και"),
+            (Hungarian, "és"),
+            (Italian, "il"),
+            (Norwegian, "og"),
+            (Portuguese, "de"),
+            (Romanian, "acesta"),
+            (Russian, "и"),
+            (Spanish, "y"),
+            (Swedish, "och"),
+            (Tamil, "அது"),
+            (Turkish, "ama"),
+        ] {
+            let tokens = |remove_stop_words: bool| -> Vec<String> {
+                let cfg = TokenizerConfig::Analyzer(AnalyzerConfig {
+                    language,
+                    stem: false,
+                    remove_stop_words,
+                    ascii_folding: false,
+                    ..AnalyzerConfig::default()
+                });
+                let mut tokenizer = to_inverted_params(&cfg, false)
+                    .unwrap_or_else(|e| panic!("{language:?}: {e}"))
+                    .build()
+                    .unwrap_or_else(|e| panic!("{language:?}: {e}"));
+                let text = format!("{stop_word} quartz");
+                let mut stream = tokenizer.token_stream_for_doc(&text);
+                let mut tokens = Vec::new();
+                while let Some(token) = stream.next() {
+                    tokens.push(token.text.clone());
+                }
+                tokens
+            };
+            assert_eq!(tokens(false), [stop_word, "quartz"], "{language:?}, kept");
+            assert_eq!(tokens(true), ["quartz"], "{language:?}, removed");
+        }
     }
 
     #[test]
-    fn analyzer_unsupported_stopword_language_ok_with_custom_list() {
+    fn a_custom_stop_word_list_is_passed_on() {
         let cfg = TokenizerConfig::Analyzer(AnalyzerConfig {
             language: FtsLanguage::Turkish,
             remove_stop_words: true,
@@ -302,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn analyzer_unsupported_stopword_language_ok_when_disabled() {
+    fn stop_words_can_be_kept() {
         let cfg = TokenizerConfig::Analyzer(AnalyzerConfig {
             language: FtsLanguage::Arabic,
             remove_stop_words: false,

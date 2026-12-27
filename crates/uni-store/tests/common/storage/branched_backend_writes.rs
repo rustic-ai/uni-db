@@ -19,7 +19,8 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use tempfile::TempDir;
-use uni_common::core::fork::{ForkId, ForkInfo, SchemaDelta};
+use uni_common::UniError;
+use uni_common::core::fork::{ForkId, ForkInfo, ForkState, SchemaDelta};
 use uni_store::backend::branched::BranchedBackend;
 use uni_store::backend::lance::LanceDbBackend;
 use uni_store::backend::lance_branch;
@@ -393,4 +394,70 @@ async fn inner_backend_accessor_returns_primary_backend() {
         .sum();
     assert_eq!(primary_total, 3);
     let _ = inner;
+}
+
+/// The typed error behind `error`.
+fn damage(error: &anyhow::Error) -> (String, ForkState, Vec<String>, usize) {
+    match UniError::recover_anyhow(error) {
+        Some(UniError::ForkDamaged {
+            name,
+            state,
+            tables,
+            missing,
+        }) => (name, state, tables, missing),
+        other => panic!("expected ForkDamaged, got {other:?} from {error:#}"),
+    }
+}
+
+/// A read of a fork that fails because an inherited file is gone says so,
+/// whichever way the rows are read. It used to be text without a type.
+#[tokio::test]
+async fn a_missing_file_is_reported_as_damage_by_every_read() {
+    use futures::TryStreamExt;
+
+    let (dir, _inner, branched, _branch) = fixture().await;
+    let own = batch(vec![4], vec![40]);
+    branched
+        .write("rows", vec![own], WriteMode::Append)
+        .await
+        .unwrap();
+    assert_eq!(count_via_scan(&branched, "rows").await, 4);
+
+    for file in std::fs::read_dir(dir.path().join("rows.lance/data")).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+
+    let expected = (
+        "scenario".to_string(),
+        ForkState::Damaged,
+        vec!["rows".to_string()],
+        1,
+    );
+    let scanned = branched.scan(ScanRequest::all("rows")).await.unwrap_err();
+    assert_eq!(damage(&scanned), expected);
+
+    let filter = FilterExpr::Raw("v > 5".to_string());
+    let counted = branched.count_rows("rows", Some(&filter)).await;
+    assert_eq!(damage(&counted.unwrap_err()), expected);
+
+    // A stream may fail when it is opened or at an item.
+    let streamed: anyhow::Result<Vec<RecordBatch>> = async {
+        branched
+            .scan_stream(ScanRequest::all("rows"))
+            .await?
+            .try_collect()
+            .await
+    }
+    .await;
+    assert_eq!(damage(&streamed.unwrap_err()), expected);
+}
+
+/// An error with another cause stays what it was.
+#[tokio::test]
+async fn a_failure_with_another_cause_is_not_reported_as_damage() {
+    let (_dir, _inner, branched, _branch) = fixture().await;
+    let request = ScanRequest::all("rows").with_columns(vec!["absent".to_string()]);
+    let error = branched.scan(request).await.unwrap_err();
+    assert!(UniError::recover_anyhow(&error).is_none(), "{error:#}");
+    assert!(format!("{error:#}").contains("absent"), "{error:#}");
 }

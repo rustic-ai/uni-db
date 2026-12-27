@@ -31,23 +31,27 @@ one fixed schema:
 
 | Column | Type | Contents |
 |---|---|---|
-| `event_kind` | `UInt8` | `1` node create, `2` node update, `3` node delete, `4` edge create, `5` edge update, `6` edge delete |
+| `event_kind` | `UInt8` | `1` node create, `2` node update, `3` node delete, `4` edge create, `5` edge update, `6` edge delete, `8` label added, `9` label removed |
 | `vid_or_eid` | `Int64` | Vertex id for node events, edge id for edge events |
 | `label` | `Utf8` | The label for node events, the edge type for edge events |
-| `property` | `Utf8` | Always the empty string |
-| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, serialized as JSON. Null for a create |
-| `new_value` | `LargeBinary`, nullable | Always null |
+| `changed_properties` | `List<Utf8>`, nullable | The names of the properties whose value differs between `old_value` and `new_value`, sorted. See [What changed](#what-changed) |
+| `old_value` | `LargeBinary`, nullable | The pre-image: the entity's committed user properties, as a CypherValue-encoded map. Null for a create and a label change |
+| `new_value` | `LargeBinary`, nullable | The entity's user properties after the transaction, encoded the same way. Null for a delete and a label change |
 | `properties_new` | `LargeBinary`, nullable | Post-mutation values of the properties that some trigger predicate references (`n.x`), as a CypherValue-encoded map. Otherwise null |
 | `properties_old` | `LargeBinary`, nullable | Pre-image values of the properties that some trigger predicate references (`old.x`). Otherwise null |
 
 Each written or deleted entity produces one row; there is no row per
 property. A vertex with several labels produces one row per label.
 
+The rows of a commit come in a fixed order: vertex writes, vertex deletes,
+label changes, edge writes, edge deletes, each by id.
+
 The event-kind masks are `NODE_CREATE`, `NODE_UPDATE`, `NODE_DELETE`,
-`EDGE_CREATE`, `EDGE_UPDATE` and `EDGE_DELETE`. The `TriggerEventMask` type
-also defines `PROPERTY_CHANGE`, `LABEL_ADDED` and `LABEL_REMOVED`, but
-event extraction never produces those kinds, so a trigger subscribed only to
-them never fires.
+`EDGE_CREATE`, `EDGE_UPDATE`, `EDGE_DELETE`, `LABEL_ADDED` and
+`LABEL_REMOVED`. No event has the kind `PROPERTY_CHANGE`: a property change is
+a node or edge update. A trigger that subscribes to `PROPERTY_CHANGE` without
+`NODE_UPDATE` or `EDGE_UPDATE` is refused when it is registered. See
+[Property lists](#property-lists).
 
 ### Create, update or delete
 
@@ -57,16 +61,40 @@ and carries none. A delete carries the pre-image of what it deleted. This
 holds whether the entity's committed state is still in memory (L0) or has
 already been flushed to storage (L1). See [Pre-images](#pre-images).
 
+### What changed
+
+`changed_properties` compares `old_value` with `new_value`; a property that is
+null and one that is absent are the same.
+
+- For an update it lists what the whole transaction changed. Setting a
+  property to the value it has, or changing it and changing it back, is no
+  change, so the list of an update can be empty.
+- For a create it lists every property the entity has, for a delete every
+  property it had. For a label change it is empty: what else the transaction
+  changed is in the vertex's update row.
+- It is null only in an event that an earlier release deferred to disk
+  (`TriggerOutcome::Defer`), which did not record it.
+
+`new_value` is the state the commit leaves. For a CRDT property that is the
+merge with the committed state, not the value the statement wrote.
+
+The rows are built only for the events that some trigger selects by kind,
+label or edge type, and property list. With a CDC output they are built for
+every write.
+
 ### Pre-images
 
-`old_value` is the entity's committed state before the transaction, read
-from the newest place it lives:
+`old_value` is the entity's committed state before the transaction. Decode it
+with `uni_common::cypher_value_codec::decode`, which returns a map with every
+value in its own type. It is read from the newest place it lives:
 
 - **Vertices.** The engine first checks the in-memory L0 chain (current and
   pending-flush buffers, newest first). A tombstone in a newer buffer counts
   as a delete, so stale properties in an older buffer cannot come back. Any
   vertex the transaction touched that L0 does not hold is looked up in
-  storage, in batched `_vid IN (...)` scans per label. Either way the
+  storage, in batched `_vid IN (...)` scans per label. One with no label, an
+  undeclared one, or one the same transaction gave it is looked up in the
+  table of all vertices. Either way the
   pre-image is the user property map: declared properties, `ext_id`, and
   undeclared properties. It never contains an internal `_`-prefixed column.
 - **Edges.** Every edge the transaction writes or deletes is read in one
@@ -79,13 +107,10 @@ from the newest place it lives:
 A pre-image read is never served from the transaction's own uncommitted
 buffer.
 
-Known gaps:
+The commit fails when a pre-image cannot be read.
 
-- A vertex that has no label in the transaction's buffer skips the storage
-  lookup. If its committed state was already flushed, it can be reported as a
-  create with no pre-image.
-- If the storage lookup for vertices fails, the affected vertices are
-  reported as creates and the commit still succeeds.
+Known gap:
+
 - An edge whose type id cannot be resolved to a name is skipped for writes.
   On delete it is reported with the placeholder label `type:<id>`, which no
   edge-type filter matches.
@@ -151,15 +176,40 @@ A `TriggerSubscription` selects events with:
   - `n.<prop>` reads the post-mutation value and `old.<prop>` the pre-image.
   - The event columns (`event_kind`, `vid_or_eid`, `label`, ...) are also in
     scope.
-  - The predicate is compiled at commit time. One that does not compile
-    makes the commit fail with `TriggerRejected`.
+  - The predicate may call built-in functions, the database's plugin
+    scalar functions (instance plugins, not session-scoped ones) and the
+    custom functions registered with `db.functions().register(...)`, the
+    same functions a query may call.
+  - A plugin scalar receives each argument in the type it declares, as in a
+    query: `event_kind` (`UInt8`) passed to a function declaring `Int64` is
+    widened to `Int64`. An argument whose type never converts to the
+    declared one (`label`, a string, where `Int64` is declared) is refused
+    when the predicate is compiled.
+  - The predicate is compiled when the trigger is installed: `add_plugin`,
+    `reload` and the plugin loaders refuse a plugin whose trigger predicate
+    does not compile (a syntax error, a reference outside the event row, a
+    call to a function nothing registers) with `PluginRefused` (reason
+    `trigger_predicate`; `UniPluginError` in Python), and install nothing of
+    it. The commit path compiles it again, so a predicate calling a
+    function that has since been removed makes the commit fail with
+    `TriggerRejected`.
   - If evaluation fails, a `Before*` phase aborts the commit; an `After*`
     phase logs the error and skips the trigger.
 
-The `properties` field of `TriggerSubscription` is not enforced: every
-matching event is delivered regardless of which properties changed. To react
-to a specific property, reference it in the predicate, for example
-`old.balance <> n.balance`.
+### Property lists
+
+The `properties` field of `TriggerSubscription` restricts updates to those that
+change one of the listed properties:
+
+- A property changed when its value differs from the value before the
+  transaction. Setting it to the value it has, or changing it and back within
+  one transaction, is no change.
+- A missing property and a null one are the same.
+- Creates, deletes and label changes are delivered whatever the list says.
+- A list and a predicate both have to let a row through.
+
+A declared trigger has no property list. Compare the two sides in its
+predicate instead, for example `old.balance <> n.balance`.
 
 ### Rust: a `TriggerPlugin`
 
@@ -252,16 +302,36 @@ optional fourth `deps_json` (default `'[]'`). The procedure yields
 `registered`. The event filter grammar is:
 
 ```text
-VERB ('|' VERB)*  [ON :Label | ON -[:Type]-]  [WHEN <boolean expr>]  [[ASYNC]]
+[VERB ('|' VERB)*]  [ON :Label | ON -[:Type]-]  [WHEN <boolean expr>]  [[ASYNC]]
 ```
 
 - Verbs are `CREATE` (or `INSERT`), `UPDATE` (or `SET`) and `DELETE` (or
-  `REMOVE`). Keywords are case-insensitive.
+  `REMOVE`). Keywords are case-insensitive. With no verbs every verb
+  matches: `ON :Person` fires on every create, update and delete of a
+  `:Person`, and the empty filter `''` on every node and edge create, update
+  and delete.
 - `ON :Label` restricts the trigger to node events and `ON -[:Type]-` to
   edge events. With no `ON`, both match.
-- `WHEN` takes the same predicate language as `predicate_source` above.
-- An empty filter, or one with no recognised verb, matches every node and
-  edge create, update and delete, and logs a warning.
+- `WHEN` takes the same predicate language as `predicate_source` above. It
+  is compiled when the trigger is declared: a predicate that does not compile
+  (for example one calling an unknown function) is refused, naming the
+  trigger and the reason, and nothing is stored.
+- A declared trigger takes no property list. `ON :Person(age)`,
+  `ON -[:KNOWS(since)]-` and `UPDATE OF age` are refused. To fire only when a
+  property changes, compare it: `UPDATE ON :Person WHEN old.age <> n.age`.
+  Such a comparison is null, so does not fire, when the property is added or
+  removed; name that case with `IS NULL` if you need it.
+- A malformed filter is refused at declaration, naming the trigger and the
+  offending part, and nothing is stored: a word in the verb list that is not
+  a verb (`CRAETE ON :Person`, `CREATE|FROB`), an empty verb (`CREATE|`), an
+  `ON` with no target or a target naming no label or edge type (`ON`,
+  `ON -[:]-`), a `WHEN` with no predicate, and a bracketed marker other than
+  `[ASYNC]`. Earlier releases matched every event for an unrecognised verb
+  and logged a warning. A declaration stored by such a release whose filter
+  no longer parses is not installed when the database is reopened:
+  `uni.plugin.listDeclared()` reports it with `active = false`, and
+  `uni.plugin.dropDeclared(qname)` removes it so it can be declared again. Only the
+  principal that declared it, or one with `dbms`, may drop it.
 
 How a declared trigger behaves:
 
@@ -277,8 +347,11 @@ How a declared trigger behaves:
   succeeded.
 - Declarations are persisted and reinstalled when the database is reopened.
   List them with `CALL uni.plugin.listDeclared()`. `CALL
-  uni.plugin.dropDeclared(qname)` removes the persisted declaration and
-  yields `removed`.
+  uni.plugin.dropDeclared(qname)` stops the trigger at once, removes the
+  persisted declaration and yields `removed`.
+- With an `AuthzPolicy` registered, declaring a trigger needs `write`, `read` on
+  the label or edge type its filter names (every one without `ON`), and what its
+  action uses. The action then runs for every commit without being judged again.
 
 ## CDC outputs
 
@@ -305,8 +378,8 @@ Each commit becomes one `CdcBatch`:
 
 - `mutations`: the event rows described in [Mutation events](#mutation-events).
   With CDC alone, no trigger predicate references properties, so
-  `properties_new` and `properties_old` are null. The pre-image in
-  `old_value` is still populated.
+  `properties_new` and `properties_old` are null. `old_value`, `new_value` and
+  `changed_properties` are still populated.
 - `lsn_start`: the database version the transaction started from.
 - `lsn_end`: the database version after the commit.
 - `commit_timestamp`.
@@ -387,7 +460,8 @@ not through a transaction, and commits on its own. Once it is visible it emits:
   `"bulk-load"`;
 - a `NODE_CREATE` row per vertex and label and an `EDGE_CREATE` row per edge,
   read back from storage in chunks of at most 4096 rows. A load's events are
-  never held in memory at once. `old_value` and `properties_old` are null;
+  never held in memory at once. `old_value` and `properties_old` are null,
+  `new_value` and `changed_properties` as for any create;
   `properties_new` follows the same predicate-referenced rule as a commit.
 - After-phase triggers fire once per chunk, so a large load reaches a trigger
   as several batches.
@@ -443,6 +517,17 @@ the process dies in between, the next open announces it:
 - only to consumers that exist during the open: built-in triggers and triggers
   declared with `uni.plugin.declareTrigger`. Before-phase triggers do not run;
   the commit is already durable.
+- a declared trigger whose `WHEN` predicate calls a function that does not
+  exist during the open (a custom function registered with
+  `db.functions().register(...)` on the opened handle, or a plugin function
+  loaded after the open) cannot be evaluated for those commits. It does not
+  fire for them; every other trigger does. Each such trigger is logged at
+  error level and listed, with the predicate's compile error and the number
+  of recovered commits it missed, by `db.recovery_trigger_skips()` (Rust and
+  Python). A bulk load completed by the open counts as one recovered commit.
+  Register the custom functions a predicate calls on the builder,
+  `Uni::open(path).function("gate", |args| ...)`, so they exist during
+  recovery.
 
 Delivery is at least once: a crash just after a commit was announced can
 announce it again at the next open. A database closed normally, by

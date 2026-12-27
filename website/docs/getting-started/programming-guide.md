@@ -66,18 +66,21 @@ The first step is opening or creating a database. Uni uses a builder pattern for
 
     # Open or create a database (creates if doesn't exist)
     db = uni_db.Uni.open("./my-graph")
+    db.shutdown()  # release the store before opening it again
 
     # Open existing database (fails if doesn't exist)
     db = uni_db.Uni.open_existing("./my-graph")
+    db.shutdown()
 
     # Create new database (fails if already exists)
-    db = uni_db.Uni.create("./my-graph")
+    db = uni_db.Uni.create("./new-graph")
 
     # Temporary in-memory database
-    db = uni_db.Uni.temporary()
+    tmp = uni_db.Uni.temporary()
 
     # Use the builder for advanced configuration
-    db = uni_db.UniBuilder.open("./my-graph").cache_size(1024 * 1024 * 1024).build()
+    with uni_db.UniBuilder.open("./my-graph").cache_size(1024 * 1024 * 1024).build() as db:
+        ...  # leaving the block shuts the database down
     ```
 
 ### Configuration Options
@@ -228,6 +231,7 @@ Control when data is flushed to storage:
     config.auto_flush_min_mutations = 1; // With at least 1 mutation
 
     let db = Uni::open("./my-graph").config(config).build().await?;
+    db.shutdown().await?; // release the store before opening it again
 
     // Disable time-based flush (mutation threshold only)
     let mut config = UniConfig::default();
@@ -237,7 +241,23 @@ Control when data is flushed to storage:
 
 === "Python"
 
-    Auto-flush tuning is not yet exposed in the Python bindings. Use the Rust API for now.
+    ```python
+    import uni_db
+
+    db = (
+        uni_db.UniBuilder.open("./my-graph")
+        .config({
+            "auto_flush_threshold": 10_000,   # Flush at 10K mutations
+            "auto_flush_interval": 5.0,       # Or every 5 seconds (float seconds or a timedelta)
+            "auto_flush_min_mutations": 1,    # With at least 1 mutation
+        })
+        .build()
+    )
+    db.shutdown()  # release the store before opening it again
+
+    # Disable time-based flush (mutation threshold only)
+    db = uni_db.UniBuilder.open("./my-graph").config({"auto_flush_interval": None}).build()
+    ```
 
 ---
 
@@ -424,7 +444,7 @@ For simple cases, use the schema builder (Rust) or direct schema calls (Python):
 
 **Performance:**
 - Schema properties: Fast filtering/sorting (columnar)
-- Overflow properties: Slower but flexible (JSONB parsing)
+- Overflow properties: Slower but flexible (stored together in one binary `overflow_json` column, decoded per row)
 
 [Learn more about schemaless properties →](../guides/schema-design.md#schemaless-properties-overflow)
 

@@ -414,6 +414,51 @@ async fn test_remote_only_open_from_a_typed_config() -> Result<()> {
     Ok(())
 }
 
+/// `Uni::open_existing` and `Uni::create` look for a database in the object
+/// store. They used to check a local directory only, so neither refusal fired
+/// for an `s3://` URI: `open_existing` created a store under an empty prefix,
+/// and `create` reopened an existing one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Requires LocalStack running on localhost:4566"]
+async fn test_open_existing_and_create_check_the_object_store() -> Result<()> {
+    configure_localstack_env();
+    let bucket = unique_bucket("exists-check");
+    create_localstack_bucket(&bucket).await?;
+    let uri = format!("s3://{bucket}/graph");
+    let cfg = localstack_cloud_config(&bucket);
+
+    let err = Uni::open_existing(&uri)
+        .cloud_storage(cfg.clone())
+        .build()
+        .await
+        .err()
+        .expect("an empty prefix holds no database");
+    assert!(
+        matches!(err, uni_db::UniError::NotFound { .. }),
+        "expected NotFound, got {err:?}"
+    );
+    assert!(
+        bucket_keys(&bucket).await?.is_empty(),
+        "a refused open writes nothing"
+    );
+
+    let db = Uni::create(&uri).cloud_storage(cfg.clone()).build().await?;
+    seed(&db, &["Alice"]).await?;
+    drop(db);
+
+    let err = Uni::create(&uri)
+        .cloud_storage(cfg.clone())
+        .build()
+        .await
+        .err()
+        .expect("create over a database must be refused");
+    assert!(format!("{err:#}").contains("already exists"), "{err:#}");
+
+    let db = Uni::open_existing(&uri).cloud_storage(cfg).build().await?;
+    assert_eq!(names(&db).await?, ["Alice"]);
+    Ok(())
+}
+
 /// #349: two stores under different prefixes of one bucket, remote-only and
 /// hybrid, keep every object under their own prefix and their own schema.
 #[tokio::test(flavor = "multi_thread")]

@@ -9,13 +9,14 @@ use std::sync::OnceLock;
 use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
+use datafusion::scalar::ScalarValue;
 use uni_plugin::traits::procedure::{
-    ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
+    ArgNames, GraphReads, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use crate::procedures_plugin::host_args::arg;
+use crate::procedures_plugin::host_args::{arg, arg_with_default, naming_arg};
 use crate::procedures_plugin::vector::{fts_query_yields, run_search_procedure};
 use crate::query::df_graph::search_procedures::run_sparse_query;
 
@@ -25,9 +26,10 @@ fn signature() -> &'static ProcedureSignature {
     static SIG: OnceLock<ProcedureSignature> = OnceLock::new();
     SIG.get_or_init(|| ProcedureSignature {
         args: vec![
-            arg(
+            naming_arg(
                 "label",
                 ArgType::Primitive(DataType::Utf8),
+                ArgNames::Labels,
                 "Vertex label to search.",
             ),
             arg(
@@ -45,29 +47,32 @@ fn signature() -> &'static ProcedureSignature {
                 ArgType::Primitive(DataType::Int64),
                 "Number of top hits to return.",
             ),
-            arg(
+            arg_with_default(
                 "filter",
                 ArgType::Primitive(DataType::Utf8),
+                ScalarValue::Null,
                 "Optional pushdown filter expression.",
             ),
-            arg(
+            arg_with_default(
                 "threshold",
                 ArgType::Primitive(DataType::Float64),
+                ScalarValue::Null,
                 "Optional minimum dot-score threshold (post-filter).",
             ),
-            arg(
+            arg_with_default(
                 "options",
                 ArgType::CypherValue,
+                ScalarValue::Null,
                 "Optional extra options map (e.g. over_fetch).",
             ),
         ],
         // Sparse scoring is a dot product (similarity), so like FTS there is no
         // `distance` column — only `score`/`rerank_score`.
         yields: fts_query_yields(),
+        reads: GraphReads::Named,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Scored sparse-vector (SPLADE / learned-sparse) retrieval by dot product, \
                MVCC/L0-aware via exact re-scoring."
             .to_owned(),

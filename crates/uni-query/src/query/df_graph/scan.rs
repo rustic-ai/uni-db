@@ -38,7 +38,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
@@ -51,14 +51,15 @@ use uni_common::Properties;
 use uni_common::Value;
 use uni_common::core::id::Vid;
 use uni_common::core::schema::Schema as UniSchema;
+use uni_plugin::metered::OperatorMeter;
 use uni_store::backend::types::{CmpOp, FilterExpr, Scalar};
+pub(crate) use uni_store::runtime::columnar_scan::{
+    BlobEncoding, build_property_column_static, property_field, resolve_property_type,
+};
 use uni_store::runtime::columnar_scan::{
     L0PropertyPrefilter, build_overflow_property_column, drop_superseded_pushdown_rows,
     extract_from_overflow_blob, filter_deleted_rows, filter_l0_label_overwrites,
     filter_l0_tombstones, merge_lance_and_l0, mvcc_dedup_to_option, resolve_l0_property,
-};
-pub(crate) use uni_store::runtime::columnar_scan::{
-    build_property_column_static, property_field, resolve_property_type,
 };
 
 /// Graph scan execution plan.
@@ -142,8 +143,16 @@ pub struct GraphScanExec {
     /// Graph execution context with storage and L0 access.
     graph_ctx: Arc<GraphExecutionContext>,
 
-    /// Label name for vertex scan, or edge type for edge scan.
+    /// The label whose table is read. For a schemaless scan only the text that
+    /// shows in a plan: what is read are `labels`.
     label: String,
+
+    /// The labels a vertex must have, all of them; none to read every vertex.
+    ///
+    /// A list, since a name can hold any character: joined with a colon,
+    /// `` `Secret:Secret` `` read the vertices labelled `Secret`, and a policy
+    /// had judged another label.
+    labels: Vec<String>,
 
     /// Variable name for column prefixing.
     variable: String,
@@ -302,6 +311,7 @@ impl GraphScanExec {
         Self {
             graph_ctx: self.graph_ctx.clone(),
             label: self.label.clone(),
+            labels: self.labels.clone(),
             variable: self.variable.clone(),
             projected_properties: self.projected_properties.clone(),
             filter: self.filter.clone(),
@@ -422,6 +432,7 @@ impl GraphScanExec {
 
         Self {
             graph_ctx,
+            labels: vec![label.clone()],
             label,
             variable,
             projected_properties,
@@ -455,7 +466,7 @@ impl GraphScanExec {
     ) -> Self {
         Self::new_schemaless_inner(
             graph_ctx,
-            label_name.into(),
+            vec![label_name.into()],
             variable.into(),
             projected_properties,
             filter,
@@ -464,11 +475,10 @@ impl GraphScanExec {
 
     /// Shared body of the schemaless vertex-scan constructors.
     ///
-    /// `label` carries the variant-specific encoding: a single label name, the
-    /// colon-joined multi-label set, or the empty string for "scan all".
+    /// A vertex must have all of `labels`; without any, every vertex is read.
     fn new_schemaless_inner(
         graph_ctx: Arc<GraphExecutionContext>,
-        label: String,
+        labels: Vec<String>,
         variable: String,
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
@@ -485,7 +495,7 @@ impl GraphScanExec {
         let uni_schema = graph_ctx.storage().schema_manager().schema();
         let schema = Self::build_schemaless_vertex_schema(
             &variable,
-            &label,
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
             &projected_properties,
             &uni_schema,
         );
@@ -493,7 +503,8 @@ impl GraphScanExec {
 
         Self {
             graph_ctx,
-            label,
+            label: labels.join(":"),
+            labels,
             variable,
             projected_properties,
             filter,
@@ -523,12 +534,9 @@ impl GraphScanExec {
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Self {
-        // Encode labels as colon-separated for the stream to parse
-        let encoded_labels = labels.join(":");
-
         Self::new_schemaless_inner(
             graph_ctx,
-            encoded_labels,
+            labels,
             variable.into(),
             projected_properties,
             filter,
@@ -546,10 +554,9 @@ impl GraphScanExec {
         projected_properties: Vec<String>,
         filter: Option<Arc<dyn PhysicalExpr>>,
     ) -> Self {
-        // Empty label signals "scan all vertices"
         Self::new_schemaless_inner(
             graph_ctx,
-            String::new(),
+            Vec::new(),
             variable.into(),
             projected_properties,
             filter,
@@ -558,8 +565,7 @@ impl GraphScanExec {
 
     /// Build schema for schemaless vertex scan.
     ///
-    /// `label` is the scan's label encoding: one label, the colon-joined set
-    /// a vertex must carry all of, or empty for "scan all". A property takes
+    /// A vertex must carry all of `scanned`, none for "scan all". A property takes
     /// a declared type only when one of the scanned labels declares it (and
     /// those that do agree), since every scanned vertex then carries a label
     /// whose writes are coerced to that type. Anything else is LargeBinary
@@ -571,14 +577,17 @@ impl GraphScanExec {
     /// widened: `9007199254740993` as `9007199254740992.0`.
     fn build_schemaless_vertex_schema(
         variable: &str,
-        label: &str,
+        scanned: &[&str],
         properties: &[String],
         uni_schema: &uni_common::core::schema::Schema,
     ) -> SchemaRef {
-        let scanned: Vec<&str> = label.split(':').filter(|l| !l.is_empty()).collect();
+        let scanned: Vec<String> = scanned.iter().map(|label| (*label).to_string()).collect();
+        let scanned = uni_schema.typing_labels(&scanned);
         let declared = |prop: &str| {
-            uni_schema
-                .scoped_property_meta(uni_common::core::schema::EntityScope::AllOf(&scanned), prop)
+            uni_schema.scoped_property_meta(
+                uni_common::core::schema::EntityScope::AllOf(&scanned[..]),
+                prop,
+            )
         };
 
         let mut fields = vec![
@@ -614,7 +623,7 @@ impl GraphScanExec {
             Field::new(format!("{}._vid", variable), DataType::UInt64, false),
             Field::new(format!("{}._labels", variable), labels_data_type(), true),
         ];
-        let label_props = uni_schema.properties.get(label);
+        let label_props = uni_schema.label_properties(label);
         for prop in properties {
             let col_name = format!("{}.{}", variable, prop);
             let arrow_type = resolve_property_type(prop, label_props);
@@ -696,7 +705,7 @@ impl ExecutionPlan for GraphScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Named so `collect_plan_metrics` can find it; a scan that consults no
         // index still registers the metric at zero, which is what lets
         // `index_hits: Some(0)` mean "asked and did not" rather than "unknown".
@@ -741,9 +750,10 @@ impl ExecutionPlan for GraphScanExec {
             ),
         };
 
-        Ok(Box::pin(GraphScanStream::new(
+        Ok(meter.output(Box::pin(GraphScanStream::new(
             self.graph_ctx.clone(),
             self.label.clone(),
+            self.labels.clone(),
             self.variable.clone(),
             self.projected_properties.clone(),
             self.is_schemaless,
@@ -752,14 +762,13 @@ impl ExecutionPlan for GraphScanExec {
             extra_lance_filter,
             extra_runtime_filter,
             self.schema.clone(),
-            metrics,
             index_consulted,
             context.session_config().batch_size(),
             context.memory_pool(),
             self.fetch,
             self.planner_l0_prefilter.clone(),
             self.candidate_prefilter.clone(),
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -781,11 +790,12 @@ impl ExecutionPlan for GraphScanExec {
     /// less, never answer differently.
     ///
     /// The planner only offers this for a bare labelled scan under a limit with
-    /// no ordering; see `df_planner::push_fetch_into_scan` for the guard.
+    /// no ordering; see `df_graph::fetch_pushdown` for the guard.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         Some(Arc::new(Self {
             graph_ctx: self.graph_ctx.clone(),
             label: self.label.clone(),
+            labels: self.labels.clone(),
             variable: self.variable.clone(),
             projected_properties: self.projected_properties.clone(),
             filter: self.filter.clone(),
@@ -1120,8 +1130,11 @@ struct GraphScanStream {
     /// Graph execution context.
     graph_ctx: Arc<GraphExecutionContext>,
 
-    /// Label (vertex) or edge type name.
+    /// As [`GraphScanExec::label`].
     label: String,
+
+    /// As [`GraphScanExec::labels`].
+    labels: Vec<String>,
 
     /// Variable name for column prefixing (e.g., "n" in `n.name`).
     variable: String,
@@ -1164,9 +1177,6 @@ struct GraphScanStream {
     /// Stream state.
     state: GraphScanState,
 
-    /// Metrics.
-    metrics: BaselineMetrics,
-
     /// Per-node count of scans that consulted a scalar index, surfaced as
     /// `OperatorStats::index_hits`.
     index_consulted: Count,
@@ -1195,6 +1205,7 @@ impl GraphScanStream {
     fn new(
         graph_ctx: Arc<GraphExecutionContext>,
         label: String,
+        labels: Vec<String>,
         variable: String,
         properties: Vec<String>,
         is_schemaless: bool,
@@ -1203,7 +1214,6 @@ impl GraphScanStream {
         extra_lance_filter: Option<String>,
         extra_runtime_filter: Option<Arc<dyn PhysicalExpr>>,
         schema: SchemaRef,
-        metrics: BaselineMetrics,
         index_consulted: Count,
         slice_size: usize,
         pool: &Arc<dyn MemoryPool>,
@@ -1221,6 +1231,7 @@ impl GraphScanStream {
             fetch,
             graph_ctx,
             label,
+            labels,
             variable,
             properties,
             is_schemaless,
@@ -1232,7 +1243,6 @@ impl GraphScanStream {
             candidate_prefilter,
             schema,
             state,
-            metrics,
             index_consulted,
             slice_size: slice_size.max(1),
             reservation: MemoryConsumer::new("GraphScanExec").register(pool),
@@ -1251,6 +1261,7 @@ impl GraphScanStream {
     ) -> Pin<Box<dyn std::future::Future<Output = DFResult<Option<RecordBatch>>> + Send>> {
         let graph_ctx = self.graph_ctx.clone();
         let label = self.label.clone();
+        let labels = self.labels.clone();
         let variable = self.variable.clone();
         let properties = self.properties.clone();
         let is_schemaless = self.is_schemaless;
@@ -1265,9 +1276,10 @@ impl GraphScanStream {
             graph_ctx.check_timeout().map_err(exec_err)?;
 
             let batch = if is_schemaless {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 columnar_scan_schemaless_vertex_batch_static(
                     &graph_ctx,
-                    &label,
+                    &labels,
                     &variable,
                     &properties,
                     &schema,
@@ -1317,7 +1329,7 @@ fn build_all_props_column_with_l0_overlay(
     vid_arr: &UInt64Array,
     props_arr: Option<&arrow_array::LargeBinaryArray>,
     l0_ctx: &crate::query::df_graph::L0Context,
-) -> ArrayRef {
+) -> DFResult<ArrayRef> {
     let mut builder = arrow_array::builder::LargeBinaryBuilder::new();
     for i in 0..num_rows {
         let vid = Vid::from(vid_arr.value(i));
@@ -1327,8 +1339,13 @@ fn build_all_props_column_with_l0_overlay(
         let mut merged_props: HashMap<String, Value> = HashMap::new();
         if let Some(arr) = props_arr
             && !arr.is_null(i)
-            && let Ok(uni_common::Value::Map(map)) =
-                uni_common::cypher_value_codec::decode(arr.value(i))
+            && let uni_common::Value::Map(map) =
+                uni_common::cypher_value_codec::decode(arr.value(i)).map_err(|e| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "the stored properties of vertex {} failed to decode: {e}",
+                        vid.as_u64()
+                    ))
+                })?
         {
             merged_props.extend(map);
         }
@@ -1352,10 +1369,13 @@ fn build_all_props_column_with_l0_overlay(
             )));
         }
     }
-    Arc::new(builder.finish())
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Extract a target VID from a DataFusion physical filter expression.
+///
+/// `variable` is the scan's: its identity column is `_vid` or `{variable}._vid`,
+/// and any other name that ends so is a property's.
 ///
 /// Looks for patterns like `_vid = <uint64_literal>` or `<uint64_literal> = _vid`
 /// in the top-level expression or as a conjunct of an AND chain. Returns the first
@@ -1363,7 +1383,7 @@ fn build_all_props_column_with_l0_overlay(
 ///
 /// This also handles `CAST(literal AS UInt64)` which DataFusion may insert when
 /// the original literal is Int64.
-fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u64> {
+fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>, variable: &str) -> Option<u64> {
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::BinaryExpr;
 
@@ -1371,19 +1391,19 @@ fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u6
     if let Some(bin) = filter.downcast_ref::<BinaryExpr>() {
         if bin.op() == &Operator::Eq {
             // Check both directions: col = lit and lit = col
-            if let Some(vid) = try_extract_vid_eq(bin.left(), bin.right()) {
+            if let Some(vid) = try_extract_vid_eq(bin.left(), bin.right(), variable) {
                 return Some(vid);
             }
-            if let Some(vid) = try_extract_vid_eq(bin.right(), bin.left()) {
+            if let Some(vid) = try_extract_vid_eq(bin.right(), bin.left(), variable) {
                 return Some(vid);
             }
         }
         // Recurse into AND conjuncts
         if bin.op() == &Operator::And {
-            if let Some(vid) = extract_vid_from_physical_filter(bin.left()) {
+            if let Some(vid) = extract_vid_from_physical_filter(bin.left(), variable) {
                 return Some(vid);
             }
-            return extract_vid_from_physical_filter(bin.right());
+            return extract_vid_from_physical_filter(bin.right(), variable);
         }
     }
     None
@@ -1395,12 +1415,13 @@ fn extract_vid_from_physical_filter(filter: &Arc<dyn PhysicalExpr>) -> Option<u6
 fn try_extract_vid_eq(
     col_side: &Arc<dyn PhysicalExpr>,
     val_side: &Arc<dyn PhysicalExpr>,
+    variable: &str,
 ) -> Option<u64> {
     use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 
     // Check that col_side is Column("_vid") or Column("variable._vid")
     let col = col_side.downcast_ref::<Column>()?;
-    if col.name() != "_vid" && !col.name().ends_with("._vid") {
+    if col.name() != "_vid" && col.name().strip_suffix("._vid") != Some(variable) {
         return None;
     }
 
@@ -1878,7 +1899,9 @@ pub(crate) async fn columnar_scan_vertex_batch_static(
     // Single-VID pushdown is the WHERE-clause `id(x) = $literal` path; the
     // multi-VID list comes from the IN-list path (`UNWIND ... WHERE id(x) =
     // e.field`, issue #55 PR #4).
-    let target_vid = filter.as_ref().and_then(extract_vid_from_physical_filter);
+    let target_vid = filter
+        .as_ref()
+        .and_then(|filter| extract_vid_from_physical_filter(filter, variable));
     // The runtime filter below stays authoritative; this structured copy only
     // lets the storage layer skip L0 rows that cannot match (W3b).
     // Only for a flat property: an L0 value of a nested or opaque type
@@ -1951,7 +1974,7 @@ pub(crate) async fn columnar_scan_vertex_batch_static(
 pub(crate) fn schemaless_l0_prefilter(
     filter: Option<&uni_cypher::ast::Expr>,
     variable: &str,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
 ) -> Option<L0PropertyPrefilter> {
     use uni_cypher::ast::{BinaryOp, Expr};
 
@@ -1966,18 +1989,14 @@ pub(crate) fn schemaless_l0_prefilter(
             _ => None,
         }
     }
-    fn constant(e: &Expr, params: &HashMap<String, Value>) -> Option<Value> {
+    fn constant(e: &Expr, params: &uni_common::Params) -> Option<Value> {
         match e {
             Expr::Literal(lit) => Some(lit.to_value()),
             Expr::Parameter(name) => params.get(name).cloned(),
             _ => None,
         }
     }
-    fn leaf(
-        e: &Expr,
-        variable: &str,
-        params: &HashMap<String, Value>,
-    ) -> Option<(String, Vec<Value>)> {
+    fn leaf(e: &Expr, variable: &str, params: &uni_common::Params) -> Option<(String, Vec<Value>)> {
         match e {
             Expr::BinaryOp {
                 left,
@@ -2027,7 +2046,7 @@ pub(crate) fn schemaless_l0_prefilter(
     fn first(
         e: &Expr,
         variable: &str,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Option<(String, Vec<Value>)> {
         match e {
             Expr::BinaryOp {
@@ -2275,7 +2294,7 @@ fn apply_runtime_filter(
 #[expect(clippy::too_many_arguments)]
 async fn columnar_scan_schemaless_vertex_batch_static(
     graph_ctx: &GraphExecutionContext,
-    label: &str,
+    labels: &[&str],
     variable: &str,
     projected_properties: &[String],
     output_schema: &SchemaRef,
@@ -2292,7 +2311,9 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     // Extract target VID from filter for short-circuit lookup. See the
     // detailed comment on the per-label scan for the IN-list path
     // (issue #55 PR #4).
-    let target_vid = filter.as_ref().and_then(extract_vid_from_physical_filter);
+    let target_vid = filter
+        .as_ref()
+        .and_then(|filter| extract_vid_from_physical_filter(filter, variable));
 
     // Build the Lance filter expression — do NOT filter _deleted here;
     // MVCC dedup must see deletion tombstones to pick the highest version.
@@ -2318,15 +2339,11 @@ async fn columnar_scan_schemaless_vertex_batch_static(
         }
 
         // Label filter
-        if !label.is_empty() {
-            // Multi-label: each label must be present. The label travels as a
-            // `Scalar`, so `to_sql` escapes it — the previous `format!` did not.
-            for lbl in label.split(':') {
-                parts.push(FilterExpr::array_contains(
-                    "labels",
-                    Scalar::Str(lbl.to_string()),
-                ));
-            }
+        for label in labels {
+            parts.push(FilterExpr::array_contains(
+                "labels",
+                Scalar::Str((*label).to_string()),
+            ));
         }
 
         // Indexed-property pushdown — issue #57. Already-rendered SQL from the
@@ -2396,7 +2413,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     // filter does the same to a vertex relabeled away from `label`: its
     // current row lacks the label, so its older row, which has it, was the
     // only one left and the vertex matched a label it no longer carries.
-    let row_filtered = extra_lance_filter.is_some() || !label.is_empty();
+    let row_filtered = extra_lance_filter.is_some() || !labels.is_empty();
     let lance_batch = match (lance_batch, row_filtered) {
         (Some(b), true) => Some(
             drop_superseded_pushdown_rows(storage, None, b)
@@ -2451,7 +2468,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
     let label_only = uni_store::runtime::columnar_scan::label_only_l0_base_props(
         storage,
         l0_ctx,
-        label,
+        labels,
         |vid| match l0_targets {
             SchemalessL0Targets::Vids(vids) => vids.contains(&vid),
             SchemalessL0Targets::Range(lo, hi) => vid >= lo && vid < hi,
@@ -2481,7 +2498,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
                 .unwrap_or_default();
             uni_store::runtime::columnar_scan::schemaless_l0_prefilter_candidates(
                 l0_ctx,
-                label,
+                labels,
                 range,
                 pf,
                 &label_only,
@@ -2498,8 +2515,13 @@ async fn columnar_scan_schemaless_vertex_batch_static(
         (Some(vids), _) => SchemalessL0Targets::Filtered { range: None, vids },
         (None, t) => t,
     };
-    let l0_batch =
-        build_l0_schemaless_vertex_batch(l0_ctx, label, &internal_schema, l0_targets, &label_only)?;
+    let l0_batch = build_l0_schemaless_vertex_batch(
+        l0_ctx,
+        labels,
+        &internal_schema,
+        l0_targets,
+        &label_only,
+    )?;
 
     // Merge Lance + L0
     let Some(merged) = merge_lance_and_l0(
@@ -2525,7 +2547,7 @@ async fn columnar_scan_schemaless_vertex_batch_static(
 
     // Drop stale flushed rows whose label was REMOVE'd in L0 (the flushed
     // `labels` array still lists it, but the newest L0 overwrite doesn't).
-    let filtered = filter_l0_label_overwrites(&filtered, label, l0_ctx).map_err(exec_err)?;
+    let filtered = filter_l0_label_overwrites(&filtered, labels, l0_ctx).map_err(exec_err)?;
 
     if filtered.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(output_schema.clone()));
@@ -2585,7 +2607,7 @@ enum SchemalessL0Targets<'a> {
 
 fn build_l0_schemaless_vertex_batch(
     l0_ctx: &crate::query::df_graph::L0Context,
-    label: &str,
+    label_filter: &[&str],
     internal_schema: &SchemaRef,
     targets: SchemalessL0Targets<'_>,
     label_only: &HashMap<u64, (Properties, u64)>,
@@ -2596,15 +2618,6 @@ fn build_l0_schemaless_vertex_batch(
     let mut tombstones: HashSet<u64> = HashSet::new();
     // System timestamps across the buffers: earliest creation, latest update.
     let mut stamps: HashMap<u64, (Option<i64>, Option<i64>)> = HashMap::new();
-
-    // Parse multi-label filter
-    let label_filter: Vec<&str> = if label.is_empty() {
-        vec![]
-    } else if label.contains(':') {
-        label.split(':').collect()
-    } else {
-        vec![label]
-    };
 
     for l0 in l0_ctx.iter_l0_buffers() {
         let guard = l0.read();
@@ -2661,7 +2674,7 @@ fn build_l0_schemaless_vertex_batch(
             } else if label_filter.len() == 1 {
                 guard.vids_for_label(label_filter[0])
             } else {
-                guard.vids_with_all_labels(&label_filter)
+                guard.vids_with_all_labels(label_filter)
             };
             if let SchemalessL0Targets::Range(lo, hi) = targets {
                 selected.retain(|vid| {
@@ -2929,7 +2942,7 @@ fn map_to_schemaless_output_schema(
                     vid_arr,
                     props_arr,
                     l0_ctx,
-                );
+                )?;
                 columns.push(col);
             }
         } else {
@@ -2950,7 +2963,7 @@ fn map_to_schemaless_output_schema(
                     prop,
                     l0_ctx,
                 )
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+                .map_err(crate::typed_error::df_error)?;
                 columns.push(col);
             } else {
                 // Decode CypherValue to the expected type via build_property_column_static.
@@ -2960,24 +2973,22 @@ fn map_to_schemaless_output_schema(
                     // A corrupt overflow blob used to make the property simply
                     // absent, which downstream reads as NULL — indistinguishable
                     // from a property this row genuinely lacks (#233 class).
-                    let resolved =
-                        match resolve_l0_property(&vid, prop, l0_ctx).flatten() {
-                            Some(v) => Some(v),
-                            None => match extract_from_overflow_blob(props_arr, i, prop).map_err(
-                                |e| datafusion::error::DataFusionError::Execution(e.to_string()),
-                            )? {
-                                Some(bytes) => {
-                                    Some(uni_common::cypher_value_codec::decode(&bytes).map_err(
-                                        |e| {
-                                            datafusion::error::DataFusionError::Execution(format!(
-                                                "overflow property `{prop}` failed to decode: {e}"
-                                            ))
-                                        },
-                                    )?)
-                                }
-                                None => None,
-                            },
-                        };
+                    let resolved = match resolve_l0_property(&vid, prop, l0_ctx).flatten() {
+                        Some(v) => Some(v),
+                        None => match extract_from_overflow_blob(props_arr, i, prop)
+                            .map_err(crate::typed_error::df_error)?
+                        {
+                            Some(bytes) => Some(
+                                uni_common::cypher_value_codec::decode(&bytes).map_err(|e| {
+                                    crate::typed_error::df_error_with(
+                                        format!("overflow property `{prop}` failed to decode: {e}"),
+                                        e,
+                                    )
+                                })?,
+                            ),
+                            None => None,
+                        },
+                    };
                     if let Some(val) = resolved {
                         prop_values.insert(vid, HashMap::from([(prop.to_string(), val)]));
                     }
@@ -2990,26 +3001,33 @@ fn map_to_schemaless_output_schema(
                 // nothing distinguished that from the property genuinely being
                 // absent (#233). The enclosing function already returns a
                 // `DFResult`, so the failure has somewhere to go.
-                let col = build_property_column_static(&vids, &prop_values, prop, &expected_type)
-                    .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "building column for property '{prop}': {e}"
-                    ))
+                let col = build_property_column_static(
+                    &vids,
+                    &prop_values,
+                    prop,
+                    &expected_type,
+                    BlobEncoding::Tagged,
+                )
+                .map_err(|e| {
+                    crate::typed_error::df_error_with(
+                        format!("building column for property '{prop}': {e}"),
+                        e,
+                    )
                 })?;
                 columns.push(col);
             }
         }
     }
 
-    RecordBatch::try_new(output_schema.clone(), columns).map_err(arrow_err)
+    let mapped = RecordBatch::try_new(output_schema.clone(), columns).map_err(arrow_err)?;
+    uni_store::runtime::columnar_scan::with_current_encodings(mapped)
+        .map_err(crate::typed_error::df_error)
 }
 
 impl Stream for GraphScanStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             // Use a temporary to avoid borrow issues
             let state = std::mem::replace(&mut self.state, GraphScanState::Done);
@@ -3219,8 +3237,6 @@ impl Stream for GraphScanStream {
                 }
                 GraphScanState::Executing { mut fut, resume } => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(batch)) => {
-                        self.metrics
-                            .record_output(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
                         match batch {
                             // Hand the result out in `batch_size` slices rather
                             // than as one batch — see `GraphScanState::Slicing`.
@@ -3484,7 +3500,7 @@ mod tests {
         let empty_schema = uni_common::core::schema::Schema::default();
         let schema = GraphScanExec::build_schemaless_vertex_schema(
             "n",
-            "Person",
+            &["Person"],
             &["name".to_string(), "age".to_string()],
             &empty_schema,
         );
@@ -3503,7 +3519,7 @@ mod tests {
     #[test]
     fn test_schemaless_all_scan_has_empty_label() {
         let empty_schema = uni_common::core::schema::Schema::default();
-        let schema = GraphScanExec::build_schemaless_vertex_schema("n", "", &[], &empty_schema);
+        let schema = GraphScanExec::build_schemaless_vertex_schema("n", &[], &[], &empty_schema);
 
         // Verify the schema has _vid and _labels columns for a scan with no properties
         assert_eq!(schema.fields().len(), 2);

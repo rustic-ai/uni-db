@@ -49,8 +49,21 @@ Vector indexes enable fast approximate nearest neighbor (ANN) search on embeddin
 | **Cosine** | 1 - (A·B)/(‖A‖‖B‖) | Normalized embeddings |
 | **L2** | Σ(aᵢ-bᵢ)² | Squared Euclidean distance |
 | **Dot** | -A·B | Inner product (unnormalized) |
+| **L1** | Σ\|aᵢ-bᵢ\| | Manhattan distance; exact search only, no ANN index |
+| **Hamming** | Σ popcount(aᵢ ⊕ bᵢ) | `BINARY_VECTOR(N)` columns only; exact search only |
+| **Jaccard** | 1 - \|A∩B\|/\|A∪B\| (bitwise) | `BINARY_VECTOR(N)` columns only; exact search only |
+
+The metric is chosen with the `metric` option (`cosine`, `l2`, `dot`, `l1`, `hamming`, `jaccard`); the default is `cosine`.
 
 ### Creating Vector Indexes
+
+A vector index can only be created on a property declared as `VECTOR(N)`, where `N` is the embedding width; on an undeclared or untyped property `CREATE VECTOR INDEX` is refused. The Cypher examples in this section use these labels:
+
+```cypher
+CREATE LABEL Paper (title STRING, embedding VECTOR(768))
+CREATE LABEL Product (name STRING, embedding VECTOR(384))
+CREATE LABEL Document (title STRING, tokens LIST<VECTOR(96)>)
+```
 
 **Via Cypher:**
 
@@ -63,7 +76,21 @@ OPTIONS {
 }
 ```
 
-DDL supports all algorithm types via the `type` option: `flat`, `ivf_flat`, `ivf_sq`, `ivf_pq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq` (or `hnsw`), `hnsw_pq`, and `muvera` (for multi-vector columns). Parameters like `m`, `ef_construction`, `partitions`, `sub_vectors`, and `num_bits` can also be passed in OPTIONS. **The default is IVF-PQ with cosine distance**, applied uniformly across every surface (Cypher DDL, the `uni.schema.createIndex` procedure, the Python config map, and the Rust `VectorAlgo` builder).
+DDL supports all algorithm types via the `type` option: `flat`, `ivf_flat`, `ivf_sq`, `ivf_pq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq` (or `hnsw`), `hnsw_pq`, and `muvera` (for multi-vector columns). **The default is IVF-PQ with cosine distance**, applied uniformly across every surface (Cypher DDL, the `uni.schema.createIndex` procedure, the Python config map, and the Rust `VectorAlgo` builder).
+
+Each type takes its own parameters, besides `metric` and `embedding`:
+
+| Type | Parameters |
+|------|------------|
+| `flat` | none |
+| `ivf_flat`, `ivf_sq` | `partitions` |
+| `ivf_rq` | `partitions`, `num_bits` |
+| `ivf_pq` | `partitions`, `sub_vectors`, `num_bits` |
+| `hnsw` / `hnsw_sq`, `hnsw_flat` | `m`, `ef_construction`, `partitions` |
+| `hnsw_pq` | `m`, `ef_construction`, `sub_vectors`, `partitions` |
+| `muvera` | `k_sim`, `reps`, `d_proj`, `seed`, `inner` (an ANN type above) and that inner type's parameters |
+
+Numbers are integers or strings of digits (`m: 32` or `m: '32'`) within the field's range. The type name is matched exactly (`'HNSW'` is not `'hnsw'`). An unknown type, an unknown option, an option of another type (`m` on an `ivf_pq` index) or a malformed number is refused when the index is declared; they used to be dropped, and an unknown type built an IVF-PQ index. The same parser reads `uni.schema.createIndex` (where the type key is `algorithm`) and the Python index dict.
 
 ### HNSW Configuration
 
@@ -162,7 +189,8 @@ Vector ANN queries accept tuning options in the procedure OPTIONS map to trade r
 | Option | Type | Applies to | Description |
 |--------|------|-----------|-------------|
 | `nprobes` | Integer | IVF indexes | Number of IVF partitions to probe (higher = better recall, slower) |
-| `refine_factor` | Integer | IVF-PQ/SQ | Re-rank `refine_factor × k` candidates with exact distances (recovers quantization error) |
+| `refine_factor` | Integer | IVF-PQ/SQ/RQ, multi-vector | Re-rank `refine_factor × k` candidates with exact distances (recovers quantization error) |
+| `ef_search` (alias `ef`) | Integer | HNSW indexes | Search-time beam width (candidate list size); see [Choosing `ef_search`](#choosing-ef_search-for-hnsw) |
 | `over_fetch` | Float | multi-vector | Candidate over-fetch multiplier before MaxSim re-rank (default `4.0`) |
 
 ```cypher
@@ -181,6 +209,11 @@ ORDER BY score DESC
     compression ratio, so a query that passes nothing still re-scores candidates
     against the original vectors. Pass `refine_factor` explicitly to override it,
     or `refine_factor: 1` to opt out entirely.
+
+    A search on a multi-vector property has a default over every index type
+    (since 7.0), because it estimates a document's score from a few of its
+    vectors: the factor above, or 12, limited to 1,000 documents. A MUVERA
+    index has one when its `inner` index is quantized.
 
     This matters because the un-refined answer is much worse than the index is
     capable of, with no error and nothing unusual in the result. Measured on
@@ -208,7 +241,14 @@ ORDER BY score DESC
 
 `ef_search` widens the HNSW search beam. On the same SIFT-1M corpus recall
 saturates early and throughput then declines, so there is a useful band rather
-than "higher is better":
+than "higher is better". Set it per query in the OPTIONS map:
+
+```cypher
+CALL uni.vector.query('Paper', 'embedding', $query_vector, 10, NULL, NULL,
+  { ef_search: 50 })
+YIELD node, score
+RETURN node.title, score
+```
 
 | `ef_search` | recall@10 | QPS |
 |---:|---:|---:|
@@ -265,6 +305,8 @@ Sparse vector indexes serve **learned-sparse** retrieval (SPLADE, BGE-M3's spars
 A sparse column has type `SparseVector { dimensions }` (`sparse_vector(N)` in Cypher DDL). It is indexed with the `sparse` index kind:
 
 ```cypher
+CREATE LABEL Doc (content STRING, emb SPARSE_VECTOR(30522))
+
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc) ON (d.emb)
 OPTIONS { type: 'sparse', quantize: false }
@@ -305,7 +347,7 @@ Scalar indexes optimize exact match and range queries. They work directly on str
 | Type | Operations | Best For |
 |------|------------|----------|
 | **BTree** | `=`, `<`, `>`, `<=`, `>=`, `BETWEEN` | General purpose, range queries |
-| **Hash** | `=`, `IN` | High-cardinality equality lookups (Rust schema builder only; stored as a BTree) |
+| **Hash** | `=`, `IN` | High-cardinality equality lookups (`OPTIONS {type: 'hash'}`, the `HASH` procedure type, or the schema builders; stored as a BTree) |
 | **Bitmap** | `=`, `IN`, low-cardinality filters | Enum-like columns (< 1000 distinct values), boolean flags |
 | **LabelList** | `array_contains_any`, `array_contains_all` | List columns with tag/category filtering |
 
@@ -317,14 +359,16 @@ Scalar indexes optimize exact match and range queries. They work directly on str
 CREATE INDEX author_email FOR (a:Author) ON (a.email)
 ```
 
-**Via procedure API (Bitmap and LabelList):**
+**Other scalar kinds, with `OPTIONS {type: ..}` or the procedure API:**
 
 ```cypher
-CALL uni.schema.createIndex('Event', 'status', {"type": "BITMAP"})
+CREATE INDEX event_status FOR (e:Event) ON (e.status) OPTIONS {type: 'bitmap'}
 CALL uni.schema.createIndex('Doc', 'tags', {"type": "LABEL_LIST"})
 ```
 
-`CREATE INDEX` always builds a BTree. `uni.schema.createIndex` accepts `BTREE`, `BITMAP` and `LABEL_LIST`. `Hash` is available only from the Rust schema builder (`ScalarType::Hash`); it has no separate on-disk form and is stored as a BTree.
+`CREATE INDEX … OPTIONS` takes `type`: `btree` (the default), `hash`, `bitmap` or `label_list`, matched exactly; any other key or value is refused (the options used to be ignored and every index built as a BTree). `uni.schema.createIndex` accepts the scalar types `BTREE` (or `SCALAR`), `HASH`, `BITMAP` and `LABEL_LIST`, and also `VECTOR`, `INVERTED` (with `normalize` and `max_terms_per_doc`) and `SPARSE` (see the sections on those index kinds); its config map refuses a key the chosen type does not read. `Hash` has no separate on-disk form and is stored as a BTree.
+
+A partial index, `CREATE INDEX … WHERE <predicate>`, is refused: scalar indexes cover every row of the label. The predicate used to be stored and a full index built. The variable in `ON (…)` must be the one `FOR (var:Label)` binds; another one is refused.
 
 ### Property Types
 
@@ -338,7 +382,7 @@ A BTree, Hash or Bitmap index on a type Lance cannot index directly is built on 
 | `POINT`, `POINT3D`, `GEOPOINT` | `point.withinBBox(p, ll, ur)`, `distance(p, c) < r` / `<= r` (a 3-D point's z is not indexed) | point `=` and ordering, a constant of another CRS |
 | `MAP<STRING, T>` key path, `ON (n.m.k)` | `n.m.k` `=`, `<`, `<=`, `>`, `>=`, `IN`, for `T` a string, integer or float | whole-map predicates, deeper paths |
 
-A key containing spaces or punctuation is quoted: ``CREATE INDEX i FOR (n:Doc) ON (n.m.`content-type`)``. An expression such as `n.m.a + 1` is an expression index, not a map key.
+A key containing spaces or punctuation is quoted: ``CREATE INDEX i FOR (n:Doc) ON (n.m.`content-type`)``. An expression such as `n.m.a + 1` is an expression index, not a map key. No query uses an expression index yet: it adds work to every write and speeds up nothing. To look a computed value up, store it in a property of its own and index that.
 
 Types no scalar index can serve are refused when declared, with the index that fits:
 
@@ -354,42 +398,30 @@ A `DURATION` or `JSON` BTree created by an earlier release keeps working.
 
 **An index never changes the answer.** The predicate is still applied to every row the index reads, so a query returns the same rows with or without it. It can change whether a query *fails*: a predicate that raises on some row (for example `a.doc.n CONTAINS '7'` on a row whose `doc` is a string) raises without the index, but with it that row may never be read.
 
-**An index name names one index.** `CREATE INDEX i …` is refused when `i` already names an index on a different label or property; drop it first or choose another name. Repeating the same declaration, or `IF NOT EXISTS`, is fine.
+**An index name names one index.** `CREATE INDEX i …` is refused when `i` already names an index on a different label or property, or of another kind; drop it first or choose another name. That holds for every kind of index and for the names made up when you give none: the full-text indexes on `A(B_c)` and on `A_B(c)` would both be `fts_A_B_c`. Repeating the same declaration, or `IF NOT EXISTS`, is fine.
 
-### Composite Indexes
+### One Property per Scalar Index
 
-Index multiple properties together:
-
-```cypher
-CREATE INDEX paper_venue_year FOR (p:Paper) ON (p.venue, p.year)
-```
-
-**Query utilization:**
+A scalar index covers exactly one property. A declaration that names several, such as `ON (p.venue, p.year)`, is refused with an error that says to declare one index per property. To serve a filter on several properties, index each one; the query consults every index whose property it filters on:
 
 ```cypher
-// Uses index (prefix match)
-MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020
-
-// Uses index (first column only)
-MATCH (p:Paper) WHERE p.venue = 'NeurIPS'
-
-// Does NOT use index (missing prefix)
-MATCH (p:Paper) WHERE p.year > 2020
+CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue)
+CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 ```
 
-### Index Selection
+```cypher
+// Uses both indexes
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020 RETURN p
 
-Uni's query planner automatically selects indexes:
-
+// Uses paper_venue
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
 ```
-Query: MATCH (p:Paper) WHERE p.year > 2020 AND p.venue = 'NeurIPS'
 
-Plan:
-├── Project [p.title]
-│   └── Scan [:Paper]
-│         ↳ Index: paper_venue_year (venue='NeurIPS', year>2020)
-│         ↳ Predicate Pushdown: venue = 'NeurIPS' AND year > 2020
-```
+### How the Planner Uses Indexes
+
+The planner uses an index by rule; there is no cost model, and no index is chosen over another by estimated cost. The `WHERE` clause is split on `AND`, and each conjunct on a property of the scanned label is served by an online index of that property when its shape fits: `=`, `IN`, `<`, `<=`, `>`, `>=`, `STARTS WITH` and `IS [NOT] NULL` on a scalar index. Every conjunct served this way goes to storage in one combined filter, where each property's index serves its part, so the first query above reaches both `paper_venue` and `paper_year`. Predicates joined by `OR`, predicates on a function of a property, and edge-property predicates are not served by an index; they are applied as filters. The whole `WHERE` is applied again above the scan, so an index only narrows the rows read.
+
+Run the query under `EXPLAIN` to see the plan the planner built.
 
 ---
 
@@ -414,7 +446,11 @@ ON EACH [p.title, p.abstract]
 | `ngram` | Character n-grams (`ngram_min`/`ngram_max`, default 3) | "cats" → ["cat", "ats"] (trigrams) |
 | `keyword` | No tokenization | "Hello World" → ["hello world"] |
 
-The default is `standard`. Choose another tokenizer and analyzer through `OPTIONS`: `tokenizer` (or `analyzer`), `language`, `stemmer` (bool), `stopwords` (bool or list of words), `lower_case`, `ascii_folding`, `max_token_length`, `ngram_min`, `ngram_max`, and `with_positions` (bool, default `true`: store term positions, which phrase queries need; an `ngram` tokenizer never stores them). Any other key is refused with an error naming it; `normalize` and `max_terms_per_doc` belong to `CREATE INVERTED INDEX`.
+The default is `standard`. Choose another tokenizer and analyzer through `OPTIONS`: `tokenizer` (or `analyzer`), `language`, `stemmer` (bool), `stopwords` (bool or list of words), `lower_case`, `ascii_folding`, `max_token_length`, `ngram_min`, `ngram_max`, and `with_positions` (bool, default `true`: store term positions, which phrase queries need; an `ngram` tokenizer never stores them). Any other key is refused with an error naming it; `normalize` and `max_terms_per_doc` belong to `CREATE INVERTED INDEX`. Every value is type-checked and none falls back to its default: a string where a boolean or integer belongs (`lower_case: 'no'`, `ngram_min: '2'`), a `max_token_length` below 1, a stop-word list with a non-string entry, gram bounds on a tokenizer other than `ngram`, or both spellings of one option (`analyzer` and `tokenizer`, `stemmer` and `stem`, `stopwords` and `stop_words`) is refused with `InvalidArgument` naming the option, and no index is declared.
+
+A tokenizer name means one index, whether Cypher's `OPTIONS {tokenizer: ...}` or the Python schema builder's `{"type": "fulltext", "tokenizer": ...}` declares it. Unset filters take that tokenizer's defaults: `standard` and `whitespace` lowercase, fold accents to ASCII, stem (English) and drop English stop words; `ngram` (3-grams unless `ngram_min`/`ngram_max` say otherwise) lowercases and folds but neither stems nor drops stop words, so `'the'` still matches `theory`. Tokens longer than 40 bytes are not indexed unless `max_token_length` raises the limit. An explicit option overrides the default.
+
+`stopwords: true` drops the built-in stop words of `language`: Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil or Turkish. A list of words replaces the built-in one. The stemmer runs first, so a stop word that it shortens is compared in its short form. The `standard` tokenizer splits Tamil words at the pulli sign (்); use `whitespace` to match Tamil stop words that contain it.
 
 ```cypher
 CREATE FULLTEXT INDEX paper_title_ngram
@@ -463,6 +499,7 @@ Edge cases:
 - A blank query matches nothing.
 - A query, or a parenthesised group, whose every term is negated (`-legacy`) is an error: it has nothing to rank.
 - An unbalanced quote or parenthesis, or `AND` / `OR` / `NOT` without an operand, is an error.
+- Parentheses and negations nest at most 64 levels deep; a deeper query is refused.
 - A phrase on an index built without positions (an `ngram` index, or `with_positions: false`) is an error naming the index's missing positions.
 
 ```cypher
@@ -483,7 +520,6 @@ JSON Full-Text indexes enable BM25-based full-text search on JSON document colum
 |----------|------------|
 | Search within JSON documents | JSON Full-Text Index |
 | Keyword search in text fields | JSON Full-Text Index |
-| Exact JSON path matching | JsonPath Index |
 | Equality filters on scalar fields | Scalar Index |
 
 ### Creating JSON Full-Text Indexes
@@ -551,12 +587,10 @@ RETURN node.title, score
 The query planner routes predicates to the most efficient index:
 
 ```
-1. _uid = 'xxx'                    → UidIndex (O(1) lookup)
-2. path = 'exact'                  → JsonPathIndex (exact match)
-3. doc[.path] CONTAINS 'text'      → JSON full-text candidates, then the predicate
-4. ANY(x IN n.p WHERE x IN [...])  → Inverted-index candidates, then the predicate
-5. Pushable predicates             → Lance scan filter
-6. Else                            → Residual (post-load filter)
+1. doc[.path] CONTAINS 'text'      → JSON full-text candidates, then the predicate
+2. ANY(x IN n.p WHERE x IN [...])  → Inverted-index candidates, then the predicate
+3. Pushable predicates             → Lance scan filter
+4. Else                            → Residual (post-load filter)
 ```
 
 ### JSON FTS Configuration
@@ -723,18 +757,22 @@ db.indexes().rebuild("Paper", background=False)
 
 ## Index Lifecycle Management
 
-Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This ensures queries only use up-to-date indexes, while stale or rebuilding indexes transparently fall back to full scans.
+Uni tracks the lifecycle of each index via an `IndexStatus` state machine. This ensures queries only use up-to-date indexes, while stale or rebuilding indexes transparently fall back to full scans. The metric, embedding model and IDF setting an index declares apply in every state.
 
 ### Index States
 
 | Status | Description | Used by Query Planner? |
 |--------|-------------|------------------------|
 | **Online** | Index is up-to-date and queryable | Yes |
-| **Building** | Rebuild is in progress | No (falls back to scan) |
-| **Stale** | Outdated, scheduled for rebuild | No (falls back to scan) |
-| **Failed** | Rebuild failed after retries exhausted | No (falls back to scan) |
+| **Building** | Rebuild is in progress | No (see below) |
+| **Stale** | Outdated or not built; a rebuild brings it up to date | No (see below) |
+| **Failed** | Rebuild failed after retries exhausted, or at an open | No (falls back to scan) |
 
-**Status gating:** The query planner only uses `Online` indexes. When an index is in any other state, queries transparently fall back to a full scan — no errors, no user intervention required.
+**Status gating:** The query planner only relies on `Online` indexes. When an index is in any other state, queries fall back to a scan: the answers are the same, and no action is needed. While a scalar index is `Building` or `Stale`, a comparison on its property is still applied inside the storage scan, so a lookup returns only the matching rows instead of reading the whole label. (`DATETIME` and other properties indexed through a derived key read the label until the index is `Online`.)
+
+**Vector indexes:** a search always ranks and scores by the metric the index declares, in every state. If the storage engine refuses to build a vector index, the statement that asked for the build (`CREATE VECTOR INDEX`, `uni.schema.createIndex`, the schema builder, `db.indexes().rebuild`) returns the error. The index stays declared as `Stale`, and searches compare every row until a rebuild succeeds. The next writable open tries once more, and records the index `Failed` if that does not work either.
+
+An index with product quantization (`ivf_pq`, `hnsw_pq`) needs 256 rows with a vector to train on (`2^num_bits` in general). Below that it is recorded and `Online`, searches compare every row, and it is trained when the label is next compacted with enough rows. That is not an error.
 
 ### State Transitions
 
@@ -806,6 +844,8 @@ storage/
         └── Paper/index.lance        # UID → VID index
 ```
 
+Labels in another style than `Paper` have a hash in the names of their directories, and their index datasets are under `indexes_x/`; see [Schema Design](../guides/schema-design.md).
+
 ---
 
 ## Predicate Pushdown
@@ -823,8 +863,8 @@ Indexes integrate with Uni's predicate pushdown optimization:
 │      ├── p.year > 2020      → Pushable (scalar index or Lance filter)      │
 │      └── p.title CONTAINS   → Residual (post-load filter)                  │
 │                                                                             │
-│   2. Index Selection                                                        │
-│      └── paper_year index available? Yes → Use index scan                  │
+│   2. Index Use (by rule, no cost model)                                     │
+│      └── paper_year index online? Yes → Use index scan                     │
 │                                                                             │
 │   3. Execution                                                              │
 │      ├── Index Scan: year > 2020 → VIDs [v1, v2, v3, ...]                  │

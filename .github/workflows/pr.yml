@@ -29,6 +29,15 @@ env:
 permissions:
   contents: read
 
+# Every `run:` step gets `bash -eo pipefail`. Without `shell:`, GitHub runs
+# steps under plain `bash -e`, where a pipeline's status is its LAST command's:
+# `iai_gate.py ... | tee` and `cargo miri test ... | tee` exited 0 whatever the
+# gate or the tests said. The perf gate printed FAIL (hnsw_top10_search +2.1%)
+# on three consecutive main runs from 2026-11-23 and the job stayed green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # Format and lint checks
   lint:
@@ -213,7 +222,7 @@ jobs:
         # job's comment: without it a musl-built cargo-fuzz statically links
         # libc, which AddressSanitizer rejects outright.
         run: |
-          for target in cypher_parse locy_parse wal_decode btic_decode; do
+          for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
             echo "::group::fuzz $target"
             # Corpus-dir order is load-bearing. libFuzzer writes newly-discovered
             # inputs into the FIRST directory listed and treats the rest as
@@ -596,11 +605,21 @@ jobs:
       # thousands of tests, and this job exists for the crash/reopen ones. A
       # new suite that wants this lane should match the pattern or extend it
       # deliberately.
+      #
+      # `fault_model::tests::pr_` is the fault-model state machine's fixed PR seeds
+      # (crates/uni/tests/common/fault_model/, RFC 2026-12-19 section 6.1). Its
+      # long randomized run, `fault_model::tests::soak_nightly`, is #[ignore]d
+      # and deliberately not matched here: `--run-ignored all` would run it on
+      # every PR. The nightly `fault-model` job runs it.
+      # `api_paths::tests::pr_` is the API-path differential's PR set (RFC
+      # section 6.2): its read-only-after-crash paths need the crash harness,
+      # which only this lane's `failpoints` build has. Its nightly set is
+      # #[ignore]d and run by the nightly ignored-test sweep.
       - name: Run the crash/reopen suite under failpoints
         run: |
           cargo nextest run -p uni-db -p uni-store \
             --features failpoints --run-ignored all \
-            -E 'test(/resilience|recovery|durability|crash_harness/)'
+            -E 'test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)'
 
       # The macros must stay inert without the feature, because that is the
       # configuration every other job builds. A `fail_point!` that changed
@@ -888,7 +907,9 @@ jobs:
         run: |
           SITE=$(uv run python -c "import site; print(site.getsitepackages()[0])")
           echo "embedded interpreter will read: $SITE"
-          PYTHONPATH="$SITE" cargo nextest run \
+          # The package itself is an editable install: a `.pth` file, which
+          # Python ignores in a PYTHONPATH entry, so its directory is named too.
+          PYTHONPATH="$SITE:$PWD" cargo nextest run \
             --manifest-path ../../Cargo.toml \
             -p uni-plugin-pyo3 --features pyo3
 
@@ -910,7 +931,7 @@ jobs:
 
   # uni-pydantic on Python 3.14 (PEP 649 lazy annotations), against the abi3
   # wheel `python-tests` built — no Rust toolchain, no second compile. The wheel
-  # is cp310-abi3, so it loads on 3.14 unchanged. It is tagged plain
+  # is cp312-abi3, so it loads on 3.14 unchanged. It is tagged plain
   # `linux_x86_64` (no manylinux audit), so this job runs on the same runner
   # label that built it rather than on `ubuntu-latest`.
   #
@@ -921,7 +942,7 @@ jobs:
   # and every later `uv run` passes `--no-sync` so uv does not swap the editable
   # build back in.
   #
-  # mypy runs with `--python-version 3.14`: the project config targets 3.10,
+  # mypy runs with `--python-version 3.14`: the project config targets 3.12,
   # under which the `annotationlib` branch is unreachable and never checked.
   python-pydantic-py314:
     if: github.repository == 'rustic-ai/uni-db'

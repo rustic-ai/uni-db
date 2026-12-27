@@ -29,7 +29,7 @@ use std::time::Duration;
 use uni_db::{DataType, Uni};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nested_fork_branches_at_captured_parent_tip() -> anyhow::Result<()> {
+async fn nested_fork_branches_at_captured_parent_tip_resilience() -> anyhow::Result<()> {
     let db = Uni::in_memory().build().await?;
     db.schema()
         .label("Person")

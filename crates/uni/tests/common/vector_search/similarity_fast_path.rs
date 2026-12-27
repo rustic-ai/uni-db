@@ -223,8 +223,13 @@ async fn check(metric: Metric, flush: bool) -> Result<()> {
         expected(|a, b| metric.similar_to(a, b)),
         "similar_to, {ctx}"
     );
-    // An options map sends the same call down the `Value` path.
-    let by_value = scores(&session, "similar_to(a.emb, b.emb, {fts_k: 1.0})").await?;
+    // An options map sends the same call down the `Value` path. (`fts_k`
+    // used to serve here; it is refused with no full-text source.)
+    let by_value = scores(
+        &session,
+        "similar_to(a.emb, b.emb, {method: 'weighted', weights: [1.0]})",
+    )
+    .await?;
     assert_eq!(fast, by_value, "similar_to against the Value path, {ctx}");
     assert_eq!(
         scores(&session, "vector_similarity(a.emb, b.emb)").await?,

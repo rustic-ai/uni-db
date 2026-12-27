@@ -8,7 +8,13 @@ mod conformance_wasm;
 mod example_wasm_geo_e2e;
 #[path = "it/example_wasm_net_e2e.rs"]
 mod example_wasm_net_e2e;
+#[path = "it/guest_error_codes.rs"]
+mod guest_error_codes;
 #[path = "it/instantiate_minimal_component.rs"]
 mod instantiate_minimal_component;
+#[path = "it/manifest_callout.rs"]
+mod manifest_callout;
+#[path = "it/optional_world_exports.rs"]
+mod optional_world_exports;
 #[path = "it/pooled_instance_isolation.rs"]
 mod pooled_instance_isolation;

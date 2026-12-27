@@ -2,6 +2,8 @@ pub mod fork_async_flush_identity;
 mod fork_budget;
 pub mod fork_bulk_load;
 pub mod fork_cancel;
+pub mod fork_check;
+pub mod fork_concurrent_drop;
 pub mod fork_concurrent_writers;
 pub mod fork_create_concurrent_writes;
 pub mod fork_creation_concurrency;
@@ -13,6 +15,8 @@ pub mod fork_drop_cleanup;
 pub mod fork_drop_inflight;
 pub mod fork_drop_open_race;
 pub mod fork_schemaless_edge_types;
+// A declaration on primary after fork creation must not hide the fork's rows.
+pub mod fork_post_fork_declaration;
 // Phase 9: crash inside every fork 2PC window and prove recovery lands on
 // Active or absent, never a torn state.
 pub mod fork_2pc_recovery_matrix;
@@ -21,6 +25,7 @@ pub mod fork_error_audit;
 pub mod fork_flush_known_labels;
 pub mod fork_fragment_warn;
 pub mod fork_hooks;
+pub mod fork_id_floor;
 pub mod fork_index_auto_build;
 pub mod fork_index_bm25;
 pub mod fork_index_btree;
@@ -38,9 +43,14 @@ pub mod fork_nested_perf;
 pub mod fork_nested_recovery;
 pub mod fork_new_label;
 pub mod fork_no_primary_blocking;
+pub mod fork_not_null_declared_after_fork;
 pub mod fork_params;
 pub mod fork_partial_mutation_inherited;
+// By whichever path a store is opened, cleanup leaves the files of its forks.
+pub mod fork_path_spelling;
 pub mod fork_pin;
+pub mod fork_point_pins;
+pub mod fork_point_pins_recovery_resilience;
 pub mod fork_promote;
 pub mod fork_promote_edges;
 pub mod fork_promote_ext_id_reuse;
@@ -57,4 +67,6 @@ pub mod fork_validation;
 pub mod fork_watch;
 pub mod fork_writes;
 pub mod fork_writes_soak;
+pub mod legacy_uid_rows;
 pub mod session_clone_test;
+pub mod uid_index_backfill_at_open;

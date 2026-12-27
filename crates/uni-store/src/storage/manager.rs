@@ -29,7 +29,8 @@ use crate::storage::inverted_index::InvertedIndex;
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::vertex::VertexDataset;
-use anyhow::{Result, anyhow};
+use crate::store_utils::explained;
+use anyhow::{Context, Result, anyhow};
 use arrow_array::{Array, Float32Array, TimestampNanosecondArray, UInt64Array};
 use object_store::ObjectStore;
 #[cfg(feature = "lance-backend")]
@@ -38,7 +39,6 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::warn;
 use uni_common::config::UniConfig;
 #[cfg(feature = "lance-backend")]
 use uni_common::core::id::UniId;
@@ -172,9 +172,20 @@ pub struct StorageManager {
     /// snapshot restore or capture; see [`Self::pause_index_builds`]. Shared
     /// with pinned views of the same store.
     index_build_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Which state of the store is served. Shared by every manager derived from
+    /// this one, forks included: a restore, which refuses while one exists,
+    /// replaces what they all read.
+    store_states: Arc<crate::storage::store_state::StoreStates>,
+    /// For a view of an earlier manifest read from the live tables, the state
+    /// of the store it was made in; see [`Self::history_seen`].
+    history_seen: Option<crate::storage::store_state::SeenState>,
     /// Cancels compaction on this manager at its next safe point. Cancelled
     /// once, at shutdown; it is never reset. See [`Self::cancel_compaction`].
     compaction_cancel: tokio_util::sync::CancellationToken,
+    /// Wakes the background compaction task before its next tick: a flush
+    /// that brings `l1_runs` to `compaction.max_l1_runs` notifies it
+    /// ([`Self::note_flush_generation`]).
+    compaction_wake: Arc<tokio::sync::Notify>,
     /// Counter of in-flight `flush_to_l1` operations. Compaction skips
     /// delta-clear when this is non-zero to avoid wiping rows a flush is
     /// about to append. Counter (not bool) so multiple async flushes can
@@ -239,6 +250,8 @@ pub struct StorageManager {
     /// have aged out of L0 into Lance storage — notably on forks, whose data
     /// is flushed to Lance before branching.
     vid_labels_index: Arc<parking_lot::RwLock<crate::storage::vid_labels::VidLabelsIndex>>,
+    /// See [`Self::vid_labels_passes`]; shared with every view.
+    vid_labels_passes: Arc<std::sync::atomic::AtomicU64>,
     /// Optional plugin registry for registry-dispatched CRDT merges on the
     /// durable paths (compaction, L0 flush).
     ///
@@ -264,6 +277,10 @@ pub struct StorageManager {
     /// compaction merged when the view was made; see
     /// [`Self::history_is_whole`]. Always `true` for a live manager.
     history_whole: bool,
+    /// The unflushed buffers a transaction's view was pinned with, laid over
+    /// its adjacency reads ([`Self::overlay_pinned_edges`]). `None` for every
+    /// other view.
+    pinned_l0: Option<crate::runtime::l0_manager::L0Chain>,
     /// The table versions reads see; see [`crate::storage::read_cut`]. Shared
     /// by every view of the primary store; a fork has its own, never
     /// published, so it reads its branches' newest versions.
@@ -290,6 +307,14 @@ impl Drop for WalTruncationHold {
     }
 }
 
+/// Whether `key` of a read cut is the path of an index dataset, not a table.
+///
+/// The name of a table starts with its kind, so none is taken for one.
+fn is_index_key(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(root, _)| table_names::INDEX_ROOTS.contains(&root))
+}
+
 /// RAII counter increment for `StorageManager.flush_in_progress`.
 ///
 /// Acquired during the rotate phase of a flush (see
@@ -301,10 +326,12 @@ impl Drop for WalTruncationHold {
 /// The label or edge type whose user indexes live in `name`, a table name
 /// or an index dataset's key: `vertices_{label}`, `deltas_{type}_{dir}`,
 /// `adjacency_{type}_{dir}`, `indexes/{label}/{property}_inverted|_sparse`.
-fn indexed_entity_of(name: &str) -> Option<String> {
-    if let Some(rest) = name.strip_prefix("indexes/") {
+fn indexed_entity_of(name: &str, files: &table_names::StoredNames) -> Option<String> {
+    if let Some((root, rest)) = name.split_once('/')
+        && table_names::INDEX_ROOTS.contains(&root)
+    {
         let entity = rest.split('/').next()?;
-        return (entity != "uni_id_to_vid").then(|| entity.to_string());
+        return (entity != "uni_id_to_vid").then(|| files.label_of(root, entity));
     }
     if let Some(label) = name.strip_prefix("vertices_") {
         return Some(label.to_string());
@@ -576,6 +603,20 @@ pub enum MissingTable {
     /// is the degenerate case of "no rows matched", and an unmatched tombstone
     /// is already defined as a no-op.
     SkipAsNoOp,
+}
+
+/// Gives `index` the labels of each vertex of `changed`, or takes out one that
+/// has none left.
+fn apply_labels(
+    index: &mut crate::storage::vid_labels::VidLabelsIndex,
+    changed: Vec<(Vid, Option<Vec<String>>)>,
+) {
+    for (vid, labels) in changed {
+        match labels {
+            Some(labels) => index.insert(vid, labels),
+            None => index.remove_vid(vid),
+        }
+    }
 }
 
 /// A vertex's newest row version and, unless that row is a tombstone, its
@@ -895,6 +936,22 @@ impl Drop for CompactionGuard {
 /// verbatim and never clamped.
 const REFINE_CANDIDATE_CAP: usize = 10_000;
 
+/// [`REFINE_CANDIDATE_CAP`] for a multi-vector search and a MUVERA first stage.
+///
+/// Lower, because each candidate reads all the vectors of a document (or its
+/// encoding, thousands of numbers wide) instead of one short vector.
+const MULTIVECTOR_REFINE_CANDIDATE_CAP: usize = 1_000;
+
+/// What a full page of hits means to [`StorageManager::search_latest_row_versions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The search returns the best rows; fewer than asked for are all there are.
+    Rows,
+    /// The search picks rows by the best of their vectors, so a page can be
+    /// short because a few rows with many vectors filled it.
+    Vectors,
+}
+
 /// Clamp a **defaulted** refine factor so a refine pass re-scores at most
 /// [`REFINE_CANDIDATE_CAP`] candidates. A caller-supplied `refine_factor` never
 /// reaches here — it is honoured verbatim.
@@ -908,7 +965,12 @@ const REFINE_CANDIDATE_CAP: usize = 10_000;
 /// with no signal at all. Only the case where the cap actually *binds* is
 /// counted; an unclamped default is not an event (#233).
 fn clamp_defaulted_refine(refine_factor: u32, fetch_k: usize) -> u32 {
-    let budget = (REFINE_CANDIDATE_CAP / fetch_k.max(1)).max(1);
+    clamp_refine_to(refine_factor, fetch_k, REFINE_CANDIDATE_CAP)
+}
+
+/// [`clamp_defaulted_refine`] with the candidates bounded by `cap`.
+fn clamp_refine_to(refine_factor: u32, fetch_k: usize, cap: usize) -> u32 {
+    let budget = (cap / fetch_k.max(1)).max(1);
     let clamped = refine_factor.min(budget as u32).max(1);
     if clamped < refine_factor {
         metrics::counter!("uni_vector_refine_factor_clamped_total").increment(1);
@@ -923,15 +985,26 @@ const LABEL_BACKFILL_VID_CHUNK: usize = 10_000;
 /// writes.
 const LABEL_BACKFILL_MARKER_DIR: &str = "catalog/label_backfill";
 
-/// Marker path for `label`. Hex-encoded: a schemaless label is any string, and
-/// a `/` in it would otherwise nest the path.
+/// Marker path for `label`, which the marker holds.
 fn label_backfill_marker_path(label: &str) -> object_store::path::Path {
+    let file = table_names::record_file(label);
+    object_store::path::Path::from(format!("{LABEL_BACKFILL_MARKER_DIR}/{file}"))
+}
+
+/// Where releases before 7.0.0 put the marker of `label`: under all of its
+/// bytes in hex, if a file could have that name.
+fn old_label_backfill_marker_path(label: &str) -> Option<object_store::path::Path> {
     use std::fmt::Write as _;
-    let mut name = String::with_capacity(label.len() * 2);
-    for b in label.as_bytes() {
-        let _ = write!(name, "{b:02x}");
+    const LONGEST_FILE_NAME: usize = 255;
+    if label.len() * 2 > LONGEST_FILE_NAME {
+        return None;
     }
-    object_store::path::Path::from(format!("{LABEL_BACKFILL_MARKER_DIR}/{name}"))
+    let mut file = String::with_capacity(label.len() * 2);
+    for b in label.as_bytes() {
+        let _ = write!(file, "{b:02x}");
+    }
+    let path = format!("{LABEL_BACKFILL_MARKER_DIR}/{file}");
+    Some(object_store::path::Path::from(path))
 }
 
 /// Whether storage option `key` carries a credential (an access key, secret,
@@ -1056,12 +1129,19 @@ impl StorageManager {
             store: resilient_store,
             schema_manager,
             snapshot_manager,
-            adjacency_manager: Arc::new(AdjacencyManager::new(config.cache_size)),
+            // One budget per database, shared with every fork and pinned view
+            // derived from this manager (`pinned`, `at_fork`).
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                crate::storage::adjacency_budget::AdjacencyBudget::new(config.cache_size),
+            )),
             config,
             cardinality: Arc::new(crate::storage::cardinality::CardinalityCache::new()),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
+            store_states: crate::storage::store_state::StoreStates::new(),
+            history_seen: None,
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: None,
@@ -1072,9 +1152,11 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 crate::storage::vid_labels::VidLabelsIndex::new(),
             )),
+            vid_labels_passes: Arc::default(),
             plugin_registry: None,
             bulk_gate: Arc::new(crate::storage::bulk_gate::BulkVisibilityGate::new()),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(Vec::new()),
         };
 
@@ -1089,15 +1171,12 @@ impl StorageManager {
             .pinned_versions()
             .raise_horizon(horizon);
 
-        // Rebuild VidLabelsIndex from persisted vertices. A failure leaves the
-        // empty index in place; flush-time updates then repopulate it
-        // incrementally, so reads degrade rather than break.
-        if let Err(e) = sm.rebuild_vid_labels_index().await {
-            warn!(
-                "Failed to rebuild VidLabelsIndex on startup: {}. Falling back to storage queries.",
-                e
-            );
-        }
+        // The index of every stored vertex's labels. Nothing stands in for it:
+        // a traversal keeps a target whose labels it does not know, so opening
+        // with an empty one made `(a)-->(b:B)` match targets of any label.
+        sm.rebuild_vid_labels_index()
+            .await
+            .context("could not read the stored vertices' labels")?;
 
         Ok(sm)
     }
@@ -1202,6 +1281,25 @@ impl StorageManager {
             local: None,
         });
         Ok(sm)
+    }
+
+    /// Which state of the store is served; see
+    /// [`store_state`](crate::storage::store_state).
+    pub fn store_states(&self) -> &Arc<crate::storage::store_state::StoreStates> {
+        &self.store_states
+    }
+
+    /// The state of the store that a view of an earlier manifest needs, `None`
+    /// for one that needs none.
+    ///
+    /// A manifest written by a flush is read from the live tables, below a
+    /// version. A restore, or the rename or drop of a property, replaces what
+    /// those hold below it, too, and the view keeps the catalog of before. An
+    /// explicit snapshot is read from the versions its restore point tagged,
+    /// which nothing replaces.
+    #[must_use]
+    pub fn history_seen(&self) -> Option<&crate::storage::store_state::SeenState> {
+        self.history_seen.as_ref()
     }
 
     /// Whether this handle may still write.
@@ -1451,6 +1549,12 @@ impl StorageManager {
     /// The manifest or a table version could not be read.
     pub async fn begin_read_cut(&self, writable: bool) -> Result<()> {
         let latest = self.snapshot_manager.load_latest_snapshot().await?;
+        if !writable {
+            // What the first refresh compares with.
+            let restores = latest.as_ref().map_or(0, |manifest| manifest.restores);
+            self.store_states.follow(restores);
+        }
+        self.learn_file_names(latest.iter().flat_map(|manifest| manifest.tables.keys()));
         match latest {
             Some(manifest) if !manifest.tables.is_empty() => {
                 self.read_cut.adopt(&manifest.snapshot_id, manifest.tables);
@@ -1467,16 +1571,115 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Makes the names in the catalog known to the store's file names, for
+    /// types that the replay of the WAL added to it.
+    ///
+    /// A table that the open met under the name of its file has its own name
+    /// from here on, in listings and in the read cut.
+    pub fn learn_names_of_catalog(&self) {
+        let _ = self.learn_file_names([]);
+    }
+
+    /// Makes the names of `tables` and of the catalog known to the store's
+    /// file names, which it returns.
+    ///
+    /// The file of a long name holds a part of it only, so a listing has the
+    /// table by its own name only once that name is known
+    /// ([`table_names::StoredNames`]).
+    pub(crate) fn learn_file_names<'t>(
+        &self,
+        tables: impl IntoIterator<Item = &'t String>,
+    ) -> Arc<table_names::StoredNames> {
+        let files = crate::storage::read_cut::ReadCut::stored_names(Some(&self.read_cut));
+        let schema = self.schema_manager.schema();
+        for label in schema.labels.keys() {
+            let _ = files.table(&table_names::vertex_table_name(label));
+            let _ = files.uid_index(label);
+        }
+        let declared = schema.edge_types.keys().map(String::as_str);
+        for edge_type in declared.chain(schema.schemaless_registry.all_names()) {
+            for direction in ["fwd", "bwd"] {
+                let _ = files.table(&table_names::delta_table_name(edge_type, direction));
+                let _ = files.table(&table_names::adjacency_table_name(edge_type, direction));
+            }
+        }
+        // The keys of index datasets are paths already.
+        for table in tables.into_iter().filter(|t| !is_index_key(t)) {
+            let _ = files.table(table);
+        }
+        files
+    }
+
     /// The newest version of every table and index dataset.
+    ///
+    /// A table listed under the name of its file, for want of its own, is left
+    /// out: a manifest names it once something is written to it by its name.
+    /// Until then it has no rows, as only a crash before its type was saved in
+    /// the catalog leaves one, and what that wrote is undone.
     async fn head_versions(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         let mut versions = std::collections::BTreeMap::new();
         for table in self.head.table_names().await? {
+            if table_names::is_cut(&table) {
+                continue;
+            }
             if let Some(version) = self.head.get_table_version(&table).await? {
                 versions.insert(table, version);
             }
         }
         versions.extend(crate::storage::index_datasets::head_versions(self).await?);
         Ok(versions)
+    }
+
+    /// Empties every table and deletes every index dataset: the recovery of a
+    /// store whose first flush crashed after committing tables and before
+    /// publishing the manifest that would have named them.
+    ///
+    /// No manifest names any of it, so by the read-cut rule none of it was
+    /// ever published, and every row it holds is in the WAL, which only a
+    /// published flush truncates; the caller establishes both before calling
+    /// (`Uni::build`). The WAL replay that follows writes the rows again.
+    /// Leaving the tables as they are would not do: their rows carry versions
+    /// from a counter the replay restarts at 0.
+    ///
+    /// Returns the labels and edge types it emptied, as
+    /// [`Self::reconcile_read_cut`] does, for [`Self::mark_indexes_stale`].
+    ///
+    /// # Errors
+    /// A table could not be read or rewritten, or an index dataset deleted.
+    pub async fn discard_unpublished_first_flush(&self) -> Result<Vec<String>> {
+        let files = self.learn_file_names([]);
+        let mut undone = Vec::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for table in self.head.table_names().await? {
+            if self.head.count_rows(&table, None).await? == 0 {
+                continue;
+            }
+            let schema = self
+                .head
+                .get_table_schema(&table)
+                .await?
+                .ok_or_else(|| anyhow!("table '{table}' has no schema"))?;
+            self.head
+                .replace_table_atomic(&table, Vec::new(), schema)
+                .await?;
+            undone.push(table.clone());
+            affected.extend(indexed_entity_of(&table, &files));
+        }
+        let datasets =
+            crate::storage::index_datasets::reconcile(self, &std::collections::BTreeMap::new())
+                .await?;
+        for key in &datasets {
+            affected.extend(indexed_entity_of(key, &files));
+        }
+        undone.extend(datasets);
+        // The labels were read when the manager was made, from what is gone.
+        self.reload_vid_labels_index().await?;
+        tracing::warn!(
+            undone = ?undone,
+            "discarded a crashed first flush's commits, which no manifest names; \
+             the WAL replays them"
+        );
+        Ok(affected.into_iter().collect())
     }
 
     /// After a writable open's recoveries, before WAL replay: rolls every
@@ -1515,11 +1718,16 @@ impl StorageManager {
             resume
         };
         let Some(manifest) = resume.filter(|m| !m.tables.is_empty()) else {
-            self.read_cut.hold(self.head_versions().await?);
+            let versions = self.head_versions().await?;
+            // A recovery may have published a load since they were read.
+            let vertices = versions.get(table_names::main_vertex_table_name());
+            self.reload_vid_labels_unless_at(vertices.copied()).await?;
+            self.read_cut.hold(versions);
             self.read_cut.start_checking();
             return Ok(Vec::new());
         };
         let target = &manifest.tables;
+        let files = self.learn_file_names(target.keys());
         let mut undone = Vec::new();
         let mut affected = std::collections::BTreeSet::new();
         for table in self.head.table_names().await? {
@@ -1530,7 +1738,7 @@ impl StorageManager {
                 Some(&named) if version > named => {
                     self.head.rollback_table(&table, named).await?;
                     undone.push(format!("{table} v{} to v{named}", version));
-                    affected.extend(indexed_entity_of(&table));
+                    affected.extend(indexed_entity_of(&table, &files));
                 }
                 Some(_) => {}
                 None => {
@@ -1544,14 +1752,14 @@ impl StorageManager {
                             .replace_table_atomic(&table, Vec::new(), schema)
                             .await?;
                         undone.push(format!("{table} (named by no manifest)"));
-                        affected.extend(indexed_entity_of(&table));
+                        affected.extend(indexed_entity_of(&table, &files));
                     }
                 }
             }
         }
         let datasets = crate::storage::index_datasets::reconcile(self, target).await?;
         for key in &datasets {
-            affected.extend(indexed_entity_of(key));
+            affected.extend(indexed_entity_of(key, &files));
         }
         undone.extend(datasets);
         if !undone.is_empty() {
@@ -1565,6 +1773,9 @@ impl StorageManager {
         self.read_cut.adopt(&manifest.snapshot_id, target.clone());
         self.read_cut.hold(self.head_versions().await?);
         self.read_cut.start_checking();
+        // The labels were read when the manager was made, before the rollback.
+        let vertices = target.get(table_names::main_vertex_table_name());
+        self.reload_vid_labels_unless_at(vertices.copied()).await?;
         Ok(affected.into_iter().collect())
     }
 
@@ -1600,6 +1811,80 @@ impl StorageManager {
         Ok(labels)
     }
 
+    /// Makes a read-only handle read what `manifest` names from now on.
+    ///
+    /// The labels of the vertices go with it: a traversal drops the targets
+    /// whose labels the index does not hold, so one left at an earlier version
+    /// hid the relationships of an undeclared type written since. A manifest on
+    /// the other side of a restore, or of a rename or drop of a property, is
+    /// another state of the store: the statements running then fail with
+    /// `UniError::StoreRestored`, and the catalog is that of the new state.
+    ///
+    /// # Errors
+    /// The labels or the catalog could not be read, the writer has not saved the
+    /// catalog yet, or `manifest` belongs to a state that is replaced already;
+    /// the handle then reads as before.
+    pub async fn read_at(&self, manifest: &SnapshotManifest) -> Result<()> {
+        let other_state = self.store_states.is_other(manifest.restores);
+        let catalog = if other_state {
+            let stored = self.schema_manager.stored_schema().await?;
+            // The change of a property saves its catalog after its manifest.
+            // Read before that, the new columns would not be named.
+            if stored.schema_version < manifest.schema_version {
+                anyhow::bail!(
+                    "the catalog of manifest '{}' is not saved yet",
+                    manifest.snapshot_id
+                );
+            }
+            // Nor would they be in the catalog of the change after it.
+            let latest = self.snapshot_manager.load_latest_snapshot().await?;
+            if latest.is_none_or(|latest| latest.restores != manifest.restores) {
+                anyhow::bail!("manifest '{}' was replaced", manifest.snapshot_id);
+            }
+            Some(stored)
+        } else {
+            None
+        };
+        let tables = &manifest.tables;
+        let labels = match tables.get(table_names::main_vertex_table_name()) {
+            // An older binary's manifest: every table at its newest version.
+            None if tables.is_empty() => Some(self.vid_labels_in(self.head.as_ref()).await?),
+            None => Some(crate::storage::vid_labels::VidLabelsIndex::new()),
+            Some(&version) if self.has_settled_labels_at(version) => None,
+            Some(&version) => Some(self.vid_labels_of_manifest(manifest, version).await?),
+        };
+        let id = &manifest.snapshot_id;
+        let index = Arc::clone(&self.vid_labels_index);
+        let states = Arc::clone(&self.store_states);
+        let schema_manager = Arc::clone(&self.schema_manager);
+        let restores = manifest.restores;
+        self.read_cut.at_publish(id, move || {
+            if let Some(labels) = labels {
+                *index.write() = labels;
+            }
+            if let Some(catalog) = catalog {
+                schema_manager.replace_schema(catalog);
+            }
+            if other_state {
+                states.leave();
+            } else {
+                states.follow(restores);
+            }
+        });
+        // No `await` from here to `follow`: no state is served in between.
+        self.read_cut.publish(id, tables.clone());
+        if other_state {
+            self.store_states.forget_replayed();
+            self.store_states.follow(restores);
+        }
+        Ok(())
+    }
+
+    fn has_settled_labels_at(&self, version: u64) -> bool {
+        let index = self.vid_labels_index.read();
+        index.read_at() == Some(version) && index.settled().is_some()
+    }
+
     /// For a read-only handle, at most once per
     /// [`UniConfig::read_cut_refresh`]: re-reads `catalog/latest` and reads at
     /// the manifest it names from now on. A writable handle moves its own cut
@@ -1625,9 +1910,18 @@ impl StorageManager {
             let Some(id) = self.snapshot_manager.latest_snapshot_id().await? else {
                 return Ok(());
             };
+            if self.read_cut.published_id().as_deref() == Some(id.as_str()) {
+                return Ok(());
+            }
+            // One statement moves the cut for all that found it behind, and
+            // never back: the pointer is read again when it is this one's turn.
+            let _one = self.read_cut.publishing().await;
+            let Some(id) = self.snapshot_manager.latest_snapshot_id().await? else {
+                return Ok(());
+            };
             if self.read_cut.published_id().as_deref() != Some(id.as_str()) {
                 let manifest = self.snapshot_manager.load_snapshot(&id).await?;
-                self.read_cut.publish(&id, manifest.tables);
+                self.read_at(&manifest).await?;
             }
             anyhow::Ok(())
         };
@@ -1699,8 +1993,7 @@ impl StorageManager {
     pub async fn scan_id_floor(&self) -> Result<(u64, u64)> {
         use arrow_array::UInt64Array;
         use futures::TryStreamExt;
-        const EPHEMERAL: u64 = 1 << 63;
-        /// One above the largest real id in `column` of `table`, streamed.
+        /// One above the largest id an allocator assigned in `column` of `table`, streamed.
         async fn floor_of(
             backend: &dyn StorageBackend,
             table: &str,
@@ -1722,7 +2015,7 @@ impl StorageManager {
                         continue;
                     };
                     for v in array.iter().flatten() {
-                        if v & EPHEMERAL == 0 {
+                        if v < Vid::ASSIGNED_END {
                             floors[i] = floors[i].max(v.saturating_add(1));
                         }
                     }
@@ -1770,12 +2063,18 @@ impl StorageManager {
             // Separate AdjacencyManager for snapshot isolation (Issue #73):
             // warm() will load only edges visible at the snapshot's HWM.
             // This prevents live DB's CSR (with all edges) from leaking into snapshots.
-            adjacency_manager: Arc::new(AdjacencyManager::new(self.adjacency_manager.max_bytes())),
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                self.adjacency_manager.budget(),
+            )),
             config: self.config.clone(),
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
+            store_states: Arc::clone(&self.store_states),
+            // A fork's tables are its own, and are never replaced.
+            history_seen: self.fork_scope.is_none().then(|| self.store_states.seen()),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             // Registered with the live manager's pins, so semantic compaction
             // keeps the rows this view reads (`Self::begin_compaction_merge`).
@@ -1797,9 +2096,11 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole,
+            pinned_l0: None,
             excluded_versions: Arc::from(snapshot_excluded),
         }
     }
@@ -1813,15 +2114,21 @@ impl StorageManager {
     /// live tables since: semantic compaction folding superseded rows and
     /// edge deltas away, or a table dropped and recreated. The version
     /// ceiling still applies on top.
+    ///
+    /// `catalog` is the view's, a private copy: it names the columns that those
+    /// versions have, whatever is renamed in the live tables later.
     #[must_use]
     pub fn pinned_at_restore_point(
         &self,
         snapshot: SnapshotManifest,
         tables: &std::collections::BTreeMap<String, u64>,
+        catalog: Arc<SchemaManager>,
     ) -> Self {
         let mut view = self.pinned(snapshot);
+        view.schema_manager = catalog;
         if let Some(backend) = self.backend.at_table_versions(tables) {
             view.backend = backend;
+            view.history_seen = None;
             // Its tables are tagged versions compaction cannot change.
             view.pin_guard = None;
             view.history_whole = true;
@@ -1889,7 +2196,10 @@ impl StorageManager {
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::clone(&self.index_build_gate),
+            store_states: Arc::clone(&self.store_states),
+            history_seen: self.history_seen.clone(),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: Some(hwm),
@@ -1909,11 +2219,24 @@ impl StorageManager {
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             bulk_gate: Arc::clone(&self.bulk_gate),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(excluded),
         }
+    }
+
+    /// The storage tier of the transaction snapshot `view`: this manager at
+    /// the snapshot's version ceiling, without the bulk loads it had not seen,
+    /// and with the snapshot's own buffers under its adjacency reads.
+    #[must_use]
+    pub fn pinned_to(&self, view: &crate::runtime::l0_manager::SnapshotView) -> Self {
+        let mut pinned =
+            self.pinned_at_version_excluding(view.started_at_version, &view.unpublished_bulk);
+        pinned.pinned_l0 = Some(view.chain());
+        pinned
     }
 
     /// Construct a fork-scoped clone of this `StorageManager`.
@@ -1962,7 +2285,8 @@ impl StorageManager {
             scope.fork_id(),
         ));
         snapshot_manager.set_write_fence(Arc::clone(&self.write_fence));
-        Self {
+        let datasets = scope.fork_info();
+        let fork = Self {
             requires_adjacency_revalidation: self.requires_adjacency_revalidation,
             base_uri: self.base_uri.clone(),
             fs_root: self.fs_root.clone(),
@@ -1971,12 +2295,17 @@ impl StorageManager {
             store: self.store.clone(),
             schema_manager: merged_schema,
             snapshot_manager,
-            adjacency_manager: Arc::new(AdjacencyManager::new(self.adjacency_manager.max_bytes())),
+            adjacency_manager: Arc::new(AdjacencyManager::with_budget(
+                self.adjacency_manager.budget(),
+            )),
             config: self.config.clone(),
             cardinality: self.cardinality.clone(),
             compaction_status: Arc::new(Mutex::new(CompactionStatus::default())),
             index_build_gate: Arc::new(tokio::sync::RwLock::new(())),
+            store_states: Arc::clone(&self.store_states),
+            history_seen: self.history_seen.clone(),
             compaction_cancel: tokio_util::sync::CancellationToken::new(),
+            compaction_wake: Arc::new(tokio::sync::Notify::new()),
             flush_in_progress: std::sync::atomic::AtomicUsize::new(0),
             pinned_snapshot: None,
             pinned_version_hwm: None,
@@ -1997,18 +2326,41 @@ impl StorageManager {
             // the parent's reach it (review H1/L2). The clone is copy-on-write
             // by shard, so taking it costs no pass over the index. The snapshot
             // is taken after flush-before-branch so inherited labels (#99) are
-            // preserved.
+            // preserved. It is right only while neither the parent nor the fork
+            // has flushed since the fork point: `UniInner::at_fork` reads the
+            // labels again otherwise.
             vid_labels_index: Arc::new(parking_lot::RwLock::new(
                 self.vid_labels_index.read().clone(),
             )),
+            vid_labels_passes: Arc::clone(&self.vid_labels_passes),
             plugin_registry: self.plugin_registry.clone(),
             // A fork stamps versions from its own counter, so the primary's
             // hidden versions mean nothing here, and the fork's loads must not
             // hide primary rows.
             bulk_gate: Arc::new(crate::storage::bulk_gate::BulkVisibilityGate::new()),
             history_whole: true,
+            pinned_l0: None,
             excluded_versions: Arc::from(Vec::new()),
-        }
+        };
+        fork.learn_file_names(datasets.datasets.keys());
+        fork
+    }
+
+    /// The refusal of a write to a label that plugin label storage serves.
+    ///
+    /// Reads of such a label come from the plugin (`Storage::read_batch`), so a
+    /// row written to native storage could never be read back once flushed.
+    /// Writes are refused instead of accepted and lost. `None` when no label
+    /// in `labels` is plugin-served.
+    pub fn plugin_storage_write_refusal<'l>(
+        &self,
+        labels: impl IntoIterator<Item = &'l str>,
+    ) -> Option<uni_common::UniError> {
+        let registry = self.plugin_registry.as_ref()?;
+        labels
+            .into_iter()
+            .find(|l| registry.lookup_label_storage(l).is_some())
+            .map(uni_common::UniError::plugin_storage_write)
     }
 
     /// Borrow the plugin registry used for registry-dispatched CRDT merges.
@@ -2046,25 +2398,30 @@ impl StorageManager {
     }
 
     /// Tables whose Arrow schema is derived from `entity`'s declared
-    /// properties.
+    /// properties, stored or not.
     ///
-    /// A vertex label owns one table. An edge type owns *both* delta
+    /// A declared vertex label owns one table. An edge type owns *both* delta
     /// directions: `PropertyManager` only ever updates through `fwd`, but
     /// `bwd` carries the same property columns and its `get_arrow_schema`
     /// would disagree with the stored table if it were skipped.
+    ///
+    /// The catalog keys properties by name alone, so a label and an edge type
+    /// of one name have the same ones, and the tables of both are named. The
+    /// delta tables are, declared or not: a flush gives those of a schemaless
+    /// type the columns of a label of its name.
     pub fn property_tables_for(&self, entity: &str) -> Vec<String> {
         use crate::backend::table_names::{delta_table_name, vertex_table_name};
-        let schema = self.schema_manager().schema();
-        if schema.labels.contains_key(entity) {
-            vec![vertex_table_name(entity)]
-        } else if schema.edge_types.contains_key(entity) {
-            vec![
-                delta_table_name(entity, "fwd"),
-                delta_table_name(entity, "bwd"),
-            ]
-        } else {
-            Vec::new()
+        let is_label = self
+            .schema_manager()
+            .schema()
+            .resolve_label(entity)
+            .is_some();
+        let mut tables = Vec::with_capacity(3);
+        if is_label {
+            tables.push(vertex_table_name(entity));
         }
+        tables.extend(["fwd", "bwd"].map(|direction| delta_table_name(entity, direction)));
+        tables
     }
 
     /// Rows that already exist for `entity`, flushed or not.
@@ -2083,6 +2440,8 @@ impl StorageManager {
     ) -> anyhow::Result<usize> {
         let backend = self.head_backend();
         let mut total = l0.entity_count(entity);
+        // The nodes and the relationships of the name, for they share its
+        // properties; relationships written schemaless are in delta tables too.
         for table in self.property_tables_for(entity) {
             if backend.table_exists(&table).await? {
                 total += backend.count_rows(&table, None).await?;
@@ -2090,9 +2449,10 @@ impl StorageManager {
         }
         // A label's schemaless rows live only in the main table until the
         // label is declared and backfilled (#304), so a label populated
-        // schemalessly and flushed has no label table to count yet.
-        let schema = self.schema_manager.schema();
-        if total == 0 && !schema.edge_types.contains_key(entity) {
+        // schemalessly and flushed has no label table to count yet. Also when
+        // an edge type of the name is declared: the label would inherit the
+        // `NOT NULL` with the property.
+        if total == 0 {
             let main = table_names::main_vertex_table_name();
             if backend.table_exists(main).await? {
                 let carries = FilterExpr::array_contains("labels", Scalar::Str(entity.to_string()));
@@ -2102,12 +2462,16 @@ impl StorageManager {
         Ok(total)
     }
 
-    /// The nullability to record for a property being *added* to `entity`.
+    /// The stored nullability for a property being *added* to `entity`.
     ///
     /// A `NOT NULL` property cannot be satisfied by rows that already exist --
-    /// they have no value for it. It is recorded as nullable instead, with a
-    /// warning, so the catalog matches what the data can support; `NOT NULL`
-    /// is still enforced forward, at write time. Only for a property the
+    /// they have no value for it. Its column is stored nullable instead, and
+    /// the caller records the declaration as
+    /// [`PropertyMeta::required_for_writes`](uni_common::core::schema::PropertyMeta::required_for_writes)
+    /// (`SchemaDraft::set_required_for_writes`), so `NOT NULL` is enforced on
+    /// every write after the declaration while the existing rows keep `null`.
+    /// Returns `true` for a nullable column: either declared nullable, or
+    /// declared `NOT NULL` over existing rows. Only for a property the
     /// catalog does not hold yet: rewriting the declaration of one it already
     /// holds is what made unchanged re-declarations collide (#286).
     ///
@@ -2128,12 +2492,12 @@ impl StorageManager {
         if rows == 0 {
             return Ok(false);
         }
-        tracing::warn!(
+        tracing::info!(
             entity,
             property,
             rows,
-            "declaring a NOT NULL property on a populated entity; \
-             recording it as nullable because existing rows have no value"
+            "declaring a NOT NULL property on a populated entity: existing rows \
+             keep no value (stored nullable), new writes must supply it"
         );
         Ok(true)
     }
@@ -2183,7 +2547,7 @@ impl StorageManager {
     /// Propagates scan, decode and write failures.
     pub async fn backfill_declared_label(&self, label: &str) -> Result<usize> {
         let schema = self.schema_manager.schema();
-        if !schema.labels.contains_key(label) {
+        if schema.resolve_label(label).is_none() {
             return Ok(0);
         }
         let backend = self.head_backend();
@@ -2330,9 +2694,8 @@ impl StorageManager {
         // UID mappings for the live rows, stamped with each row's own
         // version, as the flush that would have written them stamps its own.
         #[cfg(feature = "lance-backend")]
-        if !live_rows.is_empty()
-            && let Ok(uid_index) = self.uid_index(label)
-        {
+        if !live_rows.is_empty() {
+            let uid_index = self.uid_index(label)?;
             let props_by_vid: HashMap<Vid, &uni_common::Properties> = vertices
                 .iter()
                 .zip(&deleted)
@@ -2365,6 +2728,20 @@ impl StorageManager {
         Ok(copied)
     }
 
+    /// The properties `label`, not declared yet, gets with its declaration
+    /// from the edge type of the same name; empty for a declared label.
+    #[must_use]
+    pub fn inherited_by_new_label(&self, label: &str) -> Vec<(String, uni_common::DataType)> {
+        let schema = self.schema_manager.schema();
+        if schema.resolve_label(label).is_some() {
+            return Vec::new();
+        }
+        let shared = schema.properties.get(label).into_iter().flatten();
+        shared
+            .map(|(name, meta)| (name.clone(), meta.r#type.clone()))
+            .collect()
+    }
+
     /// Record that `label` is being declared and its backfill has not yet
     /// completed (#304).
     ///
@@ -2375,15 +2752,30 @@ impl StorageManager {
     /// the next open; [`Self::clear_label_backfill_marker`] retires the marker
     /// once the backfill and the catalog save have both completed.
     ///
-    /// A no-op on a fork-scoped manager. A fork persists its schema only
+    /// No marker on a fork-scoped manager. A fork persists its schema only
     /// through its overlay, which its declaration path writes after the
     /// backfill, so ordering alone covers it.
     ///
+    /// A label with the name of a declared edge type gets that type's
+    /// properties, which its nodes were not held to so far. Their values are
+    /// checked and converted here, as those of the properties the declaration
+    /// itself adds are, so the caller must have flushed them
+    /// ([`Self::inherited_by_new_label`] tells whether there is a need).
+    ///
     /// # Errors
     ///
-    /// Propagates the object-store write failure.
+    /// [`uni_common::UniError::DeclaredTypeConflict`] when a node holds a value
+    /// that a property of the edge type cannot. Otherwise propagates scan
+    /// failures and the object-store write failure.
     pub async fn mark_label_backfill_pending(&self, label: &str) -> Result<()> {
         use object_store::ObjectStoreExt;
+        let inherited = self.inherited_by_new_label(label);
+        if !inherited.is_empty() {
+            self.check_values(label, &inherited, &[], true).await?;
+            self.convert_main_table_values(label, DeclaredEntity::Label, &inherited)
+                .await?;
+            self.publish_cut().await?;
+        }
         if self.fork_scope.is_some() {
             return Ok(());
         }
@@ -2396,7 +2788,8 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Retire the marker [`Self::mark_label_backfill_pending`] wrote.
+    /// Retire the marker [`Self::mark_label_backfill_pending`] wrote, and one
+    /// that an earlier release left.
     ///
     /// # Errors
     ///
@@ -2406,10 +2799,14 @@ impl StorageManager {
         if self.fork_scope.is_some() {
             return Ok(());
         }
-        match self.store.delete(&label_backfill_marker_path(label)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+        let old = old_label_backfill_marker_path(label);
+        for path in old.into_iter().chain([label_backfill_marker_path(label)]) {
+            match self.store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
     }
 
     /// Finish every label backfill a crash interrupted (#304).
@@ -2447,7 +2844,7 @@ impl StorageManager {
             let label = String::from_utf8(bytes.to_vec()).map_err(|e| {
                 anyhow!("label backfill marker {} is not UTF-8: {e}", meta.location)
             })?;
-            if self.schema_manager.schema().labels.contains_key(&label) {
+            if self.schema_manager.schema().resolve_label(&label).is_some() {
                 match self.backfill_declared_label(&label).await {
                     Ok(rows) => {
                         tracing::warn!(
@@ -2469,7 +2866,8 @@ impl StorageManager {
                     }
                 }
             }
-            self.clear_label_backfill_marker(&label).await?;
+            // Wherever a release put it.
+            self.store.delete(&meta.location).await?;
         }
         Ok(recovered)
     }
@@ -2507,7 +2905,6 @@ impl StorageManager {
         kind: DeclaredEntity,
         properties: &[(String, uni_common::DataType)],
     ) -> Result<()> {
-        use crate::storage::declared_values::check_value;
         // A property the catalog already declares had its values checked
         // when it was declared, and they live in its typed column; re-running
         // the check for an unchanged re-declaration (the register-on-every-
@@ -2521,10 +2918,29 @@ impl StorageManager {
                 .cloned()
                 .collect()
         };
-        let properties = properties.as_slice();
         if properties.is_empty() {
             return Ok(());
         }
+        // A relationship's rows sit in both delta directions; one is read.
+        let mut tables = self.property_tables_for(entity);
+        tables.retain(|table| *table != table_names::delta_table_name(entity, "bwd"));
+        let undeclared_label = kind == DeclaredEntity::Label
+            && self.schema_manager.schema().resolve_label(entity).is_none();
+        self.check_values(entity, &properties, &tables, undeclared_label)
+            .await
+    }
+
+    /// Refuses `properties` when a value held for one of them does not fit: in
+    /// the overflow of `tables`, which are `entity`'s own, and with
+    /// `main_nodes` in the main table's nodes that carry the label.
+    async fn check_values(
+        &self,
+        entity: &str,
+        properties: &[(String, uni_common::DataType)],
+        tables: &[String],
+        main_nodes: bool,
+    ) -> Result<()> {
+        use crate::storage::declared_values::check_value;
         let backend = self.head_backend();
         // Per property: (count, first offender as (id, value)).
         let mut conflicts: Vec<(usize, Option<(String, uni_common::Value)>)> =
@@ -2537,52 +2953,49 @@ impl StorageManager {
             }
         };
 
-        // A relationship's rows sit in both delta directions; one is read.
-        let tables = self.declaration_tables(entity, kind);
-        if !tables.is_empty() {
-            for table in tables.iter().take(1) {
-                if !backend.table_exists(table).await? {
+        for table in tables {
+            if !backend.table_exists(table).await? {
+                continue;
+            }
+            let is_vertex_table = table == &table_names::vertex_table_name(entity);
+            let id_column = if is_vertex_table { "_vid" } else { "eid" };
+            let batches = backend
+                .scan(
+                    ScanRequest::all(table)
+                        .with_columns(vec![id_column.to_string(), "overflow_json".to_string()]),
+                )
+                .await?;
+            for batch in &batches {
+                let ids = batch
+                    .column_by_name(id_column)
+                    .and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
+                let overflow = batch
+                    .column_by_name("overflow_json")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
+                if overflow.is_none() {
                     continue;
                 }
-                let is_vertex_table = table == &table_names::vertex_table_name(entity);
-                let id_column = if is_vertex_table { "_vid" } else { "eid" };
-                let batches = backend
-                    .scan(
-                        ScanRequest::all(table)
-                            .with_columns(vec![id_column.to_string(), "overflow_json".to_string()]),
-                    )
-                    .await?;
-                for batch in &batches {
-                    let ids = batch
-                        .column_by_name(id_column)
-                        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
-                    let overflow = batch
-                        .column_by_name("overflow_json")
-                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
-                    if overflow.is_none() {
-                        continue;
-                    }
-                    for row in 0..batch.num_rows() {
-                        for (i, (name, declared)) in properties.iter().enumerate() {
-                            let Some(bytes) =
-                                crate::runtime::columnar_scan::extract_from_overflow_blob(
-                                    overflow, row, name,
-                                )?
-                            else {
-                                continue;
-                            };
-                            let value = uni_common::cypher_value_codec::decode(&bytes)
-                                .map_err(|e| anyhow!("corrupt overflow value: {e}"))?;
-                            if !check_value(name, declared, &value) {
-                                let id = ids.map_or(0, |a| a.value(row));
-                                let kind = if is_vertex_table { "vid" } else { "eid" };
-                                note(i, format!("{kind} {id}"), &value);
-                            }
+                for row in 0..batch.num_rows() {
+                    for (i, (name, declared)) in properties.iter().enumerate() {
+                        let Some(bytes) =
+                            crate::runtime::columnar_scan::extract_from_overflow_blob(
+                                overflow, row, name,
+                            )?
+                        else {
+                            continue;
+                        };
+                        let value = uni_common::cypher_value_codec::decode(&bytes)
+                            .map_err(|e| anyhow!("corrupt overflow value: {e}"))?;
+                        if !check_value(name, declared, &value) {
+                            let id = ids.map_or(0, |a| a.value(row));
+                            let kind = if is_vertex_table { "vid" } else { "eid" };
+                            note(i, format!("{kind} {id}"), &value);
                         }
                     }
                 }
             }
-        } else if kind == DeclaredEntity::Label {
+        }
+        if main_nodes {
             let latest = MainVertexDataset::find_label_latest_rows(
                 backend,
                 entity,
@@ -2660,33 +3073,19 @@ impl StorageManager {
         if properties.is_empty() {
             return Ok(());
         }
-        let kind = if self.schema_manager.schema().edge_types.contains_key(entity) {
-            DeclaredEntity::EdgeType
-        } else {
-            DeclaredEntity::Label
+        let kind = {
+            let schema = self.schema_manager.schema();
+            let is_label = schema.resolve_label(entity).is_some();
+            if !is_label && schema.resolve_edge_type(entity).is_some() {
+                DeclaredEntity::EdgeType
+            } else {
+                DeclaredEntity::Label
+            }
         };
         // Before anything changes: a refused declaration leaves storage as it was.
         self.check_declared_values(entity, kind, properties).await?;
         self.widen_for_checked_properties(entity, kind, properties)
             .await
-    }
-
-    /// The tables a declaration of `entity`'s properties widens and promotes
-    /// from: the entity's own tables once declared (see
-    /// [`Self::property_tables_for`]); for an edge type not yet declared, the
-    /// delta tables its schemaless relationships were flushed to, which keep
-    /// serving it once declared; for a label not yet declared, none -- its
-    /// rows are backfilled into a new table instead
-    /// ([`Self::backfill_declared_label`]).
-    fn declaration_tables(&self, entity: &str, kind: DeclaredEntity) -> Vec<String> {
-        let tables = self.property_tables_for(entity);
-        if !tables.is_empty() || kind == DeclaredEntity::Label {
-            return tables;
-        }
-        vec![
-            table_names::delta_table_name(entity, "fwd"),
-            table_names::delta_table_name(entity, "bwd"),
-        ]
     }
 
     /// Rewrite the main-table copies of `entity`'s values for newly declared
@@ -2703,7 +3102,9 @@ impl StorageManager {
     /// in place by `(id, _version)`, and only when a value changes; older
     /// versions keep the form they were written in.
     ///
-    /// Primary only, as for the promotion out of `overflow_json`.
+    /// Primary only, as for the promotion out of `overflow_json`. Both main
+    /// tables where nodes and relationships share the name and so the
+    /// properties; see [`DeclaredEntity`] for `kind`.
     ///
     /// # Errors
     ///
@@ -2715,10 +3116,34 @@ impl StorageManager {
         kind: DeclaredEntity,
         properties: &[(String, uni_common::DataType)],
     ) -> Result<usize> {
-        use crate::storage::declared_values::coerce;
         if properties.is_empty() || self.fork_scope.is_some() {
             return Ok(0);
         }
+        let schema = self.schema_manager.schema();
+        let mut converted = 0;
+        if kind == DeclaredEntity::Label || schema.resolve_label(entity).is_some() {
+            converted += self
+                .convert_main_rows(entity, DeclaredEntity::Label, properties)
+                .await?;
+        }
+        // A name no relationship was written under needs no scan for them.
+        if kind == DeclaredEntity::EdgeType || schema.edge_type_id_unified(entity).is_some() {
+            converted += self
+                .convert_main_rows(entity, DeclaredEntity::EdgeType, properties)
+                .await?;
+        }
+        Ok(converted)
+    }
+
+    /// [`Self::convert_main_table_values`] in the one main table that holds
+    /// the rows of `kind`.
+    async fn convert_main_rows(
+        &self,
+        entity: &str,
+        kind: DeclaredEntity,
+        properties: &[(String, uni_common::DataType)],
+    ) -> Result<usize> {
+        use crate::storage::declared_values::coerce;
         let backend = self.head_backend();
         let convert = |props: &uni_common::Properties| -> Result<Option<uni_common::Properties>> {
             let mut out = props.clone();
@@ -2890,8 +3315,14 @@ impl StorageManager {
         // safe ahead of the catalog.
         self.convert_main_table_values(entity, kind, properties)
             .await?;
-        let mut tables = self.declaration_tables(entity, kind);
-        if self.property_tables_for(entity).is_empty() {
+        // Without the table of a label not declared yet: its rows are
+        // backfilled into a new one (`backfill_declared_label`).
+        let mut tables = self.property_tables_for(entity);
+        let undeclared = {
+            let schema = self.schema_manager.schema();
+            schema.resolve_label(entity).is_none() && schema.resolve_edge_type(entity).is_none()
+        };
+        if undeclared {
             // An undeclared edge type's delta tables exist only if its
             // relationships were ever flushed.
             let mut existing = Vec::with_capacity(tables.len());
@@ -3024,19 +3455,6 @@ impl StorageManager {
         &self.base_uri
     }
 
-    pub fn get_edge_version_by_id(&self, edge_type_id: u32) -> Option<u64> {
-        let schema = self.schema_manager.schema();
-        let name = schema.edge_type_name_by_id(edge_type_id)?;
-        self.pinned_snapshot
-            .as_ref()
-            .and_then(|s| s.edges.get(name).map(|es| es.lance_version))
-            // The flush path stamps `lance_version: 0` ("LanceDB tables don't
-            // expose Lance version directly") — 0 is a stub sentinel, not a
-            // real dataset version. Returning it would route adjacency reads
-            // through `checkout_version(0)` (the empty initial version).
-            .filter(|v| *v != 0)
-    }
-
     /// Returns the version high-water mark from the pinned snapshot or the
     /// transaction-level version pin, if present.
     ///
@@ -3129,11 +3547,127 @@ impl StorageManager {
 
     /// The committed neighbours of `vid` this view sees: the adjacency
     /// manager's, filtered by [`Self::edge_visibility`] when the view is
-    /// pinned.
+    /// pinned, with a transaction's pinned buffers laid over them.
     ///
     /// Excludes a transaction's own uncommitted edges, which live in its
     /// private L0 buffer; callers holding one overlay it on top.
+    ///
+    /// `reader` is the caller's leases from warming `edge_type` along
+    /// `direction`; debug builds assert one covers the CSR read (see
+    /// [`crate::storage::adjacency_budget::CsrLeaseHolder`]).
     pub fn neighbors(
+        &self,
+        vid: uni_common::core::id::Vid,
+        edge_type: u32,
+        direction: crate::storage::direction::Direction,
+        reader: &dyn crate::storage::adjacency_budget::CsrLeaseHolder,
+    ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
+        match self.edge_visibility() {
+            Some(visibility) => {
+                let neighbors = self.adjacency_manager.get_neighbors_visible(
+                    vid,
+                    edge_type,
+                    direction,
+                    &visibility,
+                    reader,
+                );
+                self.overlay_pinned_edges(vid, edge_type, direction, neighbors)
+            }
+            None => self
+                .adjacency_manager
+                .get_neighbors(vid, edge_type, direction, reader),
+        }
+    }
+
+    /// Adds the edges of the buffers this view was pinned with to `neighbors`,
+    /// read from the shared adjacency manager.
+    ///
+    /// The manager lists an edge under the versions storage gives it, and
+    /// storage never learns the version of a state that was replaced before
+    /// its flush: an edge created before the pin, unflushed, and updated or
+    /// deleted after it is written once, at the later version, and would be
+    /// missing here as soon as the manager reads it back from storage. The
+    /// pinned buffers still hold it as the transaction saw it.
+    fn overlay_pinned_edges(
+        &self,
+        vid: uni_common::core::id::Vid,
+        edge_type: u32,
+        direction: crate::storage::direction::Direction,
+        mut neighbors: Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)>,
+    ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
+        use crate::storage::direction::Direction;
+        use uni_common::graph::simple_graph::Direction as SimpleDirection;
+
+        let Some(chain) = &self.pinned_l0 else {
+            return neighbors;
+        };
+        let from_storage = neighbors.len();
+        for (age, layer) in chain.newest_first().enumerate() {
+            let first = neighbors.len();
+            let l0 = layer.read();
+            for &dir in direction.expand() {
+                let simple = match dir {
+                    Direction::Incoming => SimpleDirection::Incoming,
+                    _ => SimpleDirection::Outgoing,
+                };
+                for edge in l0.graph.neighbors(vid, simple) {
+                    if edge.edge_type == edge_type && !l0.is_tombstoned(edge.eid) {
+                        let neighbor = match simple {
+                            SimpleDirection::Outgoing => edge.dst_vid,
+                            SimpleDirection::Incoming => edge.src_vid,
+                        };
+                        neighbors.push((neighbor, edge.eid));
+                    }
+                }
+            }
+            drop(l0);
+            // The newest buffer that knows an edge decides.
+            if neighbors.len() > first {
+                for newer in chain.newest_first().take(age) {
+                    let newer = newer.read();
+                    let mut index = 0;
+                    neighbors.retain(|&(_, eid)| {
+                        index += 1;
+                        index <= first || !newer.is_tombstoned(eid)
+                    });
+                }
+            }
+        }
+        if neighbors.len() > from_storage {
+            // The order and uniqueness the adjacency manager promises.
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+        neighbors
+    }
+
+    /// Adds to `out` the endpoints, along `direction`, of every edge of
+    /// `edge_types` in the buffers this view was pinned with: the vertices
+    /// [`Self::neighbors`] can return a neighbor for only because of them.
+    pub fn collect_pinned_edge_sources(
+        &self,
+        edge_types: &[u32],
+        direction: crate::storage::direction::Direction,
+        out: &mut std::collections::HashSet<uni_common::core::id::Vid>,
+    ) {
+        let Some(chain) = &self.pinned_l0 else {
+            return;
+        };
+        for layer in chain.newest_first() {
+            crate::runtime::l0_visibility::collect_l0_edge_sources(
+                &layer.read(),
+                edge_types,
+                direction,
+                out,
+            );
+        }
+    }
+
+    /// [`Self::neighbors`] with no lease required: whatever Main CSR is cached
+    /// plus the overlay, which may lack edges in storage. For probes whose
+    /// "not found" means "inconclusive" (see
+    /// [`AdjacencyManager::get_neighbors_best_effort`]).
+    pub fn neighbors_best_effort(
         &self,
         vid: uni_common::core::id::Vid,
         edge_type: u32,
@@ -3141,12 +3675,17 @@ impl StorageManager {
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         match self.edge_visibility() {
             Some(visibility) => {
-                self.adjacency_manager
-                    .get_neighbors_visible(vid, edge_type, direction, &visibility)
+                let neighbors = self.adjacency_manager.get_neighbors_visible_best_effort(
+                    vid,
+                    edge_type,
+                    direction,
+                    &visibility,
+                );
+                self.overlay_pinned_edges(vid, edge_type, direction, neighbors)
             }
             None => self
                 .adjacency_manager
-                .get_neighbors(vid, edge_type, direction),
+                .get_neighbors_best_effort(vid, edge_type, direction),
         }
     }
 
@@ -3204,15 +3743,17 @@ impl StorageManager {
     /// Build a filter expression that excludes soft-deleted rows and optionally
     /// includes a user-provided filter.
     ///
-    /// The user filter stays [`FilterExpr::Raw`] — it is opaque text nothing in
-    /// the engine parses, so only the visibility half can be structured.
-    fn build_active_filter(user_filter: Option<&str>) -> FilterExpr {
-        match user_filter {
-            Some(expr) => {
-                FilterExpr::all([FilterExpr::Raw(expr.to_string()), FilterExpr::not_deleted()])
+    /// # Errors
+    ///
+    /// Refuses a user filter that is not one expression
+    /// ([`FilterExpr::from_text`]).
+    fn build_active_filter(user_filter: Option<&str>) -> Result<FilterExpr> {
+        Ok(match user_filter {
+            Some(text) => {
+                FilterExpr::all([FilterExpr::from_text(text)?, FilterExpr::not_deleted()])
             }
             None => FilterExpr::not_deleted(),
-        }
+        })
     }
 
     pub fn store(&self) -> Arc<dyn ObjectStore> {
@@ -3245,8 +3786,55 @@ impl StorageManager {
                 .await?;
             stats.absorb(&report);
             self.head.invalidate_cache(table);
+            self.record_unoptimized_indexes(table, &report.failed_indexes)
+                .await;
         }
         Ok(())
+    }
+
+    /// Records the indexes an optimize of `table` could not bring up to date
+    /// `Stale`, so that a rebuild picks them up. Searches read them as before:
+    /// the storage engine scans the rows an index does not cover.
+    ///
+    /// Only the catalog's own indexes: the default ones have no entry, and the
+    /// backend has logged them. A failure to record is logged; the optimize
+    /// itself is done. On a fork nothing is recorded: the table optimized is
+    /// primary's, whose catalog a fork never saves.
+    async fn record_unoptimized_indexes(&self, table: &str, failed: &[String]) {
+        use uni_common::core::schema::{IndexDefinition, IndexStatus};
+        if failed.is_empty() || self.fork_scope.is_some() {
+            return;
+        }
+        let schema = self.schema_manager.schema();
+        let mut recorded = false;
+        for idx in &schema.indexes {
+            if table_names::vertex_table_name(idx.label()) != table
+                || idx.metadata().status != IndexStatus::Online
+            {
+                continue;
+            }
+            let hit = match idx {
+                // A keyed index is one storage index for each key column.
+                IndexDefinition::Scalar(config) => config
+                    .physical_index_names()
+                    .iter()
+                    .any(|name| failed.contains(name)),
+                other => failed.iter().any(|name| name == other.name()),
+            };
+            if !hit {
+                continue;
+            }
+            match self
+                .schema_manager
+                .update_index_metadata(idx.name(), |meta| meta.status = IndexStatus::Stale)
+            {
+                Ok(()) => recorded = true,
+                Err(e) => log::warn!("Could not record index '{}' STALE: {e}", idx.name()),
+            }
+        }
+        if recorded && let Err(e) = self.schema_manager.save().await {
+            log::warn!("Could not save the STALE status of indexes of '{table}': {e}");
+        }
     }
 
     /// Every table the schema owns: vertex tables, per-edge-type delta and
@@ -3531,26 +4119,58 @@ impl StorageManager {
                         log::info!("Background compaction cancelled");
                         break;
                     }
-                    _ = interval.tick() => {
-                        if let Err(e) = self.update_compaction_status().await {
-                            log::error!("Failed to update compaction status: {}", e);
-                            continue;
-                        }
-
-                        if let Some(task) = self.pick_compaction_task() {
-                            log::info!("Triggering background compaction: {:?}", task);
-                            match Self::execute_compaction(Arc::clone(&self), task).await {
-                                Ok(_) => {}
-                                Err(e) if is_compaction_cancelled(&e) => {
-                                    log::info!("{e}");
-                                }
-                                Err(e) => log::error!("Compaction failed: {}", e),
-                            }
-                        }
-                    }
+                    _ = interval.tick() => self.run_scheduled_compaction().await,
+                    // A flush reached `max_l1_runs`: the throttle may be
+                    // holding writes for this pass, so it does not wait for
+                    // the next tick.
+                    () = self.compaction_wake.notified() => self.run_scheduled_compaction().await,
                 }
             }
         })
+    }
+
+    /// One check of the background compaction task: refresh the status and
+    /// run the pass it calls for, if any.
+    async fn run_scheduled_compaction(self: &Arc<Self>) {
+        if let Err(e) = self.update_compaction_status().await {
+            log::error!("Failed to update compaction status: {}", e);
+            return;
+        }
+        if let Some(task) = self.pick_compaction_task() {
+            log::info!("Triggering background compaction: {:?}", task);
+            match Self::execute_compaction(Arc::clone(self), task).await {
+                Ok(_) => {}
+                Err(e) if is_compaction_cancelled(&e) => {
+                    log::info!("{e}");
+                }
+                Err(e) => log::error!("Compaction failed: {}", e),
+            }
+        }
+    }
+
+    /// Counts one more flush generation (`l1_runs`) and, when that reaches
+    /// `compaction.max_l1_runs`, wakes the background compaction task at
+    /// once.
+    ///
+    /// The write throttle delays writes from `throttle.soft_limit`
+    /// generations on and stops them at `throttle.hard_limit` until a pass
+    /// folds the generations. Left to the task's `check_interval` timer
+    /// (10 s by default), frequent flushes crossed both limits long before
+    /// the next tick and every write waited for it.
+    ///
+    /// # Errors
+    ///
+    /// The compaction status lock is poisoned.
+    pub fn note_flush_generation(&self) -> Result<()> {
+        let runs = {
+            let mut status = acquire_mutex(&self.compaction_status, "compaction_status")?;
+            status.l1_runs += 1;
+            status.l1_runs
+        };
+        if self.config.compaction.enabled && runs >= self.config.compaction.max_l1_runs {
+            self.compaction_wake.notify_one();
+        }
+        Ok(())
     }
 
     async fn update_compaction_status(&self) -> Result<()> {
@@ -3565,7 +4185,9 @@ impl StorageManager {
                 if !backend.table_exists(&tbl_name).await? {
                     continue;
                 }
-                let row_count = backend.count_rows(&tbl_name, None).await.unwrap_or(0);
+                // A table that cannot be read fails the refresh, which keeps
+                // the last status; counting it as empty hid its backlog.
+                let row_count = backend.count_rows(&tbl_name, None).await?;
                 if row_count == 0 {
                     continue;
                 }
@@ -3574,9 +4196,7 @@ impl StorageManager {
                 // Query oldest _created_at for age tracking
                 let request =
                     ScanRequest::all(&tbl_name).with_columns(vec!["_created_at".to_string()]);
-                let Ok(batches) = backend.scan(request).await else {
-                    continue;
-                };
+                let batches = backend.scan(request).await?;
                 for batch in batches {
                     let Some(col) = batch
                         .column_by_name("_created_at")
@@ -3741,8 +4361,10 @@ impl StorageManager {
                 "bwd" => Direction::Incoming,
                 _ => continue,
             };
-            if let Some(etid) = schema.edge_type_id_unified_case_insensitive(&info.edge_type)
-                && let Err(e) = am.warm(&this, etid, direction, None).await
+            // The lease is dropped at once: nothing reads the CSR here, and
+            // the cache may evict it like any other.
+            if let Some(etid) = schema.edge_type_id_unified(&info.edge_type)
+                && let Err(e) = am.warm(&this, etid, direction, None).await.map(drop)
             {
                 log::warn!(
                     "Failed to re-warm adjacency for {}/{}: {}",
@@ -3772,6 +4394,8 @@ impl StorageManager {
             {
                 stats.absorb(&report);
                 backend.invalidate_cache(&table);
+                this.record_unoptimized_indexes(&table, &report.failed_indexes)
+                    .await;
             }
         }
 
@@ -3827,12 +4451,15 @@ impl StorageManager {
     ///
     /// Builds the Main CSR from L2 adjacency + L1 delta data in storage.
     /// Called lazily on first access per edge type or at startup.
+    ///
+    /// Returns a lease on the built CSR; hold it for as long as the CSR is read
+    /// (see [`crate::storage::adjacency_budget`]).
     pub async fn warm_adjacency(
         &self,
         edge_type_id: u32,
         direction: crate::storage::direction::Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::storage::adjacency_budget::CsrLease> {
         self.adjacency_manager
             .warm(self, edge_type_id, direction, version)
             .await
@@ -3842,12 +4469,14 @@ impl StorageManager {
     ///
     /// Uses double-checked locking to ensure only one concurrent warm() per
     /// (edge_type, direction) key. Subsequent callers wait for the first to complete.
+    ///
+    /// Returns a lease on the CSR; hold it for as long as the CSR is read.
     pub async fn warm_adjacency_coalesced(
         &self,
         edge_type_id: u32,
         direction: crate::storage::direction::Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::storage::adjacency_budget::CsrLease> {
         self.adjacency_manager
             .warm_coalesced(self, edge_type_id, direction, version)
             .await
@@ -3905,16 +4534,18 @@ impl StorageManager {
         self.adjacency_manager.has_csr(edge_type_id, direction)
     }
 
-    /// Get neighbors at a specific version for snapshot queries.
+    /// Get neighbors at a specific version for snapshot queries; `reader`
+    /// as for [`Self::neighbors`].
     pub fn get_neighbors_at_version(
         &self,
         vid: uni_common::core::id::Vid,
         edge_type: u32,
         direction: crate::storage::direction::Direction,
         version: u64,
+        reader: &dyn crate::storage::adjacency_budget::CsrLeaseHolder,
     ) -> Vec<(uni_common::core::id::Vid, uni_common::core::id::Eid)> {
         self.adjacency_manager
-            .get_neighbors_at_version(vid, edge_type, direction, version)
+            .get_neighbors_at_version(vid, edge_type, direction, version, reader)
     }
 
     /// Get the storage backend.
@@ -3978,7 +4609,11 @@ impl StorageManager {
     /// Always called on startup. On a fresh database (no vertex table yet) the
     /// index is left empty and filled incrementally by flush-time updates.
     async fn rebuild_vid_labels_index(&mut self) -> Result<()> {
-        let index = self.load_vid_labels_index().await?;
+        let vtable = table_names::main_vertex_table_name();
+        let index = match self.head.get_table_version(vtable).await? {
+            Some(version) => self.vid_labels_at(version).await?,
+            None => self.load_vid_labels_index().await?,
+        };
         self.vid_labels_index = Arc::new(parking_lot::RwLock::new(index));
         Ok(())
     }
@@ -3987,15 +4622,47 @@ impl StorageManager {
     /// vertex table.
     ///
     /// For a snapshot restore, which rewinds that table under a live handle:
-    /// in place, so every holder of the index sees the restored labels.
+    /// in place, so every holder of the index sees the restored labels. Also
+    /// for an open that undid commits on that table, and for a fork opened
+    /// again, whose index starts as a copy of its parent's
+    /// ([`Self::at_fork_with_schema`]).
     ///
     /// # Errors
     ///
     /// When the main vertex table cannot be read; the index is then unchanged.
     pub async fn reload_vid_labels_index(&self) -> Result<()> {
         let index = self.load_vid_labels_index().await?;
-        *self.vid_labels_index.write() = index;
+        self.replace_vid_labels(index);
         Ok(())
+    }
+
+    /// Makes `index` this manager's, sharing what is unchanged with the one it
+    /// replaces, which other views may hold too.
+    fn replace_vid_labels(&self, mut index: crate::storage::vid_labels::VidLabelsIndex) {
+        let current = self.vid_labels_index.read().clone();
+        index.share_with(&current);
+        *self.vid_labels_index.write() = index;
+    }
+
+    /// The newest version of the main vertex table that this manager writes:
+    /// of the fork's branch on a fork. `None` if there is no such table.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be opened.
+    pub async fn main_vertex_version(&self) -> Result<Option<u64>> {
+        let vtable = table_names::main_vertex_table_name();
+        let Some(scope) = &self.fork_scope else {
+            return self.head.get_table_version(vtable).await;
+        };
+        let (Some(branch), Some(branching)) = (scope.branch_for(vtable), self.head.branching())
+        else {
+            return Ok(None);
+        };
+        branching
+            .current_version_on_branch(vtable, &branch)
+            .await
+            .map(Some)
     }
 
     /// Bring this pinned view's VID-to-labels index back to its version.
@@ -4013,9 +4680,6 @@ impl StorageManager {
     ///
     /// When the main vertex table cannot be read; the index is then unchanged.
     pub async fn rewind_vid_labels_index_to_pin(&self, live: &StorageManager) -> Result<()> {
-        /// Above this many changed vertices a rebuild is cheaper than the
-        /// per-vertex re-read.
-        const REREAD_LIMIT: usize = 100_000;
         let Some(hwm) = self.version_high_water_mark() else {
             return Ok(());
         };
@@ -4030,56 +4694,299 @@ impl StorageManager {
         }
         // Read from the live table: a view at a restore point reads the
         // table as it was, which has no row above the pin.
-        let changed_batches = live
-            .backend
+        let newer = FilterExpr::compare(
+            "_version",
+            crate::backend::types::CmpOp::Gt,
+            crate::backend::types::Scalar::UInt(hwm),
+        );
+        let (_, changed) = Self::vids_of_rows(live.backend.as_ref(), newer).await?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if changed.len() > Self::REREAD_LIMIT {
+            return self.reload_vid_labels_index().await;
+        }
+        let changed = Self::labels_of(backend, changed, self.row_visibility()).await?;
+        apply_labels(&mut self.vid_labels_index.write(), changed);
+        Ok(())
+    }
+
+    /// Above this many changed vertices, reading the whole index is cheaper
+    /// than reading each of them.
+    const REREAD_LIMIT: usize = 100_000;
+
+    /// How many rows of `backend`'s main vertex table pass `filter`, and the
+    /// vertices they are of.
+    async fn vids_of_rows(
+        backend: &dyn StorageBackend,
+        filter: FilterExpr,
+    ) -> Result<(usize, HashSet<Vid>)> {
+        let vtable = table_names::main_vertex_table_name();
+        let batches = backend
             .scan(
                 ScanRequest::all(vtable)
                     .with_columns(vec!["_vid".to_string()])
-                    .with_filter(FilterExpr::compare(
-                        "_version",
-                        crate::backend::types::CmpOp::Gt,
-                        crate::backend::types::Scalar::UInt(hwm),
-                    )),
+                    .with_filter(filter),
             )
             .await
-            .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
-        let mut changed: HashSet<Vid> = HashSet::new();
-        for batch in &changed_batches {
+            .map_err(|e| explained("Failed to query main vertex table", e))?;
+        let mut rows = 0;
+        let mut found = HashSet::new();
+        for batch in &batches {
             let vids = batch
                 .column_by_name("_vid")
                 .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
                 .ok_or_else(|| anyhow!("Missing _vid column"))?;
-            changed.extend(vids.iter().flatten().map(Vid::from));
+            rows += batch.num_rows();
+            found.extend(vids.iter().flatten().map(Vid::from));
         }
-        if changed.is_empty() {
-            return Ok(());
-        }
-        if changed.len() > REREAD_LIMIT {
-            return self.reload_vid_labels_index().await;
-        }
-        let changed: Vec<Vid> = changed.into_iter().collect();
-        let mut at_pin: HashMap<Vid, Vec<String>> = HashMap::new();
-        for chunk in changed.chunks(10_000) {
-            at_pin.extend(
-                MainVertexDataset::find_batch_labels_by_vids(backend, chunk, self.row_visibility())
-                    .await?,
+        Ok((rows, found))
+    }
+
+    /// The labels `backend` has for each of `vids`, or `None` where it has no
+    /// such vertex.
+    async fn labels_of(
+        backend: &dyn StorageBackend,
+        vids: HashSet<Vid>,
+        visibility: crate::storage::bulk_gate::RowVisibility,
+    ) -> Result<Vec<(Vid, Option<Vec<String>>)>> {
+        let vids: Vec<Vid> = vids.into_iter().collect();
+        let mut found: HashMap<Vid, Vec<String>> = HashMap::new();
+        for chunk in vids.chunks(10_000) {
+            found.extend(
+                MainVertexDataset::find_batch_labels_by_vids(backend, chunk, &visibility).await?,
             );
         }
-        let mut index = self.vid_labels_index.write();
-        for vid in changed {
-            match at_pin.remove(&vid) {
-                Some(labels) => index.insert(vid, labels),
-                None => index.remove_vid(vid),
-            }
+        Ok(vids
+            .into_iter()
+            .map(|vid| (vid, found.remove(&vid)))
+            .collect())
+    }
+
+    /// The VID-to-labels index as `manifest` names the main vertex table, at
+    /// `version`.
+    ///
+    /// Made of the current one and the rows written since, if those are all
+    /// that differ ([`SettledRows`]), and otherwise read whole.
+    ///
+    /// [`SettledRows`]: crate::storage::vid_labels::SettledRows
+    async fn vid_labels_of_manifest(
+        &self,
+        manifest: &SnapshotManifest,
+        version: u64,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        let vtable = table_names::main_vertex_table_name();
+        let versions = std::collections::BTreeMap::from([(vtable.to_string(), version)]);
+        let Some(view) = self.head.at_table_versions(&versions) else {
+            return self.vid_labels_in(self.head.as_ref()).await;
+        };
+        let current = self.vid_labels_index.read().clone();
+        let rows = view.count_rows(vtable, None).await?;
+        let mut index = if current.read_at() == Some(version) {
+            current
+        } else if let Some(newer) =
+            Self::newer_labels(&current, manifest, view.as_ref(), rows).await?
+        {
+            let mut index = current;
+            apply_labels(&mut index, newer);
+            index
+        } else {
+            let mut index = self.vid_labels_in(view.as_ref()).await?;
+            index.share_with(&current);
+            index
+        };
+        index.set_read_at(version);
+        index.set_settled(crate::storage::vid_labels::SettledRows {
+            rows,
+            hwm: manifest.version_high_water_mark,
+            unpublished: manifest.unpublished_bulk_versions.clone(),
+            restores: manifest.restores,
+        });
+        Ok(index)
+    }
+
+    /// The labels of the vertices with a row in `view`, of `rows` rows, that
+    /// `index` was not read from. `None` if a restore came in between, if the
+    /// table was not only added to, or by too many.
+    async fn newer_labels(
+        index: &crate::storage::vid_labels::VidLabelsIndex,
+        manifest: &SnapshotManifest,
+        view: &dyn StorageBackend,
+        rows: usize,
+    ) -> Result<Option<Vec<(Vid, Option<Vec<String>>)>>> {
+        use crate::backend::types::{CmpOp, Scalar};
+
+        let Some(settled) = index.settled() else {
+            return Ok(None);
+        };
+        if settled.restores != manifest.restores
+            || rows < settled.rows
+            || rows - settled.rows > Self::REREAD_LIMIT
+        {
+            return Ok(None);
+        }
+        let later = FilterExpr::compare("_version", CmpOp::Gt, Scalar::UInt(settled.hwm));
+        let filter = if settled.unpublished.is_empty() {
+            later
+        } else {
+            let of_loads = settled.unpublished.iter().map(|v| Scalar::UInt(*v));
+            FilterExpr::any_of([later, FilterExpr::one_of("_version", of_loads)])
+        };
+        let (added, vids) = Self::vids_of_rows(view, filter).await?;
+        if rows != settled.rows + added {
+            return Ok(None);
+        }
+        Self::labels_of(view, vids, Default::default())
+            .await
+            .map(Some)
+    }
+
+    /// The number of rows of the newest version of the main vertex table: of
+    /// the fork's branch on a fork, or `None` if it has not branched it.
+    async fn main_vertex_rows(&self) -> Result<Option<usize>> {
+        let vtable = table_names::main_vertex_table_name();
+        match &self.fork_scope {
+            None => self.head.count_rows(vtable, None).await.map(Some),
+            Some(scope) => match (scope.branch_for(vtable), self.head.branching()) {
+                (Some(branch), Some(branching)) => {
+                    let rows = branching.row_count_on_branch(vtable, &branch).await?;
+                    Ok(Some(rows))
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Makes the VID-to-labels index of this fork, which began as a copy of
+    /// `parent`'s, that of the fork's own branch.
+    ///
+    /// The two differ in the vertices that either wrote since the fork point,
+    /// whose rows have the version of that point or a later one, and only
+    /// those are read, through the fork. A load of the parent that was given
+    /// its version before the fork point and shown after it breaks that. It
+    /// leaves the parent with more rows before the fork point than the fork
+    /// has, and the whole index is read.
+    ///
+    /// # Errors
+    ///
+    /// When a main vertex table cannot be read; the index is then unchanged.
+    pub async fn follow_fork_point(&self, parent: &StorageManager) -> Result<()> {
+        use crate::backend::types::{CmpOp, Scalar};
+
+        let vtable = table_names::main_vertex_table_name();
+        // Zero for a fork made before it was recorded.
+        let fork_point = self
+            .fork_scope
+            .as_ref()
+            .map_or(0, |scope| scope.fork_info().fork_point_version_hwm);
+        if fork_point == 0
+            || !self.head.table_exists(vtable).await?
+            || !parent.head.table_exists(vtable).await?
+        {
+            return self.reload_vid_labels_index().await;
+        }
+        let since = || FilterExpr::compare("_version", CmpOp::GtEq, Scalar::UInt(fork_point));
+        // Not at the parent's cut: its index has a flush's vertices before the
+        // manifest of that flush. Rows are counted after they are looked up,
+        // so one that comes in between counts as one from before.
+        let (of_parent, mut changed) = Self::vids_of_rows(parent.head.as_ref(), since()).await?;
+        let parent_rows = parent.main_vertex_rows().await?;
+        let (of_fork, vids) = Self::vids_of_rows(self.head.as_ref(), since()).await?;
+        let fork_rows = self.main_vertex_rows().await?;
+        changed.extend(vids);
+        let older = |rows: Option<usize>, newer: usize| rows?.checked_sub(newer);
+        let of_both = older(parent_rows, of_parent);
+        if of_both.is_none()
+            || of_both != older(fork_rows, of_fork)
+            || changed.len() > Self::REREAD_LIMIT
+        {
+            return self.reload_vid_labels_index().await;
+        }
+        let changed = Self::labels_of(self.head.as_ref(), changed, self.row_visibility()).await?;
+        apply_labels(&mut self.vid_labels_index.write(), changed);
+        Ok(())
+    }
+
+    /// Makes the VID-to-labels index change to that of the newest version of
+    /// the main vertex table with the publish of manifest `snapshot_id`.
+    ///
+    /// For a restore, whose rewound rows would otherwise be read with the
+    /// labels of those they replace.
+    ///
+    /// # Errors
+    ///
+    /// When the main vertex table cannot be read; nothing is changed then.
+    pub(crate) async fn replace_vid_labels_at_publish(&self, snapshot_id: &str) -> Result<()> {
+        let vtable = table_names::main_vertex_table_name();
+        let mut labels = match self.head.get_table_version(vtable).await? {
+            Some(version) => self.vid_labels_at(version).await?,
+            None => crate::storage::vid_labels::VidLabelsIndex::new(),
+        };
+        labels.share_with(&self.vid_labels_index.read().clone());
+        let index = Arc::clone(&self.vid_labels_index);
+        self.read_cut
+            .at_publish(snapshot_id, move || *index.write() = labels);
+        Ok(())
+    }
+
+    /// Reads the VID-to-labels index again unless it is that of `version` of
+    /// the main vertex table, `None` for no such table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reload_vid_labels_index`].
+    async fn reload_vid_labels_unless_at(&self, version: Option<u64>) -> Result<()> {
+        let index = self.vid_labels_index.read().read_at();
+        if index.is_none() || index != version {
+            self.reload_vid_labels_index().await?;
         }
         Ok(())
     }
 
+    /// Ends what [`Self::replace_vid_labels_at_publish`] began: reads the
+    /// index again if a load committed vertices meanwhile.
+    pub(crate) async fn settle_vid_labels(&self) -> Result<()> {
+        let newest = self.main_vertex_version().await?;
+        self.reload_vid_labels_unless_at(newest).await
+    }
+
     /// The VID-to-labels index as the main vertex table holds it.
     async fn load_vid_labels_index(&self) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        self.vid_labels_in(self.backend.as_ref()).await
+    }
+
+    /// The VID-to-labels index as `version` of the store's main vertex table
+    /// holds it, whatever the read cut.
+    async fn vid_labels_at(
+        &self,
+        version: u64,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
+        let vtable = table_names::main_vertex_table_name();
+        let versions = std::collections::BTreeMap::from([(vtable.to_string(), version)]);
+        let Some(view) = self.head.at_table_versions(&versions) else {
+            return self.vid_labels_in(self.head.as_ref()).await;
+        };
+        let mut index = self.vid_labels_in(view.as_ref()).await?;
+        index.set_read_at(version);
+        Ok(index)
+    }
+
+    /// How often this handle, its forks and its pinned views have read the
+    /// labels of all vertices, where reading those of the changed ones did not
+    /// do.
+    #[must_use]
+    pub fn vid_labels_passes(&self) -> u64 {
+        self.vid_labels_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The VID-to-labels index as the main vertex table of `backend` holds it.
+    async fn vid_labels_in(
+        &self,
+        backend: &dyn StorageBackend,
+    ) -> Result<crate::storage::vid_labels::VidLabelsIndex> {
         use crate::storage::vid_labels::VidLabelsIndex;
 
-        let backend = self.backend.as_ref();
         let vtable = table_names::main_vertex_table_name();
 
         // Check if the table exists (fresh database)
@@ -4122,7 +5029,10 @@ impl StorageManager {
         let batches = backend
             .scan(request)
             .await
-            .map_err(|e| anyhow!("Failed to query main vertex table: {}", e))?;
+            .map_err(|e| explained("Failed to query main vertex table", e))?;
+
+        self.vid_labels_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let newest = newest_vertex_labels(&batches)?;
         let mut index = VidLabelsIndex::with_capacity(newest.len(), 0);
@@ -4226,6 +5136,9 @@ impl StorageManager {
         // Initialize frontier
         let mut frontier: Vec<Vid> = start_vids.to_vec();
         let mut visited: HashSet<Vid> = HashSet::new();
+        // One lease per edge type, held until the walk is done, so no CSR it
+        // reads is evicted between hops.
+        let mut leases: HashMap<u32, crate::storage::adjacency_budget::CsrLease> = HashMap::new();
 
         // Initialize start vids
         for &vid in start_vids {
@@ -4246,13 +5159,18 @@ impl StorageManager {
                     // Warm adjacency with coalescing to prevent cache stampede (Issue #13).
                     // Manifest pin only: a tx version pin shares the LIVE adjacency
                     // manager — warming it filtered would poison the shared cache.
-                    let edge_ver = self.snapshot_version_hwm();
-                    self.adjacency_manager
-                        .warm_coalesced(self, etype_id, dir, edge_ver)
-                        .await?;
+                    if let std::collections::hash_map::Entry::Vacant(slot) = leases.entry(etype_id)
+                    {
+                        let edge_ver = self.snapshot_version_hwm();
+                        slot.insert(
+                            self.adjacency_manager
+                                .warm_coalesced(self, etype_id, dir, edge_ver)
+                                .await?,
+                        );
+                    }
 
                     // Get neighbors from AdjacencyManager (Main CSR + overlay)
-                    let edges = self.neighbors(vid, etype_id, dir);
+                    let edges = self.neighbors(vid, etype_id, dir, &leases);
 
                     for (neighbor_vid, eid) in edges {
                         graph.add_vertex(neighbor_vid);
@@ -4438,6 +5356,9 @@ impl StorageManager {
             return Ok(None);
         }
         let backend = self.backend();
+        // A count from before a restore must not land in the cache after it.
+        let seen = self.store_states.seen();
+        let still = || seen.check().is_ok();
         let (table_name, filter) = match key {
             CardinalityKey::Vertex(label) => (table_names::vertex_table_name(label), None),
             CardinalityKey::EdgeType(etype) => (
@@ -4451,13 +5372,55 @@ impl StorageManager {
             return Ok(scope.branch_for(&table_name).is_none().then_some(0));
         }
         if !backend.table_exists(&table_name).await? {
-            self.cardinality.put(key.clone(), 0);
+            self.cardinality.put_if(key.clone(), 0, still);
             return Ok(Some(0));
         }
 
         let rows = backend.count_rows(&table_name, filter.as_ref()).await? as u64;
-        self.cardinality.put(key.clone(), rows);
+        self.cardinality.put_if(key.clone(), rows, still);
         Ok(Some(rows))
+    }
+
+    /// Count every declared label and edge type whose cached row count is
+    /// missing (a flush or compaction invalidated it), so plan-time readers
+    /// find it again (#260). Returns how many counts were taken.
+    ///
+    /// This is what `uni.system.statistics_refresh` runs. A count still
+    /// cached is current (every write that changes flushed rows invalidates
+    /// the whole cache), so it is not taken again. On a fork or a pinned view
+    /// [`Self::refresh_row_count`] declines, and nothing is counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a count cannot be read.
+    pub async fn refresh_missing_row_counts(&self) -> Result<usize> {
+        use crate::storage::cardinality::CardinalityKey;
+        use uni_common::core::schema::SchemaElementState;
+
+        let schema = self.schema_manager.schema();
+        let mut keys: Vec<CardinalityKey> = schema
+            .labels
+            .iter()
+            .filter(|(_, meta)| meta.state == SchemaElementState::Active)
+            .map(|(name, _)| CardinalityKey::Vertex(name.clone()))
+            .collect();
+        keys.extend(
+            schema
+                .edge_types
+                .iter()
+                .filter(|(_, meta)| meta.state == SchemaElementState::Active)
+                .map(|(name, _)| CardinalityKey::EdgeType(name.clone())),
+        );
+        let mut counted = 0;
+        for key in keys {
+            if self.cardinality.get(&key).is_some() {
+                continue;
+            }
+            if self.refresh_row_count(&key).await?.is_some() {
+                counted += 1;
+            }
+        }
+        Ok(counted)
     }
 
     pub async fn vertex_row_count(&self, label: &str) -> Result<Option<usize>> {
@@ -4911,6 +5874,11 @@ impl StorageManager {
     /// `_deleted` is false instead returned deleted vertices too, and inverting
     /// the map for a reused `ext_id` could then pick the dead VID.
     pub async fn get_vertex_ext_ids(&self) -> Result<std::collections::HashMap<Vid, String>> {
+        // Test seam: the read fails. No-op unless built with
+        // `--features failpoints`.
+        fail::fail_point!("storage::vertex-ext-ids", |_| Err(anyhow!(
+            "injected ext_id read failure"
+        )));
         use arrow_array::{BooleanArray, StringArray};
         let backend = self.backend.as_ref();
         let vtable = table_names::main_vertex_table_name();
@@ -4930,7 +5898,7 @@ impl StorageManager {
         let batches = backend
             .scan(request)
             .await
-            .map_err(|e| anyhow!("get_vertex_ext_ids: {}", e))?;
+            .map_err(|e| explained("get_vertex_ext_ids", e))?;
         // Newest row per VID: (version, deleted, ext_id).
         let mut newest: std::collections::HashMap<Vid, (u64, bool, Option<String>)> =
             std::collections::HashMap::new();
@@ -5240,9 +6208,8 @@ impl StorageManager {
     pub fn vertex_dataset(&self, label: &str) -> Result<VertexDataset> {
         let schema = self.schema_manager.schema();
         let label_meta = schema
-            .labels
-            .get(label)
-            .ok_or_else(|| anyhow!("Label '{}' not found", label))?;
+            .resolve_label(label)
+            .ok_or_else(|| anyhow!("Label '{label}' not found{}", schema.label_hint(label)))?;
         Ok(VertexDataset::new(&self.base_uri, label, label_meta.id))
     }
 
@@ -5272,7 +6239,7 @@ impl StorageManager {
     }
 
     pub fn delta_dataset(&self, edge_type: &str, direction: &str) -> Result<DeltaDataset> {
-        let key = format!("deltas_{edge_type}_{direction}");
+        let key = table_names::delta_table_name(edge_type, direction);
         match self.fork_branch_for(&key) {
             Some(branch) => Ok(DeltaDataset::new_branched(
                 &self.base_uri,
@@ -5337,6 +6304,162 @@ impl StorageManager {
     /// enabling fast ID-based lookups without knowing the edge type.
     pub fn main_edge_dataset(&self) -> MainEdgeDataset {
         MainEdgeDataset::new(&self.base_uri)
+    }
+
+    /// Registers in each declared label's [`UidIndex`] every stored vertex the
+    /// index lacks, once per store; returns the number of mappings written.
+    ///
+    /// The bulk writer used not to register its rows, and fork promote finds a
+    /// primary vertex by its content UID through this index, so a vertex
+    /// loaded before that fix was promoted again as a duplicate. The latest
+    /// snapshot manifest says whether the pass is needed: one whose writer
+    /// lacks [`uni_common::core::schema::WRITER_FEATURE_BULK_UID_INDEX`] may
+    /// cover rows such a binary loaded. Each label table's newest live row per
+    /// vertex is read at the head ([`Self::head_backend`]), its stored `_uid`
+    /// compared with what the index holds, and every missing pair appended at
+    /// the row's own version. The appends go through the index's read cut and
+    /// are published with a manifest that carries the feature, so the next
+    /// open skips the pass; a store whose latest manifest an older binary
+    /// writes again is checked again. Idempotent: a pair the index holds is
+    /// never written twice.
+    ///
+    /// Run at a writable primary open, after recovery and before the store
+    /// serves. A fork shares primary's index and promote resolves against
+    /// primary only, so a fork never runs it.
+    ///
+    /// # Errors
+    ///
+    /// Reading the latest manifest, a label table or an index, appending to
+    /// an index, or publishing the read cut failed.
+    #[cfg(feature = "lance-backend")]
+    pub async fn register_missing_uids(&self) -> Result<usize> {
+        if self.fork_scope.is_some() || self.pinned_snapshot.is_some() {
+            return Ok(0);
+        }
+        let Some(latest) = self.snapshot_manager.load_latest_snapshot().await? else {
+            return Ok(0);
+        };
+        if uni_common::core::schema::writer_registers_bulk_uids(&latest.writer_features) {
+            return Ok(0);
+        }
+        let labels: Vec<String> = self
+            .schema_manager
+            .schema()
+            .labels
+            .keys()
+            .cloned()
+            .collect();
+        let mut written = 0usize;
+        for label in labels {
+            written += self.register_missing_uids_of(&label).await?;
+        }
+        self.publish_cut().await?;
+        // Nothing to append still needs a manifest that records the pass.
+        let still_unmarked = self
+            .snapshot_manager
+            .load_latest_snapshot()
+            .await?
+            .is_some_and(|m| {
+                !uni_common::core::schema::writer_registers_bulk_uids(&m.writer_features)
+            });
+        if still_unmarked {
+            self.snapshot_manager.publish_successor().await?;
+        }
+        if written > 0 {
+            tracing::info!(
+                mappings = written,
+                "registered stored vertices missing from the UID index"
+            );
+        }
+        Ok(written)
+    }
+
+    /// Append the UID mappings of `label`'s stored vertices the index lacks.
+    ///
+    /// Returns the number written. Reads the whole label table and the whole
+    /// index, so it is for repair: [`Self::register_missing_uids`], and a
+    /// bulk load whose publish was interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Reading the label table or the index, or appending to the index,
+    /// failed.
+    #[cfg(feature = "lance-backend")]
+    pub async fn register_missing_uids_of(&self, label: &str) -> Result<usize> {
+        use futures::TryStreamExt;
+        let table = table_names::vertex_table_name(label);
+        let backend = self.head.as_ref();
+        if !backend.table_exists(&table).await? {
+            return Ok(0);
+        }
+        let request = ScanRequest::all(&table).with_columns(vec![
+            "_vid".to_string(),
+            "_uid".to_string(),
+            "_version".to_string(),
+            "_deleted".to_string(),
+        ]);
+        let mut newest: HashMap<Vid, super::RowRank> = HashMap::new();
+        let mut stream = backend.scan_stream(request).await?;
+        while let Some(batch) = stream.try_next().await? {
+            let rows = super::RankedRows::new(&batch).with_context(|| table.clone())?;
+            for i in 0..batch.num_rows() {
+                let rank = rows.rank(i).with_context(|| table.clone())?;
+                newest
+                    .entry(rows.vid(i))
+                    .and_modify(|best| *best = rank.max(*best))
+                    .or_insert(rank);
+            }
+        }
+        let live: Vec<(UniId, Vid, u64)> = newest
+            .into_iter()
+            .filter(|(_, row)| !row.deleted)
+            .filter_map(|(vid, row)| Some((UniId::from_bytes(row.uid?), vid, row.version)))
+            .collect();
+        if live.is_empty() {
+            return Ok(0);
+        }
+        let index = self.uid_index(label)?;
+        let registered = index.registered_pairs().await?;
+        let missing: Vec<(UniId, Vid, u64)> = live
+            .into_iter()
+            .filter(|(uid, vid, _)| !registered.contains(&(*uid, *vid)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        index.write_mappings_at_versions(&missing).await?;
+        tracing::info!(
+            label,
+            mappings = missing.len(),
+            "registered stored vertices missing from the label's UID index"
+        );
+        Ok(missing.len())
+    }
+
+    /// Whether every flushed vertex of a declared label is registered in its
+    /// [`UidIndex`] under the UID [`VertexDataset::compute_vertex_uid`] gives.
+    ///
+    /// Not so once the store holds rows of a binary that hashed nulls and the
+    /// engine's columns: such a row keeps the UID it was registered under, and
+    /// that UID cannot be computed from the row's content. Nor once a property
+    /// of a label was renamed or dropped, which leaves its rows registered under
+    /// the content they had before. A lookup by content
+    /// UID must then read the label for what the index lacks. The latest
+    /// manifest says which
+    /// ([`uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS`]);
+    /// without a manifest nothing was flushed.
+    ///
+    /// # Errors
+    ///
+    /// Reading the latest manifest failed.
+    pub async fn uid_index_is_complete(&self) -> Result<bool> {
+        Ok(self
+            .snapshot_manager
+            .load_latest_snapshot()
+            .await?
+            .is_none_or(|m| {
+                uni_common::core::schema::content_uids_leave_out_nulls(&m.writer_features)
+            }))
     }
 
     #[cfg(feature = "lance-backend")]
@@ -5407,7 +6530,7 @@ impl StorageManager {
             ));
         }
 
-        let index_cfg = schema.vector_index_for_property(label, property);
+        let index_cfg = schema.declared_vector_index(label, property);
         let metric = index_cfg
             .map(|config| config.metric.clone())
             .unwrap_or(DistanceMetric::L2);
@@ -5466,7 +6589,7 @@ impl StorageManager {
             };
 
             // Build combined filter: _deleted = false + optional user filter + HWM
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             let hwm = ctx.and(self.version_high_water_mark());
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
@@ -5477,30 +6600,9 @@ impl StorageManager {
             // (limit = full row count) and rank by the exact L1 re-score below.
             // O(N) — the inherent cost of exact L1, which cannot use an ANN index.
             let fetch_k = if matches!(metric, DistanceMetric::L1) {
-                backend.count_rows(&name, None).await.unwrap_or(k).max(k)
+                backend.count_rows(&name, None).await?.max(k)
             } else {
-                // Each buffered VID can shadow at most one latest disk row.
-                // Fetch enough unaffected neighbors even when every shadowed
-                // row precedes them. This is a data-dependent bound, not a
-                // fixed over-fetch factor.
-                let mut shadowed = HashSet::new();
-                if let Some(ctx) = ctx {
-                    for buffer in l0_buffers_in_precedence(ctx) {
-                        let buffer = buffer.read();
-                        shadowed.extend(buffer.vertex_properties.iter().filter_map(
-                            |(vid, props)| {
-                                let relevant = buffer.vertex_labels.get(vid).is_none_or(|labels| {
-                                    labels.is_empty() || labels.iter().any(|l| l == label)
-                                });
-                                (relevant && (props.contains_key(property) || filter.is_some()))
-                                    .then_some(*vid)
-                            },
-                        ));
-                        shadowed.extend(buffer.vertex_tombstones.iter().copied());
-                        shadowed.extend(buffer.vertex_label_overwrites.iter().copied());
-                    }
-                }
-                k.saturating_add(shadowed.len())
+                k.saturating_add(shadowed_count(ctx, label, property, filter.is_some()))
             };
 
             // Cap the *work* a defaulted refine may do, now that `fetch_k` is
@@ -5511,12 +6613,10 @@ impl StorageManager {
                 opts.refine_factor = Some(clamp_defaulted_refine(r, fetch_k));
             }
 
-            // Hits on superseded row versions are dropped; only when that
-            // happened and left the answer short is the search widened.
-            let mut fetch = fetch_k;
-            let batches = loop {
-                let raw = backend
-                    .vector_search(
+            let counters = ctx.and_then(|c| c.counters.clone());
+            let batches = self
+                .search_latest_row_versions(&name, fetch_k, Page::Rows, hwm, ctx, |fetch| {
+                    backend.vector_search(
                         &name,
                         property,
                         query,
@@ -5524,20 +6624,10 @@ impl StorageManager {
                         backend_metric,
                         combined_filter.clone(),
                         opts,
-                        ctx.and_then(|c| c.counters.clone()),
+                        counters.clone(),
                     )
-                    .await?;
-                let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-                let (kept, dropped) = self.keep_latest_row_versions(&name, raw, hwm).await?;
-                let kept_rows: usize = kept.iter().map(|b| b.num_rows()).sum();
-                if dropped == 0 || kept_rows >= fetch_k || returned < fetch || fetch == usize::MAX {
-                    break kept;
-                }
-                if let Some(ctx) = ctx {
-                    ctx.check_timeout()?;
-                }
-                fetch = fetch.saturating_mul(2);
-            };
+                })
+                .await?;
 
             // Re-score ANN candidates with an EXACT distance rather than trusting
             // Lance's `_distance`. Lance's cosine ANN distance is on a different
@@ -5595,6 +6685,9 @@ impl StorageManager {
     /// `Writer::materialize_fde_columns`). L0 visibility is provided one layer up by
     /// `multivector_rerank`, which unions live L0 vids and re-scores everything by exact
     /// MaxSim. Scores returned here are placeholder distances (the caller re-ranks).
+    ///
+    /// Without an explicit `refine_factor`, a quantized inner index gets
+    /// `default_multivector_refine`.
     #[expect(clippy::too_many_arguments)]
     pub async fn muvera_fde_candidates(
         &self,
@@ -5618,15 +6711,30 @@ impl StorageManager {
         }
 
         let hwm = ctx.and(self.version_high_water_mark());
-        let mut filter_parts = vec![Self::build_active_filter(filter)];
+        let mut filter_parts = vec![Self::build_active_filter(filter)?];
         if let Some(visible) = self.visibility_at(hwm).filter() {
             filter_parts.push(visible);
         }
         let combined_filter = FilterExpr::all(filter_parts);
 
+        // The index of the derived column ranks on lossy codes like any other.
+        let schema = self.schema_manager.schema();
+        let default_refine = schema
+            .indexes
+            .iter()
+            .find_map(|idx| match idx {
+                IndexDefinition::Vector(cfg) if cfg.label == label => {
+                    crate::storage::muvera_index::fde_spec_for_config(&schema, cfg)
+                        .filter(|spec| spec.derived_col == fde_column)
+                        .map(|spec| (cfg, spec.params.fde_dim()))
+                }
+                _ => None,
+            })
+            .and_then(|(cfg, dim)| default_multivector_refine(cfg, Some(dim)));
+
         let counters = ctx.and_then(|c| c.counters.clone());
         let batches = self
-            .search_latest_row_versions(&name, k, hwm, ctx, |fetch| {
+            .search_latest_row_versions(&name, k, Page::Rows, hwm, ctx, |fetch| {
                 backend.vector_search(
                     &name,
                     fde_column,
@@ -5634,7 +6742,7 @@ impl StorageManager {
                     fetch,
                     BackendMetric::Dot,
                     combined_filter.clone(),
-                    opts,
+                    with_default_refine(opts, default_refine, fetch),
                     counters.clone(),
                 )
             })
@@ -5648,7 +6756,8 @@ impl StorageManager {
     /// Issues a multi-token query — Lance scores each row's token set by MaxSim —
     /// and defaults to **Cosine** (the ColBERT convention) when the property has
     /// no index, vs `L2` for dense vectors. `opts` (`nprobes` / `refine_factor`)
-    /// tune the underlying ANN index.
+    /// tune the underlying ANN index; without an explicit `refine_factor` a
+    /// declared index gets `default_multivector_refine`.
     ///
     /// This is a **candidate generator over flushed/indexed data only** — it does
     /// not merge unflushed L0 rows (unlike [`Self::vector_search`], which can,
@@ -5677,9 +6786,24 @@ impl StorageManager {
 
         let schema = self.schema_manager.schema();
         let metric = schema
-            .vector_index_for_property(label, property)
+            .declared_vector_index(label, property)
             .map(|config| config.metric.clone())
             .unwrap_or(DistanceMetric::Cosine);
+        let declared = schema.declared_vector_index(label, property);
+        let default_refine = declared.and_then(|cfg| {
+            let dim = schema
+                .properties
+                .get(label)
+                .and_then(|props| props.get(property))
+                .and_then(|meta| crate::storage::muvera_index::resolve_vector_dim(&meta.r#type));
+            default_multivector_refine(cfg, dim)
+        });
+        // An index picks documents by their single vectors; a scan does not.
+        let page = if declared.is_some() {
+            Page::Vectors
+        } else {
+            Page::Rows
+        };
 
         let backend = self.backend.as_ref();
         let name = table_names::vertex_table_name(label);
@@ -5715,7 +6839,7 @@ impl StorageManager {
                     .map(|vid| (Vid::from(vid), 0.0_f32))
                     .collect());
             }
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             if let Some(visible) = self
                 .visibility_at(ctx.and(self.version_high_water_mark()))
                 .filter()
@@ -5752,7 +6876,7 @@ impl StorageManager {
             };
 
             let hwm = ctx.and(self.version_high_water_mark());
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
             }
@@ -5760,7 +6884,7 @@ impl StorageManager {
 
             let counters = ctx.and_then(|c| c.counters.clone());
             let batches = self
-                .search_latest_row_versions(&name, k, hwm, ctx, |fetch| {
+                .search_latest_row_versions(&name, k, page, hwm, ctx, |fetch| {
                     backend.multivector_search(
                         &name,
                         property,
@@ -5768,7 +6892,7 @@ impl StorageManager {
                         fetch,
                         backend_metric,
                         combined_filter.clone(),
-                        opts,
+                        with_default_refine(opts, default_refine, fetch),
                         counters.clone(),
                     )
                 })
@@ -5813,7 +6937,7 @@ impl StorageManager {
         let enabled = self
             .schema_manager()
             .schema()
-            .sparse_index_for_property(label, property)
+            .declared_sparse_index(label, property)
             .is_some_and(|cfg| cfg.idf_modifier);
         if !enabled || query.is_empty() {
             return Ok(query.to_vec());
@@ -5938,7 +7062,7 @@ impl StorageManager {
                         .collect());
                 }
                 let request = ScanRequest::all(&name)
-                    .with_filter(Self::build_active_filter(None))
+                    .with_filter(FilterExpr::not_deleted())
                     .with_columns(vec!["_vid".to_string()]);
                 let batches = backend.scan(request).await?;
                 let mut results = Vec::new();
@@ -6182,67 +7306,58 @@ impl StorageManager {
             return Ok(hits);
         }
 
-        let mut scores: HashMap<Vid, f32> = HashMap::new();
+        // The unflushed rows' scores, as the last search gave them.
+        let scores: parking_lot::Mutex<HashMap<Vid, f32>> = parking_lot::Mutex::default();
         let mut results = if docs.is_empty() && !backend.table_exists(&name).await? {
             Vec::new()
         } else {
             // Build combined filter: _deleted = false + optional user filter + HWM
-            let mut filter_parts = vec![Self::build_active_filter(filter)];
+            let mut filter_parts = vec![Self::build_active_filter(filter)?];
             let hwm = ctx.and(self.version_high_water_mark());
             if let Some(visible) = self.visibility_at(hwm).filter() {
                 filter_parts.push(visible);
             }
             let combined_filter = FilterExpr::all(filter_parts);
 
-            // Hits on superseded row versions are dropped; only when that
-            // happened and left the answer short is the search widened.
-            let mut fetch = k;
-            let batches = loop {
-                let counters = ctx.and_then(|c| c.counters.clone());
-                let raw = if docs.is_empty() {
-                    backend
-                        .full_text_search(
-                            &name,
-                            property,
-                            query,
-                            fetch,
-                            combined_filter.clone(),
-                            counters,
-                        )
-                        .await?
-                } else {
-                    // Scored by the backend, on the scale, tokenizer and
-                    // statistics its search will use once these rows are
-                    // flushed, together with the flushed rows.
-                    let searched = backend
-                        .full_text_search_with_unstored(
-                            &name,
-                            property,
-                            query,
-                            fetch,
-                            combined_filter.clone(),
-                            docs.clone(),
-                            analyzer.as_ref(),
-                            counters,
-                        )
-                        .await?;
-                    scores = searched
-                        .unstored
-                        .into_iter()
-                        .map(|(vid, score)| (Vid::new(vid), score))
-                        .collect();
-                    searched.stored
-                };
-                let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-                if returned == 0 {
-                    break raw;
-                }
-                let (kept, dropped) = self.keep_latest_row_versions(&name, raw, hwm).await?;
-                if dropped == 0 || returned < fetch || fetch >= k.saturating_mul(8) {
-                    break kept;
-                }
-                fetch = fetch.saturating_mul(2);
-            };
+            // The merge below drops the flushed hits that an unflushed row
+            // hides, so that many more are asked for.
+            let want = k.saturating_add(shadowed_count(ctx, label, source, filter.is_some()));
+            let batches = self
+                .search_latest_row_versions(&name, want, Page::Rows, hwm, ctx, |fetch| {
+                    let counters = ctx.and_then(|c| c.counters.clone());
+                    let filter = combined_filter.clone();
+                    let (name, docs, scores) = (&name, &docs, &scores);
+                    let analyzer = analyzer.as_ref();
+                    async move {
+                        if docs.is_empty() {
+                            return backend
+                                .full_text_search(name, property, query, fetch, filter, counters)
+                                .await;
+                        }
+                        // Scored by the backend, on the scale, tokenizer and
+                        // statistics its search will use once these rows are
+                        // flushed, together with the flushed rows.
+                        let searched = backend
+                            .full_text_search_with_unstored(
+                                name,
+                                property,
+                                query,
+                                fetch,
+                                filter,
+                                docs.clone(),
+                                analyzer,
+                                counters,
+                            )
+                            .await?;
+                        *scores.lock() = searched
+                            .unstored
+                            .into_iter()
+                            .map(|(vid, score)| (Vid::new(vid), score))
+                            .collect();
+                        Ok(searched.stored)
+                    }
+                })
+                .await?;
 
             let mut fts_results = extract_vid_score_pairs(&batches, "_vid", "_score")?;
             fts_results.sort_by(|a, b| {
@@ -6254,7 +7369,7 @@ impl StorageManager {
         };
 
         if let Some((excluded, l0)) = unflushed {
-            merge_l0_text_scores(&mut results, l0, &scores, k, &excluded);
+            merge_l0_text_scores(&mut results, l0, &scores.into_inner(), k, &excluded);
         }
         results.truncate(k);
 
@@ -6278,7 +7393,7 @@ impl StorageManager {
         ctx: Option<&QueryContext>,
     ) -> Result<HashSet<u64>> {
         let hwm = ctx.and(self.version_high_water_mark());
-        let mut parts = vec![Self::build_active_filter(Some(filter))];
+        let mut parts = vec![Self::build_active_filter(Some(filter))?];
         if let Some(visible) = self.visibility_at(hwm).filter() {
             parts.push(visible);
         }
@@ -6321,7 +7436,7 @@ impl StorageManager {
         let joined = crate::runtime::columnar_scan::label_only_l0_base_props(
             self,
             &l0_ctx,
-            label,
+            &[label],
             |_| true,
             ctx.counters.as_ref(),
         )
@@ -6374,7 +7489,7 @@ impl StorageManager {
         let label_only = crate::runtime::columnar_scan::label_only_l0_base_props(
             self,
             &l0_ctx,
-            label,
+            &[label],
             |_| true,
             ctx.counters.as_ref(),
         )
@@ -6383,7 +7498,7 @@ impl StorageManager {
             &l0_ctx,
             label,
             &table,
-            schema.properties.get(label),
+            schema.label_properties(label),
             crate::runtime::columnar_scan::L0VertexTargets::All,
             &label_only,
         )?;
@@ -6392,7 +7507,7 @@ impl StorageManager {
         }
         let passes = self
             .backend
-            .filter_batch(&batch, &FilterExpr::Raw(filter.to_string()))?;
+            .filter_batch(&batch, &FilterExpr::from_text(filter)?)?;
         let vids = batch
             .column_by_name("_vid")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
@@ -6446,21 +7561,32 @@ impl StorageManager {
     }
 
     /// The hits of `search(fetch)` that are their vertex's latest row version,
-    /// widening `fetch` when superseded hits left the answer short of `k`.
+    /// widening `fetch` until `want` of them are found or there are no more.
     ///
     /// A search index matches every row version a vertex has, so a hit can be
     /// a row the vertex no longer has: with a filter, an old version that
     /// still passes returned a vertex whose current values fail (#343).
-    /// Superseded hits are dropped; when that happened, fewer than `k` remain
+    /// Superseded hits are dropped, and while that leaves fewer than `want`
     /// and the backend returned a full page, the search is repeated with twice
-    /// the fetch. The same loop `vector_search` runs inline.
+    /// the fetch. There is no other bound: any number of superseded rows can
+    /// rank above the first current one.
+    ///
+    /// This is the only loop that widens a search. A caller that drops hits
+    /// itself, those an unflushed row hides, adds their number to `want`
+    /// ([`shadowed_vids`]). `search` must return the best `fetch` hits, so that
+    /// what is left of them is the best of the current rows.
+    ///
+    /// `page` says what a short page means. For [`Page::Vectors`] it does not
+    /// mean the end, whether or not hits were dropped, so the search goes on
+    /// until a much larger fetch finds no more rows.
     ///
     /// # Errors
     /// Propagates search and version-lookup failures and a query timeout.
     async fn search_latest_row_versions<F, Fut>(
         &self,
         table: &str,
-        k: usize,
+        want: usize,
+        page: Page,
         hwm: Option<u64>,
         ctx: Option<&QueryContext>,
         mut search: F,
@@ -6469,19 +7595,31 @@ impl StorageManager {
         F: FnMut(usize) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<arrow_array::RecordBatch>>>,
     {
-        let mut fetch = k;
+        let mut fetch = want;
+        // Rows the last short page held.
+        let mut short_page = 0;
         loop {
             let raw = search(fetch).await?;
             let returned: usize = raw.iter().map(|b| b.num_rows()).sum();
-            let (kept, dropped) = self.keep_latest_row_versions(table, raw, hwm).await?;
+            let (kept, _) = self.keep_latest_row_versions(table, raw, hwm).await?;
             let kept_rows: usize = kept.iter().map(|b| b.num_rows()).sum();
-            if dropped == 0 || kept_rows >= k || returned < fetch || fetch == usize::MAX {
+            if kept_rows >= want || fetch == usize::MAX {
                 return Ok(kept);
             }
+            // A full page that is not enough lost some of its hits.
+            let factor = if returned >= fetch {
+                2
+            } else {
+                if page == Page::Rows || returned <= short_page {
+                    return Ok(kept);
+                }
+                short_page = returned;
+                4
+            };
             if let Some(ctx) = ctx {
                 ctx.check_timeout()?;
             }
-            fetch = fetch.saturating_mul(2);
+            fetch = fetch.saturating_mul(factor);
         }
     }
 
@@ -6585,6 +7723,14 @@ impl StorageManager {
             })
     }
 
+    /// A vertex registered under `uid`, dead or alive, by its stored UID.
+    ///
+    /// Finds a row of an older binary by the UID it was stored with, not by
+    /// one computed now; see [`Self::uid_index_is_complete`].
+    ///
+    /// # Errors
+    ///
+    /// Reading the index failed.
     #[cfg(feature = "lance-backend")]
     pub async fn get_vertex_by_uid(&self, uid: &UniId, label: &str) -> Result<Option<Vid>> {
         let index = self.uid_index(label)?;
@@ -6685,12 +7831,6 @@ impl StorageManager {
                 // 1. L2: Adjacency (Base)
                 // In the new storage model, VIDs don't embed label info.
                 // We need to try all labels to find the adjacency data.
-                // Edge version from snapshot (reserved for future version filtering)
-                let _edge_ver = self
-                    .pinned_snapshot
-                    .as_ref()
-                    .and_then(|s| s.edges.get(etype_name).map(|es| es.lance_version));
-
                 // Try each label, carrying forward only the vertices no earlier
                 // label answered for. This preserves the per-vertex `break` the
                 // unbatched form used — the first label with data for a vertex
@@ -6702,11 +7842,7 @@ impl StorageManager {
                     if unresolved.is_empty() {
                         break;
                     }
-                    let adj_ds =
-                        match self.adjacency_dataset(etype_name, current_src_label, dir_str) {
-                            Ok(ds) => ds,
-                            Err(_) => continue,
-                        };
+                    let adj_ds = self.adjacency_dataset(etype_name, current_src_label, dir_str)?;
                     let mut found: HashMap<Vid, (Vec<Vid>, Vec<Eid>)> = HashMap::new();
                     for chunk in unresolved.chunks(MAX_SUBGRAPH_VIDS_PER_SCAN) {
                         found.extend(adj_ds.read_adjacency_backend_batch(backend, chunk).await?);
@@ -6969,12 +8105,80 @@ fn extract_embedding_from_props(
 /// → transaction. Earliest first, so a later buffer's write wins.
 fn l0_buffers_in_precedence(ctx: &QueryContext) -> Vec<Arc<parking_lot::RwLock<L0Buffer>>> {
     let mut buffers: Vec<Arc<parking_lot::RwLock<L0Buffer>>> =
-        ctx.pending_flush_l0s.iter().map(Arc::clone).collect();
+        ctx.pending_flush_l0s.oldest_first().cloned().collect();
     buffers.push(Arc::clone(&ctx.l0));
     if let Some(ref txn) = ctx.transaction_l0 {
         buffers.push(Arc::clone(txn));
     }
     buffers
+}
+
+/// Vids whose flushed row an unflushed one hides from a search on `property`.
+///
+/// The merge of the unflushed rows drops or re-scores the flushed hits of
+/// these vertices, after the backend cut its answer. A search that asks for
+/// that many more keeps enough unaffected hits even when every hidden row
+/// ranks above them: each buffered vid hides at most one current flushed row.
+///
+/// A row counts when it writes `property`, is deleted or relabeled, or, for a
+/// search with a filter (`filtered`), when it writes anything: any property
+/// can move it out of the filter. `property` is the one the caller wrote, not a
+/// column derived from it. The set may name vids with no flushed row.
+fn shadowed_vids(ctx: &QueryContext, label: &str, property: &str, filtered: bool) -> HashSet<Vid> {
+    let mut shadowed = HashSet::new();
+    for buffer in l0_buffers_in_precedence(ctx) {
+        let buffer = buffer.read();
+        shadowed.extend(buffer.vertex_properties.iter().filter_map(|(vid, props)| {
+            let relevant = buffer
+                .vertex_labels
+                .get(vid)
+                .is_none_or(|labels| labels.is_empty() || labels.iter().any(|l| l == label));
+            (relevant && (filtered || props.contains_key(property))).then_some(*vid)
+        }));
+        shadowed.extend(buffer.vertex_tombstones.iter().copied());
+        shadowed.extend(buffer.vertex_label_overwrites.iter().copied());
+    }
+    shadowed
+}
+
+/// The number of [`shadowed_vids`]; none without a context, which reads no
+/// unflushed rows.
+fn shadowed_count(
+    ctx: Option<&QueryContext>,
+    label: &str,
+    property: &str,
+    filtered: bool,
+) -> usize {
+    ctx.map_or(0, |ctx| shadowed_vids(ctx, label, property, filtered).len())
+}
+
+/// The refine factor of a multi-vector search that names none, for index
+/// `cfg` over vectors of `dim` numbers: the stored default, else the computed.
+///
+/// `None` only where a refine pass could change nothing.
+fn default_multivector_refine(
+    cfg: &uni_common::core::schema::VectorIndexConfig,
+    dim: Option<usize>,
+) -> Option<u32> {
+    cfg.default_refine_factor.or_else(|| {
+        uni_common::vector_index_opts::default_multivector_refine_factor(&cfg.index_type, dim)
+    })
+}
+
+/// `opts` with `default` as its refine factor if the caller gave none.
+///
+/// The default is cut so that `fetch` hits refine at most
+/// [`MULTIVECTOR_REFINE_CANDIDATE_CAP`] candidates; an explicit one is kept.
+fn with_default_refine(
+    mut opts: VectorQueryOpts,
+    default: Option<u32>,
+    fetch: usize,
+) -> VectorQueryOpts {
+    if opts.refine_factor.is_none() {
+        opts.refine_factor =
+            default.map(|r| clamp_refine_to(r, fetch, MULTIVECTOR_REFINE_CANDIDATE_CAP));
+    }
+    opts
 }
 
 /// Merges L0 buffer vertices into LanceDB vector search results.
@@ -7248,24 +8452,6 @@ fn reject_schemaless_filter(label: &str, property: &str, filter: Option<&str>) -
     }
 }
 
-/// Computes a simple token-overlap relevance score between a query and text.
-///
-/// Returns the fraction of query tokens found in the text (case-insensitive),
-/// producing a score in [0.0, 1.0]. Sufficient for the small L0 buffer.
-pub(crate) fn compute_text_relevance(query: &str, text: &str) -> f32 {
-    let query_tokens: HashSet<String> =
-        query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    if query_tokens.is_empty() {
-        return 0.0;
-    }
-    let text_tokens: HashSet<String> = text.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let hits = query_tokens
-        .iter()
-        .filter(|t| text_tokens.contains(t.as_str()))
-        .count();
-    hits as f32 / query_tokens.len() as f32
-}
-
 /// The unflushed side of a full-text search: each L0 vertex of the label
 /// whose text L0 now determines, and the vids L0 tombstoned.
 ///
@@ -7380,7 +8566,28 @@ fn merge_l0_text_scores(
 #[cfg(test)]
 mod conflict_classification_tests {
     use super::is_lance_conflict;
-    use super::{REFINE_CANDIDATE_CAP, clamp_defaulted_refine};
+    use super::{
+        REFINE_CANDIDATE_CAP, VectorQueryOpts, clamp_defaulted_refine, with_default_refine,
+    };
+
+    /// A multi-vector search keeps a factor it was given, 1 included, and cuts
+    /// a default to a thousand documents.
+    #[test]
+    fn a_multivector_default_yields_to_an_explicit_factor() {
+        let given = |refine_factor| VectorQueryOpts {
+            refine_factor,
+            ..Default::default()
+        };
+        let refine = |factor, default, fetch| {
+            with_default_refine(given(factor), default, fetch).refine_factor
+        };
+        assert_eq!(refine(Some(1), Some(12), 40), Some(1));
+        assert_eq!(refine(Some(500), Some(12), 40), Some(500));
+        assert_eq!(refine(None, Some(12), 40), Some(12));
+        assert_eq!(refine(None, Some(32), 40), Some(25));
+        assert_eq!(refine(None, Some(32), 5_000), Some(1));
+        assert_eq!(refine(None, None, 40), None);
+    }
 
     /// A defaulted refine factor is left alone while the work stays under the cap.
     ///
@@ -7873,6 +9080,55 @@ mod label_backfill_tests {
         );
     }
 
+    /// The file of a marker needs no more room for a longer label, and one that
+    /// an earlier release wrote, under the label in hex, is found and cleared.
+    #[tokio::test]
+    async fn markers_of_any_label_and_of_earlier_releases_are_found() {
+        use object_store::ObjectStoreExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (schema_manager, sm) = manager(&dir).await;
+        write_main(
+            &sm,
+            &[(Vid::new(7), labels(&["L"]), props("seven"), false, 1)],
+        )
+        .await;
+        let markers = || async {
+            let prefix = object_store::path::Path::from(LABEL_BACKFILL_MARKER_DIR);
+            let listed = sm.store.list_with_delimiter(Some(&prefix)).await.unwrap();
+            listed.objects.len()
+        };
+
+        let names = [
+            "L".repeat(126),
+            "L".repeat(5_000),
+            "\u{65e5}".repeat(90),
+            "a/b".to_owned(),
+            "a#1".to_owned(),
+            "l".to_owned(),
+            "L".to_owned(),
+            " ".to_owned(),
+            "Caf\u{e9}|".to_owned(),
+        ];
+        for name in &names {
+            sm.mark_label_backfill_pending(name).await.unwrap();
+        }
+        assert_eq!(markers().await, names.len(), "each has its own");
+        for name in &names {
+            sm.clear_label_backfill_marker(name).await.unwrap();
+        }
+        assert_eq!(markers().await, 0);
+
+        let old = old_label_backfill_marker_path("L").unwrap();
+        assert_eq!(old.as_ref(), "catalog/label_backfill/4c");
+        sm.store.put(&old, "L".into()).await.unwrap();
+        declare_l(&schema_manager);
+        assert_eq!(
+            sm.recover_label_backfills().await.unwrap(),
+            vec![("L".to_string(), 1)]
+        );
+        assert_eq!(markers().await, 0, "the old marker is cleared");
+    }
+
     /// The row count a NOT NULL declaration consults includes vertices that
     /// carry the label only in the main table.
     #[tokio::test]
@@ -7897,10 +9153,11 @@ mod label_backfill_tests {
 
 #[cfg(test)]
 mod indexed_entity_tests {
-    use super::indexed_entity_of;
-
     #[test]
     fn a_rolled_back_table_or_dataset_names_its_indexed_entity() {
+        let names = crate::backend::table_names::StoredNames::default();
+        let indexed_entity_of = |name: &str| super::indexed_entity_of(name, &names);
+        let long = "a ".repeat(200);
         assert_eq!(
             indexed_entity_of("vertices_Person").as_deref(),
             Some("Person")
@@ -7913,6 +9170,12 @@ mod indexed_entity_tests {
             indexed_entity_of("adjacency_HAS_PART_bwd").as_deref(),
             Some("HAS_PART")
         );
+        for label in ["a b", "doc", "Doc", &long] {
+            let postings = names.postings(label, "content", "inverted");
+            assert_eq!(indexed_entity_of(&postings).as_deref(), Some(label));
+            assert_eq!(indexed_entity_of(&names.uid_index(label)), None);
+        }
+        assert_eq!(indexed_entity_of("vertices_a/b").as_deref(), Some("a/b"));
         assert_eq!(
             indexed_entity_of("indexes/Doc/content_inverted").as_deref(),
             Some("Doc")

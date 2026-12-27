@@ -7,18 +7,15 @@
 //! to reduce cognitive complexity and improve maintainability.
 
 use anyhow::{Result, anyhow};
+use std::borrow::Borrow;
 use std::cmp::Ordering;
-use uni_common::{TemporalValue, Value};
+use uni_common::datetime::{CypherDuration, carried_instant, instant_of, plus_duration};
+use uni_common::value::EntityRef;
+use uni_common::{TemporalValue, UniError, Value, semantics, statement_limits};
 
-use crate::datetime::{
-    CypherDuration, TemporalType, add_cypher_duration_to_date, add_cypher_duration_to_datetime,
-    add_cypher_duration_to_localdatetime, add_cypher_duration_to_localtime,
-    add_cypher_duration_to_time, classify_temporal, eval_datetime_function, is_duration_value,
-    parse_datetime_utc, parse_duration_from_value, parse_duration_to_cypher,
-};
+use crate::datetime::{TemporalType, classify_temporal, eval_datetime_function};
 use crate::df_udfs::checked_int_op;
-use crate::spatial::eval_spatial_function;
-use uni_cypher::ast::BinaryOp;
+use uni_cypher::ast::{BinaryOp, UnaryOp};
 
 /// Evaluate a binary operation on two already-evaluated values.
 ///
@@ -49,8 +46,10 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
     }
 
     match op {
-        BinaryOp::Eq => Ok(cypher_eq(left, right).map_or(Value::Null, Value::Bool)),
-        BinaryOp::NotEq => Ok(cypher_eq(left, right).map_or(Value::Null, |b| Value::Bool(!b))),
+        BinaryOp::Eq => Ok(semantics::equals(left, right).map_or(Value::Null, Value::Bool)),
+        BinaryOp::NotEq => {
+            Ok(semantics::equals(left, right).map_or(Value::Null, |b| Value::Bool(!b)))
+        }
         BinaryOp::And => eval_logical(left, right, "AND", false),
         BinaryOp::Or => eval_logical(left, right, "OR", true),
         BinaryOp::Xor => {
@@ -63,10 +62,10 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
                 _ => Value::Null,
             })
         }
-        BinaryOp::Gt => eval_comparison(left, right, |ordering| ordering.is_gt()),
-        BinaryOp::Lt => eval_comparison(left, right, |ordering| ordering.is_lt()),
-        BinaryOp::GtEq => eval_comparison(left, right, |ordering| ordering.is_ge()),
-        BinaryOp::LtEq => eval_comparison(left, right, |ordering| ordering.is_le()),
+        BinaryOp::Gt => Ok(eval_comparison(left, right, Ordering::is_gt)),
+        BinaryOp::Lt => Ok(eval_comparison(left, right, Ordering::is_lt)),
+        BinaryOp::GtEq => Ok(eval_comparison(left, right, Ordering::is_ge)),
+        BinaryOp::LtEq => Ok(eval_comparison(left, right, Ordering::is_le)),
         BinaryOp::Contains => Ok(eval_string_predicate(left, right, |l, r| l.contains(r))),
         BinaryOp::StartsWith => Ok(eval_string_predicate(left, right, |l, r| l.starts_with(r))),
         BinaryOp::EndsWith => Ok(eval_string_predicate(left, right, |l, r| l.ends_with(r))),
@@ -113,14 +112,13 @@ pub fn eval_binary_op(left: &Value, op: &BinaryOp, right: &Value) -> Result<Valu
 
 /// A logical operand as a Kleene truth value: `Some(bool)` or `None` for
 /// NULL; any other value is a type error.
-fn logical_operand(value: &Value, op_name: &str) -> Result<Option<bool>> {
-    match value {
-        Value::Bool(b) => Ok(Some(*b)),
-        Value::Null => Ok(None),
-        other => Err(anyhow!(
-            "InvalidArgumentType: {op_name} requires boolean arguments, got {other:?}"
-        )),
-    }
+pub(crate) fn logical_operand(value: &Value, op_name: &str) -> Result<Option<bool>> {
+    semantics::truth(value).map_err(|e| {
+        anyhow!(
+            "InvalidArgumentType: {op_name} requires boolean arguments, got {}",
+            e.found()
+        )
+    })
 }
 
 /// `AND` (`dominant` false) or `OR` (`dominant` true) under Kleene logic.
@@ -227,8 +225,8 @@ pub fn current_regex_runtime() -> std::sync::Arc<RegexRuntime> {
 }
 
 /// Compiles `pattern` for Cypher's `=~`: Java (`java.util.regex`) syntax and
-/// defaults, matching the **whole** input, as `Pattern.matches` does in
-/// Neo4j. See [`crate::java_regex`] for the semantics and the limits.
+/// defaults, matching the **whole** input, as Java's `Pattern.matches`
+/// does. See [`crate::java_regex`] for the semantics and the limits.
 ///
 /// # Errors
 ///
@@ -313,142 +311,61 @@ pub fn cypher_numeric_cmp(left: &Value, right: &Value) -> Option<Option<Ordering
     })
 }
 
-/// Deep equality comparison with Cypher-compliant numeric coercion and 3-valued logic.
-/// Returns Some(bool) for True/False, and None for Null/Unknown.
-pub fn cypher_eq(left: &Value, right: &Value) -> Option<bool> {
-    if left.is_null() || right.is_null() {
-        return None;
+/// Whether `item`, an item of a list, is `element` for `element IN list`.
+///
+/// [`semantics::equals`], and also true of a node or a relationship and the
+/// integer that is its id, on either side. That is an extension: a list of ids,
+/// from a parameter or a recursive working set, selects the entities, and the
+/// planner puts an entity's id in its place on the left of `IN`. An id written
+/// as text is only text.
+#[must_use]
+pub fn is_list_item(element: &Value, item: &Value) -> Option<bool> {
+    let is_id = |entity: EntityRef, id: i64| {
+        let own = match entity {
+            EntityRef::Vertex(vid) => vid.as_u64(),
+            EntityRef::Edge(eid) => eid.as_u64(),
+        };
+        // A negative integer is no id.
+        u64::try_from(id) == Ok(own)
+    };
+    match (element, item) {
+        (Value::Int(id), other) | (other, Value::Int(id)) => match other.entity_ref() {
+            Some(entity) => Some(is_id(entity, *id)),
+            None => semantics::equals(element, item),
+        },
+        _ => semantics::equals(element, item),
     }
-
-    // Numbers compare by exact value: `1 = 1.0`, `2^53 + 1 <> 2^53`.
-    if let Some(ord) = cypher_numeric_cmp(left, right) {
-        return Some(ord == Some(Ordering::Equal));
-    }
-
-    // Graph entities compare by identity, never structurally.
-    //
-    // Two nodes are the same node iff they have the same id — properties and
-    // labels are attributes of that one entity, not part of what distinguishes
-    // it. Without this arm the derived `PartialEq` on `Node` compared the vid,
-    // the labels *and* the whole property map, so the same node hydrated with
-    // different property sets on either side of the comparison comes back
-    // unequal. That is a well-formed wrong answer with no error: `n IN [n]`
-    // returned false.
-    //
-    // The `Value::Map` arm below already does exactly this for the legacy
-    // `_vid` / `_eid` map encoding of an entity; the typed `Node` / `Edge`
-    // variants were simply never given the same treatment. `=` did not expose
-    // it because the planner lowers node equality to a VID comparison — only
-    // the paths routed through `cypher_eq` (`IN`, list membership) inherited
-    // the structural comparison.
-    // Asked once, through `entity_ref`, so the four encoding pairings cannot
-    // disagree. The previous arms matched `Node`/`Node` and `Edge`/`Edge` and
-    // left the *mixed* pairings to fall through to structural comparison, so
-    // one vertex compared to itself was `false` whenever the two sides came
-    // from different producers — a pattern comprehension emits a native
-    // `Value::Node`, a scan projection emits the `_vid` map, and nothing makes
-    // a path produce one rather than the other.
-    //
-    // `EntityRef` carries the vertex/edge distinction, so a node and an edge
-    // sharing a number remain unequal without a separate arm for it.
-    match (left.entity_ref(), right.entity_ref()) {
-        (Some(l), Some(r)) => return Some(l == r),
-        // An entity is not equal to a non-entity. Numbers were settled above,
-        // so the other side here is a list, a plain map or a scalar.
-        (Some(_), None) | (None, Some(_)) => return Some(false),
-        (None, None) => {}
-    }
-
-    // Structural equality for Lists
-    if let (Value::List(l), Value::List(r)) = (left, right) {
-        if l.len() != r.len() {
-            return Some(false);
-        }
-        let mut has_null = false;
-        for (lv, rv) in l.iter().zip(r.iter()) {
-            match cypher_eq(lv, rv) {
-                Some(false) => return Some(false),
-                None => has_null = true,
-                Some(true) => {}
-            }
-        }
-        return if has_null { None } else { Some(true) };
-    }
-
-    // Structural equality for Maps
-    if let (Value::Map(l), Value::Map(r)) = (left, right) {
-        // Entity maps never reach here — `entity_ref` above answered for them.
-        // The arms that used to live at this point compared the raw `_vid`
-        // *values* with derived equality, so `Int(7)` and `String("7")` for one
-        // vertex disagreed; `entity_ref` normalises both.
-
-        if l.len() != r.len() {
-            return Some(false);
-        }
-
-        let mut has_null = false;
-        for (k, lv) in l {
-            if let Some(rv) = r.get(k) {
-                match cypher_eq(lv, rv) {
-                    Some(false) => return Some(false),
-                    None => has_null = true,
-                    Some(true) => {}
-                }
-            } else {
-                return Some(false);
-            }
-        }
-        return if has_null { None } else { Some(true) };
-    }
-
-    // Fallback to standard equality for other types (String, Bool)
-    Some(left == right)
 }
 
-/// Evaluate IN operator.
+/// Evaluate `left IN right`.
+///
+/// True when an item is `left` ([`is_list_item`]); otherwise NULL when that is
+/// unknown of an item, and false when it is not. NULL is in no list, and
+/// unknown in any but the empty one.
+///
+/// # Errors
+///
+/// When `right` is neither a list nor null.
 pub fn eval_in_op(left: &Value, right: &Value) -> Result<Value> {
-    if let Value::List(arr) = right {
-        let mut has_null = false;
-        // Check exact match using cypher_eq (handles numeric coercion and node identity)
-        for item in arr {
-            match cypher_eq(left, item) {
-                Some(true) => return Ok(Value::Bool(true)),
-                None => has_null = true,
-                _ => {}
-            }
+    let items = match right {
+        Value::List(items) => items,
+        // Null is a list nothing is known of.
+        Value::Null => return Ok(Value::Null),
+        _ => return Err(anyhow!("Right side of IN must be a list")),
+    };
+    let mut unknown = false;
+    for item in items {
+        match is_list_item(left, item) {
+            Some(true) => return Ok(Value::Bool(true)),
+            None => unknown = true,
+            Some(false) => {}
         }
-
-        // Fallback: an entity tested against a list of *raw ids* rather than of
-        // entities — a `$vids` parameter, a single-column working set. This
-        // tested `Value::Map` carrying `_vid`, so the same vertex arriving as a
-        // native `Value::Node` was simply not in the list, and an edge had no
-        // arm at all. Asking `entity_ref` covers both encodings and both kinds.
-        if let Some(entity) = left.entity_ref() {
-            let (id_u64, id_str) = match entity {
-                uni_common::value::EntityRef::Vertex(vid) => (vid.as_u64(), vid.to_string()),
-                uni_common::value::EntityRef::Edge(eid) => (eid.as_u64(), eid.to_string()),
-            };
-            for item in arr {
-                match item {
-                    Value::String(s) if s == &id_str => return Ok(Value::Bool(true)),
-                    // A negative integer is not an id; casting it would wrap to
-                    // a huge u64 rather than simply failing to match.
-                    Value::Int(n) if *n >= 0 && *n as u64 == id_u64 => {
-                        return Ok(Value::Bool(true));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if has_null {
-            Ok(Value::Null)
-        } else {
-            Ok(Value::Bool(false))
-        }
-    } else {
-        Err(anyhow!("Right side of IN must be a list"))
     }
+    Ok(if unknown {
+        Value::Null
+    } else {
+        Value::Bool(false)
+    })
 }
 
 fn eval_string_predicate(left: &Value, right: &Value, check: fn(&str, &str) -> bool) -> Value {
@@ -489,80 +406,67 @@ where
 // Temporal-aware arithmetic operations
 // ============================================================================
 
-/// Add a duration to a temporal value, dispatching by temporal type.
-/// Accepts both Value::Temporal and Value::String temporal values.
-fn add_temporal_duration_to_value(val: &Value, dur: &CypherDuration) -> Result<Value> {
-    match val {
-        Value::Temporal(tv) => add_temporal_duration_typed(tv, dur),
-        Value::Map(map) => {
-            if let Some(tv) = temporal_from_map_wrapper(map) {
-                add_temporal_duration_typed(&tv, dur)
-            } else {
-                Err(anyhow!("Expected temporal value for duration arithmetic"))
-            }
-        }
-        Value::String(s) => {
-            if let Some(tv) = temporal_from_json_wrapper_str(s) {
-                return add_temporal_duration_typed(&tv, dur);
-            }
-            let ttype = classify_temporal(s)
-                .ok_or_else(|| anyhow!("Cannot classify temporal value: {}", s))?;
-            let result_str = match ttype {
-                TemporalType::Date => add_cypher_duration_to_date(s, dur)?,
-                TemporalType::LocalTime => add_cypher_duration_to_localtime(s, dur)?,
-                TemporalType::Time => add_cypher_duration_to_time(s, dur)?,
-                TemporalType::LocalDateTime => add_cypher_duration_to_localdatetime(s, dur)?,
-                TemporalType::DateTime => add_cypher_duration_to_datetime(s, dur)?,
-                TemporalType::Duration => {
-                    return Err(anyhow!("Cannot add duration to Duration this way"));
-                }
-                TemporalType::Btic => {
-                    return Err(anyhow!(
-                        "TypeError: Cannot add duration to BTIC interval. \
-                         BTIC represents a time interval, not a point. \
-                         Use btic_span() to combine intervals or construct a new btic() literal."
-                    ));
-                }
-            };
-            Ok(Value::String(result_str))
-        }
-        _ => Err(anyhow!("Expected temporal value for duration arithmetic")),
+/// `value` as a duration: one itself, or the map a duration serializes to.
+///
+/// Text is text, whatever it looks like: `date('2020-01-01') + 'P1D'` joins
+/// two texts, and `duration('P1D')` is the way to write the duration.
+fn duration_of(value: &Value) -> Option<CypherDuration> {
+    match temporal_from_value(value)? {
+        TemporalValue::Duration {
+            months,
+            days,
+            nanos,
+        } => Some(CypherDuration::new(months, days, nanos)),
+        _ => None,
     }
 }
 
-/// Add a CypherDuration to a typed TemporalValue, returning a new Value::Temporal.
-fn add_temporal_duration_typed(tv: &TemporalValue, dur: &CypherDuration) -> Result<Value> {
-    // Convert to string, perform the operation, and re-parse the result.
-    // This reuses the existing well-tested string-based arithmetic.
-    let s = tv.to_string();
-    let ttype = tv.temporal_type();
-    let result_str = match ttype {
-        TemporalType::Date => add_cypher_duration_to_date(&s, dur)?,
-        TemporalType::LocalTime => add_cypher_duration_to_localtime(&s, dur)?,
-        TemporalType::Time => add_cypher_duration_to_time(&s, dur)?,
-        TemporalType::LocalDateTime => add_cypher_duration_to_localdatetime(&s, dur)?,
-        TemporalType::DateTime => add_cypher_duration_to_datetime(&s, dur)?,
-        TemporalType::Duration => {
-            return Err(anyhow!("Cannot add duration to Duration this way"));
-        }
-        TemporalType::Btic => {
-            return Err(anyhow!(
-                "TypeError: Cannot add duration to BTIC interval. \
-                 BTIC represents a time interval, not a point. \
-                 Use btic_span() to combine intervals or construct a new btic() literal."
-            ));
-        }
-    };
-    // Re-parse through the datetime constructor to get a Value::Temporal
-    let args = [Value::String(result_str)];
-    match ttype {
-        TemporalType::Date => eval_datetime_function("DATE", &args),
-        TemporalType::LocalTime => eval_datetime_function("LOCALTIME", &args),
-        TemporalType::Time => eval_datetime_function("TIME", &args),
-        TemporalType::LocalDateTime => eval_datetime_function("LOCALDATETIME", &args),
-        TemporalType::DateTime => eval_datetime_function("DATETIME", &args),
-        TemporalType::Duration | TemporalType::Btic => unreachable!(),
+/// `start + by`, or `None` if `start` is no date or time.
+///
+/// # Errors
+///
+/// Fails if the result is out of range, and for an interval, which is no
+/// point in time.
+fn move_by(start: &Value, by: &CypherDuration) -> Result<Option<Value>> {
+    match temporal_from_value(start) {
+        Some(TemporalValue::Btic { .. }) => Err(anyhow!(
+            "TypeError: Cannot add duration to BTIC interval. \
+             BTIC represents a time interval, not a point. \
+             Use btic_span() to combine intervals or construct a new btic() literal."
+        )),
+        Some(temporal) => plus_duration(&Value::Temporal(temporal), by),
+        // A datetime no value can hold is carried as text.
+        None => plus_duration(start, by),
     }
+}
+
+/// `list + list`, `list + value` and `value + list`; `None` for no list.
+///
+/// # Errors
+///
+/// `UniError::MemoryLimitExceeded` for a list the statement has no room for.
+pub(crate) fn concat_lists(left: &Value, right: &Value) -> Result<Option<Value>, UniError> {
+    fn items(v: &Value) -> &[Value] {
+        match v {
+            Value::List(items) => items,
+            one => std::slice::from_ref(one),
+        }
+    }
+    if !matches!(left, Value::List(_)) && !matches!(right, Value::List(_)) {
+        return Ok(None);
+    }
+    let (l, r) = (items(left), items(right));
+    statement_limits::reserve(left.approximate_bytes() + right.approximate_bytes())?;
+    let mut list = Vec::with_capacity(l.len() + r.len());
+    list.extend_from_slice(l);
+    list.extend_from_slice(r);
+    Ok(Some(Value::List(list)))
+}
+
+/// `left` followed by `right`.
+fn concat_strings(left: &str, right: &str) -> Result<Value> {
+    statement_limits::reserve(left.len() + right.len())?;
+    Ok(Value::String([left, right].concat()))
 }
 
 /// Evaluate addition with temporal-aware dispatch.
@@ -572,24 +476,8 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
 
-    // List concatenation: list + list, list + scalar, scalar + list
-    match (left, right) {
-        (Value::List(l), Value::List(r)) => {
-            let mut result = l.clone();
-            result.extend(r.iter().cloned());
-            return Ok(Value::List(result));
-        }
-        (Value::List(l), _) => {
-            let mut result = l.clone();
-            result.push(right.clone());
-            return Ok(Value::List(result));
-        }
-        (_, Value::List(r)) => {
-            let mut result = vec![left.clone()];
-            result.extend(r.iter().cloned());
-            return Ok(Value::List(result));
-        }
-        _ => {}
+    if let Some(list) = concat_lists(left, right)? {
+        return Ok(list);
     }
 
     // Numeric addition
@@ -605,94 +493,35 @@ fn eval_add(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Float(l + r));
     }
 
-    // Temporal string + Duration / Duration + Temporal string
-    if let Value::String(s) = left
-        && classify_temporal(s).is_some_and(|t| t != TemporalType::Duration)
-        && let Ok(dur) = parse_duration_from_value(right)
-    {
-        return add_temporal_duration_to_value(left, &dur);
-    }
-    if let Value::String(s) = right
-        && classify_temporal(s).is_some_and(|t| t != TemporalType::Duration)
-        && let Ok(dur) = parse_duration_from_value(left)
-    {
-        return add_temporal_duration_to_value(right, &dur);
-    }
-
-    // Temporal + Duration (supports typed temporals and map-wrapped temporals).
     // A number is not a duration: `datetime(..) + 1` is a type error, as in
     // openCypher, not an offset in microseconds.
-    if let Some(tv) = temporal_from_value(left)
-        && !matches!(tv, TemporalValue::Duration { .. })
-        && is_duration_value(right)
-    {
-        let dur = parse_duration_from_value(right)?;
-        return add_temporal_duration_typed(&tv, &dur);
-    }
-    // Duration + Temporal
-    if let Some(tv) = temporal_from_value(right)
-        && !matches!(tv, TemporalValue::Duration { .. })
-        && is_duration_value(left)
-    {
-        let dur = parse_duration_from_value(left)?;
-        return add_temporal_duration_typed(&tv, &dur);
-    }
-    // Duration + Duration
-    if let (
-        Some(TemporalValue::Duration {
-            months: m1,
-            days: d1,
-            nanos: n1,
-        }),
-        Some(TemporalValue::Duration {
-            months: m2,
-            days: d2,
-            nanos: n2,
-        }),
-    ) = (temporal_from_value(left), temporal_from_value(right))
-    {
-        return Ok(Value::Temporal(TemporalValue::Duration {
-            months: m1 + m2,
-            days: d1 + d2,
-            nanos: n1 + n2,
-        }));
-    }
-
-    // String concatenation (with temporal awareness for backward compat)
-    if let (Value::String(l), Value::String(r)) = (left, right) {
-        let l_type = classify_temporal(l);
-        let r_type = classify_temporal(r);
-
-        match (l_type, r_type) {
-            // temporal + duration
-            (Some(lt), Some(TemporalType::Duration)) if lt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(r)?;
-                return add_temporal_duration_to_value(left, &dur);
+    match (duration_of(left), duration_of(right)) {
+        (Some(l), Some(r)) => return Ok(l.add(&r)?.to_temporal_value()),
+        (None, Some(by)) => {
+            if let Some(moved) = move_by(left, &by)? {
+                return Ok(moved);
             }
-            // duration + temporal
-            (Some(TemporalType::Duration), Some(rt)) if rt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(l)?;
-                return add_temporal_duration_to_value(right, &dur);
-            }
-            // duration + duration (component-wise)
-            (Some(TemporalType::Duration), Some(TemporalType::Duration)) => {
-                let d1 = parse_duration_to_cypher(l)?;
-                let d2 = parse_duration_to_cypher(r)?;
-                return Ok(Value::String(d1.add(&d2).to_iso8601()));
-            }
-            // Not temporal: string concatenation
-            _ => return Ok(Value::String(format!("{}{}", l, r))),
         }
+        (Some(by), None) => {
+            if let Some(moved) = move_by(right, &by)? {
+                return Ok(moved);
+            }
+        }
+        (None, None) => {}
+    }
+
+    if let (Value::String(l), Value::String(r)) = (left, right) {
+        return concat_strings(l, r);
     }
 
     // String + number, boolean or temporal: concatenate the other operand's
     // `toString`, in either order (`'ab' + 1` is `'ab1'`).
     match (left, right) {
         (Value::String(s), other) if concatenates_to_string(other) => {
-            return Ok(Value::String(format!("{s}{}", cypher_to_string(other)?)));
+            return concat_strings(s, &cypher_to_string(other)?);
         }
         (other, Value::String(s)) if concatenates_to_string(other) => {
-            return Ok(Value::String(format!("{}{s}", cypher_to_string(other)?)));
+            return concat_strings(&cypher_to_string(other)?, s);
         }
         _ => {}
     }
@@ -721,6 +550,24 @@ fn cypher_to_string(value: &Value) -> Result<String> {
     }
 }
 
+/// The type of a value that has a distance to another of its type.
+///
+/// A datetime no value can hold, carried as text, has the type it spells.
+fn instant_kind(value: &Value) -> Option<TemporalType> {
+    match value {
+        Value::Temporal(TemporalValue::Duration { .. }) => None,
+        Value::Temporal(temporal) => Some(temporal.temporal_type()),
+        Value::String(text) => carried_instant(text).map(|carried| {
+            if carried.zoned {
+                TemporalType::DateTime
+            } else {
+                TemporalType::LocalDateTime
+            }
+        }),
+        _ => None,
+    }
+}
+
 /// Evaluate subtraction with temporal-aware dispatch.
 fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
     // Null propagation
@@ -728,77 +575,22 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
 
-    // Temporal - Duration (Value::Temporal)
-    if let Value::Temporal(tv) = left
-        && !matches!(tv, TemporalValue::Duration { .. })
-    {
-        if let Value::Temporal(TemporalValue::Duration {
-            months,
-            days,
-            nanos,
-        }) = right
-        {
-            let dur = CypherDuration::new(-months, -days, -nanos);
-            return add_temporal_duration_typed(tv, &dur);
+    match (duration_of(left), duration_of(right)) {
+        (Some(l), Some(r)) => return Ok(l.sub(&r)?.to_temporal_value()),
+        (None, Some(by)) => {
+            if let Some(moved) = move_by(left, &by.negate()?)? {
+                return Ok(moved);
+            }
         }
-        if is_duration_value(right) {
-            let dur = parse_duration_from_value(right)?.negate();
-            return add_temporal_duration_typed(tv, &dur);
-        }
+        _ => {}
     }
-    // Duration - Duration (Value::Temporal)
-    if let (
-        Value::Temporal(TemporalValue::Duration {
-            months: m1,
-            days: d1,
-            nanos: n1,
-        }),
-        Value::Temporal(TemporalValue::Duration {
-            months: m2,
-            days: d2,
-            nanos: n2,
-        }),
-    ) = (left, right)
-    {
-        return Ok(Value::Temporal(TemporalValue::Duration {
-            months: m1 - m2,
-            days: d1 - d2,
-            nanos: n1 - n2,
-        }));
-    }
-    // Same temporal type - temporal difference
-    if let (Value::Temporal(l), Value::Temporal(r)) = (left, right)
-        && l.temporal_type() == r.temporal_type()
-        && l.temporal_type() != TemporalType::Duration
+    // Two temporal values of one type: the time between them.
+    if let (Some(l), Some(r)) = (instant_kind(left), instant_kind(right))
+        && l == r
     {
         // `duration.between(a, b)` is `b - a`, so `left - right` is `between(right, left)`.
         let args = [right.clone(), left.clone()];
         return crate::datetime::eval_datetime_function("DURATION.BETWEEN", &args);
-    }
-
-    // String temporal - duration (backward compat)
-    if let (Value::String(l), Value::String(r)) = (left, right) {
-        let l_type = classify_temporal(l);
-        let r_type = classify_temporal(r);
-
-        match (l_type, r_type) {
-            (Some(lt), Some(TemporalType::Duration)) if lt != TemporalType::Duration => {
-                let dur = parse_duration_to_cypher(r)?.negate();
-                return add_temporal_duration_to_value(left, &dur);
-            }
-            (Some(TemporalType::Duration), Some(TemporalType::Duration)) => {
-                let d1 = parse_duration_to_cypher(l)?;
-                let d2 = parse_duration_to_cypher(r)?;
-                return Ok(Value::String(d1.sub(&d2).to_iso8601()));
-            }
-            (Some(lt), Some(rt))
-                if lt != TemporalType::Duration && rt != TemporalType::Duration && lt == rt =>
-            {
-                let args = [right.clone(), left.clone()];
-                return crate::datetime::eval_datetime_function("DURATION.BETWEEN", &args);
-            }
-            _ => {}
-        }
     }
 
     // Integer - integer uses checked subtraction (rejects overflow, stays exact above 2^53).
@@ -811,32 +603,41 @@ fn eval_sub(left: &Value, right: &Value) -> Result<Value> {
     eval_numeric_op(left, right, |a, b| a - b)
 }
 
-/// Extract a CypherDuration from a Value, if it is a duration type.
+/// Evaluates `NOT x` or `-x`. Null in, null out.
 ///
-/// Handles both `Value::Temporal(Duration { .. })` and duration strings.
-fn extract_cypher_duration(val: &Value) -> Option<Result<(CypherDuration, bool)>> {
-    match val {
-        Value::Temporal(TemporalValue::Duration {
-            months,
-            days,
-            nanos,
-        }) => Some(Ok((CypherDuration::new(*months, *days, *nanos), true))),
-        Value::String(s) if is_duration_value(val) => {
-            Some(parse_duration_to_cypher(s).map(|d| (d, false)))
+/// A duration negates by component (Temporal8 \[6\]).
+///
+/// # Errors
+///
+/// `NOT` of what is no boolean, and `-` of what is neither a number nor a
+/// duration or whose negative the type cannot hold.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::Value;
+/// use uni_cypher::ast::UnaryOp;
+/// use uni_query_functions::expr_eval::eval_unary_op;
+///
+/// assert_eq!(eval_unary_op(&UnaryOp::Neg, &Value::Int(1))?, Value::Int(-1));
+/// assert!(eval_unary_op(&UnaryOp::Neg, &Value::Int(i64::MIN)).is_err());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn eval_unary_op(op: &UnaryOp, value: &Value) -> Result<Value> {
+    let overflow = || anyhow!("ArithmeticError: integer overflow negating {value:?}");
+    match (op, value) {
+        (_, Value::Null) => Ok(Value::Null),
+        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+        (UnaryOp::Not, _) => Err(anyhow!(
+            "InvalidArgumentType: NOT requires boolean, got {value:?}"
+        )),
+        (UnaryOp::Neg, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(overflow),
+        (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+        (UnaryOp::Neg, Value::Temporal(TemporalValue::Duration { .. })) => {
+            let negated = duration_of(value).map(|duration| duration.negate());
+            Ok(negated.ok_or_else(overflow)??.to_temporal_value())
         }
-        _ => None,
-    }
-}
-
-/// Convert a `CypherDuration` result back to the appropriate `Value` type.
-///
-/// `is_temporal` indicates whether the source was a `Value::Temporal` (returns temporal)
-/// or a `Value::String` (returns ISO 8601 string).
-fn duration_to_value(result: CypherDuration, is_temporal: bool) -> Value {
-    if is_temporal {
-        result.to_temporal_value()
-    } else {
-        Value::String(result.to_iso8601())
+        (UnaryOp::Neg, _) => Err(anyhow!("Cannot negate non-numeric value: {value:?}")),
     }
 }
 
@@ -847,17 +648,11 @@ fn eval_mul(left: &Value, right: &Value) -> Result<Value> {
     }
 
     // duration * number (either side)
-    if let Some(dur_result) = extract_cypher_duration(left)
-        && let Some(factor) = right.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.multiply(factor), is_temporal));
+    if let (Some(duration), Some(factor)) = (duration_of(left), right.as_f64()) {
+        return Ok(duration.multiply(factor)?.to_temporal_value());
     }
-    if let Some(dur_result) = extract_cypher_duration(right)
-        && let Some(factor) = left.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.multiply(factor), is_temporal));
+    if let (Some(factor), Some(duration)) = (left.as_f64(), duration_of(right)) {
+        return Ok(duration.multiply(factor)?.to_temporal_value());
     }
 
     // Integer * integer uses checked multiplication (rejects overflow, stays exact above 2^53).
@@ -877,11 +672,8 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
     }
 
     // duration / number (left side only -- division is not commutative)
-    if let Some(dur_result) = extract_cypher_duration(left)
-        && let Some(divisor) = right.as_f64()
-    {
-        let (dur, is_temporal) = dur_result?;
-        return Ok(duration_to_value(dur.divide(divisor), is_temporal));
+    if let (Some(duration), Some(divisor)) = (duration_of(left), right.as_f64()) {
+        return Ok(duration.divide(divisor)?.to_temporal_value());
     }
 
     // OpenCypher: integer / integer = integer (truncated toward zero)
@@ -889,214 +681,33 @@ fn eval_div(left: &Value, right: &Value) -> Result<Value> {
         return if *r == 0 {
             Err(anyhow!("Division by zero"))
         } else {
-            Ok(Value::Int(l / r))
+            checked_int_op(*l, *r, &BinaryOp::Div)
+                .map(Value::Int)
+                .ok_or_else(|| anyhow!("integer overflow"))
         };
     }
 
     eval_numeric_op(left, right, |a, b| a / b)
 }
 
-/// Helper for comparisons between two values with temporal awareness and structural support.
+/// Evaluates `<`, `<=`, `>` or `>=`, the operator that `holds` for some orders.
 ///
-/// Per Cypher semantics:
-/// - NULL compared with anything returns NULL
-/// - Incompatible types (e.g., string vs int) return NULL, not an error
-fn eval_comparison<F>(left: &Value, right: &Value, check: F) -> Result<Value>
-where
-    F: Fn(Ordering) -> bool,
-{
-    // Handle NULL inputs - any comparison with NULL returns NULL
-    if left.is_null() || right.is_null() {
-        return Ok(Value::Null);
-    }
-
-    // Handle NaN - NaN vs number returns false, NaN vs non-number returns null (cross-type)
-    let left_nan = left.as_f64().is_some_and(|f| f.is_nan());
-    let right_nan = right.as_f64().is_some_and(|f| f.is_nan());
-    if left_nan || right_nan {
-        if left_nan && right_nan {
-            return Ok(Value::Bool(false));
-        }
-        let other = if left_nan { right } else { left };
-        if other.as_f64().is_some() {
-            return Ok(Value::Bool(false)); // NaN vs number
-        }
-        return Ok(Value::Null); // NaN vs non-number (cross-type)
-    }
-
-    let ord = cypher_partial_cmp(left, right);
-    match ord {
-        Some(o) => Ok(Value::Bool(check(o))),
-        None => Ok(Value::Null),
-    }
+/// The answer is NULL when the values do not compare
+/// ([`uni_common::semantics::compare`]).
+fn eval_comparison(left: &Value, right: &Value, holds: fn(Ordering) -> bool) -> Value {
+    semantics::compare(left, right)
+        .test(holds)
+        .map_or(Value::Null, Value::Bool)
 }
 
-/// Deep partial comparison with Cypher-compliant numeric coercion and structural support.
-fn cypher_partial_cmp(left: &Value, right: &Value) -> Option<Ordering> {
-    if left.is_null() || right.is_null() {
-        return None;
-    }
-
-    let left_temporal = temporal_from_value(left);
-    let right_temporal = temporal_from_value(right);
-    if let (Some(l), Some(r)) = (&left_temporal, &right_temporal) {
-        return temporal_partial_cmp(l, r);
-    }
-    if let (Some(_), Value::String(rs)) = (&left_temporal, right) {
-        let ls = left.to_string();
-        if let (Some(lt), Some(rt)) = (classify_temporal(&ls), classify_temporal(rs))
-            && lt == rt
-        {
-            return temporal_string_cmp(&ls, rs, lt);
-        }
-        return None;
-    }
-    if let (Value::String(ls), Some(_)) = (left, &right_temporal) {
-        let rs = right.to_string();
-        if let (Some(lt), Some(rt)) = (classify_temporal(ls), classify_temporal(&rs))
-            && lt == rt
-        {
-            return temporal_string_cmp(ls, &rs, lt);
-        }
-        return None;
-    }
-
-    // Number vs Number, by exact value.
-    if let Some(ord) = cypher_numeric_cmp(left, right) {
-        return ord;
-    }
-
-    // String vs String (includes temporal string comparison for ISO-format strings)
-    if let (Some(l), Some(r)) = (left.as_str(), right.as_str()) {
-        // Temporal-aware comparison
-        if let (Some(lt), Some(rt)) = (classify_temporal(l), classify_temporal(r))
-            && lt == rt
-        {
-            let res = temporal_string_cmp(l, r, lt);
-            if res.is_some() {
-                return res;
-            }
-        }
-        return l.partial_cmp(r);
-    }
-
-    // Boolean vs Boolean
-    if let (Some(l), Some(r)) = (left.as_bool(), right.as_bool()) {
-        return l.partial_cmp(&r);
-    }
-
-    // Array vs Array (Lexicographic)
-    if let (Value::List(l), Value::List(r)) = (left, right) {
-        for (lv, rv) in l.iter().zip(r.iter()) {
-            match cypher_partial_cmp(lv, rv) {
-                Some(Ordering::Equal) => continue,
-                other => return other,
-            }
-        }
-        return l.len().partial_cmp(&r.len());
-    }
-
-    // Maps are not orderable in Cypher, only comparable for equality
-    None
-}
-
-/// Compare two TemporalValues directly using numeric representation.
-pub(crate) fn temporal_partial_cmp(
-    left: &TemporalValue,
-    right: &TemporalValue,
-) -> Option<Ordering> {
-    match (left, right) {
-        (
-            TemporalValue::Date {
-                days_since_epoch: l,
-            },
-            TemporalValue::Date {
-                days_since_epoch: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::LocalTime {
-                nanos_since_midnight: l,
-            },
-            TemporalValue::LocalTime {
-                nanos_since_midnight: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::Time {
-                nanos_since_midnight: lm,
-                offset_seconds: lo,
-            },
-            TemporalValue::Time {
-                nanos_since_midnight: rm,
-                offset_seconds: ro,
-            },
-        ) => {
-            // Compare in UTC: local_nanos - offset
-            let l_utc = *lm as i128 - (*lo as i128) * 1_000_000_000;
-            let r_utc = *rm as i128 - (*ro as i128) * 1_000_000_000;
-            Some(l_utc.cmp(&r_utc))
-        }
-        (
-            TemporalValue::LocalDateTime {
-                nanos_since_epoch: l,
-            },
-            TemporalValue::LocalDateTime {
-                nanos_since_epoch: r,
-            },
-        ) => Some(l.cmp(r)),
-        (
-            TemporalValue::DateTime {
-                nanos_since_epoch: l,
-                ..
-            },
-            TemporalValue::DateTime {
-                nanos_since_epoch: r,
-                ..
-            },
-        ) => {
-            // Both are in UTC, so direct comparison
-            Some(l.cmp(r))
-        }
-        // BTIC intervals: use canonical (lo, hi, meta) total order from Btic::Ord
-        (
-            TemporalValue::Btic {
-                lo: l_lo,
-                hi: l_hi,
-                meta: l_meta,
-            },
-            TemporalValue::Btic {
-                lo: r_lo,
-                hi: r_hi,
-                meta: r_meta,
-            },
-        ) => match (
-            uni_btic::Btic::new(*l_lo, *l_hi, *l_meta),
-            uni_btic::Btic::new(*r_lo, *r_hi, *r_meta),
-        ) {
-            (Ok(l), Ok(r)) => Some(l.cmp(&r)),
-            _ => None,
-        },
-        // Durations are not orderable
-        (TemporalValue::Duration { .. }, TemporalValue::Duration { .. }) => None,
-        // Different temporal types are not comparable
-        _ => None,
-    }
-}
-
-/// Extract a `TemporalValue` from any `Value` variant that can represent one.
+/// The temporal value `value` is, itself or as the map one serializes to.
 ///
-/// Handles `Value::Temporal`, `Value::Map` (JSON-serialized temporal wrappers),
-/// and `Value::String` — first tries JSON wrapper format
-/// (`{"Date":{"days_since_epoch":0}}`), then falls back to human-readable
-/// ISO 8601 strings like `"2024-01-15"` or `"12:35:15+05:00"`.
-pub fn temporal_from_value(v: &Value) -> Option<TemporalValue> {
-    match v {
-        Value::Temporal(tv) => Some(tv.clone()),
+/// Text is never one, whatever it looks like: `'2024-01-15'` compares, sorts
+/// and adds as the text it is.
+pub fn temporal_from_value(value: &Value) -> Option<TemporalValue> {
+    match value {
+        Value::Temporal(temporal) => Some(temporal.clone()),
         Value::Map(map) => temporal_from_map_wrapper(map),
-        Value::String(s) => {
-            temporal_from_json_wrapper_str(s).or_else(|| temporal_from_human_readable_str(s))
-        }
         _ => None,
     }
 }
@@ -1186,156 +797,24 @@ pub fn temporal_from_map_wrapper(
     None
 }
 
-fn temporal_from_json_wrapper_str(s: &str) -> Option<TemporalValue> {
-    let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
-    let obj = parsed.as_object()?;
-    if obj.len() != 1 {
-        return None;
-    }
-
-    let as_i32 = |o: &serde_json::Map<String, serde_json::Value>, key: &str| {
-        o.get(key)
-            .and_then(serde_json::Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-    };
-    let as_i64 = |o: &serde_json::Map<String, serde_json::Value>, key: &str| {
-        o.get(key).and_then(serde_json::Value::as_i64)
-    };
-
-    if let Some(inner) = obj.get("Date").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Date {
-            days_since_epoch: as_i32(inner, "days_since_epoch")?,
-        });
-    }
-    if let Some(inner) = obj.get("LocalTime").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::LocalTime {
-            nanos_since_midnight: as_i64(inner, "nanos_since_midnight")?,
-        });
-    }
-    if let Some(inner) = obj.get("Time").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Time {
-            nanos_since_midnight: as_i64(inner, "nanos_since_midnight")?,
-            offset_seconds: as_i32(inner, "offset_seconds")?,
-        });
-    }
-    if let Some(inner) = obj
-        .get("LocalDateTime")
-        .and_then(serde_json::Value::as_object)
-    {
-        return Some(TemporalValue::LocalDateTime {
-            nanos_since_epoch: as_i64(inner, "nanos_since_epoch")?,
-        });
-    }
-    if let Some(inner) = obj.get("DateTime").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::DateTime {
-            nanos_since_epoch: as_i64(inner, "nanos_since_epoch")?,
-            offset_seconds: as_i32(inner, "offset_seconds")?,
-            timezone_name: inner
-                .get("timezone_name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-        });
-    }
-    if let Some(inner) = obj.get("Duration").and_then(serde_json::Value::as_object) {
-        return Some(TemporalValue::Duration {
-            months: as_i64(inner, "months")?,
-            days: as_i64(inner, "days")?,
-            nanos: as_i64(inner, "nanos")?,
-        });
-    }
-    None
-}
-
-/// Compare two temporal strings of the same type.
-fn temporal_string_cmp(l: &str, r: &str, ttype: TemporalType) -> Option<Ordering> {
-    match ttype {
-        TemporalType::Date => {
-            let ld = chrono::NaiveDate::parse_from_str(l, "%Y-%m-%d").ok();
-            let rd = chrono::NaiveDate::parse_from_str(r, "%Y-%m-%d").ok();
-            ld.and_then(|l| rd.map(|r| l.cmp(&r)))
-        }
-        TemporalType::LocalTime => {
-            let lt = parse_time_for_cmp(l).ok();
-            let rt = parse_time_for_cmp(r).ok();
-            lt.and_then(|l| rt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::Time => {
-            let ln = time_with_tz_to_utc_nanos(l).ok();
-            let rn = time_with_tz_to_utc_nanos(r).ok();
-            ln.and_then(|l| rn.map(|r| l.cmp(&r)))
-        }
-        TemporalType::LocalDateTime => {
-            let ldt = parse_local_datetime_for_cmp(l).ok();
-            let rdt = parse_local_datetime_for_cmp(r).ok();
-            ldt.and_then(|l| rdt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::DateTime => {
-            let ldt = parse_datetime_utc(l).ok();
-            let rdt = parse_datetime_utc(r).ok();
-            ldt.and_then(|l| rdt.map(|r| l.cmp(&r)))
-        }
-        TemporalType::Duration => None, // Durations are not orderable
-        TemporalType::Btic => None,     // BTIC comparison uses packed byte ordering
-    }
-}
-
-/// Parse a time string for comparison.
-fn parse_time_for_cmp(s: &str) -> Result<chrono::NaiveTime> {
-    chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M:%S"))
-        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M"))
-        .map_err(|_| anyhow!("Cannot parse time: {}", s))
-}
-
-/// Parse a local datetime string for comparison.
-fn parse_local_datetime_for_cmp(s: &str) -> Result<chrono::NaiveDateTime> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
-        .map_err(|_| anyhow!("Cannot parse localdatetime: {}", s))
-}
-
-const NANOS_PER_SECOND_CMP: i64 = 1_000_000_000;
-
-/// Normalize a time-with-timezone string to UTC nanoseconds for comparison.
-fn time_with_tz_to_utc_nanos(s: &str) -> Result<i64> {
-    use chrono::Timelike;
-    let (_, time, tz_info) = crate::datetime::parse_datetime_with_tz(s)?;
-    let local_nanos = time.hour() as i64 * 3_600 * NANOS_PER_SECOND_CMP
-        + time.minute() as i64 * 60 * NANOS_PER_SECOND_CMP
-        + time.second() as i64 * NANOS_PER_SECOND_CMP
-        + time.nanosecond() as i64;
-
-    // Subtract timezone offset to get UTC
-    let offset_secs: i64 = match tz_info {
-        Some(ref tz) => {
-            let today = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
-            let ndt = chrono::NaiveDateTime::new(today, time);
-            tz.offset_for_local(&ndt)?.local_minus_utc() as i64
-        }
-        None => 0,
-    };
-
-    Ok(local_nanos - offset_secs * NANOS_PER_SECOND_CMP)
-}
-
 // ============================================================================
 // List/Collection function helpers
 // ============================================================================
 
-fn eval_size(arg: &Value) -> Result<Value> {
+/// `size()` of a list or a text (OC9, pp. 172-173): a map has none.
+pub(crate) fn eval_size(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::Int(arr.len() as i64)),
         // A vector's size is its dimension count, as it is for the list it
         // reads as, and as `cypher_size_scalar` answers for a VECTOR column.
         Value::Vector(v) => Ok(Value::Int(v.len() as i64)),
-        Value::Map(map) => Ok(Value::Int(map.len() as i64)),
-        // Character count, not byte length: Cypher size()/length() count
-        // codepoints (matching the DataFusion `cypher_size_scalar` path), so a
-        // non-ASCII string like "café" is 4, not 5.
+        // Characters, not bytes: `size('café')` is 4.
         Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("size() expects a List, Vector, Map, or String")),
+        other => Err(anyhow!(
+            "TypeError: InvalidArgumentValue - size() is not supported for {} values",
+            cypher_type_name(other)
+        )),
     }
 }
 
@@ -1345,13 +824,7 @@ fn eval_size(arg: &Value) -> Result<Value> {
 /// A value that is not the right kind of entity is NULL. `type()` of an edge
 /// carried by its numeric type id is an error: naming it needs the schema,
 /// which only the executor's own `type()` has.
-fn eval_entity_function(name: &str, args: &[Value]) -> Result<Value> {
-    let [arg] = args else {
-        return Err(anyhow!(
-            "{}() requires exactly 1 argument",
-            name.to_lowercase()
-        ));
-    };
+pub(crate) fn eval_entity_function(name: &str, arg: &Value) -> Result<Value> {
     Ok(match name {
         "ID" => match (arg.entity_vid(), arg.entity_eid()) {
             (Some(vid), _) => Value::Int(vid.as_u64() as i64),
@@ -1390,7 +863,7 @@ fn eval_entity_function(name: &str, args: &[Value]) -> Result<Value> {
     })
 }
 
-fn eval_keys(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_keys(arg: &Value) -> Result<Value> {
     match arg {
         // One definition with the `keys` UDF: `Value::property_names` drops
         // an entity's null-valued properties and keeps a plain map's.
@@ -1406,7 +879,7 @@ fn eval_keys(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_head(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_head(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.first().cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
@@ -1414,7 +887,7 @@ fn eval_head(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_tail(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_tail(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::List(arr.get(1..).unwrap_or_default().to_vec())),
         Value::Null => Ok(Value::Null),
@@ -1422,7 +895,7 @@ fn eval_tail(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_last(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_last(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.last().cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
@@ -1430,7 +903,14 @@ fn eval_last(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_length(arg: &Value) -> Result<Value> {
+fn length_type_error(value: &Value) -> anyhow::Error {
+    anyhow!(
+        "TypeError: InvalidArgumentValue - length() takes a path, a list or a string, not a {}",
+        cypher_type_name(value)
+    )
+}
+
+pub(crate) fn eval_length(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::Int(arr.len() as i64)),
         Value::Vector(v) => Ok(Value::Int(v.len() as i64)),
@@ -1439,58 +919,35 @@ fn eval_length(arg: &Value) -> Result<Value> {
         // non-ASCII string like "café" is 4, not 5.
         Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         Value::Path(p) => Ok(Value::Int(p.edges.len() as i64)),
-        Value::Map(map) => {
-            // Path object encoded as map (legacy fallback)
-            if map.contains_key("nodes")
-                && map.contains_key("relationships")
-                && let Some(Value::List(rels)) = map.get("relationships")
-            {
-                return Ok(Value::Int(rels.len() as i64));
-            }
-            Ok(Value::Null)
-        }
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("length() expects a List, Vector, String, or Path")),
+        other => Err(length_type_error(other)),
     }
 }
 
-fn eval_nodes(arg: &Value) -> Result<Value> {
+fn path_type_error(function: &str, value: &Value) -> anyhow::Error {
+    anyhow!(
+        "TypeError: InvalidArgumentValue - {function}() expects a Path, got {}",
+        cypher_type_name(value)
+    )
+}
+
+pub(crate) fn eval_nodes(arg: &Value) -> Result<Value> {
     match arg {
         Value::Path(p) => Ok(Value::List(
             p.nodes.iter().map(|n| Value::Node(n.clone())).collect(),
         )),
-        Value::Map(map) => Ok(map.get("nodes").cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("nodes() expects a Path")),
+        other => Err(path_type_error("nodes", other)),
     }
 }
 
-fn eval_relationships(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_relationships(arg: &Value) -> Result<Value> {
     match arg {
         Value::Path(p) => Ok(Value::List(
             p.edges.iter().map(|e| Value::Edge(e.clone())).collect(),
         )),
-        Value::Map(map) => Ok(map.get("relationships").cloned().unwrap_or(Value::Null)),
         Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("relationships() expects a Path")),
-    }
-}
-
-/// Evaluate list/collection functions: SIZE, KEYS, HEAD, TAIL, LAST, LENGTH, NODES, RELATIONSHIPS
-fn eval_list_function(name: &str, args: &[Value]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{}() requires 1 argument", name));
-    }
-    match name {
-        "SIZE" => eval_size(&args[0]),
-        "KEYS" => eval_keys(&args[0]),
-        "HEAD" => eval_head(&args[0]),
-        "TAIL" => eval_tail(&args[0]),
-        "LAST" => eval_last(&args[0]),
-        "LENGTH" => eval_length(&args[0]),
-        "NODES" => eval_nodes(&args[0]),
-        "RELATIONSHIPS" => eval_relationships(&args[0]),
-        _ => Err(anyhow!("Unknown list function: {}", name)),
+        other => Err(path_type_error("relationships", other)),
     }
 }
 
@@ -1522,8 +979,17 @@ pub(crate) fn cypher_type_name(val: &Value) -> &'static str {
 ///
 /// The messages carry openCypher error-code prefixes (`TypeError:`,
 /// `ArgumentError:`) that TCK scenarios match on, so they must survive verbatim.
-pub(crate) fn to_datafusion_err(e: anyhow::Error) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.to_string())
+/// A typed engine error (a refused allocation) stays the source, so the API
+/// reports its own variant.
+pub(crate) fn to_datafusion_err<E>(e: E) -> datafusion::error::DataFusionError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    use datafusion::error::DataFusionError;
+    match uni_common::carry(e.to_string(), e) {
+        uni_common::Carried::Typed(e) => DataFusionError::External(Box::new(e)),
+        uni_common::Carried::Text(message) => DataFusionError::Execution(message),
+    }
 }
 
 pub(crate) fn eval_tointeger(arg: &Value) -> Result<Value> {
@@ -1546,7 +1012,7 @@ pub(crate) fn eval_tointeger(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_tofloat(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_tofloat(arg: &Value) -> Result<Value> {
     match arg {
         Value::Int(i) => Ok(Value::Float(*i as f64)),
         Value::Float(f) => Ok(Value::Float(*f)),
@@ -1607,49 +1073,25 @@ pub(crate) fn eval_toboolean(arg: &Value) -> Result<Value> {
     }
 }
 
-/// Evaluate type conversion functions: TOINTEGER, TOFLOAT, TOSTRING, TOBOOLEAN
-fn eval_type_function(name: &str, args: &[Value]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{}() requires 1 argument", name));
-    }
-    match name {
-        "TOINTEGER" | "TOINT" => eval_tointeger(&args[0]),
-        "TOFLOAT" => eval_tofloat(&args[0]),
-        "TOSTRING" => eval_tostring(&args[0]),
-        "TOBOOLEAN" | "TOBOOL" => eval_toboolean(&args[0]),
-        _ => Err(anyhow!("Unknown type function: {}", name)),
-    }
-}
-
 // ============================================================================
 // Math function helpers
 // ============================================================================
 
-fn eval_abs(arg: &Value) -> Result<Value> {
+pub(crate) const ABS_OVERFLOW: &str = "integer overflow in abs()";
+
+pub(crate) fn eval_abs(arg: &Value) -> Result<Value> {
     match arg {
-        Value::Int(i) => Ok(Value::Int(i.abs())),
+        Value::Int(i) => i
+            .checked_abs()
+            .map(Value::Int)
+            .ok_or_else(|| anyhow!(ABS_OVERFLOW)),
         Value::Float(f) => Ok(Value::Float(f.abs())),
         Value::Null => Ok(Value::Null),
         _ => Err(anyhow!("abs() expects a number")),
     }
 }
 
-fn eval_sqrt(arg: &Value) -> Result<Value> {
-    match arg {
-        v if v.is_number() => {
-            let f = v.as_f64().unwrap();
-            if f < 0.0 {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Float(f.sqrt()))
-            }
-        }
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("sqrt() expects a number")),
-    }
-}
-
-fn eval_sign(arg: &Value) -> Result<Value> {
+pub(crate) fn eval_sign(arg: &Value) -> Result<Value> {
     match arg {
         Value::Int(i) => Ok(Value::Int(i.signum())),
         // `f64::signum` returns +/-1.0 for +/-0.0, but Cypher's `sign(0.0)` must
@@ -1669,10 +1111,7 @@ fn eval_sign(arg: &Value) -> Result<Value> {
     }
 }
 
-fn eval_power(args: &[Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("power() requires 2 arguments"));
-    }
+pub(crate) fn eval_power(args: &[&Value]) -> Result<Value> {
     match (&args[0], &args[1]) {
         (a, b) if a.is_number() && b.is_number() => {
             let base = a.as_f64().unwrap();
@@ -1684,23 +1123,7 @@ fn eval_power(args: &[Value]) -> Result<Value> {
     }
 }
 
-/// Apply a unary numeric operation, handling null and type checking.
-fn eval_unary_numeric_op<F>(arg: &Value, func_name: &str, op: F) -> Result<Value>
-where
-    F: Fn(f64) -> f64,
-{
-    match arg {
-        Value::Int(i) => Ok(Value::Float(op(*i as f64))),
-        Value::Float(f) => Ok(Value::Float(op(*f))),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("{}() expects a number", func_name)),
-    }
-}
-
-fn eval_atan2(args: &[Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("atan2() requires 2 arguments"));
-    }
+pub(crate) fn eval_atan2(args: &[&Value]) -> Result<Value> {
     match (&args[0], &args[1]) {
         (a, b) if a.is_number() && b.is_number() => {
             let y_val = a.as_f64().unwrap();
@@ -1712,116 +1135,11 @@ fn eval_atan2(args: &[Value]) -> Result<Value> {
     }
 }
 
-/// Helper to require exactly one argument for a function.
-fn require_one_arg<'a>(name: &str, args: &'a [Value]) -> Result<&'a Value> {
-    if args.len() != 1 {
-        return Err(anyhow!("{} requires 1 argument", name));
-    }
-    Ok(&args[0])
-}
-
-/// Evaluate math functions: ABS, CEIL, FLOOR, ROUND, SQRT, SIGN, LOG, LOG10, EXP, POWER, SIN, COS, TAN, etc.
-///
-/// Single-argument trig/math functions that simply delegate to `eval_unary_numeric_op`
-/// are inlined here to reduce unnecessary indirection.
-fn eval_math_function(name: &str, args: &[Value]) -> Result<Value> {
-    match name {
-        // Single-argument functions with dedicated implementations
-        "ABS" => eval_abs(require_one_arg(name, args)?),
-        "CEIL" => eval_unary_numeric_op(require_one_arg(name, args)?, "ceil", f64::ceil),
-        "FLOOR" => eval_unary_numeric_op(require_one_arg(name, args)?, "floor", f64::floor),
-        "ROUND" => eval_unary_numeric_op(require_one_arg(name, args)?, "round", f64::round),
-        "SQRT" => eval_sqrt(require_one_arg(name, args)?),
-        "SIGN" => eval_sign(require_one_arg(name, args)?),
-        "LOG" => eval_unary_numeric_op(require_one_arg(name, args)?, "log", f64::ln),
-        "LOG10" => eval_unary_numeric_op(require_one_arg(name, args)?, "log10", f64::log10),
-        "EXP" => eval_unary_numeric_op(require_one_arg(name, args)?, "exp", f64::exp),
-        "SIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "sin", f64::sin),
-        "COS" => eval_unary_numeric_op(require_one_arg(name, args)?, "cos", f64::cos),
-        "TAN" => eval_unary_numeric_op(require_one_arg(name, args)?, "tan", f64::tan),
-        "ASIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "asin", f64::asin),
-        "ACOS" => eval_unary_numeric_op(require_one_arg(name, args)?, "acos", f64::acos),
-        "ATAN" => eval_unary_numeric_op(require_one_arg(name, args)?, "atan", f64::atan),
-        "DEGREES" => {
-            eval_unary_numeric_op(require_one_arg(name, args)?, "degrees", f64::to_degrees)
-        }
-        "RADIANS" => {
-            eval_unary_numeric_op(require_one_arg(name, args)?, "radians", f64::to_radians)
-        }
-        "HAVERSIN" => eval_unary_numeric_op(require_one_arg(name, args)?, "haversin", |f| {
-            (1.0 - f.cos()) / 2.0
-        }),
-        // Two-argument functions
-        "POWER" | "POW" => eval_power(args),
-        "ATAN2" => eval_atan2(args),
-        // Zero-argument constants
-        "PI" => {
-            if !args.is_empty() {
-                return Err(anyhow!("PI takes no arguments"));
-            }
-            Ok(Value::Float(std::f64::consts::PI))
-        }
-        "E" => {
-            if !args.is_empty() {
-                return Err(anyhow!("E takes no arguments"));
-            }
-            Ok(Value::Float(std::f64::consts::E))
-        }
-        "RAND" => {
-            if !args.is_empty() {
-                return Err(anyhow!("RAND takes no arguments"));
-            }
-            use rand::RngExt;
-            let mut rng = rand::rng();
-            Ok(Value::Float(rng.random_range(0.0..1.0)))
-        }
-        _ => Err(anyhow!("Unknown math function: {}", name)),
-    }
-}
-
 // ============================================================================
 // String function helpers
 // ============================================================================
 
-/// Apply a unary string operation, handling null and type checking.
-fn eval_unary_string_op<F>(arg: &Value, func_name: &str, op: F) -> Result<Value>
-where
-    F: FnOnce(&str) -> String,
-{
-    match arg {
-        Value::String(s) => Ok(Value::String(op(s))),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("{}() expects a string", func_name)),
-    }
-}
-
-fn eval_toupper(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("toUpper", args)?;
-    eval_unary_string_op(arg, "toUpper", |s| s.to_uppercase())
-}
-
-fn eval_tolower(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("toLower", args)?;
-    eval_unary_string_op(arg, "toLower", |s| s.to_lowercase())
-}
-
-fn eval_trim(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("trim", args)?;
-    eval_unary_string_op(arg, "trim", |s| s.trim().to_string())
-}
-
-fn eval_ltrim(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("ltrim", args)?;
-    eval_unary_string_op(arg, "ltrim", |s| s.trim_start().to_string())
-}
-
-fn eval_rtrim(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("rtrim", args)?;
-    eval_unary_string_op(arg, "rtrim", |s| s.trim_end().to_string())
-}
-
-fn eval_reverse(args: &[Value]) -> Result<Value> {
-    let arg = require_one_arg("reverse", args)?;
+pub(crate) fn eval_reverse(arg: &Value) -> Result<Value> {
     match arg {
         Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
         Value::List(arr) => Ok(Value::List(arr.iter().rev().cloned().collect())),
@@ -1830,28 +1148,15 @@ fn eval_reverse(args: &[Value]) -> Result<Value> {
     }
 }
 
-fn eval_replace(args: &[Value]) -> Result<Value> {
-    if args.len() != 3 {
-        return Err(anyhow!("replace() requires 3 arguments"));
-    }
-    match (&args[0], &args[1], &args[2]) {
-        (Value::String(s), Value::String(search), Value::String(replacement)) => Ok(Value::String(
-            s.replace(search.as_str(), replacement.as_str()),
-        )),
-        (Value::Null, _, _) => Ok(Value::Null),
-        _ => Err(anyhow!("replace() expects string arguments")),
-    }
-}
-
-pub fn eval_split(args: &[Value]) -> Result<Value> {
+pub fn eval_split<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow!("split() requires 2 arguments"));
     }
     // Cypher propagates null from *any* argument, not just the first.
-    if args.iter().any(Value::is_null) {
+    if args.iter().any(|arg| arg.borrow().is_null()) {
         return Ok(Value::Null);
     }
-    match (&args[0], &args[1]) {
+    match (args[0].borrow(), args[1].borrow()) {
         (Value::String(s), Value::String(delimiter)) => {
             let parts: Vec<Value> = s
                 .split(delimiter.as_str())
@@ -1863,16 +1168,18 @@ pub fn eval_split(args: &[Value]) -> Result<Value> {
     }
 }
 
-pub(crate) fn eval_substring(args: &[Value]) -> Result<Value> {
+pub(crate) fn eval_substring<A: Borrow<Value>>(args: &[A]) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
         return Err(anyhow!("substring() requires 2 or 3 arguments"));
     }
-    if args.iter().any(Value::is_null) {
+    // Only a null text is null; a null start or length is refused below.
+    if args[0].borrow().is_null() {
         return Ok(Value::Null);
     }
-    match &args[0] {
+    match args[0].borrow() {
         Value::String(s) => {
             let start_i = args[1]
+                .borrow()
                 .as_i64()
                 .ok_or_else(|| anyhow!("substring() start must be an integer"))?;
             // Cypher requires a non-negative start; reject before the `as usize`
@@ -1885,6 +1192,7 @@ pub(crate) fn eval_substring(args: &[Value]) -> Result<Value> {
             let start = start_i as usize;
             let len = if args.len() == 3 {
                 let len_i = args[2]
+                    .borrow()
                     .as_i64()
                     .ok_or_else(|| anyhow!("substring() length must be an integer"))?;
                 // A negative length used to cast to `usize::MAX` and then clamp,
@@ -1908,219 +1216,38 @@ pub(crate) fn eval_substring(args: &[Value]) -> Result<Value> {
     }
 }
 
-/// Shared count-argument check for `left` / `right`, mirroring the guards
-/// [`eval_substring`] already applies.
+/// The span of `range(start, end, step)`, not yet made nor accounted for;
+/// `None` if an argument is null.
 ///
-/// Both functions used to read the count as `n.as_i64().unwrap_or(0) as usize`
-/// behind an `n.is_number()` pattern guard, which failed open two ways:
+/// # Errors
 ///
-/// - A negative count cast to `usize::MAX`, so `take(MAX)` /
-///   `saturating_sub(MAX)` returned the **whole string** —
-///   `left('hello', -1)` answered `'hello'`.
-/// - `is_number()` admits a `Float` but `as_i64()` returns `None` for one, so
-///   the guard and the extraction disagreed and `unwrap_or(0)` silently
-///   resolved it to `""` — `left('hello', 2.0)` answered `''`.
-///
-/// Extracting the check once means the two callers cannot drift apart again.
-fn char_count_arg(func: &str, v: &Value) -> Result<usize> {
-    let n = v
-        .as_i64()
-        .ok_or_else(|| anyhow!("{func}() count must be an integer"))?;
-    if n < 0 {
-        return Err(anyhow!(
-            "ArgumentError: NegativeIntegerArgument - {func}() count must be non-negative"
-        ));
-    }
-    Ok(n as usize)
-}
-
-fn eval_left(args: &[Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("left() requires 2 arguments"));
-    }
-    // Null in, null out — as `substring` already does, rather than erroring
-    // on a null count.
-    if args.iter().any(Value::is_null) {
-        return Ok(Value::Null);
-    }
-    match &args[0] {
-        Value::String(s) => {
-            let len = char_count_arg("left", &args[1])?;
-            Ok(Value::String(s.chars().take(len).collect()))
-        }
-        _ => Err(anyhow!("left() expects a string and integer")),
-    }
-}
-
-fn eval_right(args: &[Value]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(anyhow!("right() requires 2 arguments"));
-    }
-    if args.iter().any(Value::is_null) {
-        return Ok(Value::Null);
-    }
-    match &args[0] {
-        Value::String(s) => {
-            let len = char_count_arg("right", &args[1])?;
-            let chars: Vec<char> = s.chars().collect();
-            let start = chars.len().saturating_sub(len);
-            Ok(Value::String(chars[start..].iter().collect()))
-        }
-        _ => Err(anyhow!("right() expects a string and integer")),
-    }
-}
-
-/// Shared implementation for lpad/rpad. `pad_left` controls direction.
-fn eval_pad(func_name: &str, args: &[Value], pad_left: bool) -> Result<Value> {
-    if args.len() < 2 || args.len() > 3 {
-        return Err(anyhow!("{}() requires 2 or 3 arguments", func_name));
-    }
-    let s = match &args[0] {
-        Value::String(s) => s,
-        Value::Null => return Ok(Value::Null),
-        _ => {
-            return Err(anyhow!(
-                "{}() expects a string as first argument",
-                func_name
-            ));
-        }
-    };
-    let len = match &args[1] {
-        Value::Int(n) => *n as usize,
-        Value::Float(f) => *f as i64 as usize,
-        Value::Null => return Ok(Value::Null),
-        _ => {
-            return Err(anyhow!(
-                "{}() expects an integer as second argument",
-                func_name
-            ));
-        }
-    };
-    if len > 1_000_000 {
-        return Err(anyhow!(
-            "{}() length exceeds maximum limit of 1,000,000",
-            func_name
-        ));
-    }
-    let pad_str = if args.len() == 3 {
-        match &args[2] {
-            Value::String(p) => p.as_str(),
-            Value::Null => return Ok(Value::Null),
-            _ => {
-                return Err(anyhow!(
-                    "{}() expects a string as third argument",
-                    func_name
-                ));
-            }
-        }
-    } else {
-        " "
-    };
-
-    let s_chars: Vec<char> = s.chars().collect();
-    if s_chars.len() >= len {
-        return Ok(Value::String(s_chars.into_iter().take(len).collect()));
-    }
-
-    let pad_chars: Vec<char> = pad_str.chars().collect();
-    if pad_chars.is_empty() {
-        return Ok(Value::String(s.clone()));
-    }
-
-    let needed = len - s_chars.len();
-    let full_pads = needed / pad_chars.len();
-    let partial_pad = needed % pad_chars.len();
-
-    let mut padding = String::with_capacity(needed);
-    for _ in 0..full_pads {
-        padding.push_str(pad_str);
-    }
-    padding.extend(pad_chars.into_iter().take(partial_pad));
-
-    let result = if pad_left {
-        format!("{}{}", padding, s)
-    } else {
-        format!("{}{}", s, padding)
-    };
-    Ok(Value::String(result))
-}
-
-fn eval_lpad(args: &[Value]) -> Result<Value> {
-    eval_pad("lpad", args, true)
-}
-
-fn eval_rpad(args: &[Value]) -> Result<Value> {
-    eval_pad("rpad", args, false)
-}
-
-/// Evaluate string functions: TOUPPER, TOLOWER, TRIM, LTRIM, RTRIM, REVERSE, REPLACE, SPLIT, SUBSTRING, LEFT, RIGHT, LPAD, RPAD
-fn eval_string_function(name: &str, args: &[Value]) -> Result<Value> {
-    match name {
-        "TOUPPER" | "UPPER" => eval_toupper(args),
-        "TOLOWER" | "LOWER" => eval_tolower(args),
-        "TRIM" => eval_trim(args),
-        "LTRIM" => eval_ltrim(args),
-        "RTRIM" => eval_rtrim(args),
-        "REVERSE" => eval_reverse(args),
-        "REPLACE" => eval_replace(args),
-        "SPLIT" => eval_split(args),
-        "SUBSTRING" => eval_substring(args),
-        "LEFT" => eval_left(args),
-        "RIGHT" => eval_right(args),
-        "LPAD" => eval_lpad(args),
-        "RPAD" => eval_rpad(args),
-        _ => Err(anyhow!("Unknown string function: {}", name)),
-    }
-}
-
-/// Evaluate the RANGE function
-fn eval_range_function(args: &[Value]) -> Result<Value> {
-    if args.len() < 2 || args.len() > 3 {
-        return Err(anyhow!("range() requires 2 or 3 arguments"));
-    }
+/// For an argument that is no integer, a zero step, and a number of arguments
+/// `range()` does not take.
+pub fn range_span(args: &[&Value]) -> Result<Option<crate::sized::RangeSpan>> {
+    crate::functions::check_arity("range", args.len())?;
     // Null in, null out: an absent bound or step is not a wrong type, and it
     // wins over every other check, including a zero step.
-    if args.iter().any(Value::is_null) {
-        return Ok(Value::Null);
+    if args.iter().any(|arg| arg.is_null()) {
+        return Ok(None);
     }
     let int_arg = |v: &Value, name: &str| {
         v.as_i64().ok_or_else(|| {
             anyhow!("ArgumentError: InvalidArgumentType - range() {name} must be an integer")
         })
     };
-    let start = int_arg(&args[0], "start")?;
-    let end = int_arg(&args[1], "end")?;
-    let step = if args.len() == 3 {
-        int_arg(&args[2], "step")?
-    } else {
-        1
+    let start = int_arg(args[0], "start")?;
+    let end = int_arg(args[1], "end")?;
+    let step = args.get(2).map_or(Ok(1), |step| int_arg(step, "step"))?;
+    Ok(Some(crate::sized::RangeSpan::counted(start, end, step)?))
+}
+
+/// `range()` as a list, once the statement has room for it.
+pub(crate) fn eval_range_function(args: &[&Value]) -> Result<Value> {
+    let Some(span) = range_span(args)? else {
+        return Ok(Value::Null);
     };
-    if step == 0 {
-        return Err(anyhow!(
-            "ArgumentError: NumberOutOfRange - range() step cannot be zero"
-        ));
-    }
-    let mut result = Vec::new();
-    let mut i = start;
-    if step > 0 {
-        while i <= end {
-            result.push(Value::Int(i));
-            // Stop cleanly at the i64 boundary instead of panicking on overflow.
-            match i.checked_add(step) {
-                Some(n) => i = n,
-                None => break,
-            }
-        }
-    } else {
-        while i >= end {
-            result.push(Value::Int(i));
-            match i.checked_add(step) {
-                Some(n) => i = n,
-                None => break,
-            }
-        }
-    }
-    Ok(Value::List(result))
+    statement_limits::reserve_elements(span.len(), size_of::<Value>())?;
+    Ok(span.to_value())
 }
 
 /// Evaluate a built-in scalar function.
@@ -2132,161 +1259,43 @@ pub fn eval_scalar_function(
     args: &[Value],
     custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
 ) -> Result<Value> {
-    let name_upper = name.to_uppercase();
+    let args: Vec<&Value> = args.iter().collect();
+    eval_scalar_function_with(name, &args, custom_fns, &|_, _| None)
+}
 
-    match name_upper.as_str() {
-        // Null-handling functions
-        "COALESCE" => {
-            for arg in args {
-                if !arg.is_null() {
-                    return Ok(arg.clone());
-                }
-            }
-            Ok(Value::Null)
-        }
-        "NULLIF" => {
-            if args.len() != 2 {
-                return Err(anyhow!("NULLIF requires 2 arguments"));
-            }
-            if args[0] == args[1] {
-                Ok(Value::Null)
-            } else {
-                Ok(args[0].clone())
-            }
-        }
+/// A lookup for functions no built-in arm implements, consulted before the
+/// custom-function registry: `Some(result)` when it implements `name`.
+pub type ScalarFallback<'a> = dyn Fn(&str, &[&Value]) -> Option<Result<Value>> + 'a;
 
-        // Entity functions. Each caller with entities in its rows used to keep
-        // its own copy, and Locy's row evaluator had none: `type(e)` in a
-        // `QUERY ... RETURN` failed with "not implemented".
-        "ID" | "ELEMENTID" | "TYPE" | "LABELS" | "PROPERTIES" => {
-            eval_entity_function(&name_upper, args)
-        }
-
-        // List/Collection functions
-        "SIZE" | "KEYS" | "HEAD" | "TAIL" | "LAST" | "LENGTH" | "NODES" | "RELATIONSHIPS" => {
-            eval_list_function(&name_upper, args)
-        }
-
-        // Type conversion functions
-        "TOINTEGER" | "TOINT" | "TOFLOAT" | "TOSTRING" | "TOBOOLEAN" | "TOBOOL" => {
-            eval_type_function(&name_upper, args)
-        }
-
-        // Math functions
-        "ABS" | "CEIL" | "FLOOR" | "ROUND" | "SQRT" | "SIGN" | "LOG" | "LOG10" | "EXP"
-        | "POWER" | "POW" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
-        | "DEGREES" | "RADIANS" | "HAVERSIN" | "PI" | "E" | "RAND" => {
-            eval_math_function(&name_upper, args)
-        }
-
-        // String functions
-        "TOUPPER" | "UPPER" | "TOLOWER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE"
-        | "REPLACE" | "SPLIT" | "SUBSTRING" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" => {
-            eval_string_function(&name_upper, args)
-        }
-
-        // Date/Time/BTIC functions
-        "DATE"
-        | "TIME"
-        | "DATETIME"
-        | "LOCALDATETIME"
-        | "LOCALTIME"
-        | "DURATION"
-        | "BTIC"
-        | "YEAR"
-        | "MONTH"
-        | "DAY"
-        | "HOUR"
-        | "MINUTE"
-        | "SECOND"
-        | "DATETIME.FROMEPOCH"
-        | "DATETIME.FROMEPOCHMILLIS"
-        | "DATE.TRUNCATE"
-        | "TIME.TRUNCATE"
-        | "DATETIME.TRUNCATE"
-        | "LOCALDATETIME.TRUNCATE"
-        | "LOCALTIME.TRUNCATE"
-        | "DATETIME.TRANSACTION"
-        | "DATETIME.STATEMENT"
-        | "DATETIME.REALTIME"
-        | "DATE.TRANSACTION"
-        | "DATE.STATEMENT"
-        | "DATE.REALTIME"
-        | "TIME.TRANSACTION"
-        | "TIME.STATEMENT"
-        | "TIME.REALTIME"
-        | "LOCALTIME.TRANSACTION"
-        | "LOCALTIME.STATEMENT"
-        | "LOCALTIME.REALTIME"
-        | "LOCALDATETIME.TRANSACTION"
-        | "LOCALDATETIME.STATEMENT"
-        | "LOCALDATETIME.REALTIME"
-        | "DURATION.BETWEEN"
-        | "DURATION.INMONTHS"
-        | "DURATION.INDAYS"
-        | "DURATION.INSECONDS" => eval_datetime_function(&name_upper, args),
-
-        // Spatial functions
-        "POINT" | "DISTANCE" | "POINT.WITHINBBOX" => eval_spatial_function(&name_upper, args),
-
-        "RANGE" => eval_range_function(args),
-
-        "UNI.TEMPORAL.VALIDAT" => eval_valid_at(args),
-
-        "VECTOR_DISTANCE" => {
-            if args.len() < 2 || args.len() > 3 {
-                return Err(anyhow!("vector_distance requires 2 or 3 arguments"));
-            }
-            let metric = if args.len() == 3 {
-                args[2].as_str().ok_or(anyhow!("metric must be string"))?
-            } else {
-                "cosine"
-            };
-            eval_vector_distance(&args[0], &args[1], metric)
-        }
-
-        // Bitwise functions
-        "UNI_BITWISE_OR"
-        | "UNI_BITWISE_AND"
-        | "UNI_BITWISE_XOR"
-        | "UNI_BITWISE_NOT"
-        | "UNI_BITWISE_SHIFTLEFT"
-        | "UNI_BITWISE_SHIFTRIGHT" => eval_bitwise_function(&name_upper, args),
-
-        // Similarity functions — pure vector-vector case only (no storage access).
-        // Storage-dependent cases (auto-embed, FTS) are handled in read.rs.
-        "SIMILAR_TO" => {
-            if args.len() < 2 {
-                return Err(anyhow!("similar_to requires at least 2 arguments"));
-            }
-            crate::similar_to::eval_similar_to_pure(&args[0], &args[1])
-        }
-
-        "VECTOR_SIMILARITY" => {
-            if args.len() != 2 {
-                return Err(anyhow!("vector_similarity takes 2 arguments"));
-            }
-            eval_vector_similarity(&args[0], &args[1])
-        }
-
-        "SPARSE_SIMILAR_TO" => {
-            if args.len() != 2 {
-                return Err(anyhow!("sparse_similar_to takes 2 arguments"));
-            }
-            crate::similar_to::eval_sparse_similar_to_pure(&args[0], &args[1])
-        }
-
-        // BTIC functions — dispatch via is_btic_function check
-        _ if is_btic_function(&name_upper) => eval_btic_function(&name_upper, args),
-
-        _ => {
-            // Fall back to custom function registry before reporting an error.
-            if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
-                return func(args).map_err(|e| anyhow!("{}", e));
-            }
-            Err(anyhow!("Function {} not implemented or is aggregate", name))
-        }
+/// [`eval_scalar_function`], consulting `fallback` (the statement's plugin
+/// registries) for a name no built-in implements, before `custom_fns`.
+///
+/// The arguments are references: `size($rows)` evaluated once per row must not
+/// copy `$rows` once per row (#370). Only the functions that build their result
+/// from an owned argument list copy it.
+pub fn eval_scalar_function_with(
+    name: &str,
+    args: &[&Value],
+    custom_fns: Option<&crate::custom_functions::CustomFunctionRegistry>,
+    fallback: &ScalarFallback<'_>,
+) -> Result<Value> {
+    if let Some(function) = crate::functions::find(name) {
+        return function.eval(args);
     }
+    if crate::functions::is_aggregate(name) {
+        // Error normalization maps this text (for `count`) to
+        // `InvalidAggregation`.
+        return Err(anyhow!("Function {} not implemented or is aggregate", name));
+    }
+    // A registered plugin function, then a custom one.
+    if let Some(result) = fallback(name, args) {
+        return result;
+    }
+    if let Some(func) = custom_fns.and_then(|r| r.get(name)) {
+        let owned: Vec<Value> = args.iter().map(|&arg| arg.clone()).collect();
+        return func(&owned).map_err(|e| anyhow!("{}", e));
+    }
+    Err(anyhow::Error::new(crate::df_expr::unknown_function(name)))
 }
 
 /// Evaluate uni.temporal.validAt(node, start_prop, end_prop, time)
@@ -2296,7 +1305,7 @@ pub fn eval_scalar_function(
 ///
 /// If `valid_to` is NULL or missing, the interval is open-ended (valid indefinitely).
 /// If `valid_from` is NULL or missing, the entity is considered invalid.
-fn eval_valid_at(args: &[Value]) -> Result<Value> {
+pub(crate) fn eval_valid_at(args: &[&Value]) -> Result<Value> {
     if args.len() != 4 {
         return Err(anyhow!(
             "validAt requires 4 arguments: node, start_prop, end_prop, time"
@@ -2320,36 +1329,17 @@ fn eval_valid_at(args: &[Value]) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("end_prop must be a string"))?;
 
-    let time_str = match &args[3] {
-        Value::String(s) => s,
-        _ => return Err(anyhow!("time argument must be a datetime string")),
+    let query_time = instant_of(args[3]).map_err(|e| anyhow!("Invalid query time format: {e}"))?;
+    let bound = |property: &str| match node_map.get(property) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => instant_of(value)
+            .map(Some)
+            .map_err(|e| anyhow!("Invalid datetime in property {property}: {e}")),
     };
-
-    let query_time = parse_datetime_utc(time_str)
-        .map_err(|_| anyhow!("Invalid query time format: {}", time_str))?;
-
-    let valid_from_val = node_map.get(start_prop);
-    let valid_from = match valid_from_val {
-        Some(Value::String(s)) => parse_datetime_utc(s)
-            .map_err(|_| anyhow!("Invalid datetime in property {}: {}", start_prop, s))?,
-        Some(Value::Null) | None => return Ok(Value::Bool(false)),
-        _ => return Err(anyhow!("Property {} must be a datetime string", start_prop)),
+    let Some(valid_from) = bound(start_prop)? else {
+        return Ok(Value::Bool(false));
     };
-
-    let valid_to_val = node_map.get(end_prop);
-    let valid_to = match valid_to_val {
-        Some(Value::String(s)) => Some(
-            parse_datetime_utc(s)
-                .map_err(|_| anyhow!("Invalid datetime in property {}: {}", end_prop, s))?,
-        ),
-        Some(Value::Null) | None => None,
-        _ => {
-            return Err(anyhow!(
-                "Property {} must be a datetime string or null",
-                end_prop
-            ));
-        }
-    };
+    let valid_to = bound(end_prop)?;
 
     // Half-open interval: [valid_from, valid_to)
     let is_valid = valid_from <= query_time && valid_to.is_none_or(|vt| query_time < vt);
@@ -2539,129 +1529,61 @@ pub fn eval_vector_distance(v1: &Value, v2: &Value, metric: &str) -> Result<Valu
     }
 }
 
-/// Check if a function name is a known scalar function (not aggregate).
+/// Whether `name`, in any case, is a built-in function that is no aggregate.
+///
+/// The quantifiers `any`, `all`, `none` and `single` are written as functions
+/// and count as such.
+#[must_use]
 pub fn is_scalar_function(name: &str) -> bool {
-    let name_upper = name.to_uppercase();
-    matches!(
-        name_upper.as_str(),
-        "COALESCE"
-            | "NULLIF"
-            | "SIZE"
-            | "KEYS"
-            | "HEAD"
-            | "TAIL"
-            | "LAST"
-            | "LENGTH"
-            | "NODES"
-            | "RELATIONSHIPS"
-            | "TOINTEGER"
-            | "TOINT"
-            | "TOFLOAT"
-            | "TOSTRING"
-            | "TOBOOLEAN"
-            | "TOBOOL"
-            | "ABS"
-            | "CEIL"
-            | "FLOOR"
-            | "ROUND"
-            | "SQRT"
-            | "SIGN"
-            | "LOG"
-            | "LOG10"
-            | "EXP"
-            | "POWER"
-            | "POW"
-            | "SIN"
-            | "COS"
-            | "TAN"
-            | "ASIN"
-            | "ACOS"
-            | "ATAN"
-            | "ATAN2"
-            | "DEGREES"
-            | "RADIANS"
-            | "HAVERSIN"
-            | "PI"
-            | "E"
-            | "RAND"
-            | "TOUPPER"
-            | "UPPER"
-            | "TOLOWER"
-            | "LOWER"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "REVERSE"
-            | "REPLACE"
-            | "SPLIT"
-            | "SUBSTRING"
-            | "LEFT"
-            | "RIGHT"
-            | "LPAD"
-            | "RPAD"
-            | "RANGE"
-            | "UNI.VALIDAT"
-            | "VALIDAT"
-            | "SIMILAR_TO"
-            | "VECTOR_SIMILARITY"
-            | "SPARSE_SIMILAR_TO"
-            | "VECTOR_DISTANCE"
-            | "DATE"
-            | "TIME"
-            | "DATETIME"
-            | "DURATION"
-            | "YEAR"
-            | "MONTH"
-            | "DAY"
-            | "HOUR"
-            | "MINUTE"
-            | "SECOND"
-            | "ID"
-            | "ELEMENTID"
-            | "TYPE"
-            | "LABELS"
-            | "PROPERTIES"
-            | "STARTNODE"
-            | "ENDNODE"
-            | "ANY"
-            | "ALL"
-            | "NONE"
-            | "SINGLE"
-    ) || is_btic_function(&name_upper)
+    crate::functions::is_function(name)
+        || ["any", "all", "none", "single"]
+            .iter()
+            .any(|quantifier| name.eq_ignore_ascii_case(quantifier))
 }
 
-/// Check if an uppercase function name is a known BTIC scalar function.
-pub fn is_btic_function(name_upper: &str) -> bool {
-    matches!(
-        name_upper,
-        "BTIC_LO"
-            | "BTIC_HI"
-            | "BTIC_DURATION"
-            | "BTIC_CONTAINS_POINT"
-            | "BTIC_OVERLAPS"
-            | "BTIC_IS_INSTANT"
-            | "BTIC_IS_UNBOUNDED"
-            | "BTIC_IS_FINITE"
-            | "BTIC_GRANULARITY"
-            | "BTIC_LO_GRANULARITY"
-            | "BTIC_HI_GRANULARITY"
-            | "BTIC_CERTAINTY"
-            | "BTIC_LO_CERTAINTY"
-            | "BTIC_HI_CERTAINTY"
-            | "BTIC_CONTAINS"
-            | "BTIC_BEFORE"
-            | "BTIC_AFTER"
-            | "BTIC_MEETS"
-            | "BTIC_ADJACENT"
-            | "BTIC_DISJOINT"
-            | "BTIC_EQUALS"
-            | "BTIC_STARTS"
-            | "BTIC_DURING"
-            | "BTIC_FINISHES"
-            | "BTIC_INTERSECTION"
-            | "BTIC_SPAN"
-            | "BTIC_GAP"
-    )
+/// `crdt_values(register)`: every concurrent value a register CRDT holds.
+///
+/// A plain read of a `VCRegister` property (`n.reg.d.value`) returns one
+/// deterministic value (the head with the largest canonical JSON encoding),
+/// so existing queries keep their type. `crdt_values` exposes all heads, in
+/// canonical order: one for an unconflicted register, several after
+/// concurrent writes. An `LWWRegister` always has one value. `NULL` in,
+/// `NULL` out.
+///
+/// # Errors
+///
+/// When the argument is not a valid register CRDT (it is decoded through
+/// `uni_crdt::decode`, so an invalid payload is an error, not a guess).
+pub fn eval_crdt_values(args: &[Value]) -> Result<Value> {
+    let [arg] = args else {
+        return Err(anyhow!("crdt_values takes 1 argument, got {}", args.len()));
+    };
+    let decoded = match arg {
+        Value::Null => return Ok(Value::Null),
+        Value::String(s) => uni_crdt::decode(s.as_str()),
+        Value::Map(_) => {
+            let json: serde_json::Value = arg.clone().into();
+            uni_crdt::decode(&json)
+        }
+        other => {
+            return Err(anyhow!(
+                "crdt_values expects a register CRDT, got {}",
+                other.type_name()
+            ));
+        }
+    }
+    .map_err(|e| anyhow!("crdt_values: {e}"))?;
+    let values: Vec<serde_json::Value> = match decoded.into_inner() {
+        uni_crdt::Crdt::VCRegister(r) => r.values().cloned().collect(),
+        uni_crdt::Crdt::LWWRegister(r) => vec![r.get().clone()],
+        other => {
+            return Err(anyhow!(
+                "crdt_values expects a VCRegister or LWWRegister, got {}",
+                other.type_name()
+            ));
+        }
+    };
+    Ok(Value::List(values.into_iter().map(Value::from).collect()))
 }
 
 /// Evaluate BTIC accessor and predicate functions.
@@ -2922,59 +1844,34 @@ fn extract_point_ms(val: &Value) -> Result<i64> {
     }
 }
 
-/// Evaluate bitwise functions (uni_bitwise_*)
-fn eval_bitwise_function(name: &str, args: &[Value]) -> Result<Value> {
-    let require_int = |v: &Value, fname: &str| -> Result<i64> {
-        v.as_i64()
-            .ok_or_else(|| anyhow!("{} requires integer arguments", fname))
+/// `uni.bitwise.*` of integers, under the names of [`crate::functions`].
+pub(crate) fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
+    let int = |i: usize| {
+        args[i]
+            .as_i64()
+            .ok_or_else(|| anyhow!("{name} requires integer arguments"))
     };
-
-    let bitwise_binary = |fname: &str, op: fn(i64, i64) -> i64| -> Result<Value> {
-        if args.len() != 2 {
-            return Err(anyhow!("{} requires exactly 2 arguments", fname));
-        }
-        let l = require_int(&args[0], fname)?;
-        let r = require_int(&args[1], fname)?;
-        Ok(Value::Int(op(l, r)))
+    let shift = |spelled: &str, left: bool| {
+        crate::df_udfs::checked_bit_shift(spelled, int(0)?, int(1)?, left).map_err(|e| anyhow!(e))
     };
-
-    match name {
-        "UNI_BITWISE_OR" => bitwise_binary("uni_bitwise_or", |l, r| l | r),
-        "UNI_BITWISE_AND" => bitwise_binary("uni_bitwise_and", |l, r| l & r),
-        "UNI_BITWISE_XOR" => bitwise_binary("uni_bitwise_xor", |l, r| l ^ r),
-        "UNI_BITWISE_SHIFTLEFT" | "UNI_BITWISE_SHIFTRIGHT" => {
-            let left = name == "UNI_BITWISE_SHIFTLEFT";
-            let fname = if left {
-                "uni.bitwise.shiftLeft"
-            } else {
-                "uni.bitwise.shiftRight"
-            };
-            if args.len() != 2 {
-                return Err(anyhow!("{} requires exactly 2 arguments", fname));
-            }
-            let l = require_int(&args[0], fname)?;
-            let r = require_int(&args[1], fname)?;
-            crate::df_udfs::checked_bit_shift(fname, l, r, left)
-                .map(Value::Int)
-                .map_err(|e| anyhow!(e))
-        }
-        "UNI_BITWISE_NOT" => {
-            if args.len() != 1 {
-                return Err(anyhow!("uni_bitwise_not requires exactly 1 argument"));
-            }
-            Ok(Value::Int(!require_int(&args[0], "uni_bitwise_not")?))
-        }
-        _ => Err(anyhow!("Unknown bitwise function: {}", name)),
-    }
+    Ok(Value::Int(match name {
+        "uni.bitwise.or" => int(0)? | int(1)?,
+        "uni.bitwise.and" => int(0)? & int(1)?,
+        "uni.bitwise.xor" => int(0)? ^ int(1)?,
+        "uni.bitwise.not" => !int(0)?,
+        "uni.bitwise.shiftleft" => shift("uni.bitwise.shiftLeft", true)?,
+        "uni.bitwise.shiftright" => shift("uni.bitwise.shiftRight", false)?,
+        _ => return Err(anyhow!("Unknown bitwise function: {name}")),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
 
     mod mixed_entity_encodings {
-        use super::super::cypher_eq;
         use std::collections::HashMap;
         use uni_common::core::id::Eid;
+        use uni_common::semantics::equals as cypher_eq;
         use uni_common::value::{Edge, Node};
         use uni_common::{Value, Vid};
 
@@ -3501,33 +2398,112 @@ mod tests {
         }
     }
 
+    /// `text` read by the constructor `name`.
+    fn temporal(name: &str, text: &str) -> Value {
+        eval_datetime_function(name, &[s(text)]).unwrap()
+    }
+
+    #[test]
+    fn arithmetic_takes_text_for_text() {
+        for (left, right, joined) in [
+            (s("2020-01-01"), s("P1D"), "2020-01-01P1D"),
+            (s("P1D"), s("P1D"), "P1DP1D"),
+            (
+                s("2020-01-01"),
+                temporal("DURATION", "P1D"),
+                "2020-01-01P1D",
+            ),
+            (temporal("DATE", "2020-01-01"), s("P1D"), "2020-01-01P1D"),
+            (s("2020-01-01"), Value::Int(1), "2020-01-011"),
+        ] {
+            assert_eq!(
+                eval_binary_op(&left, &BinaryOp::Add, &right).unwrap(),
+                s(joined),
+                "{left:?} + {right:?}"
+            );
+        }
+        for (left, op, right) in [
+            (s("P1D"), BinaryOp::Mul, Value::Int(2)),
+            (s("P1D"), BinaryOp::Div, Value::Int(2)),
+            (s("2020-01-02"), BinaryOp::Sub, s("2020-01-01")),
+            (s("2020-01-02"), BinaryOp::Sub, temporal("DURATION", "P1D")),
+        ] {
+            assert!(
+                eval_binary_op(&left, &op, &right).is_err(),
+                "{left:?} {op:?} {right:?}"
+            );
+        }
+        assert!(eval_unary_op(&UnaryOp::Neg, &s("P1D")).is_err());
+    }
+
+    #[test]
+    fn duration_arithmetic_out_of_range_is_an_error() {
+        let duration = |months, days, nanos| {
+            Value::Temporal(TemporalValue::Duration {
+                months,
+                days,
+                nanos,
+            })
+        };
+        let most = duration(i64::MAX, 0, 0);
+        let least = duration(0, i64::MIN, 0);
+        let day = duration(0, 1, 0);
+        for (left, op, right) in [
+            (&most, BinaryOp::Add, &duration(1, 0, 0)),
+            (&least, BinaryOp::Sub, &day),
+            (&most, BinaryOp::Mul, &Value::Int(2)),
+            (&day, BinaryOp::Div, &Value::Int(0)),
+            (&day, BinaryOp::Mul, &Value::Float(f64::NAN)),
+            (&temporal("DATE", "2020-01-01"), BinaryOp::Add, &most),
+            (&temporal("DATE", "2020-01-01"), BinaryOp::Sub, &least),
+        ] {
+            assert!(
+                eval_binary_op(left, &op, right).is_err(),
+                "{left:?} {op:?} {right:?}"
+            );
+        }
+        assert!(eval_unary_op(&UnaryOp::Neg, &least).is_err());
+    }
+
+    #[test]
+    fn a_datetime_carried_as_text_still_moves() {
+        let far = temporal("LOCALDATETIME", "3000-01-01T00:00");
+        assert!(matches!(far, Value::String(_)));
+        let day = temporal("DURATION", "P1D");
+        let next = eval_binary_op(&far, &BinaryOp::Add, &day).unwrap();
+        assert_eq!(next.to_string(), "3000-01-02T00:00");
+        assert_eq!(eval_binary_op(&next, &BinaryOp::Sub, &day).unwrap(), far);
+        let apart = eval_binary_op(&next, &BinaryOp::Sub, &far).unwrap();
+        assert_eq!(apart.to_string(), "PT24H");
+    }
+
     #[test]
     fn test_temporal_arithmetic() {
         // datetime + duration (1 hour)
-        let dt = s("2024-01-15T10:00:00Z");
-        let dur = Value::Int(3_600_000_000_i64);
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let dur = temporal("DURATION", "PT1H");
         let result = eval_binary_op(&dt, &BinaryOp::Add, &dur).unwrap();
         assert!(result.to_string().contains("11:00"));
 
         // date + duration (1 day)
-        let d = s("2024-01-01");
-        let dur_day = Value::Int(86_400_000_000_i64);
+        let d = temporal("DATE", "2024-01-01");
+        let dur_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&d, &BinaryOp::Add, &dur_day).unwrap();
         assert_eq!(result.to_string(), "2024-01-02");
 
         // datetime - datetime (returns ISO 8601 duration)
-        let dt1 = s("2024-01-02T00:00:00Z");
-        let dt2 = s("2024-01-01T00:00:00Z");
+        let dt1 = temporal("DATETIME", "2024-01-02T00:00:00Z");
+        let dt2 = temporal("DATETIME", "2024-01-01T00:00:00Z");
         let result = eval_binary_op(&dt1, &BinaryOp::Sub, &dt2).unwrap();
-        // Result is now ISO 8601 duration string (1 day = PT24H for datetime types)
+        // Two datetimes are hours apart, not days (1 day = PT24H for datetime types)
         assert_eq!(result.to_string(), "PT24H");
         // and the reverse order is negative
         let result = eval_binary_op(&dt2, &BinaryOp::Sub, &dt1).unwrap();
         assert_eq!(result.to_string(), "PT-24H");
 
         // date - date
-        let d1 = s("2024-03-10");
-        let d2 = s("2024-03-01");
+        let d1 = temporal("DATE", "2024-03-10");
+        let d2 = temporal("DATE", "2024-03-01");
         let result = eval_binary_op(&d1, &BinaryOp::Sub, &d2).unwrap();
         assert_eq!(result.to_string(), "P9D");
         let result = eval_binary_op(&d2, &BinaryOp::Sub, &d1).unwrap();
@@ -3540,42 +2516,42 @@ mod tests {
     #[test]
     fn test_temporal_arithmetic_edge_cases() {
         // Negative duration (subtracting time)
-        let dt = s("2024-01-15T10:00:00Z");
-        let neg_dur = Value::Int(-3_600_000_000_i64); // -1 hour
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let neg_dur = temporal("DURATION", "PT-1H"); // -1 hour
         let result = eval_binary_op(&dt, &BinaryOp::Add, &neg_dur).unwrap();
         assert!(result.to_string().contains("09:00"));
 
         // Duration subtraction resulting in negative duration
-        let dur1 = s("PT1H"); // 1 hour as ISO 8601
-        let dur2 = s("PT2H"); // 2 hours as ISO 8601
+        let dur1 = temporal("DURATION", "PT1H"); // 1 hour as ISO 8601
+        let dur2 = temporal("DURATION", "PT2H"); // 2 hours as ISO 8601
         let result = eval_binary_op(&dur1, &BinaryOp::Sub, &dur2).unwrap();
         // Result is ISO 8601 duration string (negative 1 hour)
         let dur_str = result.to_string();
         assert!(dur_str.starts_with('P') || dur_str.starts_with("-P"));
 
         // Zero duration addition
-        let dt = s("2024-01-15T10:00:00Z");
-        let zero_dur = Value::Int(0_i64);
+        let dt = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let zero_dur = temporal("DURATION", "PT0S");
         let result = eval_binary_op(&dt, &BinaryOp::Add, &zero_dur).unwrap();
         assert!(result.to_string().contains("10:00"));
 
         // Date crossing year boundary
-        let d = s("2023-12-31");
-        let one_day = Value::Int(86_400_000_000_i64);
+        let d = temporal("DATE", "2023-12-31");
+        let one_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&d, &BinaryOp::Add, &one_day).unwrap();
         assert_eq!(result.to_string(), "2024-01-01");
 
         // Same datetime subtraction yields zero duration
-        let dt1 = s("2024-01-15T10:00:00Z");
-        let dt2 = s("2024-01-15T10:00:00Z");
+        let dt1 = temporal("DATETIME", "2024-01-15T10:00:00Z");
+        let dt2 = temporal("DATETIME", "2024-01-15T10:00:00Z");
         let result = eval_binary_op(&dt1, &BinaryOp::Sub, &dt2).unwrap();
         // Zero duration should be "PT0S" or similar
         let dur_str = result.to_string();
         assert!(dur_str.starts_with('P'));
 
         // Leap year handling
-        let leap_day = s("2024-02-28");
-        let one_day = Value::Int(86_400_000_000_i64);
+        let leap_day = temporal("DATE", "2024-02-28");
+        let one_day = temporal("DURATION", "P1D");
         let result = eval_binary_op(&leap_day, &BinaryOp::Add, &one_day).unwrap();
         assert_eq!(result.to_string(), "2024-02-29");
     }
@@ -3741,7 +2717,7 @@ mod tests {
             Value::Bool(true)
         );
 
-        // NaN = 'a' → false (structural mismatch at cypher_eq fallback)
+        // NaN = 'a' → false (different kinds)
         assert_eq!(
             eval_binary_op(&nan, &BinaryOp::Eq, &s("a")).unwrap(),
             Value::Bool(false)
@@ -3921,10 +2897,25 @@ mod tests {
                  silently became 0"
             );
 
-            // Null in, null out — matching `substring`.
-            let null = eval_scalar_function(func, &[s("hello"), Value::Null], None);
-            assert_eq!(null.unwrap(), Value::Null, "{func} must propagate null");
+            // OC9 pp. 185, 187: a null count is an error, unless the text is
+            // null too.
+            let count = eval_scalar_function(func, &[s("hello"), Value::Null], None);
+            assert!(count.is_err(), "{func}('hello', null): {count:?}");
+            for count in [i(2), Value::Null] {
+                let null = eval_scalar_function(func, &[Value::Null, count], None);
+                assert_eq!(null.unwrap(), Value::Null, "{func}(null, _)");
+            }
         }
+
+        // OC9 p. 189: so are the start and the length of `substring`.
+        for args in [
+            vec![s("hello"), Value::Null],
+            vec![s("hello"), i(0), Value::Null],
+        ] {
+            assert!(eval_scalar_function("substring", &args, None).is_err());
+        }
+        let null = eval_scalar_function("substring", &[Value::Null, Value::Null], None);
+        assert_eq!(null.unwrap(), Value::Null);
 
         // The valid cases still answer correctly.
         assert_eq!(

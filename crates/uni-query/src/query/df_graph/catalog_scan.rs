@@ -57,9 +57,10 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr as DfExpr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::catalog::CatalogTable;
 
 use crate::query::df_graph::common::{compute_plan_properties, labels_data_type};
@@ -71,10 +72,13 @@ fn virtual_vid_base(virtual_label_id: u16) -> u64 {
 }
 
 /// Verify the catalog table's schema has no reserved column names.
+///
+/// A column has the type the table gives it, so of one called `a._vid` neither
+/// the name nor the type would tell that it is no identity.
 /// Returns the offending name on failure so the caller can surface it.
 fn check_no_reserved_columns(schema: &SchemaRef) -> Result<(), String> {
     for field in schema.fields() {
-        if field.name().starts_with('_') {
+        if field.name().starts_with('_') || field.name().contains("._") {
             return Err(field.name().clone());
         }
     }
@@ -126,7 +130,7 @@ fn scan_table(
         Some(projection)
     };
     table.scan(projection_opt, filters, limit).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("CatalogTable::scan failed: {e}"))
+        crate::typed_error::df_error_with(format!("CatalogTable::scan failed: {e}"), e)
     })
 }
 
@@ -194,8 +198,8 @@ impl CatalogVertexScanExec {
         if let Err(bad) = check_no_reserved_columns(&table_schema) {
             return Err(anyhow::anyhow!(
                 "CatalogTable for label `{label_name}` declares reserved column \
-                 `{bad}` (names starting with `_` are synthesized by the graph-row \
-                 adapter — rename it in the underlying table)"
+                 `{bad}` (names that start with `_` or contain `._` are synthesized by \
+                 the graph-row adapter — rename it in the underlying table)"
             ));
         }
         let schema = Self::build_output_schema(&variable, &properties, &table_schema);
@@ -279,7 +283,7 @@ impl ExecutionPlan for CatalogVertexScanExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Build projection: indices into the catalog table's schema for
         // every property name we actually want. Properties the table
         // doesn't expose are populated as null columns by the adapter
@@ -296,7 +300,7 @@ impl ExecutionPlan for CatalogVertexScanExec {
             &self.pushdown_filters,
             self.pushdown_limit,
         )?;
-        Ok(Box::pin(VertexAdapterStream {
+        Ok(meter.output(Box::pin(VertexAdapterStream {
             inner: stream,
             output_schema: self.schema.clone(),
             virtual_label_id: self.virtual_label_id,
@@ -304,8 +308,7 @@ impl ExecutionPlan for CatalogVertexScanExec {
             variable: self.variable.clone(),
             properties: self.properties.clone(),
             next_offset: AtomicU64::new(0),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -321,7 +324,6 @@ struct VertexAdapterStream {
     variable: String,
     properties: Vec<String>,
     next_offset: AtomicU64,
-    metrics: BaselineMetrics,
 }
 
 impl RecordBatchStream for VertexAdapterStream {
@@ -352,7 +354,6 @@ impl Stream for VertexAdapterStream {
                     &self.variable,
                     &self.properties,
                 );
-                self.metrics.record_output(row_count);
                 Poll::Ready(Some(adapted))
             }
         }
@@ -400,9 +401,10 @@ fn adapt_vertex_batch(
         columns.push(col);
     }
     RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "CatalogVertexScanExec: failed to assemble adapted batch: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("CatalogVertexScanExec: failed to assemble adapted batch: {e}"),
+            e,
+        )
     })
 }
 
@@ -457,7 +459,8 @@ impl CatalogEdgeScanExec {
         if let Err(bad) = check_no_reserved_columns(&table_schema) {
             return Err(anyhow::anyhow!(
                 "CatalogTable for edge type `{type_name}` declares reserved column \
-                 `{bad}` (names starting with `_` are synthesized by the graph-row adapter)"
+                 `{bad}` (names that start with `_` or contain `._` are synthesized by the \
+                 graph-row adapter)"
             ));
         }
         for required in ["src_id", "dst_id"] {
@@ -547,7 +550,7 @@ impl ExecutionPlan for CatalogEdgeScanExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let table_schema = self.table.schema();
         // The projection must include src_id/dst_id (so the adapter
         // can populate _src_vid/_dst_vid) plus the requested
@@ -568,15 +571,14 @@ impl ExecutionPlan for CatalogEdgeScanExec {
             &self.pushdown_filters,
             self.pushdown_limit,
         )?;
-        Ok(Box::pin(EdgeAdapterStream {
+        Ok(meter.output(Box::pin(EdgeAdapterStream {
             inner: stream,
             output_schema: self.schema.clone(),
             virtual_type_id: self.virtual_type_id,
             variable: self.variable.clone(),
             properties: self.properties.clone(),
             next_offset: AtomicU64::new(0),
-            metrics,
-        }))
+        })))
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
@@ -590,7 +592,6 @@ struct EdgeAdapterStream {
     variable: String,
     properties: Vec<String>,
     next_offset: AtomicU64,
-    metrics: BaselineMetrics,
 }
 
 impl RecordBatchStream for EdgeAdapterStream {
@@ -619,7 +620,6 @@ impl Stream for EdgeAdapterStream {
                     &self.variable,
                     &self.properties,
                 );
-                self.metrics.record_output(row_count);
                 Poll::Ready(Some(adapted))
             }
         }
@@ -691,8 +691,9 @@ fn adapt_edge_batch(
         columns.push(col);
     }
     RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "CatalogEdgeScanExec: failed to assemble adapted batch: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("CatalogEdgeScanExec: failed to assemble adapted batch: {e}"),
+            e,
+        )
     })
 }

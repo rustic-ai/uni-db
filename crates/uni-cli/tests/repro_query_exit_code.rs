@@ -148,3 +148,72 @@ fn a_cli_write_is_durable_and_the_store_reopens() {
         "the written row did not survive the writing process; stdout was:\n{read_stdout}"
     );
 }
+
+/// Runs `uni fork check [name]` on the store at `path`: its exit code, stdout
+/// and stderr.
+fn fork_check(path: &std::path::Path, name: Option<&str>) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_uni"))
+        .args(["fork", "check"])
+        .args(name)
+        .arg("--path")
+        .arg(path)
+        .output()
+        .expect("failed to spawn uni binary");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// `uni fork check` names what is wrong and exits with 0 only if nothing is.
+#[tokio::test]
+async fn fork_check_exits_nonzero_unless_every_fork_is_sound() {
+    let dir = unique_tmp_dir("fork_check");
+    let store = dir.join("db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = uni_db::Uni::open(store.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let write = async |session: &uni_db::Session, statement: &str| {
+        let tx = session.tx().await.unwrap();
+        tx.execute(statement).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let primary = db.session();
+    write(&primary, "CREATE (:Person {name: 'Ann'})").await;
+    db.flush().await.unwrap();
+    let fork = primary.fork("trial").await.unwrap();
+    write(&fork, "CREATE (:Person {name: 'Bo'})").await;
+    fork.flush().await.unwrap();
+    drop(fork);
+    drop(primary);
+    db.shutdown().await.unwrap();
+
+    let (code, stdout, stderr) = fork_check(&store, None);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, "trial: sound\n");
+
+    let (code, stdout, stderr) = fork_check(&store, Some("absent"));
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("absent"), "{stderr}");
+
+    let moved = dir.join("moved");
+    std::fs::rename(&store, &moved).unwrap();
+    let (code, stdout, stderr) = fork_check(&moved, Some("trial"));
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.starts_with("trial: moved\n"), "{stdout}");
+    assert!(
+        stdout.contains("  vertices: moved, inherited from "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("files missing"), "{stdout}");
+
+    // A path without a store is not made into one.
+    let (code, _, _) = fork_check(&store, None);
+    assert_eq!(code, Some(1));
+    assert!(!store.exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

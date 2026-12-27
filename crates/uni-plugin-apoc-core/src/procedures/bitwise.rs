@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.bitwise.*` analogue — `uni.bitwise.*` procedures.
 //!
-//! Mirrors Neo4j's `apoc.bitwise.*` namespace. Lives in
+//! Mirrors APOC's `apoc.bitwise.*` namespace. Lives in
 //! `uni-plugin-apoc-core` because it is APOC-equivalent content, not a
 //! replacement for a closed enum in the core engine.
 //!
@@ -37,15 +37,16 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("x"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Int64),
             default: None,
             doc: "Integer input.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -55,22 +56,24 @@ fn binary_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("a"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Int64),
                 default: None,
                 doc: "First integer.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("b"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Int64),
                 default: None,
                 doc: "Second integer.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }

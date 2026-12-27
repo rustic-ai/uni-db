@@ -23,10 +23,10 @@
 //! `R` ([`StoreLayout::Flat`]); they are recognized, not moved.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::prefix::PrefixStore;
@@ -46,6 +46,28 @@ pub const IN_PROGRESS_MARKER: &str = "catalog/backup_in_progress";
 /// that reproduce an object-store bucket on the local filesystem.
 #[doc(hidden)]
 pub const FILE_BUCKET_ROOT_OPTION: &str = "uni_file_bucket_root";
+
+/// Storage options Lance reads that are not `object_store` configuration
+/// keys (`lance-io`'s `StorageOptions`, its GCS provider, its DynamoDB commit
+/// handler). A raw option is accepted when it is an `object_store` key of the
+/// URI's provider (aliases included) or one of these.
+pub const LANCE_STORAGE_KEYS: &[&str] = &[
+    "allow_http",
+    "block_size",
+    "download_retry_count",
+    "client_max_retries",
+    "client_retry_timeout",
+    "expires_at_millis",
+    "refresh_offset_millis",
+    "use_opendal",
+    "google_storage_token",
+    "dynamodb_endpoint",
+];
+
+/// Prefix passing a storage option to Lance alone, unchecked:
+/// `lance.<key>` reaches Lance as `<key>`. For a key a newer Lance reads that
+/// [`LANCE_STORAGE_KEYS`] does not list yet (an OpenDAL option, say).
+pub const LANCE_PASSTHROUGH_PREFIX: &str = "lance.";
 
 /// Directory, under the store root, holding tables in [`StoreLayout::Standard`].
 pub const TABLES_DIR: &str = "storage";
@@ -280,6 +302,35 @@ pub fn join_uri(base: &str, rel: &str) -> String {
     }
 }
 
+/// `rel`, a path of names, as it is written in a location under `base`.
+///
+/// A local path takes it as it is. In a URL, `%` starts an escape and `?` and
+/// `#` end the path: the tables of the labels `a#b` and `a#c` had one
+/// location, `vertices_a`, and shared their rows.
+#[must_use]
+pub fn uri_path<'a>(base: &str, rel: &'a str) -> std::borrow::Cow<'a, str> {
+    if !base.contains("://") || !rel.contains(['%', '?', '#']) {
+        return rel.into();
+    }
+    rel.replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+        .into()
+}
+
+/// The path of names that [`uri_path`] wrote as `written` under `base`.
+#[must_use]
+pub fn path_in_uri<'a>(base: &str, written: &'a str) -> std::borrow::Cow<'a, str> {
+    if !base.contains("://") || !written.contains('%') {
+        return written.into();
+    }
+    written
+        .replace("%23", "#")
+        .replace("%3F", "?")
+        .replace("%25", "%")
+        .into()
+}
+
 const SUPPORTED: &str = "s3://, s3a://, gs://, gcs://, az://, abfss://, file://, or a local path";
 
 /// Canonical `object_store` key for `key` under `scheme`, or `None` when the
@@ -320,6 +371,85 @@ struct ParsedUri {
     kind: LocationKind,
     /// Account named by the URI (Azure `abfss://c@acct…`).
     account: Option<String>,
+}
+
+/// The one path of `dir`: absolute, and without symbolic links.
+///
+/// Table formats write the address a table was opened by into its files and
+/// compare it as text later. Under two spellings a store has two addresses: a
+/// fork made through one lost its files to a cleanup that ran through the other.
+/// A relative path also names another directory once the process changes its
+/// working directory.
+///
+/// Parts at the end that do not exist yet are taken as they are. A path that is
+/// not UTF-8 once its links are resolved is only made absolute, as a table's
+/// address has to be text. On Windows it is only made absolute in any case: the
+/// resolved form (`\\?\..`) is one other programs do not take.
+///
+/// # Errors
+///
+/// Returns an error if a part of the path cannot be looked up, if it leads
+/// through a link to something that does not exist, or if it is empty.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use uni_store::location::real_dir;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let here = real_dir(Path::new("."))?;
+/// assert!(here.is_absolute());
+/// assert_eq!(real_dir(&here)?, here);
+/// # Ok(())
+/// # }
+/// ```
+pub fn real_dir(dir: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(dir)
+        .with_context(|| format!("make the path '{}' absolute", dir.display()))?;
+    if !cfg!(windows) {
+        let real = resolve_links(&absolute)?;
+        if real.to_str().is_some() {
+            return Ok(real);
+        }
+    }
+    // The working directory may be what is not text.
+    Ok(if absolute.to_str().is_some() {
+        absolute
+    } else {
+        dir.to_path_buf()
+    })
+}
+
+/// `path` without symbolic links; what does not exist yet stays at the end.
+fn resolve_links(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if existing.is_symlink() {
+                    bail!(
+                        "The link '{}' leads to something that does not exist",
+                        existing.display()
+                    );
+                }
+                // `..` has no name, and what it leads to is unknown here.
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(e).with_context(|| format!("look up '{}'", existing.display()));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("look up '{}'", existing.display()));
+            }
+        }
+    }
 }
 
 fn parse_uri(uri: &str) -> Result<ParsedUri> {
@@ -576,10 +706,29 @@ async fn resolve_options(
         }
     }
 
-    // Raw options layer.
+    // Raw options layer. Lance keeps only the keys it knows and drops the
+    // rest without a word, so a key neither client reads is refused here.
     for (k, v) in &spec.options {
         if k == FILE_BUCKET_ROOT_OPTION {
             continue;
+        }
+        if let Some(raw) = k.strip_prefix(LANCE_PASSTHROUGH_PREFIX) {
+            if raw.is_empty() {
+                bail!("Storage option '{k}' names no key after '{LANCE_PASSTHROUGH_PREFIX}'");
+            }
+            o.map.insert(raw.to_string(), v.clone());
+            continue;
+        }
+        let lance_key = LANCE_STORAGE_KEYS.contains(&k.to_ascii_lowercase().as_str());
+        if canonical_key(scheme, k).is_none() && !lance_key {
+            bail!(
+                "Unknown storage option '{k}' for {uri}: it is neither an object_store \
+                 option of this provider nor a Lance storage option ({lance}), so no \
+                 client would read it. Check the spelling; a key only a newer Lance reads \
+                 can be passed as '{LANCE_PASSTHROUGH_PREFIX}{k}'",
+                uri = spec.uri,
+                lance = LANCE_STORAGE_KEYS.join(", "),
+            );
         }
         o.set(k, v.clone());
     }
@@ -1002,6 +1151,14 @@ impl StoreLocation {
                          store."
                     );
                 }
+                if let Some(key) = spec.options.keys().next() {
+                    bail!(
+                        "Storage option '{key}' was given for the local path '{uri}', which \
+                         reads none. Storage options configure an object-store URI (or the \
+                         remote half of a hybrid store); remove them"
+                    );
+                }
+                let dir = real_dir(&dir)?;
                 let meta: Arc<dyn ObjectStore> = Arc::new(
                     LocalFileSystem::new_with_prefix(&dir)
                         .map_err(|e| anyhow!("Open local store at {}: {e}", dir.display()))?,
@@ -1024,11 +1181,27 @@ impl StoreLocation {
                 if spec.cloud.is_some() {
                     bail!("A cloud storage configuration was given for the file URI '{uri}'");
                 }
+                if let Some(key) = spec.options.keys().find(|k| *k != FILE_BUCKET_ROOT_OPTION) {
+                    bail!(
+                        "Storage option '{key}' was given for the file URI '{uri}', which \
+                         reads none; remove it"
+                    );
+                }
                 let path = PathBuf::from(format!("/{prefix}"));
+                // On Windows the path keeps the `/` in front of its drive.
+                let real = |path: PathBuf| {
+                    if cfg!(windows) {
+                        Ok(path)
+                    } else {
+                        real_dir(&path)
+                    }
+                };
+                let path = real(path)?;
+                let prefix = path.to_string_lossy().trim_matches('/').to_string();
                 let (bucket_store, rel, bucket_root): (Arc<dyn ObjectStore>, String, bool) =
                     match spec.options.get(FILE_BUCKET_ROOT_OPTION) {
                         Some(root) => {
-                            let root = PathBuf::from(root);
+                            let root = real(PathBuf::from(root))?;
                             let rel = path
                                 .strip_prefix(&root)
                                 .map_err(|_| {
@@ -1300,6 +1473,64 @@ impl StoreLocation {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })
+    }
+
+    /// Whether a uni database is stored here. Writes nothing.
+    ///
+    /// True when the store holds anything a database writes: the layout
+    /// marker, a catalog, a WAL, tables (under `storage/` or, for a flat
+    /// store, `*.lance` at the root) or an old root `schema.json`. An empty
+    /// directory or prefix, or one holding unrelated files only, holds none.
+    /// This is what [`Uni::create`] and [`Uni::open_existing`] check, for a
+    /// local path and an object store alike.
+    ///
+    /// [`Uni::create`]: https://docs.rs/uni-db/latest/uni_db/struct.Uni.html#method.create
+    /// [`Uni::open_existing`]: https://docs.rs/uni-db/latest/uni_db/struct.Uni.html#method.open_existing
+    ///
+    /// # Errors
+    /// The store cannot be listed or read.
+    pub async fn holds_database(&self) -> Result<bool> {
+        if get_optional(&self.meta, LAYOUT_MARKER_PATH)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let top = match self.meta.list_with_delimiter(None).await {
+            Ok(top) => top,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(anyhow!("List the store at {}: {e}", self.root_uri)),
+        };
+        let dirs: Vec<String> = top
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.filename().map(str::to_string))
+            .collect();
+        if dirs
+            .iter()
+            .any(|d| d == TABLES_DIR || d.ends_with(".lance"))
+        {
+            return Ok(true);
+        }
+        for dir in ["catalog", "wal"] {
+            if !dirs.iter().any(|d| d == dir) {
+                continue;
+            }
+            let listed = self
+                .meta
+                .list_with_delimiter(Some(&ObjPath::from(dir)))
+                .await
+                .map_err(|e| anyhow!("List {dir}/ at {}: {e}", self.root_uri))?;
+            if !listed.objects.is_empty() || !listed.common_prefixes.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(top.objects.iter().any(|o| {
+            matches!(
+                o.location.filename(),
+                Some("schema.json" | "id_allocator.json")
+            )
+        }))
     }
 
     /// Inspects the store to decide its layout. Writes nothing.
@@ -1578,31 +1809,70 @@ mod tests {
     #[tokio::test]
     async fn file_uri_is_a_remote_style_local_location() {
         let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
         let uri = format!("file://{}/store", dir.path().display());
         let loc = resolve(&spec(&uri), &env(&[])).await;
         let (scheme, _, prefix) = remote(&loc);
         assert_eq!(scheme, Scheme::File);
         assert!(prefix.ends_with("store"), "{prefix}");
         assert!(!loc.is_remote());
-        assert_eq!(loc.fs_root(), Some(dir.path().join("store").as_path()));
+        assert_eq!(loc.fs_root(), Some(real.join("store").as_path()));
         assert!(loc.lance_storage_options().is_none());
     }
 
     #[tokio::test]
     async fn plain_path_is_local() {
         let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
         let loc = resolve(&spec(&dir.path().display().to_string()), &env(&[])).await;
-        assert_eq!(
-            loc.kind(),
-            &LocationKind::Local {
-                dir: dir.path().to_path_buf()
-            }
-        );
-        assert_eq!(loc.fs_root(), Some(dir.path()));
+        assert_eq!(loc.kind(), &LocationKind::Local { dir: real.clone() });
+        assert_eq!(loc.fs_root(), Some(real.as_path()));
         assert_eq!(
             loc.table_uri(StoreLayout::Standard),
-            dir.path().join("storage").display().to_string()
+            real.join("storage").display().to_string()
         );
+    }
+
+    /// One directory has one path, whether it exists yet or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_has_one_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/db")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let written = root.display();
+        for (path, want) in [
+            (format!("{written}/real/db"), "real/db"),
+            (format!("{written}/real/db/"), "real/db"),
+            (format!("{written}//real/./db"), "real/db"),
+            (format!("{written}/real/../real/db"), "real/db"),
+            (format!("{written}/link/db"), "real/db"),
+            (format!("{written}/link/new/store"), "real/new/store"),
+            (format!("{written}/new/./store/"), "new/store"),
+        ] {
+            let got = real_dir(std::path::Path::new(&path)).unwrap();
+            assert_eq!(got, root.join(want), "{path}");
+            assert_eq!(real_dir(&got).unwrap(), got, "{path} twice");
+        }
+        assert!(!root.join("new").exists(), "a lookup made a directory");
+
+        let relative = real_dir(std::path::Path::new("no-such-store")).unwrap();
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(relative, here.join("no-such-store"));
+    }
+
+    /// A link to nothing may lead to the store tomorrow: it is no new store.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_is_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &link).unwrap();
+        for path in [link.clone(), link.join("db")] {
+            let refused = real_dir(&path);
+            assert!(refused.is_err(), "{}: {refused:?}", path.display());
+        }
     }
 
     #[tokio::test]
@@ -1888,6 +2158,64 @@ mod tests {
         assert_eq!(lance.get("use_opendal").map(String::as_str), Some("false"));
     }
 
+    // ---- L2b: an option neither client reads is refused ------------------
+
+    /// Lance's own option reader keeps only the keys it knows
+    /// (`StorageOptions::as_s3_options` "ignoring unknown keys"), so a
+    /// misspelled key reached no client and was dropped without a word.
+    #[tokio::test]
+    async fn an_option_no_client_reads_is_refused() {
+        for (uri, key) in [
+            ("s3://b", "aws_regoin"),
+            ("gs://b", "google_service_acount"),
+            ("az://c", "azure_storage_acount_name"),
+            ("s3://b", "use_opendall"),
+        ] {
+            let mut s = spec(uri);
+            s.options = BTreeMap::from([(key.into(), "x".into())]);
+            let err = StoreLocation::resolve(&s, &quiet_env(), &net())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{uri}: `{key}` must be refused"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains(key), "{uri}: {msg}");
+            assert!(msg.contains("lance."), "{uri}: names the escape: {msg}");
+        }
+    }
+
+    /// Keys Lance reads that are not `object_store` keys stay accepted, and a
+    /// `lance.`-prefixed key goes to Lance alone, unprefixed and unchecked.
+    #[tokio::test]
+    async fn lance_keys_and_the_lance_prefix_are_accepted() {
+        let mut s = spec("s3://b");
+        s.options = BTreeMap::from([
+            ("client_max_retries".into(), "3".into()),
+            ("download_retry_count".into(), "2".into()),
+            ("lance.some_future_key".into(), "v".into()),
+        ]);
+        let loc = resolve(&s, &quiet_env()).await;
+        let lance = loc.lance_storage_options().unwrap();
+        assert_eq!(
+            lance.get("client_max_retries").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(lance.get("some_future_key").map(String::as_str), Some("v"));
+        assert!(!lance.contains_key("lance.some_future_key"));
+    }
+
+    /// A local store reads no storage option: one given is refused, not
+    /// dropped.
+    #[tokio::test]
+    async fn a_local_store_refuses_storage_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(&dir.path().display().to_string());
+        s.options = BTreeMap::from([("aws_region".into(), "eu-west-1".into())]);
+        let err = StoreLocation::resolve(&s, &quiet_env(), &net())
+            .await
+            .expect_err("a local store takes no storage options");
+        assert!(format!("{err:#}").contains("aws_region"), "{err:#}");
+    }
+
     // ---- L3: one map for both clients -----------------------------------
 
     #[tokio::test]
@@ -1982,6 +2310,32 @@ mod tests {
         assert_eq!(join_uri("s3://b/p/", "/indexes/x/"), "s3://b/p/indexes/x");
         assert_eq!(join_uri("/tmp/db", ""), "/tmp/db");
         assert_eq!(join_uri("s3://b", "t.lance"), "s3://b/t.lance");
+    }
+
+    #[test]
+    fn a_name_keeps_its_characters_in_a_url() {
+        let names = [
+            "a#b",
+            "a#c",
+            "a?b",
+            "a%23b",
+            "a%2523b",
+            "a%b",
+            "Caf\u{e9}",
+            "a|b",
+            "a:b",
+        ];
+        for base in ["s3://b/p", "file:///tmp/p"] {
+            for name in names {
+                let written = uri_path(base, name);
+                assert_eq!(path_in_uri(base, &written), name);
+                let url = url::Url::parse(&format!("{base}/{written}.lance")).unwrap();
+                let read = object_store::path::Path::from_url_path(url.path()).unwrap();
+                assert_eq!(read.filename(), Some(format!("{name}.lance").as_str()));
+            }
+        }
+        assert_eq!(uri_path("/tmp/p", "a#b%"), "a#b%");
+        assert_eq!(path_in_uri("/tmp/p", "a%23"), "a%23");
     }
 
     // ---- layout probing --------------------------------------------------

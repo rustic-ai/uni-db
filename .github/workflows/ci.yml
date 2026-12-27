@@ -51,6 +51,15 @@ permissions:
 # ubuntu-latest: it is the authoritative release check and should run on GitHub's
 # infra regardless of the self-hosted pool's health.
 # Canary order: flip XLARGE first (cheap, no secrets/Docker), then XLARGE32, then XLARGE64.
+# Every `run:` step gets `bash -eo pipefail`. Without `shell:`, GitHub runs
+# steps under plain `bash -e`, where a pipeline's status is its LAST command's:
+# `iai_gate.py ... | tee` and `cargo miri test ... | tee` exited 0 whatever the
+# gate or the tests said. The perf gate printed FAIL (hnsw_top10_search +2.1%)
+# on three consecutive main runs from 2026-11-23 and the job stayed green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # Conformance modes the PR does not run: openCypher sidecar + both Locy lanes.
   # This job is the cache "saver" for main's shared "ci" cache (no save-if:false).

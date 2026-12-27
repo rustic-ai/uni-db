@@ -16,7 +16,8 @@ fn build_filter(ids: Vec<u64>, max_hint: usize) -> (Option<BitVec>, Option<FxHas
         return (None, Some(FxHashSet::default()));
     }
 
-    let range = max_hint.max(ids.iter().copied().max().unwrap_or(0) as usize + 1);
+    let highest = ids.iter().copied().max().unwrap_or(0) as usize;
+    let range = max_hint.max(highest.saturating_add(1));
     let density = ids.len() as f64 / range.max(1) as f64;
 
     if density > DENSITY_THRESHOLD {

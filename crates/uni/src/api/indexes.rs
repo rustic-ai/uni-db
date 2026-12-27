@@ -3,6 +3,7 @@
 
 //! Indexes facade for managing and rebuilding indexes.
 
+use uni_common::core::names;
 use uni_common::{Result, UniError};
 
 use super::UniInner;
@@ -33,7 +34,17 @@ impl Indexes<'_> {
     ///
     /// When `background` is true, rebuilds asynchronously and returns a task ID.
     /// When `background` is false, blocks until complete and returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Without `background`, the first index that could not be built, once every
+    /// other index of the label has been. It is recorded as not built, and
+    /// searches compare the rows instead.
     pub async fn rebuild(&self, label: &str, background: bool) -> Result<Option<String>> {
+        names::unjudged(self.rebuild_label(label, background)).await
+    }
+
+    async fn rebuild_label(&self, label: &str, background: bool) -> Result<Option<String>> {
         if background {
             // Queued on the database's one manager, whose worker picks it up.
             let task_ids = self
@@ -46,26 +57,44 @@ impl Indexes<'_> {
 
             Ok(task_ids.into_iter().next())
         } else {
-            // Like a background build, it must not straddle a snapshot
-            // restore, which waits for it and then rewinds.
-            let _permit = self.inner.storage.index_build_permit().await;
-            let idx_mgr = uni_store::storage::IndexManager::new(
-                self.inner.storage.base_path(),
-                self.inner.schema.clone(),
-            )
-            .with_backend(self.inner.storage.head_backend_arc())
-            .with_read_cut(std::sync::Arc::clone(self.inner.storage.read_cut()));
-            idx_mgr
-                .rebuild_indexes_for_label(label)
-                .await
-                .map_err(UniError::Internal)?;
-            self.inner
-                .storage
-                .publish_cut()
-                .await
-                .map_err(UniError::Internal)?;
+            let failed = self.rebuild_now(label).await?;
+            uni_store::storage::index_manager::first_failure(failed).map_err(UniError::Internal)?;
             Ok(None)
         }
+    }
+
+    /// Rebuilds every index of `label` before returning, and answers which could
+    /// not be built.
+    ///
+    /// # Errors
+    ///
+    /// What was built could not be published.
+    pub(crate) async fn rebuild_now(
+        &self,
+        label: &str,
+    ) -> Result<Vec<uni_store::storage::index_manager::FailedBuild>> {
+        // Like a background build, it must not straddle a snapshot
+        // restore, which waits for it and then rewinds.
+        let _permit = self.inner.storage.index_build_permit().await;
+        let idx_mgr = uni_store::storage::IndexManager::new(
+            self.inner.storage.base_path(),
+            self.inner.schema.clone(),
+        )
+        .with_backend(self.inner.storage.head_backend_arc())
+        .with_read_cut(std::sync::Arc::clone(self.inner.storage.read_cut()));
+        let failed = idx_mgr
+            .rebuild_indexes_for_label_kinds(
+                label,
+                uni_store::storage::index_manager::IndexKinds::ALL,
+            )
+            .await;
+        // Also when one failed: the others are built.
+        self.inner
+            .storage
+            .publish_cut()
+            .await
+            .map_err(UniError::Internal)?;
+        Ok(failed)
     }
 
     /// Get status of all rebuild tasks.

@@ -1129,6 +1129,7 @@ mod tests {
             cdc_active: true,
             mutation_stream: None,
             dropped_before: 0,
+            redacted: false,
         })
     }
 
@@ -1546,7 +1547,7 @@ mod tests {
             (0..n).map(|i| crate::triggers::CreatedVertex {
                 vid: uni_common::Vid::new(i),
                 labels: vec!["A".to_owned()],
-                properties: None,
+                properties: uni_common::Properties::new(),
             }),
             [],
             &std::collections::HashSet::new(),

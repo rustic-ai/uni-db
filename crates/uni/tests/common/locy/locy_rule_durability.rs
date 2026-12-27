@@ -297,3 +297,52 @@ async fn remove_refuses_a_rule_another_rule_depends_on() -> Result<()> {
     assert_eq!(db.rules().count(), 0);
     Ok(())
 }
+
+const OTHER_RULE: &str = "CREATE RULE other AS \
+     MATCH (a:Node)-[:EDGE]->(b:Node) YIELD KEY b, KEY a";
+
+/// A change that could not be stored is not made, so that trying it again
+/// stores it.
+#[tokio::test]
+async fn a_change_that_was_not_stored_is_not_made() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let db = Uni::open(&path).build().await?;
+        apply_schema(&db).await?;
+        db.rules().register(REACH_RULE).await?;
+
+        // A directory in the place of the catalog: it cannot be written.
+        let catalog = find_catalog(dir.path()).expect("catalog file should exist");
+        let aside = catalog.with_extension("aside");
+        std::fs::rename(&catalog, &aside)?;
+        std::fs::create_dir(&catalog)?;
+        std::fs::write(catalog.join("in_the_way"), b"")?;
+
+        // Twice each: the second try used to find the change already made and
+        // report success, with nothing stored.
+        for attempt in 1..=2 {
+            assert!(
+                db.rules().register(OTHER_RULE).await.is_err(),
+                "register, attempt {attempt}"
+            );
+            assert!(
+                db.rules().remove("reach").await.is_err(),
+                "remove, attempt {attempt}"
+            );
+            assert!(
+                db.rules().clear().await.is_err(),
+                "clear, attempt {attempt}"
+            );
+            assert_eq!(db.rules().list(), ["reach"], "attempt {attempt}");
+        }
+
+        std::fs::remove_dir_all(&catalog)?;
+        std::fs::rename(&aside, &catalog)?;
+        db.rules().register(OTHER_RULE).await?;
+        assert!(db.rules().remove("reach").await?);
+    }
+    let db = Uni::open(&path).build().await?;
+    assert_eq!(db.rules().list(), ["other"]);
+    Ok(())
+}

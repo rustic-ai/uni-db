@@ -182,6 +182,65 @@ def test_execute_result_metrics_dict_matches_the_class(chain_db):
     assert result.metrics["physical_plans"] >= 1
 
 
+# --- rewrites_declined ------------------------------------------------------
+
+# The body reads `a` through a non-equality predicate, so decorrelation
+# declines it (`decorrelate.correlated_predicate`) and it runs per row.
+DECLINED = (
+    "MATCH (a:N) WHERE EXISTS { MATCH (a)-[:R]->(b:N) WHERE b.id > a.id } "
+    "RETURN a.id AS id"
+)
+# Tied to the outer row by `a` alone: planned once, as a join.
+DECORRELATED = "MATCH (a:N) WHERE NOT EXISTS { MATCH (a)-[:R]->(:N) } RETURN a.id AS id"
+DECLINE_CODE = "decorrelate.correlated_predicate"
+
+
+def _assert_declined(result):
+    assert sorted(row["id"] for row in result) == list(range(N - 1))
+    m = result.metrics
+    by_reason = m.rewrites_declined_by_reason
+    # The EXISTS-as-join rewrite declines this shape too (`exists_join.shape`):
+    # the total is the sum of the per-reason counts, whatever they are.
+    assert by_reason.get(DECLINE_CODE) == 1, by_reason
+    assert m.rewrites_declined == sum(by_reason.values()), by_reason
+    assert m.subquery_executions > 0, "a declined subquery runs per outer row"
+
+
+def _assert_decorrelated(result):
+    assert [row["id"] for row in result] == [N - 1]
+    m = result.metrics
+    assert m.rewrites_declined == 0
+    assert m.rewrites_declined_by_reason == {}
+    assert m.subquery_executions == 0, "a decorrelated subquery runs no sub-plan"
+
+
+def test_rewrites_declined_counts_by_reason(chain_db):
+    session = chain_db.session()
+    _assert_declined(session.query(DECLINED))
+    _assert_decorrelated(session.query(DECORRELATED))
+
+
+def test_profile_warnings_name_the_declined_rewrite(chain_db):
+    result, profile = chain_db.session().query_with(DECLINED).profile()
+    assert result.metrics.rewrites_declined_by_reason.get(DECLINE_CODE) == 1
+    assert any(DECLINE_CODE in w for w in profile.warnings), profile.warnings
+    for op in profile.operators:
+        assert op["actual_rows"] is None or op["actual_rows"] >= 0
+        assert op["time_ms"] is None or op["time_ms"] >= 0.0
+
+
+def test_execute_result_metrics_dict_carries_rewrites_declined(chain_db):
+    tx = chain_db.session().tx()
+    result = tx.execute(
+        "MATCH (a:N) WHERE EXISTS { MATCH (a)-[:R]->(b:N) WHERE b.id > a.id } "
+        "SET a.id = a.id"
+    )
+    tx.rollback()
+    by_reason = result.metrics["rewrites_declined_by_reason"]
+    assert by_reason.get(DECLINE_CODE) == 1, by_reason
+    assert result.metrics["rewrites_declined"] == sum(by_reason.values())
+
+
 # --- ProfileOutput ----------------------------------------------------------
 
 
@@ -269,7 +328,7 @@ async def test_async_locy_profile_iterations_carry_planning(async_chain_db):
 def test_ephemeral_id_expressions_use_signed_identity():
     db = uni_db.Uni.in_memory()
     result = db.session().query(
-        "CALL uni.create.vNode(['L'], '{}') YIELD node "
+        "CALL uni.create.vNode(['L'], {}) YIELD node "
         "RETURN id(node) AS id, id(node) < 0 AS negative, "
         "elementId(node) = toString(id(node)) AS same_string"
     )
@@ -289,7 +348,9 @@ def test_declared_procedure_inherits_scan_counters():
     )
     tx.commit()
     direct = session.query("MATCH (n:CounterProbe) RETURN n.i AS i")
-    wrapped = session.query("CALL t.scan_counters() YIELD i RETURN i")
+    # A declared procedure yields `row_json`; `YIELD i` named no output (it
+    # read NULL) and is refused at compile time.
+    wrapped = session.query("CALL t.scan_counters() YIELD row_json RETURN row_json")
     assert len(direct) == len(wrapped) == 12
     assert direct.metrics.rows_scanned == 12
     assert wrapped.metrics.rows_scanned == direct.metrics.rows_scanned
@@ -316,3 +377,29 @@ def test_schemaless_fts_uses_document_statistics():
     after = [row.to_dict() for row in session.query(query)]
     assert [r["i"] for r in after] == [r["i"] for r in before]
     assert [r["score"] for r in after] == pytest.approx([r["score"] for r in before])
+
+
+async def test_async_rewrites_declined_counts_by_reason(async_chain_db):
+    session = async_chain_db.session()
+    _assert_declined(await session.query(DECLINED))
+    _assert_decorrelated(await session.query(DECORRELATED))
+
+
+async def test_async_profile_warnings_name_the_declined_rewrite(async_chain_db):
+    result, profile = await async_chain_db.session().query_with(DECLINED).profile()
+    assert result.metrics.rewrites_declined_by_reason.get(DECLINE_CODE) == 1
+    assert any(DECLINE_CODE in w for w in profile.warnings), profile.warnings
+
+
+async def test_async_execute_result_metrics_dict_carries_rewrites_declined(
+    async_chain_db,
+):
+    tx = await async_chain_db.session().tx()
+    result = await tx.execute(
+        "MATCH (a:N) WHERE EXISTS { MATCH (a)-[:R]->(b:N) WHERE b.id > a.id } "
+        "SET a.id = a.id"
+    )
+    await tx.rollback()
+    by_reason = result.metrics["rewrites_declined_by_reason"]
+    assert by_reason.get(DECLINE_CODE) == 1, by_reason
+    assert result.metrics["rewrites_declined"] == sum(by_reason.values())

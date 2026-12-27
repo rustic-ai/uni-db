@@ -142,6 +142,7 @@ mod tests {
             files_added: n + 3,
             bytes_reclaimed: n as u64 + 4,
             old_versions_removed: n as u64 + 5,
+            failed_indexes: Vec::new(),
         }
     }
 

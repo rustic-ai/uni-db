@@ -1909,6 +1909,96 @@ async fn command_result_explain_child_neural_call_has_calibrated(
     );
 }
 
+/// Assert the EXPLAIN child's neural call for the model carries
+/// `calibrated_probability` within 1e-6 of `expected`.
+#[then(
+    regex = r#"^the command result (\d+) should be an Explain where child (\d+) has a neural call for ['"](.+)['"] with calibrated_probability approximately (-?\d+(?:\.\d+)?)$"#
+)]
+async fn command_result_explain_child_neural_call_calibrated(
+    world: &mut LocyWorld,
+    idx: usize,
+    child_idx: usize,
+    model_name: String,
+    expected: f64,
+) {
+    let call = find_explain_neural_call(world, idx, child_idx, &model_name);
+    let got = call.calibrated_probability.unwrap_or_else(|| {
+        panic!("model '{model_name}' expected calibrated_probability=Some, got None")
+    });
+    assert!(
+        (got - expected).abs() < 1e-6,
+        "model '{model_name}' calibrated_probability: expected {expected}, got {got}"
+    );
+}
+
+/// Assert the EXPLAIN child's neural call for the model carries the
+/// `CREATE MODEL ... VERSION` string.
+#[then(
+    regex = r#"^the command result (\d+) should be an Explain where child (\d+) has a neural call for ['"](.+)['"] with model_version ['"](.+)['"]$"#
+)]
+async fn command_result_explain_child_neural_call_version(
+    world: &mut LocyWorld,
+    idx: usize,
+    child_idx: usize,
+    model_name: String,
+    expected: String,
+) {
+    let call = find_explain_neural_call(world, idx, child_idx, &model_name);
+    assert_eq!(
+        call.model_version.as_deref(),
+        Some(expected.as_str()),
+        "model '{model_name}' model_version"
+    );
+}
+
+/// Assert evaluation failed with the typed declared-calibration refusal.
+#[then(
+    regex = r#"^the evaluation error should be ModelCalibrationNotRegistered for model ['"](.+)['"] declaring ['"](.+)['"]$"#
+)]
+async fn evaluation_error_is_model_calibration_not_registered(
+    world: &mut LocyWorld,
+    model_name: String,
+    declared: String,
+) {
+    let result = world
+        .locy_result()
+        .expect("No evaluation result found - did you forget to evaluate a program?");
+    match result {
+        Err(uni_common::UniError::ModelCalibrationNotRegistered {
+            model, declared: d, ..
+        }) => {
+            assert_eq!(model, &model_name);
+            assert_eq!(d, &declared);
+        }
+        Err(other) => panic!("expected ModelCalibrationNotRegistered, got {other:?}"),
+        Ok(_) => panic!("expected ModelCalibrationNotRegistered, but evaluation succeeded"),
+    }
+}
+
+#[then(regex = r#"^the result should not contain an UncalibratedNeuralPredicate warning$"#)]
+async fn result_lacks_uncalibrated_warning(world: &mut LocyWorld) {
+    let locy_result = world
+        .locy_result()
+        .expect("no evaluation result")
+        .as_ref()
+        .expect("evaluation failed");
+    let codes: Vec<String> = locy_result
+        .compile_warnings()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.code,
+                uni_locy::types::WarningCode::UncalibratedNeuralPredicate
+            )
+        })
+        .map(|w| w.message.clone())
+        .collect();
+    assert!(
+        codes.is_empty(),
+        "unexpected UncalibratedNeuralPredicate: {codes:?}"
+    );
+}
+
 #[then(
     regex = r#"^the command result (\d+) should be an Explain where all children have proof_probability$"#
 )]

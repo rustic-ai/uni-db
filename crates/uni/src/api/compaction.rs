@@ -3,6 +3,7 @@
 
 //! Compaction facade for triggering and waiting on data compaction.
 
+use uni_common::core::names;
 use uni_common::{Result, UniError};
 
 use super::UniInner;
@@ -20,14 +21,18 @@ impl Compaction<'_> {
     /// Automatically detects whether the name refers to a label or edge type
     /// by checking the schema.
     pub async fn compact(&self, name: &str) -> Result<uni_store::compaction::CompactionStats> {
+        names::unjudged(self.compact_named(name)).await
+    }
+
+    async fn compact_named(&self, name: &str) -> Result<uni_store::compaction::CompactionStats> {
         let schema = self.inner.schema.schema();
-        if schema.labels.contains_key(name) {
+        if schema.resolve_label(name).is_some() {
             self.inner
                 .storage
                 .compact_label(name)
                 .await
                 .map_err(UniError::Internal)
-        } else if schema.edge_types.contains_key(name) {
+        } else if schema.resolve_edge_type(name).is_some() {
             self.inner
                 .storage
                 .compact_edge_type(name)
@@ -35,8 +40,8 @@ impl Compaction<'_> {
                 .map_err(UniError::Internal)
         } else {
             Err(UniError::Internal(anyhow::anyhow!(
-                "No label or edge type named '{}'",
-                name
+                "No label or edge type named '{name}'{}",
+                schema.label_or_type_hint(name)
             )))
         }
     }

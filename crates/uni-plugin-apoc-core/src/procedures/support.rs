@@ -347,7 +347,7 @@ struct DecimalPrefix {
 
 /// Scan the leading numeric prefix of `s`, APOC/`DecimalFormat`-style.
 ///
-/// Java's `DecimalFormat.parse` — what Neo4j's APOC uses — accepts grouping
+/// Java's `DecimalFormat.parse` — what APOC uses — accepts grouping
 /// separators and stops at the first character it cannot consume, rather than
 /// demanding that the whole string be numeric. `"1,234"` parses as 1234 and
 /// `"3.7px"` as 3.7. Genuine garbage (no digits at all) still yields `None`.

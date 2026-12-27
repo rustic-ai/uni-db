@@ -4,7 +4,7 @@
 //! uni.algo.allPairsShortestPath procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, AllPairsShortestPath, AllPairsShortestPathConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, negative_cycle};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -16,14 +16,17 @@ impl GraphAlgoAdapter for AllPairsShortestPathAdapter {
     type Algo = AllPairsShortestPath;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
-        vec![]
+        // Weighted shortest paths (Dijkstra per source) when given, hop
+        // counts otherwise. A Cypher graphRef's `weightColumn` reaches the
+        // same argument, so both graphRef forms agree.
+        vec![("weightProperty", ValueType::String, Some(Value::Null))]
     }
 
     fn yields() -> Vec<(&'static str, ValueType)> {
         vec![
             ("sourceNodeId", ValueType::Int),
             ("targetNodeId", ValueType::Int),
-            ("distance", ValueType::Int),
+            ("distance", ValueType::Float),
         ]
     }
 
@@ -32,6 +35,7 @@ impl GraphAlgoAdapter for AllPairsShortestPathAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
+        let result = result.map_err(|e| negative_cycle::<Self>(&e))?;
         Ok(result
             .distances
             .into_iter()
@@ -39,6 +43,10 @@ impl GraphAlgoAdapter for AllPairsShortestPathAdapter {
                 values: vec![json!(u.as_u64()), json!(v.as_u64()), json!(dist)],
             })
             .collect())
+    }
+
+    fn weight_arg_index() -> Option<usize> {
+        Some(0)
     }
 }
 

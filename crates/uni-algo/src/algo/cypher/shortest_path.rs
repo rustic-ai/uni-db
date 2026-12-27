@@ -46,7 +46,7 @@ impl AlgoProcedure for ShortestPathProcedure {
         args: Vec<Value>,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
         let signature = self.signature();
-        let args = match signature.validate_args(args) {
+        let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return err_stream(e),
         };
@@ -67,28 +67,35 @@ impl AlgoProcedure for ShortestPathProcedure {
             // 1. Resolve edge types and warm adjacency
             let schema = ctx.storage.schema_manager().schema();
             let mut edge_type_ids = Vec::new();
+            let mut csr_leases = Vec::new();
 
             for type_name in &edge_types_str {
-                let meta = schema
-                    .edge_types
-                    .get(type_name)
-                    .ok_or_else(|| anyhow!("Edge type {} not found", type_name))?;
+                let meta = schema.resolve_edge_type(type_name).ok_or_else(|| {
+                    anyhow!(
+                        "Edge type {type_name} not found{}",
+                        schema.edge_type_hint(type_name)
+                    )
+                })?;
                 edge_type_ids.push(meta.id);
 
-                let edge_ver = ctx.storage.get_edge_version_by_id(meta.id);
+                // The snapshot's row-version ceiling for a pinned view.
+                let edge_ver = ctx.storage.snapshot_version_hwm();
 
-                // Warm Outgoing
-                ctx.storage
-                    .warm_adjacency(meta.id, Direction::Outgoing, edge_ver)
-                    .await?;
-
-                // Warm Incoming
-                ctx.storage
-                    .warm_adjacency(meta.id, Direction::Incoming, edge_ver)
-                    .await?;
+                // Warm both directions; the leases are held until the search
+                // below is done, so neither CSR is evicted under it.
+                csr_leases.push(
+                    ctx.storage
+                        .warm_adjacency(meta.id, Direction::Outgoing, edge_ver)
+                        .await?,
+                );
+                csr_leases.push(
+                    ctx.storage
+                        .warm_adjacency(meta.id, Direction::Incoming, edge_ver)
+                        .await?,
+                );
             }
 
-            let traversal = DirectTraversal::new(&ctx.storage, edge_type_ids);
+            let traversal = DirectTraversal::new(&ctx.storage, edge_type_ids, &csr_leases);
 
             if let Some(path) = traversal.shortest_path(source_vid, target_vid, Direction::Outgoing)
             {

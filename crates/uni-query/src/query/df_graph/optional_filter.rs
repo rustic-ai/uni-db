@@ -31,14 +31,17 @@
 //!    - If ALL rows fail the filter, emit one row with source columns preserved
 //!      and optional columns set to NULL
 
-use crate::query::df_graph::common::{arrow_err, batch_bytes, compute_plan_properties};
+use crate::query::df_graph::common::{
+    arrow_err, batch_bytes, compute_plan_properties, is_flat_column, is_identity_column,
+    owner_of_engine_column,
+};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +49,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use uni_plugin::metered::OperatorMeter;
 
 /// Describes how to extract a grouping value from a column.
 #[derive(Debug, Clone)]
@@ -117,17 +121,24 @@ impl fmt::Debug for OptionalFilterExec {
 
 impl OptionalFilterExec {
     /// Check whether a column belongs to an optional variable.
+    ///
+    /// A `__rebound_*` column does: it is the node or relationship a step of the
+    /// clause walked to before comparing it with the bound one, not a binding of
+    /// the entering row. Grouped by it, every candidate the clause rejected kept
+    /// a NULL row of its own (`OPTIONAL MATCH (d)-[*0..1]->(d:P)`).
     fn is_optional_column_name(optional_variables: &HashSet<String>, col_name: &str) -> bool {
-        optional_variables.iter().any(|var| {
-            let var = var.as_str();
-            // Match the bare variable column itself (struct column)
-            col_name == var
+        let walked = col_name.strip_prefix("__eid_to_").unwrap_or(col_name);
+        walked.starts_with("__rebound_")
+            || optional_variables.iter().any(|var| {
+                let var = var.as_str();
+                // Match the bare variable column itself (struct column)
+                col_name == var
             // Match "m._vid", "m.name", etc.
             || col_name.strip_prefix(var).is_some_and(|rest| rest.starts_with('.'))
             // Match the internal EID tracking column "__eid_to_m" exactly: a
             // suffix test also claimed "__eid_to_xm" for optional var `m`.
             || col_name.strip_prefix("__eid_to_") == Some(var)
-        })
+            })
     }
 
     /// Create a new optional filter execution plan.
@@ -143,16 +154,20 @@ impl OptionalFilterExec {
     ) -> Self {
         let input_schema = input.schema();
         let created_columns = clause_created_columns(&input, &optional_variables);
-        // Only the first column of a name counts: it is the one every reader
-        // resolves by name. A later namesake can be something else — a
-        // traversal re-bound onto a relationship variable also emits
-        // `__rebound_r._eid` as a property placeholder that stays NULL.
+        // Not every column of such a name is evidence: a traversal re-bound onto
+        // a relationship variable also emits `__rebound_r._eid` as a property
+        // placeholder that stays NULL. A placeholder is a Cypher value and an id
+        // or a hop count is `UInt64`, however often its name occurs: a second
+        // variable-length step repeats `_hop_count`, a second step to a bound
+        // node its `__rebound_n._vid`.
         let evidence_columns: Vec<usize> = created_columns
             .iter()
             .copied()
             .filter(|&idx| {
-                let name = input_schema.field(idx).name();
-                is_evidence_column(name) && input_schema.index_of(name).ok() == Some(idx)
+                let field = input_schema.field(idx);
+                is_evidence_column(field)
+                    && (*field.data_type() == DataType::UInt64
+                        || input_schema.index_of(field.name()).ok() == Some(idx))
             })
             .collect();
         // OptionalFilter can synthesize NULLs for optional columns even when upstream
@@ -222,11 +237,9 @@ impl OptionalFilterExec {
             if self.is_optional_column(field.name()) {
                 continue;
             }
-            if field.name().ends_with("._vid") {
+            if let Some(var_name) = owner_of_engine_column(field, "_vid", &DataType::UInt64) {
                 result.push(SourceKeyColumn::FlatVid(idx));
-                if let Some(var_name) = field.name().strip_suffix("._vid") {
-                    covered_vars.insert(var_name.to_string());
-                }
+                covered_vars.insert(var_name.to_string());
             } else if let DataType::Struct(struct_fields) = field.data_type() {
                 // Look for `_vid` field within struct (e.g., variable `a` has field `_vid`)
                 for (fi, sf) in struct_fields.iter().enumerate() {
@@ -247,7 +260,7 @@ impl OptionalFilterExec {
                 continue;
             }
             if *field.data_type() == DataType::LargeBinary
-                && !field.name().contains('.')
+                && !is_flat_column(&self.schema, field.name())
                 && !field.name().starts_with("__")
                 && !covered_vars.contains(field.name())
             {
@@ -310,10 +323,10 @@ impl ExecutionPlan for OptionalFilterExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Pre-compute which column indices are optional vs source.
         let source_key_columns = self.compute_source_key_columns();
@@ -343,7 +356,7 @@ impl ExecutionPlan for OptionalFilterExec {
             optional_col_indices
         );
 
-        Ok(Box::pin(OptionalFilterStream {
+        Ok(meter.output(Box::pin(OptionalFilterStream {
             input: input_stream,
             predicate: Arc::clone(&self.predicate),
             schema: Arc::clone(&self.schema),
@@ -354,14 +367,13 @@ impl ExecutionPlan for OptionalFilterExec {
             pending_null: HashMap::new(),
             pending_order: Vec::new(),
             flushed: false,
-            metrics,
             // #261. This operator's buffers are unbounded in the number of
             // distinct source groups, and nothing counted them. It appears six
             // times across the LDBC SNB corpus -- four of them in IC1 alone.
             reservation: MemoryConsumer::new(format!("OptionalFilterExec[{partition}]"))
                 .register(&pool),
             held: 0,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -404,9 +416,6 @@ struct OptionalFilterStream {
     /// Set once the input is exhausted and the pending NULL rows have been
     /// flushed, so `poll_next` returns `None` afterward.
     flushed: bool,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Pool reservation for the cross-batch buffers (#261).
     ///
@@ -532,8 +541,6 @@ impl OptionalFilterStream {
             columns.push(take_indices(col, &passed_indices)?);
         }
 
-        self.metrics.record_output(passed_indices.len());
-
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
     }
 
@@ -580,7 +587,6 @@ impl OptionalFilterStream {
         // belongs to the consumer from here, or dropped.
         self.reservation.shrink(self.held);
         self.held = 0;
-        self.metrics.record_output(combined.num_rows());
         Ok(Some(combined))
     }
 
@@ -633,10 +639,13 @@ impl OptionalFilterStream {
 /// producer of that suffix. Inside an OPTIONAL MATCH the operator keeps a pair
 /// with no path as a row whose path is NULL but whose target is a real node, so
 /// the target's `._vid` alone would take that row for a match.
-fn is_evidence_column(name: &str) -> bool {
-    name.ends_with("._vid")
-        || name.ends_with("._eid")
-        || name.ends_with("._path")
+///
+/// `_path` is no reserved name: a property can be called so, and only the vid
+/// list is evidence.
+fn is_evidence_column(field: &Field) -> bool {
+    let name = field.name();
+    is_identity_column(field)
+        || (name.ends_with("._path") && matches!(field.data_type(), DataType::List(_)))
         || name.starts_with("__eid_to_")
         || name == "_hop_count"
 }
@@ -686,7 +695,10 @@ fn clause_created_columns(
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                OptionalFilterExec::is_optional_column_name(optional_variables, f.name())
+                // The one evidence column not named after a variable: a
+                // variable-length step's, NULL where the step found no path.
+                f.name() == "_hop_count"
+                    || OptionalFilterExec::is_optional_column_name(optional_variables, f.name())
             })
             .map(|(idx, _)| idx)
             .collect(),
@@ -713,8 +725,6 @@ impl Stream for OptionalFilterStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             match self.input.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => match self.process_batch(batch) {

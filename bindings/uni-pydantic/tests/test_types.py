@@ -7,6 +7,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Annotated, ForwardRef
 
 import pytest
+from pydantic import BaseModel, ValidationError
+from uni_db import CalendarDuration, DateTime, Duration, Time, WideDate
 
 from uni_pydantic import (
     Btic,
@@ -500,3 +502,95 @@ class TestPythonToDbValue:
             assert result.lo_granularity == "year"
         except ImportError:
             pytest.skip("uni_db not available")
+
+
+class TestExactTemporalFields:
+    """Values finer or wider than Python's own types, in fields of either."""
+
+    DAY = Duration(hours=24, nanoseconds=1)
+    AT = DateTime(2024, 5, 6, 12, 30, 0, 123_456, nanosecond=789)
+    CLOCK = Time(12, 30, nanosecond=1)
+
+    def test_type_mapping(self):
+        for hint, expected in (
+            (Duration, "duration"),
+            (CalendarDuration, "duration"),
+            (DateTime, "datetime"),
+            (Time, "time"),
+            (WideDate, "date"),
+        ):
+            assert python_type_to_uni(hint) == (expected, False)
+            assert python_type_to_uni(hint | None) == (expected, True)
+
+    def test_fields_of_pythons_types_take_the_finer_ones(self):
+        class Event(BaseModel):
+            took: timedelta
+            at: datetime
+            clock: time | None = None
+
+        event = Event(took=self.DAY, at=self.AT, clock=self.CLOCK)
+        # Pydantic keeps the object, and with it every nanosecond.
+        assert event.took is self.DAY
+        assert event.at is self.AT
+        assert event.clock is self.CLOCK
+        for value, hint in (
+            (self.DAY, timedelta),
+            (self.AT, datetime),
+            (self.CLOCK, time | None),
+        ):
+            assert db_to_python_value(value, hint) is value
+            assert python_to_db_value(value, hint) is value
+
+    @pytest.mark.parametrize(
+        ("hint", "value", "expected"),
+        [
+            (Duration, timedelta(hours=1), Duration(hours=1)),
+            (CalendarDuration, timedelta(days=1), CalendarDuration(days=1)),
+            (CalendarDuration, Duration(hours=24), CalendarDuration(hours=24)),
+            (DateTime, datetime(2024, 5, 6), DateTime(2024, 5, 6)),
+            (Time | None, time(12), Time(12)),
+            (WideDate, date(2024, 5, 6), WideDate(2024, 5, 6)),
+        ],
+    )
+    def test_a_field_of_a_finer_type_always_has_it(self, hint, value, expected):
+        loaded = db_to_python_value(value, hint)
+        assert type(loaded) is type(expected)
+        assert loaded == expected
+
+    @pytest.mark.parametrize(
+        ("hint", "value", "better"),
+        [
+            (timedelta, CalendarDuration(months=1), "CalendarDuration"),
+            (timedelta | None, CalendarDuration(months=1), "CalendarDuration"),
+            (date, WideDate(12024, 1, 1), "WideDate"),
+        ],
+    )
+    def test_a_value_python_cannot_express_is_refused(self, hint, value, better):
+        with pytest.raises(TypeMappingError, match=f"uni_db.{better}"):
+            db_to_python_value(value, hint)
+
+    def test_models_validate_and_serialize(self):
+        class Plan(BaseModel):
+            every: CalendarDuration
+            grace: Duration = Duration()
+            at: DateTime | None = None
+            clock: Time | None = None
+            day: WideDate | None = None
+
+        plan = Plan(
+            every="P1M",
+            grace=timedelta(hours=1),
+            at=self.AT,
+            clock=self.CLOCK,
+            day=date(2024, 5, 6),
+        )
+        assert plan.every.months == 1
+        read = Plan.model_validate_json(plan.model_dump_json())
+        assert read == plan
+        assert read.at.nanosecond == 789
+        assert Plan.model_json_schema()["properties"]["every"]["format"] == "duration"
+        for value in (1, "monthly"):
+            with pytest.raises(ValidationError):
+                Plan(every=value)
+        with pytest.raises(ValidationError):
+            Plan(every="P1M", grace="P1M")

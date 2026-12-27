@@ -11,12 +11,14 @@
 //! the plugin registry, and forwards lifecycle transitions to the
 //! configured persistence backend.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use thiserror::Error;
+use uni_common::Value;
 
 use crate::qname::QName;
 use crate::traits::background::{CancellationToken, Schedule};
@@ -135,13 +137,39 @@ impl Scheduler {
     /// first [`Self::tick`] / [`Self::tick_at`] whose `now` is at or
     /// past `next_fire_at` (no-op while paused).
     pub fn add_scheduled_job(&self, id: QName, schedule: Schedule) {
-        let now = SystemTime::now();
-        let record = SchedulerJobRecord::pending_with_schedule(id.clone(), schedule, now);
+        self.upsert(SchedulerJobRecord::pending_with_schedule(
+            id,
+            schedule,
+            SystemTime::now(),
+        ));
+    }
+
+    /// Register a job loaded from a [`SchedulerPersistence`] backend.
+    ///
+    /// Its schedule is evaluated from now on, as by
+    /// [`Self::add_scheduled_job`], unless nothing is left of it: a `Once` or
+    /// `Manual` job whose run succeeded ([`SchedulerJobStatus::Idle`]) stays
+    /// listed and does not fire again. One that failed, or that a crash or a
+    /// shutdown interrupted, is still owed its run.
+    pub fn restore_job(&self, record: SchedulerJobRecord) {
+        let done = record.status == SchedulerJobStatus::Idle
+            && matches!(record.schedule, Schedule::Once(_) | Schedule::Manual);
+        if done {
+            self.upsert(SchedulerJobRecord {
+                next_fire_at: None,
+                ..record
+            });
+        } else {
+            self.add_scheduled_job(record.id, record.schedule);
+        }
+    }
+
+    fn upsert(&self, record: SchedulerJobRecord) {
         let mut records = self.records.lock();
         // Upsert by id: re-registering the same job REPLACES its record rather
         // than pushing a duplicate. Two records for one id would double-fire, and
         // a single `cancel` would leave the stale copy behind.
-        if let Some(existing) = records.iter_mut().find(|r| r.id == id) {
+        if let Some(existing) = records.iter_mut().find(|r| r.id == record.id) {
             *existing = record;
         } else {
             records.push(record);
@@ -537,6 +565,91 @@ impl SchedulerPersistence for MemoryPersistence {
     }
 }
 
+/// The caller a statement run on another statement's behalf runs as.
+///
+/// `uni.periodic.submit` and `uni.periodic.iterate` run Cypher handed to
+/// them as strings, in sessions of their own. Each of those statements runs
+/// under the calling session's principal (so an `AuthzPolicy` judges the
+/// caller, not an anonymous session), with its session-scoped plugins, and
+/// within the calling statement's deadline. [`CallerContext::system`] is the
+/// database's own work (scheduled maintenance jobs, the plugin persistence
+/// mirror): no principal, no session plugins, the configured timeouts.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct CallerContext {
+    /// The calling session's principal; `None` runs as the anonymous
+    /// principal, which a policy still judges.
+    pub principal: Option<Arc<crate::traits::connector::Principal>>,
+    /// The calling session's own plugin registry.
+    pub session_registry: Option<Arc<crate::PluginRegistry>>,
+    /// The calling statement's deadline; each statement run on its behalf
+    /// gets the time left, at most its configured timeout.
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl CallerContext {
+    /// The database's own work: no principal, no session plugins, no
+    /// deadline beyond the configured timeouts.
+    #[must_use]
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    /// The caller of a procedure invocation: its principal, its session's
+    /// plugin registry, and its deadline (measured from now).
+    #[must_use]
+    pub fn from_procedure(ctx: &crate::traits::procedure::ProcedureContext<'_>) -> Self {
+        Self {
+            principal: ctx.principal.map(|p| Arc::new(p.clone())),
+            session_registry: ctx.session_registry.clone(),
+            deadline: ctx.deadline.map(|d| std::time::Instant::now() + d),
+        }
+    }
+
+    /// Run as `principal`.
+    #[must_use]
+    pub fn with_principal(mut self, principal: Arc<crate::traits::connector::Principal>) -> Self {
+        self.principal = Some(principal);
+        self
+    }
+
+    /// Resolve plugins through `registry` too.
+    #[must_use]
+    pub fn with_session_registry(mut self, registry: Arc<crate::PluginRegistry>) -> Self {
+        self.session_registry = Some(registry);
+        self
+    }
+
+    /// Finish by `deadline`.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+}
+
+impl std::fmt::Debug for CallerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallerContext")
+            .field("principal", &self.principal.as_ref().map(|p| &p.id))
+            .field(
+                "session_registry",
+                &self.session_registry.as_ref().map(|_| "<registry>"),
+            )
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
+/// The rows of a query run through [`SchedulerControl::query_rows`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryRows {
+    /// Column names, in order.
+    pub columns: Vec<String>,
+    /// One entry per row, one value per column.
+    pub rows: Vec<Vec<Value>>,
+}
+
 /// Trait-object handle to a scheduler, for cross-crate callers that
 /// can't depend on the concrete host-side `SchedulerHost` type.
 ///
@@ -575,18 +688,70 @@ pub trait SchedulerControl: Send + Sync + std::fmt::Debug {
     /// trait shape; the `uni-db::scheduler::SchedulerHost` override
     /// dispatches through its [`crate::traits::background::JobHost`].
     ///
-    /// Used by `uni.periodic.submit(...)` and as the inner-loop body
-    /// of `uni.periodic.iterate(...)`.
+    /// Used by `uni.periodic.submit(...)`. The statement runs as `caller`.
     ///
     /// # Errors
     ///
     /// Returns [`crate::FnError`] when the scheduler is not wired to a
     /// Cypher-execution host (default impl) or when the submitted
-    /// statement fails.
-    fn submit_cypher(&self, _cypher: &str) -> Result<(), crate::FnError> {
+    /// statement fails (an authorization denial included).
+    fn submit_cypher(&self, _caller: &CallerContext, _cypher: &str) -> Result<(), crate::FnError> {
         Err(crate::FnError::new(
             0xD20,
             "scheduler: submit_cypher not supported by this control (no host wired)",
+        ))
+    }
+
+    /// Run a read-only Cypher query with `params` and return its rows.
+    ///
+    /// The driver half of `uni.periodic.iterate(...)`. The host runs it as
+    /// `caller` in a fresh session, which refuses a statement that writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::FnError`] when the control is not wired to a
+    /// Cypher-execution host (default impl) or when the query fails.
+    fn query_rows(
+        &self,
+        _caller: &CallerContext,
+        _cypher: &str,
+        _params: &HashMap<String, Value>,
+    ) -> Result<QueryRows, crate::FnError> {
+        Err(crate::FnError::new(
+            0xD23,
+            "scheduler: query_rows not supported by this control (no host wired)",
+        ))
+    }
+
+    /// Whether an authorization policy judges the statements run here.
+    ///
+    /// `uni.periodic.iterate(...)` then names the labels of the nodes a batch
+    /// is about, which costs a scan of the label. The default is the answer
+    /// that is always right.
+    fn has_authz_policy(&self) -> bool {
+        true
+    }
+
+    /// Run a write-mode Cypher statement with `params` in its own
+    /// transaction and commit it.
+    ///
+    /// The per-batch half of `uni.periodic.iterate(...)`. The statement runs
+    /// as `caller`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::FnError`] when the control is not wired to a
+    /// Cypher-execution host (default impl), or when the statement or its
+    /// commit fails; the transaction is then rolled back.
+    fn submit_cypher_with_params(
+        &self,
+        _caller: &CallerContext,
+        _cypher: &str,
+        _params: &HashMap<String, Value>,
+    ) -> Result<(), crate::FnError> {
+        Err(crate::FnError::new(
+            0xD24,
+            "scheduler: submit_cypher_with_params not supported by this control (no host wired)",
         ))
     }
 

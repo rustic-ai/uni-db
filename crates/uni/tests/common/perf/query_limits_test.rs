@@ -2081,11 +2081,12 @@ async fn an_ordered_limit_keeps_only_n_rows_in_the_sort() -> Result<()> {
     );
     for s in &sorts {
         assert!(
-            s.actual_rows <= LIMIT,
+            s.actual_rows.is_some_and(|r| r <= LIMIT),
             "`{}` produced {} rows for a LIMIT {LIMIT}: the fetch was not pushed \
              into the sort, so the whole input is being sorted and discarded",
             s.operator,
             s.actual_rows
+                .map_or_else(|| "unmeasured".to_owned(), |r| r.to_string())
         );
     }
     Ok(())
@@ -2363,18 +2364,22 @@ async fn an_optional_filter_accounts_for_the_null_rows_it_buffers() -> Result<()
 /// same 300 000 values. It expands to fill whatever it is given, so it refuses
 /// first at every ceiling and the operator under test never runs.
 ///
-/// `UNWIND range(...)` produces the same one-huge-list shape with nothing else
-/// in the plan, so the only consumer that can refuse is the one being tested.
+/// `UNWIND range(...)` made the same one-huge-list shape until `range` itself
+/// came to ask for its memory first. A parameter holds a list that exists
+/// already, with nothing else in the plan, so the only consumer that can refuse
+/// is the one being tested.
 #[tokio::test]
 async fn an_unwind_accounts_for_the_list_it_is_expanding() -> Result<()> {
-    const N: i64 = 2_000_000;
-    let query = format!("UNWIND range(0, {}) AS x RETURN count(x) AS c", N - 1);
+    const N: i64 = 200_000;
+    let query = "UNWIND $list AS x RETURN count(x) AS c";
+    let list = uni_db::Value::List((0..N).map(uni_db::Value::Int).collect());
 
     let db = Uni::in_memory().build().await?;
     let session = db.session();
 
     match session
-        .query_with(&query)
+        .query_with(query)
+        .param("list", list.clone())
         .max_memory(8 * 1024 * 1024)
         .timeout(Duration::from_secs(300))
         .fetch_all()
@@ -2395,7 +2400,8 @@ async fn an_unwind_accounts_for_the_list_it_is_expanding() -> Result<()> {
     }
 
     let rows = session
-        .query_with(&query)
+        .query_with(query)
+        .param("list", list.clone())
         .max_memory(512 * 1024 * 1024)
         .timeout(Duration::from_secs(300))
         .fetch_all()
@@ -2782,8 +2788,9 @@ async fn a_deadline_is_enforced_under_a_pipeline_breaking_operator() {
         db
     }
 
-    // Three-way cartesian under an aggregate: 600^3 rows to count.
-    const SLOW: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n";
+    // Four-way cartesian under an aggregate: 600^4 rows to count. 600^3 are
+    // counted in about a second, inside the budget, on an idle machine.
+    const SLOW: &str = "MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n";
     const BUDGET: Duration = Duration::from_secs(2);
 
     // The guard is actually in this plan. Without this, a fast failure could
@@ -2852,7 +2859,7 @@ async fn a_locy_deadline_is_enforced_on_a_pipeline_breaking_plan() {
     let started = Instant::now();
     let err = db
         .session()
-        .locy_with("MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n")
+        .locy_with("MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n")
         .timeout(Duration::from_secs(2))
         .run()
         .await
@@ -2896,7 +2903,11 @@ async fn short_default_timeout_db(n: usize, query_timeout: Duration) -> Uni {
     db
 }
 
+/// `n^3` rows, which completes.
 const CARTESIAN: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) AS n";
+
+/// `n^4` rows, which does not complete within any budget used here.
+const ENDLESS: &str = "MATCH (a:Entity),(b:Entity),(c:Entity),(d:Entity) RETURN count(*) AS n";
 
 /// Issue #289: an explicit Locy timeout above the database's `query_timeout`
 /// was silently discarded.
@@ -2913,7 +2924,7 @@ const CARTESIAN: &str = "MATCH (a:Entity),(b:Entity),(c:Entity) RETURN count(*) 
 /// is the timeout being honoured rather than the fixture being trivial.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_explicit_locy_timeout_above_the_database_default_is_honoured() {
-    let db = short_default_timeout_db(250, Duration::from_millis(250)).await;
+    let db = short_default_timeout_db(600, Duration::from_millis(250)).await;
     let session = db.session();
 
     let err = session
@@ -2966,7 +2977,7 @@ async fn locy_cost_refusals_are_typed_and_distinct_from_broken_programs() {
     let db = short_default_timeout_db(250, Duration::from_secs(30)).await;
     let err = db
         .session()
-        .locy_with(CARTESIAN)
+        .locy_with(ENDLESS)
         .timeout(Duration::from_millis(300))
         .run()
         .await
@@ -3028,9 +3039,13 @@ async fn locy_cost_refusals_are_typed_and_distinct_from_broken_programs() {
         .locy("MATCH (e:Entity) RETURN nosuchfn(e.uid) AS x LIMIT 1")
         .await
         .expect_err("an unknown function is a broken program");
+    // A broken program is a program error, never a cost refusal. An unknown
+    // function is openCypher's `SyntaxError: UnknownFunction`, carried as a
+    // typed `Parse` from where it is raised, the same kind the Cypher path
+    // reports for the same call.
     assert!(
-        matches!(err, uni_db::UniError::Query { .. }),
-        "a broken program must stay UniError::Query, got: {err:?}"
+        matches!(err, uni_db::UniError::Parse { .. }),
+        "a broken program must be a program error (Parse for an unknown function),          got: {err:?}"
     );
 }
 
@@ -3522,8 +3537,11 @@ async fn a_tx_cursor_reads_the_transactions_snapshot_like_fetch_all() -> Result<
 const PER_ROW_PROC_CEILING: usize = 700_000;
 const PROC_BODY: &str = "MATCH (x:X) RETURN x.pad AS p ORDER BY p DESC LIMIT 1";
 const JOIN_ALONE: &str = "MATCH (a:W), (b:W) WHERE a.k = b.k AND b.k = 0 RETURN count(*) AS c";
+/// Reads `a` and `b` after the call, so the joined rows are held while it runs:
+/// columns nothing reads are dropped before the call (#373), and the rows alone
+/// would fit beside the procedure.
 const JOIN_CALLING_PROC: &str = "MATCH (a:W), (b:W) WHERE a.k = b.k AND b.k = 0 \
-     CALL t.sorted() YIELD row_json RETURN count(*) AS c";
+     CALL t.sorted() YIELD row_json RETURN count(*) AS c, count(a.pad) AS a, count(b.pad) AS b";
 /// The join yields 441 rows and calls the procedure once per row, ~37 ms a
 /// call in a debug build: 16 s idle. Under the default 30 s query timeout the
 /// statement timed out on a loaded machine (workspace suite, load average
@@ -3543,8 +3561,6 @@ async fn db_with_per_row_procedure() -> Result<Uni> {
     Ok(db)
 }
 
-/// Requires the multi-thread runtime: the declared procedure bridges
-/// sync→async with `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_procedure_called_per_row_shares_the_statements_memory_budget() -> Result<()> {
     let db = db_with_per_row_procedure().await?;

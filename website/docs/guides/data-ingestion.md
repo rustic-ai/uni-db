@@ -44,9 +44,9 @@ Each line is a JSON object representing a **Paper** vertex for the built-in demo
 - `title` (String)
 - `year` (Integer)
 - `citation_count` (Integer)
-- `embedding` (Array[Float])
 
 **Optional Fields:**
+- `embedding` (Array[Float]): exactly 768 floats when present; a paper without it is stored with no embedding
 - Additional fields are ignored by the CLI importer
 
 #### Edges (JSONL)
@@ -82,7 +82,7 @@ uni import semantic-scholar \
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `<name>` | Required | Dataset name (label only; used for logging) |
+| `<name>` | Required | Importer to run; `semantic-scholar` is the only one, and any other name is refused |
 | `--papers` | Required | Path to papers JSONL file |
 | `--citations` | Required | Path to citations JSONL file |
 | `--output` | `./storage` | Output storage path |
@@ -204,12 +204,21 @@ use uni_db::{EdgeData, Result, Uni, Value};
 async fn main() -> Result<()> {
     let db = Uni::open("./my-graph").build().await?;
     let session = db.session();
+
+    // The bulk writer refuses an undeclared label or edge type: declare them first
+    let tx = session.tx().await?;
+    tx.execute("CREATE LABEL Paper (title STRING, year INT32, embedding VECTOR(768))").await?;
+    tx.execute("CREATE EDGE TYPE CITES () FROM Paper TO Paper").await?;
+    tx.commit().await?;
+
+    // `papers` and `citations` are your source records; `vid_map` maps a
+    // source id to the VID `insert_vertices` returned for it.
     let tx = session.tx().await?;
 
-    // Create a bulk writer with deferred indexing
+    // Create a bulk writer; the vector index is rebuilt in the background
+    // after commit, scalar indexes before commit returns
     let mut bulk = tx.bulk_writer()
-        .defer_vector_indexes(true)   // Defer vector index updates
-        .defer_scalar_indexes(true)   // Defer scalar index updates
+        .defer_vector_indexes(true)   // Vector indexes: background rebuild
         .batch_size(10_000)           // Flush every 10K records
         .on_progress(|progress| {
             println!("{:?}: {} rows processed",
@@ -257,10 +266,10 @@ async fn main() -> Result<()> {
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `defer_vector_indexes(bool)` | Defer vector index updates until commit | `true` |
-| `defer_scalar_indexes(bool)` | Defer scalar index updates until commit | `true` |
+| `defer_vector_indexes(bool)` | `true`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `false`: rebuilt before `commit()` returns | follows `async_indexes` |
+| `defer_scalar_indexes(bool)` | The same for every other index (scalar, full-text, JSON full-text, inverted) | follows `async_indexes` |
 | `batch_size(usize)` | Records per batch before flushing | `10_000` |
-| `async_indexes(bool)` | Build indexes in background after commit | `false` |
+| `async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background after commit | `false` |
 | `validate_constraints(bool)` | Enforce NOT NULL / UNIQUE / CHECK during bulk load | `true` |
 | `max_buffer_size_bytes(usize)` | Trigger checkpoint flush when buffer is large | `1_073_741_824` (1 GB) |
 | `skip_before_triggers(bool)` | Load even though a synchronous before-trigger watches what the load writes, without running it (see [Triggers and CDC](#triggers-cdc-and-the-enclosing-transaction)) | `false` |
@@ -311,12 +320,23 @@ commit point the load ended on, so it always tells you whether to retry:
 | `Ok(stats)` | Yes, every row visible | Nothing. `stats.warnings` lists later steps that failed without affecting the load (index builds, snapshot manifest, schema save, marker delete); each is completed by the next open or the index rebuild worker. |
 | `Err(UniError::BulkCommitIncomplete { load_id, .. })` | Yes (committed) | **Do not retry.** Publishing could not be finished by `commit()` after bounded retries. A background task keeps retrying it, with backoff, until it completes or the database shuts down; otherwise the next open completes it. Each row lands exactly once, and until then none of the load is visible to readers of this database handle. |
 | `Err(UniError::BulkCommitOutcomeUnknown { load_id, .. })` | Unknown | Writing the commit marker failed in a way that may still have written it. Reopen, then call `db.bulk_load_applied(load_id)` and retry only if it is `false`. |
+| `Err(UniError::BulkLoadFailed { load_id, reason })` | No | An earlier call on this load failed after it had taken rows; `reason` is that failure. Nothing of the load is stored. Start a new load. |
 | any other `Err` | No | Nothing of the load is visible, now or after a reopen, and its staged files are deleted. Retrying is safe. |
 
 The typed errors arrive inside `commit()`'s `anyhow::Error`: match with
 `err.downcast_ref::<UniError>()`. In Python they are
-`UniBulkCommitIncompleteError` and `UniBulkCommitOutcomeUnknownError`, each with
+`UniBulkCommitIncompleteError`, `UniBulkCommitOutcomeUnknownError` and
+`UniBulkLoadFailedError`, each with
 `load_id` and `reason` attributes.
+
+**A failed insert.** A call on the bulk writer that is refused before it takes
+its rows (a constraint violation, an unknown label, a failed embedding) has no
+effect: correct the rows and call again, or go on without them. A failure while
+rows are being stored ends the load, since some may be in one table and not in
+another: its staged rows are discarded, and every later call returns
+`BulkLoadFailed`. Dropping an insert's future part way ends the load too. The
+streaming appender cannot tell which buffered rows a refusal was about, so for
+it any failed `append` ends the load.
 
 A failure in the publish step itself (after the commit point) is retried
 in-process through the same exactly-once path recovery uses, so a transient
@@ -342,12 +362,19 @@ nothing; retry it.
 
 **Declared edge endpoints.** `insert_edges` refuses an edge whose endpoint
 lacks its type's declared label. An endpoint that existed before the load can
-still lose that label (or be deleted) before the load is published, since the
-load's edges are invisible until then. The load is applied regardless; the
+still lose that label before the load is published, since the load's edges
+are invisible until then. The load is applied regardless; the
 edge type is then recorded unverified, so queries stop assuming its endpoints'
 labels, and `stats.warnings` (or the log, for a load completed in the
 background or at the next open) names it. Fix the endpoints and run
 `CALL uni.admin.verifyEdgeEndpoints()` to restore it.
+
+**Deleted edge endpoints.** A vertex that existed before the load can be
+deleted while the load is open. If an edge of the load joins it, `commit`
+applies nothing and fails with `UniError::SerializationConflict`
+(`UniSerializationConflictError`); load again without the edge. A transaction
+that deletes such a vertex and commits once the load has begun to commit fails
+with the same error; retried, it sees the load's edges.
 
 Bulk loading needs a storage backend that stages rows invisibly until
 `commit()`, as the built-in Lance storage does; any other backend is refused
@@ -459,10 +486,12 @@ delivers nothing and leaves the load to the next writable open.
 
 | Dataset Size | Recommended Settings |
 |--------------|---------------------|
-| < 100K | `batch_size: 5_000`, `defer_*: false` |
-| 100K - 1M | `batch_size: 10_000`, `defer_*: true` |
-| 1M - 10M | `batch_size: 50_000`, `defer_*: true` |
-| > 10M | `batch_size: 100_000`, `defer_*: true`, `async_indexes: true` |
+| < 100K | `batch_size: 5_000` (indexes rebuilt at commit) |
+| 100K - 1M | `batch_size: 10_000`, `defer_vector_indexes: true` |
+| 1M - 10M | `batch_size: 50_000`, `defer_vector_indexes: true` |
+| > 10M | `batch_size: 100_000`, `async_indexes: true` (every index rebuilt in the background) |
+
+A deferred index is stale until its background rebuild finishes; queries do not use it meanwhile (they scan), so results stay correct.
 
 ---
 
@@ -644,6 +673,21 @@ COPY Person FROM '/data/people.parquet'
 COPY KNOWS FROM '/data/knows.csv' WITH {delimiter: ';'}
 ```
 
+**Options.** `WITH {..}` takes:
+
+| Option | Applies to | Value |
+|--------|------------|-------|
+| `format` | all | `'csv'` or `'parquet'`; otherwise the file extension decides |
+| `delimiter` | CSV | one ASCII character (default `,`) |
+| `header` (or `headers`, not both) | CSV | a boolean (default `true`) |
+| `src_col`, `dst_col` | `COPY FROM` into an edge type | the endpoint columns (see Import) |
+
+Any other key, a CSV option on a Parquet file, an endpoint option on a label
+or on `COPY TO`, or a value of the wrong type (`header: 'false'`,
+`delimiter: ';;'`) is refused before anything is read or written. These used
+to be dropped, a string `header` read as true, and a long delimiter was cut to
+its first character.
+
 **File layout.** A vertex file has a `_vid` column; an edge file has `_eid`,
 `_src` and `_dst`. Then comes one column per property: exactly the properties
 `properties(n)` returns — declared and undeclared, flushed or not — taken as the
@@ -655,7 +699,8 @@ never appear. Labels and edge types need not be declared.
 edge's endpoints are read from `_src`/`_dst` (or `src`/`dst` when the file has
 no `_src`/`_dst`; override with `src_col`/`dst_col`), so an edge file imports
 into the database whose vertices it references. An empty CSV cell is an absent
-property.
+property. A file with any other column of a reserved name (`_score`, `_uid`,
+`__key_x`) is refused before a row is written; rename or remove the column.
 
 **Transactions.** Inside a transaction (`tx.execute`, `session.run`'s
 auto-commit) `COPY FROM` writes into the transaction like any other write: the
@@ -705,17 +750,25 @@ let bulk = tx.bulk_writer()
     .build()?;
 ```
 
-CHECK validation covers a single `property <op> literal` comparison (`=`, `!=`/`<>`, `>`, `<`, `>=`, `<=`) and is identical on the bulk and transactional write paths — both go through one evaluator. Spacing around the operator is irrelevant: `CHECK (age>=18)` and `CHECK (age >= 18)` are the same constraint. An expression that does not reduce to those three tokens is accepted and stored, but logs a warning and permits the write; one that does reduce to three tokens but whose operands cannot be ordered — a right-hand side naming a second property, say — fails the write with a comparison error rather than a constraint violation. Numeric comparisons — including `=` and `!=` — compare across `Int` and `Float`, so `CHECK (score = 5)` holds for a stored `5.0` whether the row arrives via `BulkWriter` or `tx.execute`.
+CHECK validation covers a single `property <op> literal` comparison (`=`, `!=`/`<>`, `>`, `<`, `>=`, `<=`) and is identical on the bulk and transactional write paths — both go through one evaluator. Spacing around the operator is irrelevant: `CHECK (age>=18)` and `CHECK (age >= 18)` are the same constraint. Any other expression is refused when the constraint is declared; operands that cannot be ordered, such as text against a number, fail the write with a comparison error rather than a constraint violation. Numeric comparisons — including `=` and `!=` — compare across `Int` and `Float`, so `CHECK (score = 5)` holds for a stored `5.0` whether the row arrives via `BulkWriter` or `tx.execute`. NaN satisfies no comparison except `<>`, so `CHECK (score >= 0)` refuses it.
+
+UNIQUE and NODE KEY compare a row with the rest of its batch, the rest of the load and everything committed, flushed or not, for values of every type; [Constraints](cypher-querying.md#constraints) says when two values are equal. `ext_id` is checked in the same way, across all labels. An edge must name two vertices that exist, in the load or in the database.
+
+The first load or write to an edge type with a UNIQUE or NODE KEY constraint can wait for its stored edges to be scanned once per open database; the scan runs when the database is opened, and the keys then take 16 bytes of memory per edge.
 
 ### Common Errors
 
-| Error | Cause | Solution |
+| Error (message starts with) | Cause | Solution |
 |-------|-------|----------|
-| `Property type mismatch` | Wrong data type | Check schema types |
-| `Unknown property` | Property not in schema | Add to schema or filter |
-| `Vector dimension mismatch` | Wrong embedding size | Ensure consistent dimensions |
-| `Unique constraint violation` | Duplicate key | Deduplicate source data or change constraint |
-| `Missing required property` | Null in non-nullable | Fix source data |
+| `Label '...' not found in schema` | The label is not declared | Declare the label before the bulk load |
+| `vector dimension mismatch` | Wrong embedding size | Ensure every vector has the declared width |
+| `at row N: Duplicate composite key` | Another row of the batch or the load, or a committed one, has the key; the message names it | Deduplicate source data or change the constraint |
+| `at row N: ext_id '...' already exists` | A vertex with that `ext_id` exists, under any label | Deduplicate source data |
+| `at row N: NOT NULL constraint violation` | A `NOT NULL` property is missing or null | Fix source data |
+| `at row N: EXISTS constraint` / `NODE KEY constraint` | A property the constraint requires is missing or null | Fix source data |
+| `source vertex N of an edge` / `target vertex N` `... does not exist` | The edge names a vertex that was deleted or never created | Load the vertices first |
+
+Properties the schema does not declare are not an error: they are stored as schemaless (overflow) properties.
 
 ---
 

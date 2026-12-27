@@ -135,6 +135,21 @@ pub enum IndexDefinition {
     Sparse(SparseVectorIndexConfig),
 }
 
+impl IndexDefinition {
+    /// The properties the index is on, as declared.
+    #[must_use]
+    pub fn properties(&self) -> Vec<&str> {
+        match self {
+            Self::Vector(c) => vec![&c.property],
+            Self::FullText(c) => c.properties.iter().map(String::as_str).collect(),
+            Self::Scalar(c) => c.properties.iter().map(String::as_str).collect(),
+            Self::Inverted(c) => vec![&c.property],
+            Self::JsonFullText(c) => vec![&c.column],
+            Self::Sparse(c) => vec![&c.property],
+        }
+    }
+}
+
 /// Single source of truth for the `IndexDefinition` variant table.
 ///
 /// Every accessor below (`name`, `label`, `metadata`, `metadata_mut`) drives
@@ -550,6 +565,28 @@ impl Default for AnalyzerConfig {
     }
 }
 
+impl AnalyzerConfig {
+    /// The analyzer a base tokenizer means when no filter is given.
+    ///
+    /// Every filter is on (English stemming, stop words, lowercasing, ASCII
+    /// folding), except that an n-gram tokenizer neither stems nor removes
+    /// stop words: a gram is not a word. `max_token_length` is unset, which
+    /// keeps the backend's default. These are exactly the filters the plain
+    /// [`TokenizerConfig::Standard`], [`TokenizerConfig::Whitespace`] and
+    /// [`TokenizerConfig::Ngram`] build, so one tokenizer name means one index
+    /// whichever form declares it.
+    #[must_use]
+    pub fn defaults_for(base: &BaseTokenizer) -> Self {
+        let words = !matches!(base, BaseTokenizer::Ngram { .. });
+        Self {
+            base: base.clone(),
+            stem: words,
+            remove_stop_words: words,
+            ..Self::default()
+        }
+    }
+}
+
 /// Base tokenizer that produces the initial token stream.
 ///
 /// `Custom` is a passthrough for backend-native tokenizers such as
@@ -577,9 +614,8 @@ pub enum BaseTokenizer {
 
 /// Language used for stemming and built-in stop-word removal.
 ///
-/// Mirrors the 18 languages the Lance tokenizer supports. Note that not every
-/// language ships a built-in stop-word list; the backend mapper handles those
-/// cases (see `uni-store`).
+/// Mirrors the 18 languages the Lance tokenizer supports. Each has a built-in
+/// stop-word list.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum FtsLanguage {
@@ -761,6 +797,28 @@ impl ScalarIndexConfig {
                 .map(|role| format!("{}__{role}", self.name))
                 .collect(),
             None => vec![self.name.clone()],
+        }
+    }
+
+    /// Whether a comparison on the indexed property goes to the storage scan.
+    ///
+    /// An index on the property's own column does so while it is rebuilt or
+    /// waits for a rebuild (`Building`, `Stale`) as well as when `Online`: the
+    /// scan's filter names the column, not the index, and the storage engine
+    /// reads the rows an index does not cover, so the answer is the same and
+    /// only the matching rows come back. Keeping the filter out of the scan
+    /// until the index was `Online` read the whole label for every lookup made
+    /// meanwhile.
+    ///
+    /// A keyed index bounds derived columns that a rebuild fills, so it
+    /// narrows only when `Online`. `Failed` never does: a column the index
+    /// cannot be built on may be one the scan cannot compare either.
+    #[must_use]
+    pub fn narrows_lookups(&self) -> bool {
+        match self.metadata.status {
+            IndexStatus::Online => true,
+            IndexStatus::Building | IndexStatus::Stale => self.key.is_none(),
+            IndexStatus::Failed => false,
         }
     }
 }
@@ -1101,8 +1159,12 @@ impl Schema {
     /// An undeclared property is not judged: it has no column type yet, so
     /// the index is plain until the property is declared and the index next
     /// built (which is how an index recorded before its key existed is
-    /// upgraded). A key serves one property: a composite index over a keyed
-    /// type is refused.
+    /// upgraded).
+    ///
+    /// An index over more than one property is refused, whatever the types:
+    /// the storage engine builds a scalar index on exactly one column, so a
+    /// composite declaration was accepted and then failed at every build,
+    /// recorded `Stale`, and never served a query.
     ///
     /// # Errors
     ///
@@ -1111,64 +1173,52 @@ impl Schema {
         &self,
         config: &mut ScalarIndexConfig,
     ) -> std::result::Result<(), String> {
+        let [prop] = config.properties.as_slice() else {
+            return Err(format!(
+                "a {kind:?} index cannot index {label}({props}) together: a scalar index \
+                 covers exactly one property, and this names {n}. Declare one index per \
+                 property instead; a query filtering on several indexed properties \
+                 consults each index",
+                kind = config.index_type,
+                label = config.label,
+                props = config.properties.join(", "),
+                n = config.properties.len(),
+            ));
+        };
         if matches!(config.index_type, ScalarIndexType::LabelList) {
             config.key = None;
             return Ok(());
         }
+        let refuse = |why: &str| {
+            format!(
+                "a {kind:?} index cannot index {label}.{prop}: {why}",
+                kind = config.index_type,
+                label = config.label,
+            )
+        };
         let declared = self.properties.get(&config.label);
-        let mut key = None;
-        for prop in &config.properties {
-            let refuse = |why: &str| {
-                format!(
-                    "a {kind:?} index cannot index {label}.{prop}: {why}",
-                    kind = config.index_type,
-                    label = config.label,
-                )
-            };
-            let Some(meta) = declared.and_then(|d| d.get(prop)) else {
-                // `m.k` on a declared MAP property `m`: a key path. Any other
-                // undeclared name is not judged.
-                let Some((head, choice)) = self.map_path_choice(&config.label, prop) else {
-                    continue;
-                };
-                match choice {
-                    KeyChoice::Key(kind) if config.properties.len() == 1 => {
-                        key = Some(IndexKey::new(kind, head));
-                    }
-                    KeyChoice::Key(_) => {
-                        return Err(refuse(
-                            "a key path is indexed through a derived key, and a key serves \
-                             a single-property index only. Index it on its own",
-                        ));
-                    }
-                    // A key path never resolves to a kept-when-recorded refusal.
-                    KeyChoice::Refuse(why) | KeyChoice::RefuseNew(why) => {
-                        return Err(refuse(&why));
-                    }
-                    KeyChoice::Plain => {}
+        let key = match declared.and_then(|d| d.get(prop)) {
+            // `m.k` on a declared MAP property `m`: a key path. Any other
+            // undeclared name is not judged.
+            None => match self.map_path_choice(&config.label, prop) {
+                None | Some((_, KeyChoice::Plain)) => None,
+                Some((head, KeyChoice::Key(kind))) => Some(IndexKey::new(kind, head)),
+                // A key path never resolves to a kept-when-recorded refusal.
+                Some((_, KeyChoice::Refuse(why) | KeyChoice::RefuseNew(why))) => {
+                    return Err(refuse(&why));
                 }
-                continue;
-            };
-            match KeyKind::for_property(&meta.r#type) {
-                KeyChoice::Plain => {}
+            },
+            Some(meta) => match KeyKind::for_property(&meta.r#type) {
+                KeyChoice::Plain => None,
                 KeyChoice::Refuse(why) => return Err(refuse(&why)),
                 // Refused when new; kept, plain, when already recorded.
                 KeyChoice::RefuseNew(why) if !self.records_scalar_index(config) => {
                     return Err(refuse(&why));
                 }
-                KeyChoice::RefuseNew(_) => {}
-                KeyChoice::Key(kind) if config.properties.len() == 1 => {
-                    key = Some(IndexKey::new(kind, prop));
-                }
-                KeyChoice::Key(_) => {
-                    return Err(refuse(&format!(
-                        "the property is {ty}, which is indexed through a derived key, \
-                         and a key serves a single-property index only. Index it on its own",
-                        ty = meta.r#type.repr_name(),
-                    )));
-                }
-            }
-        }
+                KeyChoice::RefuseNew(_) => None,
+                KeyChoice::Key(kind) => Some(IndexKey::new(kind, prop)),
+            },
+        };
         config.key = key;
         Ok(())
     }
@@ -1191,24 +1241,49 @@ impl Schema {
         Some((head, KeyKind::for_map_path(value, &path)))
     }
 
-    /// Why `config` cannot be recorded under its name: another index already
-    /// holds the name with another kind, label or property list. Re-declaring
-    /// the same index is not a clash. Replacing it by name silently dropped
-    /// the index the name had (and let a refused type in as "recorded").
+    /// Why `config` cannot be recorded under its name; see
+    /// [`Self::index_name_clash`].
     #[must_use]
     pub fn scalar_index_name_clash(&self, config: &ScalarIndexConfig) -> Option<String> {
-        let existing = self.indexes.iter().find(|i| i.name() == config.name)?;
-        if self.records_scalar_index(config) {
+        self.index_name_clash(&IndexDefinition::Scalar(config.clone()))
+    }
+
+    /// Why `index` cannot be recorded under its name: another index already
+    /// holds the name with another kind, label or property list. Re-declaring
+    /// the same index is not a clash. Replacing it by name silently dropped
+    /// the index the name had (and let a refused type in as "recorded"). A
+    /// made-up name is enough for that: `idx_A_B_c` is the index on `A(B_c)`
+    /// and on `A_B(c)`. The other label is named to those who may read it.
+    #[must_use]
+    pub fn index_name_clash(&self, index: &IndexDefinition) -> Option<String> {
+        let existing = self.indexes.iter().find(|i| i.name() == index.name())?;
+        let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(index);
+        if same_kind
+            && existing.label() == index.label()
+            && existing.properties() == index.properties()
+        {
             return None;
         }
-        let on = match existing {
-            IndexDefinition::Scalar(c) => format!("{}({})", c.label, c.properties.join(", ")),
-            other => format!("{} (a different index kind)", other.label()),
+        let on = if !self.may_show_indexed(existing.label()) {
+            "a label that is not shown".to_owned()
+        } else if same_kind {
+            format!("{}({})", existing.label(), existing.properties().join(", "))
+        } else {
+            format!("{} (a different index kind)", existing.label())
         };
         Some(format!(
             "an index named '{}' already exists on {on}; drop it first or choose another name",
-            config.name
+            index.name()
         ))
+    }
+
+    /// Whether the caller may be shown `name`, the label or relationship type
+    /// an index is on: as each that it names.
+    fn may_show_indexed(&self, name: &str) -> bool {
+        let is_type = self.resolve_edge_type(name).is_some();
+        let is_label = !is_type || self.resolve_label(name).is_some();
+        (!is_type || names::may_show(NameKind::EdgeType, name))
+            && (!is_label || names::may_show(NameKind::Label, name))
     }
 
     /// Whether the catalog already records a scalar index named as `config`,
@@ -1338,6 +1413,7 @@ mod index_key_tests {
                     generation_expression: None,
                     description: None,
                     default: None,
+                    required_for_writes: false,
                 },
             );
         }
@@ -1560,10 +1636,43 @@ mod point_and_refusal_tests {
                     generation_expression: None,
                     description: None,
                     default: None,
+                    required_for_writes: false,
                 },
             );
         }
         schema
+    }
+
+    /// The name of an index on a relationship type is taken too.
+    #[test]
+    fn a_taken_index_name_tells_of_its_type_who_may_read_it() {
+        use crate::core::names::{MayShow, sync_scope};
+        let mut schema = Schema::default();
+        schema.edge_types.insert(
+            "HID".into(),
+            EdgeTypeMeta {
+                id: 1,
+                src_labels: vec![],
+                dst_labels: vec![],
+                state: SchemaElementState::Active,
+                description: None,
+                endpoint_conformance: EndpointConformance::Unverified,
+            },
+        );
+        let on_type = ScalarIndexConfig {
+            label: "HID".into(),
+            ..config("w")
+        };
+        schema.indexes.push(IndexDefinition::Scalar(on_type));
+        let clash = |may_show| {
+            sync_scope(may_show, || schema.scalar_index_name_clash(&config("w"))).unwrap()
+        };
+        assert!(clash(MayShow::all()).contains("HID(w)"));
+        let no_types = MayShow::only(|kind, _| kind == NameKind::Label);
+        assert!(!clash(no_types).contains("HID"));
+        // It is no label, so what the caller may read of labels is no matter.
+        let no_labels = MayShow::only(|kind, _| kind == NameKind::EdgeType);
+        assert!(clash(no_labels).contains("HID(w)"));
     }
 
     /// A key with a space or a hyphen is a key.
@@ -1590,6 +1699,7 @@ mod point_and_refusal_tests {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         schema.properties.insert("Doc".into(), props);

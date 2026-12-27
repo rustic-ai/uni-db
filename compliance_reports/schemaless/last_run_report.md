@@ -1,15 +1,15 @@
 # TCK Compliance Report
 
-**Generated:** 2026-10-27 11:31:04
-**Results:** `results_20261027_113104.json`
-**Compared to:** `results_20261027_110146.json`
+**Generated:** 2026-12-20 11:39:47
+**Results:** `results_20261220_113947.json`
+**Compared to:** `results_20261220_020329.json`
 
 ## Summary
 
 | Metric | Current | Previous | Delta |
 |--------|---------|----------|-------|
-| Scenarios | 3926 | 3926 |  |
-| Passed | 3925 | 3925 |  |
+| Scenarios | 3929 | 3929 |  |
+| Passed | 3928 | 3928 |  |
 | Failed | 0 | 0 |  |
 | Pass Rate | 100.0% | 100.0% | ➡️ +0.0pp |
 
@@ -28,7 +28,7 @@
 | ✅ Boolean3 | 30 | 30 | 0 | 100% |  |
 | ✅ Boolean4 | 52 | 52 | 0 | 100% |  |
 | ✅ Boolean5 | 8 | 8 | 0 | 100% |  |
-| ✅ Btic1 | 29 | 29 | 0 | 100% |  |
+| ✅ Btic1 | 32 | 32 | 0 | 100% |  |
 | ✅ Call1 | 16 | 16 | 0 | 100% |  |
 | ✅ Call2 | 6 | 6 | 0 | 100% |  |
 | ✅ Call3 | 6 | 6 | 0 | 100% |  |

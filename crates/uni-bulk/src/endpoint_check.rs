@@ -8,8 +8,9 @@
 //! until the load is published, which may be much later: at the end of
 //! `commit`, in the background re-drive of a load `commit` could not finish,
 //! or at the next open. Meanwhile an endpoint that existed before the load can
-//! lose its label or be deleted -- the label-removal guard and `DELETE` see no
-//! edge on it, because the load's edges are not visible yet -- and a marker
+//! lose its label -- the label-removal guard sees no edge on it, because the
+//! load's edges are not visible yet (a delete is refused instead; see
+//! `uni_store::runtime::load_keys`) -- and a marker
 //! written by a release that did not check endpoints at all can be completed
 //! by this one.
 //!
@@ -79,7 +80,7 @@ pub(crate) fn conforming_types<'a>(
     let mut out: Vec<String> = edge_types
         .into_iter()
         .filter(|name| {
-            schema.edge_types.get(name.as_str()).is_some_and(|meta| {
+            schema.resolve_edge_type(name.as_str()).is_some_and(|meta| {
                 meta.endpoint_conformance.is_conforming()
                     && !(meta.src_labels.is_empty() && meta.dst_labels.is_empty())
             })
@@ -162,44 +163,34 @@ pub(crate) async fn load_edge_endpoints(
 /// (current buffer, then buffers being flushed), the rest from storage in
 /// batches. A vertex deleted, or absent everywhere, has no labels.
 ///
-/// Not the in-memory `VidLabelsIndex`: it learns of a label change only when
-/// the change is flushed, so it would still credit an endpoint with a label
-/// whose removal is in L0.
+/// The buffers come first: the in-memory `VidLabelsIndex` learns of a label
+/// change only when the change is flushed, so alone it would still credit an
+/// endpoint with a label whose removal is in L0.
 async fn current_labels(
     storage: &StorageManager,
     writer: Option<&Writer>,
     vids: &HashSet<Vid>,
 ) -> Result<HashMap<Vid, Vec<String>>> {
-    let mut labels: HashMap<Vid, Vec<String>> = HashMap::with_capacity(vids.len());
-    let mut from_storage: Vec<Vid> = Vec::new();
-    let buffers = writer.map(|w| {
-        let mut b = vec![w.l0_manager.get_current()];
-        b.extend(w.l0_manager.get_pending_flush());
-        b
-    });
-    'vids: for &vid in vids {
-        if let Some(buffers) = &buffers {
-            for buffer in buffers {
-                let guard = buffer.read();
-                if guard.vertex_tombstones.contains(&vid) {
-                    labels.insert(vid, Vec::new());
-                    continue 'vids;
-                }
-                if let Some(found) = guard.get_vertex_labels(vid) {
-                    labels.insert(vid, found.to_vec());
-                    continue 'vids;
-                }
+    let mut labels = match writer {
+        Some(writer) => writer.labels_of_existing(vids, None).await?,
+        None => {
+            let vids: Vec<Vid> = vids.iter().copied().collect();
+            let mut found = HashMap::with_capacity(vids.len());
+            for chunk in vids.chunks(LABEL_BATCH) {
+                found.extend(
+                    MainVertexDataset::find_batch_labels_by_vids(
+                        storage.backend(),
+                        chunk,
+                        None::<u64>,
+                    )
+                    .await?,
+                );
             }
+            found
         }
-        from_storage.push(vid);
-    }
-    for chunk in from_storage.chunks(LABEL_BATCH) {
-        let found =
-            MainVertexDataset::find_batch_labels_by_vids(storage.backend(), chunk, None::<u64>)
-                .await?;
-        for &vid in chunk {
-            labels.insert(vid, found.get(&vid).cloned().unwrap_or_default());
-        }
+    };
+    for &vid in vids {
+        labels.entry(vid).or_default();
     }
     Ok(labels)
 }
@@ -223,7 +214,7 @@ pub(crate) async fn downgrade_violating_types(
     let schema = sm.schema();
     let mut found = Vec::new();
     for (edge_type, ends) in endpoints {
-        let Some(meta) = schema.edge_types.get(edge_type.as_str()) else {
+        let Some(meta) = schema.resolve_edge_type(edge_type.as_str()) else {
             continue;
         };
         if !meta.endpoint_conformance.is_conforming() {
@@ -329,7 +320,7 @@ pub(crate) async fn apply_fork_downgrades(storage: &StorageManager) -> Result<()
     };
     let sm = storage.schema_manager();
     for name in read_fork_record(storage, &path).await? {
-        if sm.schema().edge_types.contains_key(name.as_str()) {
+        if sm.schema().resolve_edge_type(name.as_str()).is_some() {
             sm.set_endpoint_conformance(&name, EndpointConformance::Unverified)?;
         }
     }

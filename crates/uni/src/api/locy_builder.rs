@@ -7,10 +7,50 @@ use tokio_util::sync::CancellationToken;
 use uni_common::{Result, Value};
 use uni_locy::LocyConfig;
 
-use crate::api::locy_result::LocyResult;
+use crate::api::impl_locy::LocyEngine;
+use crate::api::locy_result::{LocyExplainOutput, LocyProfileOutput, LocyResult};
+use crate::api::statement_hooks::{ProgramObservation, StatementObserver};
 
+use crate::api::hooks::QueryType;
 use crate::api::session::Session;
 use crate::api::transaction::Transaction;
+
+/// The individual Locy builder setters, kept apart from the [`LocyConfig`]
+/// so that `with_config` cannot replace them: whichever is called first, an
+/// explicit `.timeout(..)`, `.allow_partial(..)` or `.max_iterations(..)` is
+/// applied on top of the config.
+#[derive(Clone, Copy, Debug, Default)]
+struct LocySetters {
+    timeout: Option<std::time::Duration>,
+    allow_partial: Option<bool>,
+    max_iterations: Option<usize>,
+}
+
+impl LocySetters {
+    /// `config` with the setters applied; `default_timeout` (a session's or
+    /// transaction's default query timeout) fills a timeout neither the
+    /// config nor a setter gave.
+    fn applied(
+        &self,
+        config: &LocyConfig,
+        default_timeout: Option<std::time::Duration>,
+    ) -> LocyConfig {
+        let mut config = config.clone();
+        if let Some(t) = self.timeout {
+            config.timeout = Some(t);
+        }
+        if config.timeout.is_none() {
+            config.timeout = default_timeout;
+        }
+        if let Some(allow) = self.allow_partial {
+            config.allow_partial = allow;
+        }
+        if let Some(n) = self.max_iterations {
+            config.max_iterations = n;
+        }
+        config
+    }
+}
 
 /// Builder for constructing and evaluating Locy programs via `LocyEngine` (UniInner-level).
 ///
@@ -20,6 +60,7 @@ pub struct InnerLocyBuilder<'a> {
     db: &'a crate::api::UniInner,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
 }
 
 impl<'a> InnerLocyBuilder<'a> {
@@ -28,6 +69,7 @@ impl<'a> InnerLocyBuilder<'a> {
             db,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
         }
     }
 
@@ -65,7 +107,7 @@ impl<'a> InnerLocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -79,17 +121,22 @@ impl<'a> InnerLocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -98,27 +145,27 @@ impl<'a> InnerLocyBuilder<'a> {
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: self.db,
-            tx_l0_override: None,
-            locy_l0: None,
-            collect_derive: true,
-            read_snapshot: None,
-            // `InnerLocyBuilder` is the internal `&UniInner` entry point; it has
-            // no session or transaction to inherit a scope from and exposes no
-            // token setter.
-            cancel: crate::api::impl_query::CancelScope::default(),
-            max_memory: None,
-            // Nor a principal: it is authorized as the anonymous one.
-            principal: None,
-            // No handle either: `Auto` evaluates in full here.
-            handle: None,
-        };
-        engine
-            .evaluate_with_config(&self.program, &self.config)
-            .await
+        let config = self.setters.applied(&self.config, None);
+        // This entry point has no session or transaction to inherit a scope or
+        // plugins from: the program is authorized as the anonymous principal
+        // and resolves plugins in the instance registry alone. Without a handle
+        // on the database `Auto` evaluates in full.
+        let engine = LocyEngine::new(
+            self.db,
+            &self.db.locy_rule_registry,
+            crate::api::impl_query::CancelScope::default(),
+            uni_query::PluginContext {
+                instance: Some(std::sync::Arc::clone(&self.db.plugin_registry)),
+                ..Default::default()
+            },
+        );
+        let registry = std::sync::Arc::clone(&self.db.plugin_registry);
+        let observation = ProgramObservation::new(StatementObserver::without_session(registry));
+        let result = engine
+            .observed_by(&observation)
+            .evaluate_with_config(&self.program, &config)
+            .await;
+        observation.finish(&self.program, &config.params, result)
     }
 }
 
@@ -130,6 +177,7 @@ pub struct LocyBuilder<'a> {
     session: &'a Session,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
     cancellation_token: Option<CancellationToken>,
     max_memory: Option<usize>,
 }
@@ -140,6 +188,7 @@ impl<'a> LocyBuilder<'a> {
             session,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
             cancellation_token: None,
             max_memory: None,
         }
@@ -167,7 +216,7 @@ impl<'a> LocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -181,13 +230,13 @@ impl<'a> LocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
@@ -209,6 +258,11 @@ impl<'a> LocyBuilder<'a> {
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -221,7 +275,11 @@ impl<'a> LocyBuilder<'a> {
     /// and a `session` parameter bound on this builder takes precedence key by
     /// key.
     fn config_with_session_params(&self) -> LocyConfig {
-        let mut config = self.config.clone();
+        // The session's default query timeout (a template's) applies when
+        // neither the config nor `.timeout(..)` set one.
+        let mut config = self
+            .setters
+            .applied(&self.config, self.session.query_timeout);
         config.params = self
             .session
             .merge_params(std::mem::take(&mut config.params));
@@ -231,84 +289,98 @@ impl<'a> LocyBuilder<'a> {
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
         let config = self.config_with_session_params();
-        // Expose a plugin registry (and principal) as task-locals so in-memory
-        // Locy dispatch — e.g. `LocyGenerator` / `LocyPredicate` via
-        // `eval_function` on the SLG path — can resolve registered plugins.
-        // `add_plugin` registers into the instance registry, so scope that (the
-        // Cypher query path reaches instance plugins through its UDF-registration
-        // step; the SLG eval path reads only this task-local). Without it the SLG
-        // resolver sees no registry and a registered generator/predicate is
-        // reported "not registered".
-        let session_pr = std::sync::Arc::clone(self.session.instance_plugin_registry());
-        let principal = self.session.principal.clone();
-        uni_query::scoped_with_session_context(
-            session_pr,
-            principal,
-            crate::api::impl_locy::evaluate_with_db_and_config(
+        let observation = ProgramObservation::new(self.session.observer());
+        let engine = self.engine().observed_by(&observation);
+        // The session's plugin context, as a Cypher statement on this session
+        // has it: installed as the task-locals the executor's resolvers, the
+        // in-memory Locy dispatch and the Locy gates read.
+        let result = engine
+            .plugins
+            .scope(engine.evaluate_with_config(&self.program, &config))
+            .await;
+        observation.finish(&self.program, &config.params, result)
+    }
+
+    /// The engine this program runs on: the session's rules and plugins, and
+    /// this builder's limits.
+    fn engine(&self) -> LocyEngine<'_> {
+        LocyEngine {
+            max_memory: self.max_memory,
+            ..LocyEngine::on_session(
                 &self.session.db,
-                &self.program,
-                &config,
                 self.session.rule_registry(),
-                self.session.cancel_scope(self.cancellation_token.clone()),
-                self.max_memory,
-                self.session.principal.clone(),
-            ),
-        )
-        .await
+                self.session
+                    .cancel_scope(self.cancellation_token.clone(), QueryType::Locy),
+                self.session.plugin_context(),
+            )
+        }
     }
 
     /// Explain the program without executing it.
     ///
     /// Compiles the program and returns plan introspection data (strata,
     /// rule names, recursion info, compiler warnings).
-    pub fn explain(self) -> Result<crate::api::locy_result::LocyExplainOutput> {
+    pub fn explain(self) -> Result<LocyExplainOutput> {
         let config = self.config_with_session_params();
+        let observation = ProgramObservation::new(self.session.observer());
+        let explained = self.explain_observed(&config, &observation);
+        observation.finish(&self.program, &config.params, explained)
+    }
+
+    fn explain_observed(
+        &self,
+        config: &LocyConfig,
+        observation: &ProgramObservation,
+    ) -> Result<LocyExplainOutput> {
         let compiled = self
             .session
-            .compile_locy_with_config(&self.program, &config)?;
-        Ok(crate::api::locy_result::LocyExplainOutput::from_compiled(
+            .compile_locy_with_config(&self.program, config)?;
+        // Under the verbs of what the program does, as a Cypher `EXPLAIN` is.
+        let allowed = crate::api::locy_authz::authorize_locy_program(
+            self.session.db(),
+            &self.session.plugin_context(),
+            &self.program,
             &compiled,
-        ))
+        );
+        observation.begin(&self.program, &config.params, allowed)?;
+        Ok(LocyExplainOutput::from_compiled(&compiled))
     }
 
     /// Evaluate the program and return the result plus a structured execution
     /// profile (per-stratum / per-rule / per-iteration timing, fact deltas, and
     /// per-operator metrics). The Locy analog of Cypher's `query.profile()`.
-    pub async fn profile(self) -> Result<(LocyResult, crate::api::locy_result::LocyProfileOutput)> {
+    pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
         let config = self.config_with_session_params();
-        let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
-            &self
-                .session
-                .compile_locy_with_config(&self.program, &config)?,
-        );
-        let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
-        // The same task-local scope `run` installs: profiling executes the
-        // program, so a procedure it calls must see the session's principal.
-        let result = uni_query::scoped_with_session_context(
-            std::sync::Arc::clone(self.session.instance_plugin_registry()),
-            self.session.principal.clone(),
-            crate::api::impl_locy::evaluate_with_db_and_config_capturing(
-                &self.session.db,
-                &self.program,
-                &config,
-                self.session.rule_registry(),
-                Some(&capture),
-                self.session.cancel_scope(self.cancellation_token.clone()),
-                self.max_memory,
-                self.session.principal.clone(),
-            ),
-        )
-        .await?;
-        let profile = capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        Ok((
-            result,
-            crate::api::locy_result::LocyProfileOutput::new(explain, profile),
-        ))
+        let observation = ProgramObservation::new(self.session.observer());
+        let engine = self.engine().observed_by(&observation);
+        // The same plugin context `run` uses: profiling executes the program,
+        // so a procedure it calls must see the session's principal and plugins.
+        let result = engine
+            .plugins
+            .scope(profile_on(&engine, &self.program, &config))
+            .await;
+        observation.finish(&self.program, &config.params, result)
     }
+}
+
+/// Evaluates `program` on `engine`, with its plan and execution profile.
+async fn profile_on(
+    engine: &LocyEngine<'_>,
+    program: &str,
+    config: &LocyConfig,
+) -> Result<(LocyResult, LocyProfileOutput)> {
+    let explain =
+        LocyExplainOutput::from_compiled(&engine.compile_only_with_config(program, config)?);
+    let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = engine
+        .evaluate_with_config_capturing(program, config, Some(&capture))
+        .await?;
+    let profile = capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    Ok((result, LocyProfileOutput::new(explain, profile)))
 }
 
 /// Builder for constructing and evaluating Locy programs (Transaction-level).
@@ -320,6 +392,7 @@ pub struct TxLocyBuilder<'a> {
     tx: &'a Transaction,
     program: String,
     config: LocyConfig,
+    setters: LocySetters,
     cancellation_token: Option<CancellationToken>,
     max_memory: Option<usize>,
 }
@@ -330,6 +403,7 @@ impl<'a> TxLocyBuilder<'a> {
             tx,
             program: program.to_string(),
             config: LocyConfig::default(),
+            setters: LocySetters::default(),
             cancellation_token: None,
             max_memory: None,
         }
@@ -357,7 +431,7 @@ impl<'a> TxLocyBuilder<'a> {
 
     /// Override the evaluation timeout.
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
-        self.config.timeout = Some(duration);
+        self.setters.timeout = Some(duration);
         self
     }
 
@@ -371,13 +445,13 @@ impl<'a> TxLocyBuilder<'a> {
     ///
     /// [`UniError::LocyIncomplete`]: uni_common::UniError::LocyIncomplete
     pub fn allow_partial(mut self, allow: bool) -> Self {
-        self.config.allow_partial = allow;
+        self.setters.allow_partial = Some(allow);
         self
     }
 
     /// Override the maximum fixpoint iteration count.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.config.max_iterations = n;
+        self.setters.max_iterations = Some(n);
         self
     }
 
@@ -399,6 +473,11 @@ impl<'a> TxLocyBuilder<'a> {
     }
 
     /// Apply a fully configured [`LocyConfig`].
+    ///
+    /// The individual setters (`timeout`, `allow_partial`,
+    /// `max_iterations`) win over the config's fields whichever is called
+    /// first; parameters already bound are kept. A config applied after
+    /// `.timeout(..)` used to replace it.
     pub fn with_config(mut self, mut config: LocyConfig) -> Self {
         config.params.extend(self.config.params);
         self.config = config;
@@ -407,62 +486,46 @@ impl<'a> TxLocyBuilder<'a> {
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.tx.db,
-            tx_l0_override: Some(self.tx.tx_l0.clone()),
-            locy_l0: Some(self.tx.tx_l0.clone()),
-            collect_derive: false,
-            read_snapshot: self.tx.read_snapshot(),
-            cancel: self.tx.cancel_scope(self.cancellation_token.clone()),
-            max_memory: self.max_memory,
-            principal: self.tx.principal.clone(),
-            // A transaction's state cannot be held past the call.
-            handle: None,
-        };
+        let config = self.setters.applied(&self.config, self.tx.query_timeout);
         self.tx
-            .with_locy_scope(engine.evaluate_with_config(&self.program, &self.config))
+            .gate
+            .run_program(self.tx.with_plugin_scope(async {
+                let observation = ProgramObservation::new(self.tx.observer.clone());
+                let engine = self.engine().observed_by(&observation);
+                let result = engine.evaluate_with_config(&self.program, &config).await;
+                observation.finish(&self.program, &config.params, result)
+            }))
             .await
+    }
+
+    /// The engine this program runs on: the transaction's view, rules and
+    /// plugins, and this builder's limits.
+    fn engine(&self) -> LocyEngine<'_> {
+        LocyEngine {
+            max_memory: self.max_memory,
+            ..LocyEngine::in_transaction(
+                &self.tx.db,
+                self.tx.view(),
+                &self.tx.rule_registry,
+                self.tx
+                    .cancel_scope(self.cancellation_token.clone(), QueryType::Locy),
+                self.tx.plugins.clone(),
+            )
+        }
     }
 
     /// Evaluate the program and return the result plus a structured execution
     /// profile. Transaction-level analog of [`LocyBuilder::profile`].
-    pub async fn profile(self) -> Result<(LocyResult, crate::api::locy_result::LocyProfileOutput)> {
-        let engine = crate::api::impl_locy::LocyEngine {
-            counters: std::sync::Arc::new(uni_store::QueryCounters::new()),
-            statement_memory: Default::default(),
-            db: &self.tx.db,
-            tx_l0_override: Some(self.tx.tx_l0.clone()),
-            locy_l0: Some(self.tx.tx_l0.clone()),
-            collect_derive: false,
-            read_snapshot: self.tx.read_snapshot(),
-            cancel: self.tx.cancel_scope(self.cancellation_token.clone()),
-            max_memory: self.max_memory,
-            principal: self.tx.principal.clone(),
-            // A transaction's state cannot be held past the call.
-            handle: None,
-        };
-        let explain = crate::api::locy_result::LocyExplainOutput::from_compiled(
-            &engine.compile_only(&self.program)?,
-        );
-        let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let result = self
-            .tx
-            .with_locy_scope(engine.evaluate_with_config_capturing(
-                &self.program,
-                &self.config,
-                Some(&capture),
-            ))
-            .await?;
-        let profile = capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        Ok((
-            result,
-            crate::api::locy_result::LocyProfileOutput::new(explain, profile),
-        ))
+    pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
+        let config = self.setters.applied(&self.config, self.tx.query_timeout);
+        self.tx
+            .gate
+            .run_program(self.tx.with_plugin_scope(async {
+                let observation = ProgramObservation::new(self.tx.observer.clone());
+                let engine = self.engine().observed_by(&observation);
+                let result = profile_on(&engine, &self.program, &config).await;
+                observation.finish(&self.program, &config.params, result)
+            }))
+            .await
     }
 }

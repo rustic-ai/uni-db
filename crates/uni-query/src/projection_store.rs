@@ -67,6 +67,10 @@ pub struct ProjectionEntry {
     pub created_at: SystemTime,
     /// Where the projection's rows came from.
     pub source_kind: ProjectionSourceKind,
+    /// The labels and edge types it was built from, or every one where its
+    /// queries do not show which. Using the projection reads them, whoever
+    /// built it, so a policy is asked about them again.
+    pub built_from: crate::authz::AuthzFields,
 }
 
 impl std::fmt::Debug for ProjectionEntry {
@@ -139,6 +143,20 @@ impl ProjectionStore {
         self.entries
             .write()
             .map(|mut g| g.remove(name).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Remove `entry` from under `name`. Returns `false` when `name` is gone or
+    /// holds another projection by now.
+    pub fn drop_entry(&self, name: &str, entry: &ProjectionEntry) -> bool {
+        self.entries
+            .write()
+            .map(|mut g| {
+                let same = g
+                    .get(name)
+                    .is_some_and(|e| Arc::ptr_eq(&e.projection, &entry.projection));
+                same && g.remove(name).is_some()
+            })
             .unwrap_or(false)
     }
 
@@ -235,6 +253,7 @@ mod tests {
             bytes: 0,
             created_at: SystemTime::now(),
             source_kind: ProjectionSourceKind::Native,
+            built_from: Default::default(),
         }
     }
 

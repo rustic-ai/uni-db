@@ -3,7 +3,7 @@
 //! `n IN [n]` returned **false** — the same node, in the same row, was not a
 //! member of a one-element list containing itself. `n = n` was true throughout,
 //! which is why this survived: the planner lowers `=` on nodes to a VID
-//! comparison, so only the paths routed through `cypher_eq` (`IN`, list
+//! comparison, so only the paths that compare values (`IN`, list
 //! membership) saw the structural comparison that `#[derive(PartialEq)]` on
 //! `Node` provides — vid *and* labels *and* the full property map.
 //!
@@ -293,10 +293,10 @@ async fn a_null_row_between_two_equal_rows_clears_the_memo() {
 /// in the row reading as "not an entity", with no error (#233, #234).
 /// `elementId()` had a second gap of its own — it required `_vid` to be
 /// `as_u64`-able, so a map carrying the id only as `_id` also fell through — and
-/// is fixed the same way, but cannot be asserted here: `ELEMENTID` is known to
-/// `function_props` and `expr_eval` and never registered as a UDF, so a query
-/// using it fails at planning with "UDF 'elementid' is not registered". That is
-/// its own defect, of the shape #176 describes.
+/// is fixed the same way. `elementId()` has no UDF of its own: every path
+/// compiles it as `id()` cast to a string, and
+/// `bugs::element_id_of_bound_variables::element_id_answers_wherever_id_does`
+/// covers it in each expression position, the comprehension encoding included.
 ///
 /// Routed through `Value::entity_vid`, the one definition of vertex identity —
 /// which is also the consolidation #234 asks for, one call site at a time.

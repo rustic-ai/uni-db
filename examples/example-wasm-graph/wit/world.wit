@@ -1,10 +1,10 @@
 // uni-db plugin framework — GraphCompute algorithm example world.
 //
 // Mirrors the host's `crates/uni-plugin-wasm/wit/world.wit` package. The
-// `graph-algo-plugin` world below exports both `invoke-scalar` (a stub, so the
-// host's bootstrap pass — which instantiates every component against the scalar
-// world to read `manifest`/`register` — succeeds) and `invoke-algorithm` (the
-// real entry), and imports the capability-gated `host-graph` interface.
+// `graph-algo-plugin` world below exports `manifest`, `register` and
+// `invoke-algorithm`, and imports the capability-gated `host-graph` interface.
+// A component exports only the worlds it registers entries of: this one
+// registers algorithms only, so it has no `invoke-scalar`.
 
 package uni:plugin@0.1.0;
 
@@ -26,9 +26,8 @@ interface host-graph {
     graph-call: func(req: string) -> result<string, fn-error>;
 }
 
-/// Combined world: export-compatible with the host's `scalar-plugin` world
-/// (for bootstrap) AND its `algorithm-plugin` world (for the invoke path), and
-/// imports `host-graph` for the kernel calls.
+/// Export-compatible with the host's `algorithm-plugin` world, and imports
+/// `host-graph` for the kernel calls.
 world graph-algo-plugin {
     use types.{fn-error};
 
@@ -37,8 +36,6 @@ world graph-algo-plugin {
 
     export manifest: func() -> string;
     export register: func() -> string;
-    export invoke-scalar: func(qname: string, ipc-bytes: list<u8>)
-        -> result<list<u8>, fn-error>;
     export invoke-algorithm: func(qname: string, args-ipc: list<u8>)
         -> result<list<u8>, fn-error>;
 }

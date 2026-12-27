@@ -193,8 +193,12 @@ flowchart TB
 **Key Optimizations:**
 - **Predicate Pushdown**: Push filters to storage layer (Lance)
 - **Projection Pruning**: Only load required columns
-- **Index Selection**: Choose optimal indexes for scans
-- **Join Ordering**: Optimize multi-pattern queries
+- **Index Use by Rule**: Each `AND`-ed predicate on a property with an online index is served by that index (equality, `IN`, ranges, `STARTS WITH`, `IS NULL` on a scalar index; list membership on an inverted index; `CONTAINS` on a JSON full-text index). There is no cost model: statistics never choose a plan, and when several indexes apply their predicates are combined into one storage filter rather than one index being picked. See [Query Planning](../internals/query-planning.md).
+- **Anchored pattern order**: No cost-based join ordering. Comma-separated
+  paths in one `MATCH` are reordered greedily, without statistics, so each path
+  starts from a variable already in scope, and a path whose far end is bound
+  (or equality-filtered) is walked from that end. Between several connected
+  candidates the leftmost is taken, so write the most selective path first.
 
 ### Vectorized Executor
 
@@ -209,8 +213,8 @@ let batch = project_operator.execute(batch)?; // Select columns
 ```
 
 **Execution Model:**
-- **VectorizedBatch**: Arrow RecordBatch + selection mask
-- **Morsel-Driven**: 1024-4096 rows per batch for cache efficiency
+- **Columnar query engine**: logical plans become physical plans in an embedded columnar engine, extended with Uni's own graph operators (scan, traverse, variable-length paths, Locy fixpoint)
+- **Arrow RecordBatches**: rows flow between operators as Arrow batches, 8192 rows each by default (`UniConfig::execution_batch_size`)
 - **Pipeline Execution**: Chain operators without materialization
 - **SIMD Acceleration**: Arrow compute kernels for filters/projections
 
@@ -266,15 +270,17 @@ In-memory CSR (Compressed Sparse Row) cache for O(1) neighbor lookups.
        │  │  ...                                                  │   │
        │  └─────────────────────────────────────────────────────┘   │
        │                                                             │
-       │  Storage: DashMap<(EdgeType, Direction), CsrIndex>         │
-       │  Eviction: LRU-based, configurable max size                │
+       │  Main CSR: DashMap<(u32, Direction), CsrSlot>              │
+       │  Overlay: in-memory segment for edges not yet compacted    │
+       │  Eviction: LRU over CSRs no query holds, cache_size bytes  │
        └─────────────────────────────────────────────────────────────┘
 ```
 
 **Benefits:**
 - Eliminates storage round-trips for traversals
-- Batch neighbor lookups for entire VectorizedBatch
-- Automatic cache invalidation on L0 flush
+- Batch neighbor lookups for a whole Arrow batch
+- An L0 flush does not invalidate or rebuild the CSR: committed edges stay in the in-memory overlay until the post-flush overlay compaction folds the flushed ones into the main CSR (or, for a relationship type with no cached CSR, leaves them to the next warm from storage)
+- Bounded: CSRs no running query reads are evicted to stay within `cache_size` bytes and rebuilt from storage when next needed
 - Concurrent read access via DashMap
 
 ### Property Manager
@@ -293,8 +299,8 @@ Lazy-loads vertex/edge properties from storage on demand.
        │  3. Columnar loading for vectorized access                  │
        │                                                             │
        │  ┌─────────────────────────────────────────────────────┐   │
-       │  │  Cache: LruCache<(Vid, String), Value>              │   │
-       │  │  Capacity: cache_size / 1024 entries (~1M default)  │   │
+       │  │  Cache: LRU of (vid or eid, property) -> Value      │   │
+       │  │  Capacity: cache_size bytes (estimated per value)   │   │
        │  └─────────────────────────────────────────────────────┘   │
        └─────────────────────────────────────────────────────────────┘
 ```
@@ -302,7 +308,7 @@ Lazy-loads vertex/edge properties from storage on demand.
 **Loading Strategies:**
 - **Single Property**: `get_vertex_prop(vid, "name")`
 - **Batch Load**: `get_batch_vertex_props(vids, ["name", "age"])`
-- **Columnar Load**: `load_properties_columnar(vids, props)` → Arrow arrays
+- **Columnar Load**: `get_batch_vertex_props_for_label_projected(...)` loads the requested columns for one label
 
 ### Writer
 
@@ -385,7 +391,12 @@ The Storage Layer provides durable, versioned, columnar storage via Lance.
 │ _uid         │ [u8; 32] - UniId (SHA3-256 content hash)                     │
 │ _deleted     │ bool - Soft delete flag                                      │
 │ _version     │ u64 - Last modification version                              │
+│ ext_id       │ string - External ID (nullable)                              │
+│ _labels      │ List<string> - All labels of the vertex                      │
+│ _created_at  │ timestamp (ns, UTC) - Creation time                          │
+│ _updated_at  │ timestamp (ns, UTC) - Last update time                       │
 │ <properties> │ User-defined columns per schema                              │
+│ overflow_json│ binary - Undeclared (schemaless) properties                  │
 └──────────────┴──────────────────────────────────────────────────────────────┘
 ```
 
@@ -402,7 +413,10 @@ The Storage Layer provides durable, versioned, columnar storage via Lance.
 │ eid          │ u64 - Internal edge ID                                       │
 │ op           │ u8 - 0 = insert, 1 = delete                                  │
 │ _version     │ u64 - Last modification version                              │
+│ _created_at  │ timestamp (ns, UTC) - Creation time                          │
+│ _updated_at  │ timestamp (ns, UTC) - Last update time                       │
 │ <properties> │ User-defined columns per schema                              │
+│ overflow_json│ binary - Undeclared (schemaless) properties                  │
 └──────────────┴──────────────────────────────────────────────────────────────┘
 ```
 
@@ -468,25 +482,26 @@ flowchart TB
         A1["IdAllocator.allocate_vid()"]
     end
 
-    subgraph WAL["2. WRITE TO WAL"]
-        W1["WriteAheadLog.append({op: INSERT_VERTEX, ...})"]
+    subgraph L0["2. STAGE IN PRIVATE L0"]
+        L1["Transaction's L0 buffer:<br/>insert_vertex(vid, props)"]
+        L2["No WAL write, no lock"]
     end
 
-    subgraph L0["3. INSERT TO L0"]
-        L1["L0Buffer.insert_vertex(vid, props)"]
-        L2["Graph structure updated in-memory"]
-        L3["Properties stored in HashMap"]
+    subgraph Commit["3. COMMIT"]
+        W1["Acquire writer lock;<br/>SSI/OCC validation"]
+        W2["Append and flush the WAL<br/>(the commit point)"]
+        W3["Merge into shared L0"]
+        W1 --> W2 --> W3
     end
 
     subgraph Flush["4. CHECK FLUSH"]
-        F1{"mutation_count > max?"}
+        F1{"mutation count or<br/>timer threshold?"}
         F2["Flush to Lance"]
-        F3["Invalidate cache"]
         F4["Create snapshot"]
-        F1 -->|Yes| F2 --> F3 --> F4
+        F1 -->|Yes| F2 --> F4
     end
 
-    C --> Allocate --> WAL --> L0 --> Flush
+    C --> Allocate --> L0 --> Commit --> Flush
 ```
 
 ---
@@ -497,7 +512,7 @@ flowchart TB
 |-----------|------------|---------|
 | **Storage Format** | Lance | Columnar, versioned, vector-native |
 | **Columnar Runtime** | Apache Arrow | Zero-copy data representation |
-| **Query Processing** | Custom vectorized engine | Morsel-driven batch execution |
+| **Query Processing** | Embedded columnar query engine + custom graph operators | Batch execution over Arrow RecordBatches |
 | **Graph Runtime** | SimpleGraph (custom) | In-memory graph algorithms |
 | **Object Store** | object_store | S3/GCS/Azure abstraction |
 | **Parsing** | pest | Cypher/Locy grammar + tokenization |

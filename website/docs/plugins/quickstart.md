@@ -36,11 +36,13 @@ If you want to understand *how* plugins fit together first, start with
   the repo root:
 
     ```bash
-    rustup target add wasm32-wasip2          # one-time
+    rustup target add wasm32-wasip2 wasm32-unknown-unknown   # one-time
     ./scripts/build-wasm-fixtures.sh
     ```
 
-    This produces the Component Model artifact at:
+    The script builds the Extism fixture (`wasm32-unknown-unknown`) before the
+    Component Model one and stops at the first failure, so both targets are
+    needed. It produces the Component Model artifact at:
 
     ```
     examples/example-wasm-geo/target/wasm32-wasip2/release/example_wasm_geo.wasm
@@ -102,6 +104,17 @@ registers a scalar function, so `["ScalarFn"]` is sufficient. (Omitting
     ```
 
 === "Rust"
+
+    `uni-db` does not re-export the plugin crates. Add them as direct
+    dependencies at the same version as `uni-db`, with the `wasm-plugins`
+    feature on `uni-db`:
+
+    ```toml
+    [dependencies]
+    uni-db = { version = "<uni-db version>", features = ["wasm-plugins"] }
+    uni-plugin = "<uni-db version>"
+    uni-plugin-wasm = "<uni-db version>"
+    ```
 
     ```rust
     use uni_db::Uni;

@@ -11,9 +11,18 @@ Feature: Proof Traces (EXPLAIN RULE)
   Scenario: EXPLAIN RULE syntax parses
     When parsing the following Locy program:
       """
-      EXPLAIN RULE reachable WHERE a.name = 'Alice' RETURN b
+      EXPLAIN RULE reachable WHERE a.name = 'Alice'
       """
     Then the program should parse successfully
+
+  Scenario: EXPLAIN RULE refuses a RETURN clause at parse time
+    # EXPLAIN RULE returns a derivation tree, not rows.
+    When parsing the following Locy program:
+      """
+      EXPLAIN RULE reachable WHERE a.name = 'Alice' RETURN b
+      """
+    Then the program should fail to parse
+    And the parse error should mention "EXPLAIN RULE does not take a RETURN clause"
 
   # ── Evaluate level ────────────────────────────────────────────────────
 

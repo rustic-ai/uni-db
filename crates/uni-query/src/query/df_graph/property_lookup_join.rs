@@ -56,12 +56,13 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, InListExpr, Literal};
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
 };
 use futures::{Stream, StreamExt};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::backend::types::{FilterExpr, Scalar};
 
 use super::ReadSetRecordingExec;
@@ -344,7 +345,7 @@ impl ExecutionPlan for PropertyLookupJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         let job = LookupJob {
             build: self.build_child().clone(),
             probe: self.probe_child().clone(),
@@ -356,12 +357,12 @@ impl ExecutionPlan for PropertyLookupJoinExec {
             left_schema: self.left.schema(),
             right_schema: self.right.schema(),
             output_schema: self.output_schema.clone(),
+            meter: meter.clone(),
         };
-        Ok(Box::pin(LookupStream {
+        Ok(meter.output(Box::pin(LookupStream {
             state: Some(Box::pin(job.run(partition, context))),
             schema: self.output_schema.clone(),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -375,15 +376,12 @@ type JoinFuture = Pin<Box<dyn std::future::Future<Output = DFResult<RecordBatch>
 struct LookupStream {
     state: Option<JoinFuture>,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for LookupStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         let Some(fut) = self.state.as_mut() else {
             return Poll::Ready(None);
         };
@@ -391,9 +389,6 @@ impl Stream for LookupStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
                 self.state = None;
-                if let Ok(batch) = &result {
-                    self.metrics.record_output(batch.num_rows());
-                }
                 Poll::Ready(Some(result))
             }
         }
@@ -418,6 +413,8 @@ struct LookupJob {
     left_schema: SchemaRef,
     right_schema: SchemaRef,
     output_schema: SchemaRef,
+    /// Probes both children's streams, so their work is not this join's.
+    meter: OperatorMeter,
 }
 
 impl LookupJob {
@@ -427,7 +424,9 @@ impl LookupJob {
         let mut footprint = BatchFootprint::new();
 
         let mut build_batches: Vec<RecordBatch> = Vec::new();
-        let mut build_stream = self.build.execute(partition, Arc::clone(&context))?;
+        let mut build_stream = self
+            .meter
+            .input(self.build.execute(partition, Arc::clone(&context))?);
         while let Some(batch) = build_stream.next().await {
             let batch = batch?;
             reservation.try_grow(footprint.add(&batch))?;
@@ -478,7 +477,9 @@ impl LookupJob {
             let mut parts: Vec<RecordBatch> = Vec::new();
             for restriction in restrictions {
                 self.probe_filter.set(restriction);
-                let mut stream = self.probe.execute(partition, Arc::clone(&context))?;
+                let mut stream = self
+                    .meter
+                    .input(self.probe.execute(partition, Arc::clone(&context))?);
                 while let Some(batch) = stream.next().await {
                     let batch = batch?;
                     if batch.num_rows() > 0 {

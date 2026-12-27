@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 path = "../uni-db/src/lib.rs"
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 # Default-everything (inherited from uni-db's default — all 11 providers
 # CPU including provider-onnx) plus Apple acceleration. xervo's

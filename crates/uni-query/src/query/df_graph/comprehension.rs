@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, filter, filter_record_batch, take};
+use datafusion::arrow::compute::{cast, filter, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::logical_expr::ColumnarValue;
@@ -175,10 +175,7 @@ impl PhysicalExpr for ListComprehensionExecExpr {
 
         // 2. Decode CypherValue-encoded arrays (LargeBinary → LargeList<LargeBinary>)
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };
@@ -186,9 +183,8 @@ impl PhysicalExpr for ListComprehensionExecExpr {
         // Normalize to LargeListArray
         let list_array = if let DataType::List(field) = list_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Cast failed: {}", e))
-            })?
+            cast(&list_array, &target_type)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {}", e), e))?
         } else {
             list_array
         };
@@ -225,15 +221,11 @@ impl PhysicalExpr for ListComprehensionExecExpr {
         }
         let indices = indices_builder.finish();
 
-        let mut inner_columns = Vec::with_capacity(batch.num_columns() + 1);
-        for col in batch.columns() {
-            let taken = take(col, &indices, None).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Take failed: {}", e))
-            })?;
-            inner_columns.push(taken);
-        }
+        let mut inner_columns =
+            super::common::repeat_outer_columns(batch, &indices, &self.outer_refs)?;
 
         let mut inner_fields = batch.schema().fields().to_vec();
+        super::common::hide_columns_of(&mut inner_fields, &self.variable_name);
         let loop_field = Arc::new(Field::new(
             &self.variable_name,
             values.data_type().clone(),
@@ -267,10 +259,7 @@ impl PhysicalExpr for ListComprehensionExecExpr {
                     continue;
                 }
                 let outer = expr.evaluate(batch)?.into_array(num_rows)?;
-                let flat = crate::query::df_graph::common::cv_array_to_large_list(
-                    outer.as_ref(),
-                    &DataType::LargeBinary,
-                )?;
+                let flat = crate::query::df_graph::common::cv_array_to_large_list(outer.as_ref())?;
                 let flat = flat
                     .as_any()
                     .downcast_ref::<datafusion::arrow::array::LargeListArray>()

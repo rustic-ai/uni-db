@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-#[cfg(feature = "lance-backend")]
-use crate::backend::table_names;
-use crate::backend::types::{CmpOp, FilterExpr, Scalar};
+use crate::backend::types::{FilterExpr, Scalar};
+use crate::runtime::attended::{Caller, attended};
+use crate::runtime::constraints::{
+    BatchCheck, HorizonProbe, KeySlot, Owner, RowKey, check_row, duplicate_key, key_slots,
+};
 use crate::runtime::context::QueryContext;
 use crate::runtime::embed_caps::is_multivector_property;
 use crate::runtime::flush_coordinator::{
     FinalizeFn, FlushCoordinator, FlushOutcome as AsyncFlushOutcome, RotatedFlush, SharedFlushCtx,
 };
 use crate::runtime::id_allocator::IdAllocator;
-use crate::runtime::l0::{L0Buffer, TombstoneEntry, serialize_constraint_key};
-use crate::runtime::l0_manager::L0Manager;
+use crate::runtime::l0::{L0Buffer, Removals, TombstoneEntry, nulls_of};
+use crate::runtime::l0_manager::{L0Manager, LayerAnswer, PendingBuffers};
+use crate::runtime::l0_visibility;
 use crate::runtime::property_manager::PropertyManager;
 use crate::runtime::wal::WriteAheadLog;
 use crate::storage::adjacency_manager::AdjacencyManager;
@@ -19,7 +22,8 @@ use crate::storage::delta::{L1Entry, Op};
 use crate::storage::main_edge::MainEdgeDataset;
 use crate::storage::main_vertex::MainVertexDataset;
 use crate::storage::manager::StorageManager;
-use anyhow::{Result, anyhow};
+use crate::storage::property_change::PropertyChange;
+use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
 use metrics;
 use parking_lot::{Mutex as PlMutex, RwLock};
@@ -32,7 +36,7 @@ use uni_common::Value;
 use uni_common::config::UniConfig;
 use uni_common::core::fork::ForkId;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{ConstraintTarget, ConstraintType, IndexDefinition};
+use uni_common::core::schema::{ConstraintTarget, IndexDefinition};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_xervo::error::RuntimeError;
 use uni_xervo::runtime::ModelRuntime;
@@ -61,6 +65,20 @@ struct EmbedGroupSpec {
     multi: Vec<String>,
     sparse: Vec<String>,
 }
+
+/// Whether `props` holds a non-null value for `key`; an auto-embed target
+/// given as `null` is filled, as a Cypher property set to null is absent.
+fn has_value(props: &Properties, key: &str) -> bool {
+    props.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// Texts per auto-embed inference call.
+///
+/// [`Writer::fill_auto_embeddings`] sends a group's texts to the model in
+/// chunks of this size, so the model's batch tensor (a local model pads every
+/// text of a call to the longest one) is bounded by the chunk rather than by
+/// the size of the write.
+pub const AUTO_EMBED_CHUNK: usize = 256;
 
 /// Convert one xervo sparse embedding (`(term_id, weight)` pairs, possibly
 /// unsorted / with duplicate terms) into a `Value::SparseVector`. Sorting (via
@@ -268,10 +286,13 @@ fn collect_embed_groups(
 }
 
 /// On a `SET` write, when the write touches a *source* property of an
-/// auto-embed group, drop that group's target columns from `props` so the
-/// `!contains_key` guard in `process_embeddings_*` re-embeds them (otherwise the
-/// re-read old embedding is preserved → stale), and add the targets to
-/// `touched_keys`. A target the caller set explicitly in the SAME write (already
+/// auto-embed group, null that group's target columns in `props` so the
+/// missing-target check in `Writer::fill_auto_embeddings` re-embeds them (otherwise
+/// the re-read old embedding is preserved → stale), and add the targets to
+/// `touched_keys`. Nulled rather than left out: a buffer merges rows key by key,
+/// so an absent target would keep the value an unflushed row of the vertex has
+/// when nothing is embedded anew (the source was removed, or embedding is
+/// deferred). A target the caller set explicitly in the SAME write (already
 /// in `touched_keys`) is left intact.
 fn refresh_touched_embed_targets(
     schema: &uni_common::core::schema::Schema,
@@ -279,11 +300,11 @@ fn refresh_touched_embed_targets(
     touched_keys: &mut HashSet<String>,
     labels: &[String],
 ) {
-    let Some(label) = labels.first() else {
-        return;
-    };
     let user_touched = touched_keys.clone();
-    for (_key, group) in collect_embed_groups(schema, label) {
+    let groups = labels
+        .iter()
+        .flat_map(|label| collect_embed_groups(schema, label).into_values());
+    for group in groups {
         if !group
             .source_properties
             .iter()
@@ -300,15 +321,44 @@ fn refresh_touched_embed_targets(
             if user_touched.contains(target) {
                 continue;
             }
-            props.remove(target);
+            if let Some(value) = props.get_mut(target) {
+                *value = Value::Null;
+            }
             touched_keys.insert(target.clone());
         }
     }
 }
 
-#[derive(Clone, Debug)]
+/// The schemaless edge type ids among a transaction buffer's edges, each
+/// once. Their names become published when the transaction commits.
+fn schemaless_edge_types_of(tx_l0: &L0Buffer) -> Vec<u32> {
+    let mut ids: Vec<u32> = tx_l0
+        .edge_endpoints
+        .values()
+        .map(|(_, _, edge_type)| *edge_type)
+        .filter(|id| uni_common::core::edge_type::is_schemaless_edge_type(*id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
 
+/// Writer configuration. **Deprecated, read by nothing.**
+///
+/// No code constructs a writer from it: the writer is configured by
+/// `UniConfig` (`max_l0_mutations`, `write_throttle`, ...). Kept so existing
+/// code still builds; removed in 8.0.0.
+#[deprecated(
+    since = "7.0.0",
+    note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 8.0.0"
+)]
+#[derive(Clone, Debug)]
 pub struct WriterConfig {
+    /// Read by nothing; see the type's deprecation.
+    #[deprecated(
+        since = "7.0.0",
+        note = "unused: no writer reads this configuration (the writer is configured by UniConfig); it will be removed in 8.0.0"
+    )]
     pub max_mutations: usize,
     /// Inert; kept so existing configurations still build.
     ///
@@ -325,14 +375,14 @@ pub struct WriterConfig {
     pub partial_lance_writes: bool,
 }
 
+#[expect(
+    deprecated,
+    reason = "the deprecated type keeps its Default until 8.0.0"
+)]
 impl Default for WriterConfig {
     fn default() -> Self {
         Self {
             max_mutations: 10_000,
-            #[expect(
-                deprecated,
-                reason = "the default must still name the deprecated field"
-            )]
             partial_lance_writes: false,
         }
     }
@@ -440,17 +490,212 @@ struct RotateOutput {
     stream_turn: crate::storage::read_cut::StreamTicket,
 }
 
-/// Reject a write whose property map is keyed by a storage column name
-/// (`uni_common::core::schema::RESERVED_PROPERTY_NAMES`). Every vertex
-/// and edge insert path runs this, so CREATE, SET, MERGE and the batch
-/// inserts share one rule. The error stays a typed `UniError` inside the
-/// `anyhow` chain.
-fn check_property_names(
-    props: &Properties,
+/// Reject a write whose property map uses a name the engine reserves
+/// (`uni_common::core::schema::is_reserved_property_name`). Every vertex
+/// and edge insert path runs this on the caller's properties, before the
+/// engine adds the columns it fills itself, so CREATE, SET, MERGE and the
+/// batch inserts share one rule. The error stays a typed `UniError` inside
+/// the `anyhow` chain.
+fn check_property_names(props: &Properties) -> Result<()> {
+    uni_common::core::schema::check_written_property_names(props.keys()).map_err(anyhow::Error::new)
+}
+
+/// Computes the generated columns of a row (the column of an expression index).
+///
+/// The writer owns when they are computed and stored; the expression language
+/// belongs to the query layer, which installs its evaluator with
+/// [`Writer::set_generated_columns`].
+pub trait GeneratedColumns: Send + Sync {
+    /// The value of `expression` for a vertex with the properties `row`.
+    ///
+    /// # Errors
+    ///
+    /// The expression does not parse, or fails for this row.
+    fn compute(&self, expression: &str, row: &Properties) -> Result<Value>;
+}
+
+/// A declared constraint refusing a write, as the typed
+/// [`uni_common::UniError::Constraint`] (`Constraint violation: <message>`).
+///
+/// Every constraint check on the write path builds its refusal here, so the
+/// API reports it as a constraint violation whichever path raised it.
+pub(crate) fn constraint_violation(message: String) -> anyhow::Error {
+    anyhow::Error::new(uni_common::UniError::Constraint { message })
+}
+
+/// What a label or an edge type declares, by property.
+type Declared = HashMap<String, uni_common::core::schema::PropertyMeta>;
+
+/// The CRDT properties among the `declared` ones.
+fn declared_crdts(
+    declared: Option<&Declared>,
+) -> impl Iterator<Item = (&str, &uni_common::core::schema::CrdtType)> {
+    let declared = declared.into_iter().flatten();
+    declared.filter_map(|(name, meta)| match &meta.r#type {
+        uni_common::core::schema::DataType::Crdt(ct) => Some((name.as_str(), ct)),
+        _ => None,
+    })
+}
+
+/// The part of `Writer::null_replayed_unstorable_values` for one row: nulls the
+/// values of `props` that `owner` has `declared` a type for that cannot store them.
+fn null_unstorable(
+    declared: Option<&Declared>,
+    owner: &str,
+    props: &mut Properties,
+    kind: &'static str,
+    id: u64,
+) {
+    for (name, meta) in declared.into_iter().flatten() {
+        let Some(value) = props.get_mut(name) else {
+            continue;
+        };
+        let reason = if let Err(e) = meta.r#type.check_vector_dims(value) {
+            metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => kind).increment(1);
+            e.to_string()
+        } else if let Err(e) = meta.r#type.check_datetime_range(value) {
+            metrics::counter!("uni_wal_replay_datetimes_nulled_total", "kind" => kind).increment(1);
+            e.to_string()
+        } else if meta.r#type.accepts(value) {
+            continue;
+        } else {
+            match crate::storage::declared_values::coerce(name, &meta.r#type, value.clone()) {
+                Ok(declared) => {
+                    *value = declared;
+                    continue;
+                }
+                Err(e) => {
+                    metrics::counter!("uni_wal_replay_values_nulled_total", "kind" => kind)
+                        .increment(1);
+                    e.to_string()
+                }
+            }
+        };
+        log::warn!(
+            "WAL replay: {kind} {id}: storing NULL for '{owner}.{name}', which an earlier \
+             release committed with a value its declared type cannot hold: {reason}"
+        );
+        *value = Value::Null;
+    }
+}
+
+/// A value written to a property declared `expected`, in its declared form.
+///
+/// The declared form is the map a flushed CRDT column reads back as: the
+/// validated CRDT serialized through `serde_json`. A CRDT arrives as JSON
+/// text (Cypher writes one as a string literal) or as a map (the Rust and
+/// Python APIs, a value read back); both go through [`uni_crdt::decode()`],
+/// which validates the type's invariants. `Null` stays `Null`.
+///
+/// # Errors
+/// [`uni_common::UniError::Constraint`] when `value` is not a CRDT, does not
+/// decode, breaks its type's invariants, or is another CRDT variant.
+pub fn crdt_declared_form(
+    key: &str,
+    expected: &uni_common::core::schema::CrdtType,
+    value: Value,
+) -> Result<Value> {
+    let refuse = |message: String| anyhow::Error::new(uni_common::UniError::Constraint { message });
+    let decoded = match &value {
+        Value::Null => return Ok(Value::Null),
+        Value::String(s) => uni_crdt::decode(s.as_str()),
+        Value::Map(_) => {
+            let json: serde_json::Value = value.clone().into();
+            uni_crdt::decode(&json)
+        }
+        other => {
+            return Err(refuse(format!(
+                "CRDT property '{key}' must be written as a {} value, got {}",
+                expected.type_name(),
+                other.type_name()
+            )));
+        }
+    };
+    let crdt = decoded.map_err(|e| {
+        refuse(format!(
+            "CRDT property '{key}' holds an invalid {} payload: {e}",
+            expected.type_name()
+        ))
+    })?;
+    if crdt.type_name() != expected.type_name() {
+        return Err(refuse(format!(
+            "CRDT property '{key}' must be written as a {} value, got a {}",
+            expected.type_name(),
+            crdt.type_name()
+        )));
+    }
+    Ok(Value::from(serde_json::to_value(&*crdt)?))
+}
+
+/// Turns a replayed list under a property declared `Bytes` back into bytes.
+///
+/// A log written before values were logged in their own encoding holds bytes as
+/// a list of numbers. No list can be stored under such a property, so there it
+/// is one of these; anywhere else a list is a list.
+fn restore_replayed_bytes(
     schema: &uni_common::core::schema::Schema,
-) -> Result<()> {
-    uni_common::core::schema::check_written_property_names(props.keys(), schema)
-        .map_err(anyhow::Error::new)
+    mutations: &mut [crate::runtime::wal::Mutation],
+) {
+    use crate::runtime::wal::Mutation;
+
+    let restore = |declared: Option<&Declared>, properties: &mut Properties| {
+        let Some(declared) = declared else {
+            return;
+        };
+        for (key, value) in properties {
+            if let Value::List(items) = value
+                && declared
+                    .get(key)
+                    .is_some_and(|meta| meta.r#type == uni_common::DataType::Bytes)
+                && let Some(bytes) = items
+                    .iter()
+                    .map(|v| v.as_i64().and_then(|n| u8::try_from(n).ok()))
+                    .collect()
+            {
+                *value = Value::Bytes(bytes);
+            }
+        }
+    };
+    for mutation in mutations {
+        match mutation {
+            Mutation::InsertVertex {
+                labels, properties, ..
+            } => {
+                for label in labels.iter() {
+                    restore(schema.label_properties(label), properties);
+                }
+            }
+            Mutation::InsertEdge {
+                edge_type_name: Some(name),
+                properties,
+                ..
+            } => restore(schema.properties.get(name), properties),
+            Mutation::InsertEdge { .. }
+            | Mutation::DeleteEdge { .. }
+            | Mutation::DeleteVertex { .. }
+            | Mutation::SetVertexLabels { .. } => {}
+        }
+    }
+}
+
+/// Whether the CRDT value `state` contains `part`: merging `part` into it
+/// changes nothing. A null contains only a null, and everything contains one.
+///
+/// # Errors
+///
+/// Returns an error if either is not a valid CRDT.
+pub fn crdt_contains(state: &Value, part: &Value) -> Result<bool> {
+    if part.is_null() || state.is_null() {
+        return Ok(part.is_null());
+    }
+    let decode = |value: &Value| -> Result<uni_crdt::Crdt> {
+        let json: serde_json::Value = value.clone().into();
+        Ok(uni_crdt::decode(&json)?.into_inner())
+    };
+    let state = decode(state)?;
+    let mut merged = state.clone();
+    // Another variant shares nothing with it.
+    Ok(merged.try_merge(&decode(part)?).is_ok() && merged == state)
 }
 
 /// Output of [`Writer::flush_stream_l1`]: the built (but not yet
@@ -481,6 +726,8 @@ pub struct Writer {
     /// [`Writer::xervo_runtime`] — the field itself is private to keep
     /// callers oblivious to the OnceLock representation.
     xervo_runtime: OnceLock<Arc<ModelRuntime>>,
+    /// Evaluator of generated columns; see [`Writer::set_generated_columns`].
+    generated_columns: OnceLock<Arc<dyn GeneratedColumns>>,
     /// Property manager for cache invalidation after flush
     pub property_manager: Option<Arc<PropertyManager>>,
     /// Adjacency manager for dual-write (edges survive flush).
@@ -569,6 +816,9 @@ pub struct Writer {
     ///
     /// Always allocated; consulted only when `config.ssi_enabled` is `true`.
     committed_writes: Arc<PlMutex<crate::runtime::occ::CommitRegistry>>,
+    /// Keys of the bulk loads that are not visible yet, and of those some open
+    /// transaction cannot see.
+    load_keys: Arc<crate::runtime::load_keys::LoadRegistry>,
     /// Orders commit announcements by commit order. Tickets are issued under
     /// `flush_lock` (see [`Writer::commit_transaction_l0_sequenced`] and
     /// [`Writer::sequence_announcement`]).
@@ -586,6 +836,43 @@ pub struct Writer {
     /// Set while [`Writer::restore_snapshot`] runs; a snapshot deletion
     /// refuses meanwhile.
     restore_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Writer::set_task_tracker`].
+    task_tracker: OnceLock<crate::runtime::TaskTracker>,
+}
+
+/// The statement that renames or drops a property ([`Writer::change_property`]).
+#[derive(Clone, Default)]
+pub struct RunningStatement {
+    /// The state of the store it began in.
+    pub seen: Option<crate::storage::store_state::SeenState>,
+    /// The writes of its transaction.
+    pub transaction: Option<Arc<RwLock<L0Buffer>>>,
+    /// What its transaction reads besides storage.
+    pub view: Option<crate::runtime::SnapshotView>,
+}
+
+impl std::fmt::Debug for RunningStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningStatement")
+            .field("seen", &self.seen)
+            .field("transaction", &self.transaction.is_some())
+            .field("view", &self.view.is_some())
+            .finish()
+    }
+}
+
+/// What keeps commits, flushes, compaction and index builds off the store
+/// while its state is replaced; see [`Writer::hold_store`].
+struct StoreHeld {
+    _commits: DeclarationLock,
+    _compaction: crate::storage::manager::CompactionPause,
+    _builds: crate::storage::manager::IndexBuildPause,
+    _in_progress: RestoreInProgress,
+}
+
+/// The refusal of a restore because of what runs beside it.
+fn restore_blocked(reason: String) -> anyhow::Error {
+    uni_common::UniError::RestoreBlocked { reason }.into()
 }
 
 /// Raises [`Writer`]'s `restore_in_progress` flag for its lifetime.
@@ -793,7 +1080,7 @@ impl Writer {
         let property_manager = Some(Arc::new(PropertyManager::new(
             storage.clone(),
             schema_manager.clone(),
-            1000,
+            crate::runtime::property_manager::PRIVATE_CACHE_BYTES,
         )));
 
         let adjacency_manager = storage.adjacency_manager();
@@ -875,6 +1162,7 @@ impl Writer {
             allocator,
             config,
             xervo_runtime: OnceLock::new(),
+            generated_columns: OnceLock::new(),
             property_manager,
             adjacency_manager,
             last_flush_time,
@@ -888,11 +1176,13 @@ impl Writer {
             flush_coordinator,
             commit_sequence,
             committed_writes,
+            load_keys: Arc::default(),
             publish_sequencer,
             for_update_locks,
             throttle_stats: Arc::new(WriteThrottleStats::default()),
             restore_epoch: std::sync::atomic::AtomicU64::new(0),
             restore_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            task_tracker: OnceLock::new(),
             unmarked_wal_segments: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -972,6 +1262,13 @@ impl Writer {
         &self,
     ) -> Option<&Arc<crate::runtime::flush_coordinator::FlushCoordinator>> {
         self.flush_coordinator.as_ref()
+    }
+
+    /// Sets what waits, when the database closes, for a restore or the change
+    /// of a property that goes on without its caller
+    /// ([`crate::runtime::TaskTracker`]). The first call decides.
+    pub fn set_task_tracker(&self, tracker: crate::runtime::TaskTracker) {
+        let _ = self.task_tracker.set(tracker);
     }
 
     /// Set the index rebuild manager for post-flush automatic rebuild scheduling.
@@ -1138,7 +1435,10 @@ impl Writer {
                 }
                 _ => continue,
             };
-            let id = self.schema_manager.get_or_assign_edge_type_id(&name);
+            // Replayed edges are committed: their names are published.
+            let id = self
+                .schema_manager
+                .get_or_assign_committed_edge_type_id(&name);
             if *edge_type != id {
                 *edge_type = id;
                 remapped += 1;
@@ -1175,7 +1475,7 @@ impl Writer {
                 count,
                 wal_high_water_mark
             );
-            self.finish_wal_replay();
+            self.finish_wal_replay().await?;
         }
         Ok(count)
     }
@@ -1234,23 +1534,236 @@ impl Writer {
     /// A mutation cannot be applied.
     pub fn apply_replayed_mutations(
         &self,
-        mutations: Vec<crate::runtime::wal::Mutation>,
+        mut mutations: Vec<crate::runtime::wal::Mutation>,
     ) -> Result<()> {
         if mutations.is_empty() {
             return Ok(());
         }
+        restore_replayed_bytes(&self.schema_manager.schema(), &mut mutations);
         self.l0_manager
             .get_current()
             .write()
             .replay_mutations(mutations)
     }
 
+    /// The `(entity, property)` pairs of every declared `NOT NULL` property
+    /// a live row of the current L0 buffer holds no value for, sorted.
+    ///
+    /// After WAL replay these are committed rows written before the property
+    /// was enforced (an older binary, or a commit made before the declaration
+    /// reached the catalog). Tombstoned rows are not counted.
+    pub fn replayed_not_null_violations(&self) -> Vec<(String, String)> {
+        let schema = self.schema_manager.schema();
+        let l0 = self.l0_manager.get_current();
+        let l0 = l0.read();
+        let mut found: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut check = |entity: &str, declared: Option<&Declared>, props: &Properties| {
+            for (name, meta) in declared.into_iter().flatten() {
+                if !meta.nullable && props.get(name).is_none_or(Value::is_null) {
+                    found.insert((entity.to_string(), name.clone()));
+                }
+            }
+        };
+        let none_v = Properties::new();
+        for (vid, labels) in &l0.vertex_labels {
+            if l0.vertex_tombstones.contains(vid) {
+                continue;
+            }
+            let props = l0.vertex_properties.get(vid).unwrap_or(&none_v);
+            for label in labels {
+                check(label, schema.label_properties(label), props);
+            }
+        }
+        // Keyed by `edge_types`: an edge inserted with no properties has no
+        // `edge_properties` entry.
+        let none = Properties::new();
+        for (eid, edge_type) in &l0.edge_types {
+            if l0.tombstones.contains_key(eid) {
+                continue;
+            }
+            let props = l0.edge_properties.get(eid).unwrap_or(&none);
+            check(edge_type, schema.properties.get(edge_type), props);
+        }
+        found.into_iter().collect()
+    }
+
+    /// Stores nullable every declared `NOT NULL` property that replayed
+    /// committed rows lack, so they can be flushed; returns the pairs relaxed.
+    /// The declaration itself stands
+    /// ([`uni_common::core::schema::PropertyMeta::required_for_writes`]): the
+    /// replayed rows are accepted, every write after the open is held to it.
+    ///
+    /// WAL replay applies committed history as written, and a row without a
+    /// required value made every flush fail on the non-nullable column. The
+    /// value cannot be invented and the commit cannot be dropped, so the stored
+    /// column yields, as for a `NOT NULL` declared over a populated entity
+    /// (`StorageManager::new_property_nullability`): storage first (each
+    /// stored label or delta table's column is relaxed, then the read cut is
+    /// published), catalog second (one DDL transaction). Logged at `warn!`.
+    /// Call at a writable primary open, after replay and before the store
+    /// serves; never on a fork, whose catalog is never saved.
+    ///
+    /// # Errors
+    ///
+    /// A stored column could not be relaxed, or the catalog not saved.
+    pub async fn relax_replayed_not_null(&self) -> Result<Vec<(String, String)>> {
+        let violations = self.replayed_not_null_violations();
+        if violations.is_empty() {
+            return Ok(violations);
+        }
+        let backend = self.storage.head_backend();
+        for (entity, property) in &violations {
+            tracing::warn!(
+                entity = %entity,
+                property = %property,
+                "WAL replay: committed rows lack this NOT NULL property; storing it \
+                 nullable so they can be flushed; new writes are still held to it"
+            );
+            for table in self.storage.property_tables_for(entity) {
+                let stored_strict = backend
+                    .get_table_schema(&table)
+                    .await?
+                    .and_then(|s| s.field_with_name(property).ok().map(|f| !f.is_nullable()))
+                    .unwrap_or(false);
+                if stored_strict {
+                    backend
+                        .evolve_table_schema(&table, &[], std::slice::from_ref(property))
+                        .await?;
+                }
+            }
+        }
+        self.storage.publish_cut().await?;
+        let relax = violations.clone();
+        self.schema_manager
+            .transact(
+                move |draft| {
+                    let mut next = draft.schema().clone();
+                    for (entity, property) in &relax {
+                        if let Some(meta) = next
+                            .properties
+                            .get_mut(entity)
+                            .and_then(|p| p.get_mut(property))
+                        {
+                            // Stored nullable so the replayed rows flush;
+                            // still declared NOT NULL, so every write after
+                            // the open is held to it.
+                            meta.nullable = true;
+                            meta.required_for_writes = true;
+                        }
+                    }
+                    draft.replace(next)
+                },
+                |_| async { Ok(()) },
+            )
+            .await?;
+        Ok(violations)
+    }
+
     /// Rebuild what replayed mutations do not restore by themselves; call
     /// once after the last [`Self::apply_replayed_mutations`].
-    pub fn finish_wal_replay(&self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored CRDT state of a replayed edge cannot be
+    /// read.
+    pub async fn finish_wal_replay(&self) -> Result<()> {
+        self.restore_replayed_buffer();
+        self.merge_replayed_edge_crdts().await
+    }
+
+    /// Merge the CRDT properties of replayed edges with their stored state.
+    ///
+    /// An edge `SET` logs the merged state, but a WAL written before it did
+    /// holds only the value set: flushing that would replace the stored state.
+    /// Merging is idempotent, so a WAL that needs none is left as it is.
+    async fn merge_replayed_edge_crdts(&self) -> Result<()> {
+        let Some(pm) = &self.property_manager else {
+            return Ok(());
+        };
+        let schema = self.schema_manager.schema();
+        let l0 = self.l0_manager.get_current();
+        let mut by_type: HashMap<String, Vec<(Eid, Properties)>> = HashMap::new();
+        {
+            let l0 = l0.read();
+            for (eid, props) in &l0.edge_properties {
+                let by_id = || {
+                    let (_, _, id) = l0.get_edge_endpoint_full(*eid)?;
+                    schema.edge_type_name_by_id(id)
+                };
+                let Some(edge_type) = l0.get_edge_type(*eid).or_else(by_id) else {
+                    continue;
+                };
+                let edge_type = edge_type.to_string();
+                let owner = [edge_type];
+                let crdts: Properties = props
+                    .iter()
+                    .filter(|(key, value)| {
+                        !value.is_null()
+                            && !l0.edge_removals.contains(*eid, key)
+                            && Self::is_declared_crdt(&schema, &owner, key)
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                if !crdts.is_empty() {
+                    let [edge_type] = owner;
+                    by_type.entry(edge_type).or_default().push((*eid, crdts));
+                }
+            }
+        }
+        for (edge_type, edges) in by_type {
+            let eids: Vec<Eid> = edges.iter().map(|(eid, _)| *eid).collect();
+            // No query context: the stored state alone.
+            let stored = pm
+                .get_batch_edge_props_for_type(&eids, &edge_type, None)
+                .await?;
+            for (eid, crdts) in edges {
+                let Some(stored) = stored.get(&eid) else {
+                    continue;
+                };
+                for (key, value) in crdts {
+                    let Some(existing) = stored.get(&key).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    // A stored value that no longer decodes (`crdt_decode_mode`
+                    // `Lenient` reads it raw) has no state to keep, and must
+                    // not make the database unopenable.
+                    let merged = match pm.merge_crdt_values(existing, &value) {
+                        Ok(merged) => merged,
+                        Err(e) => {
+                            log::error!(
+                                "WAL recovery: edge {eid} property '{key}': the stored CRDT \
+                                 cannot be merged with the replayed one, which replaces it: {e:#}"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some(props) = l0.write().edge_properties.get_mut(&eid) {
+                        props.insert(key, merged);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The synchronous part of [`Self::finish_wal_replay`].
+    fn restore_replayed_buffer(&self) {
         let l0 = self.l0_manager.get_current();
         let mut l0_guard = l0.write();
-        // Rebuild the UNIQUE constraint index over the recovered rows
+        // Null out values recovered from a WAL written before a write of them
+        // was refused: vectors of the wrong dimensions (issue #137), dates and
+        // times out of range. A flush refuses them, so without this pass a
+        // single such value would make every flush of its label fail forever,
+        // leaving the database unopenable (the ghost-commit hazard documented
+        // on `commit_transaction_l0`). Nulling keeps the outcome a flush had
+        // for them before, with a loud signal.
+        self.null_replayed_unstorable_values(&mut l0_guard);
+        // A WAL written before the write path stored CRDTs in their declared
+        // form holds Cypher-written CRDTs as JSON text.
+        self.canonicalize_replayed_crdts(&mut l0_guard);
+        // Rebuild the UNIQUE constraint index over the recovered rows, whose
+        // values are final now
         // (Bug #9 Mechanism B). `replay_mutations` restores
         // vertices/properties/labels but never repopulates
         // `constraint_index` (its only other caller is the live insert
@@ -1259,14 +1772,6 @@ impl Writer {
         // `check_unique_constraint_multi` after recovery and a
         // duplicate of it could be created.
         self.rebuild_constraint_index(&mut l0_guard);
-        // Null out wrong-dimension vector values recovered from a WAL written
-        // before dimension enforcement (issue #137). The flush path now fails
-        // closed on a dimension mismatch, so without this pass a single
-        // pre-fix value would make every flush of its label fail forever,
-        // leaving the database unopenable (the ghost-commit hazard documented
-        // on `commit_transaction_l0`). Nulling preserves exactly the pre-fix
-        // flush outcome for these values, with a loud signal.
-        self.sanitize_replayed_vector_dims(&mut l0_guard);
         // Mirror the recovered edges into the AdjacencyManager overlay
         // (issues #281, #282). `replay_mutations` restores them into
         // the L0 buffer only, and the traversal read path does not read
@@ -1351,14 +1856,14 @@ impl Writer {
     ///
     /// WAL replay restores mutations with the ids they were committed with,
     /// which can lie above the allocator's floor when its file was lost after
-    /// a batch was reserved but before the next flush recorded it.
+    /// a batch was reserved but before the next flush recorded it. An id no
+    /// allocator assigns ([`Vid::ASSIGNED_END`]) raises nothing.
     pub async fn raise_id_floor_from_l0(&self) {
-        const EPHEMERAL: u64 = 1 << 63;
         let mut vid_floor = 0u64;
         let mut eid_floor = 0u64;
         let mut see_vid = |v: Vid| {
             let v = v.as_u64();
-            if v & EPHEMERAL == 0 {
+            if v < Vid::ASSIGNED_END {
                 vid_floor = vid_floor.max(v.saturating_add(1));
             }
         };
@@ -1378,7 +1883,7 @@ impl Writer {
             eids.extend(l0.tombstones.keys().map(|e| e.as_u64()));
         }
         for e in eids {
-            if e & EPHEMERAL == 0 {
+            if e < Eid::ASSIGNED_END {
                 eid_floor = eid_floor.max(e.saturating_add(1));
             }
         }
@@ -1506,189 +2011,125 @@ impl Writer {
         Ok(downgraded)
     }
 
-    /// Nulls wrong-dimension vector values in a recovered L0 buffer (issue #137).
+    /// Rewrites each replayed declared CRDT property into its declared form.
     ///
-    /// Only runs during WAL replay, where the offending value was written by a
-    /// version without write-time dimension enforcement and can no longer be
-    /// rejected. Live writes never reach this — they fail in the validation and
-    /// coercion guards.
-    fn sanitize_replayed_vector_dims(&self, l0_guard: &mut L0Buffer) {
+    /// The write path stores a CRDT as its validated map
+    /// ([`crdt_declared_form`]); a WAL written before it did holds
+    /// Cypher-written CRDTs as JSON text, which would read back as a string
+    /// until the next flush and hash into a content UID the flushed row never
+    /// matches. A value that does not validate is left as it is: the flush
+    /// quarantines it (`crdt_value_to_msgpack`) and reads report it under the
+    /// configured decode mode. Refusing it here would make the WAL unopenable.
+    fn canonicalize_replayed_crdts(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
-
-        // Collect fixes first: `vertex_labels` / `edge_types` are borrowed immutably
-        // from the same guard the property maps are mutated through.
-        let mut vertex_fixes: Vec<(Vid, String)> = Vec::new();
-        for (&vid, props) in &l0_guard.vertex_properties {
-            let Some(labels) = l0_guard.vertex_labels.get(&vid) else {
-                continue;
+        let rewrite = |props: &mut Properties,
+                       name: &str,
+                       ct: &uni_common::core::schema::CrdtType| {
+            let Some(value) = props.get_mut(name) else {
+                return;
             };
-            for label in labels {
-                let Some(props_meta) = schema.properties.get(label) else {
-                    continue;
-                };
-                for (prop_name, meta) in props_meta {
-                    if let Some(value) = props.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        log::warn!(
-                            "WAL replay: nulling wrong-dimension value for '{}.{}' on vid {:?} \
-                             ({}) — written before dimension enforcement (issue #137)",
-                            label,
-                            prop_name,
-                            vid,
-                            e
-                        );
-                        vertex_fixes.push((vid, prop_name.clone()));
-                    }
+            match crdt_declared_form(name, ct, value.clone()) {
+                Ok(declared) => *value = declared,
+                Err(e) => log::warn!("WAL replay: leaving CRDT property '{name}' as written: {e}"),
+            }
+        };
+        let L0Buffer {
+            vertex_properties,
+            vertex_labels,
+            edge_properties,
+            edge_types,
+            ..
+        } = l0_guard;
+        for (vid, props) in vertex_properties.iter_mut() {
+            for label in vertex_labels.get(vid).into_iter().flatten() {
+                for (name, ct) in declared_crdts(schema.label_properties(label)) {
+                    rewrite(props, name, ct);
                 }
             }
         }
-        // Nulling here is deliberate and is the only safe option — refusing the
-        // value would leave the buffer permanently unflushable (#137). But it
-        // *destroys data*, and a `warn!` is the weakest possible record of that:
-        // greppable if someone thinks to look, invisible otherwise. Count it, so
-        // a recovery that discarded values is visible without reading the log
-        // (#233).
-        metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => "vertex")
-            .increment(vertex_fixes.len() as u64);
-        for (vid, prop) in vertex_fixes {
-            if let Some(props) = l0_guard.vertex_properties.get_mut(&vid) {
-                props.insert(prop, Value::Null);
-            }
-        }
-
-        let mut edge_fixes: Vec<(Eid, String)> = Vec::new();
-        for (&eid, props) in &l0_guard.edge_properties {
-            let Some(type_name) = l0_guard.edge_types.get(&eid) else {
-                continue;
-            };
-            let Some(props_meta) = schema.properties.get(type_name) else {
-                continue;
-            };
-            for (prop_name, meta) in props_meta {
-                if let Some(value) = props.get(prop_name)
-                    && let Err(e) = meta.r#type.check_vector_dims(value)
-                {
-                    log::warn!(
-                        "WAL replay: nulling wrong-dimension value for '{}.{}' on eid {:?} \
-                         ({}) — written before dimension enforcement (issue #137)",
-                        type_name,
-                        prop_name,
-                        eid,
-                        e
-                    );
-                    edge_fixes.push((eid, prop_name.clone()));
+        for (eid, props) in edge_properties.iter_mut() {
+            if let Some(type_name) = edge_types.get(eid) {
+                for (name, ct) in declared_crdts(schema.properties.get(type_name)) {
+                    rewrite(props, name, ct);
                 }
-            }
-        }
-        metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => "edge")
-            .increment(edge_fixes.len() as u64);
-        for (eid, prop) in edge_fixes {
-            if let Some(props) = l0_guard.edge_properties.get_mut(&eid) {
-                props.insert(prop, Value::Null);
             }
         }
     }
 
-    /// Rebuild the UNIQUE constraint index on a recovered L0 buffer.
+    /// Nulls values of a recovered L0 buffer that their declared types cannot
+    /// store: vectors of the wrong dimensions (issue #137), dates and times
+    /// outside the range of a timestamp, and values of another type the batch
+    /// and bulk APIs let through. A value a write converts is converted.
     ///
-    /// Scans every recovered vertex's properties and, for each enabled UNIQUE
-    /// constraint whose target label the vertex carries and whose member
-    /// properties are all present, inserts the same constraint key the live
-    /// insert path builds (`serialize_constraint_key`). Tombstoned vertices are
-    /// skipped. Called after [`L0Buffer::replay_mutations`] under the buffer's
-    /// write lock; the schema is already loaded on the `Writer`.
+    /// Only runs during WAL replay, where an earlier version committed the value
+    /// and it can no longer be refused. Live writes never reach this: they fail
+    /// in the validation and coercion guards.
+    ///
+    /// Nulling is deliberate and is the only safe option, since refusing the
+    /// value would leave the buffer permanently unflushable (#137). But it
+    /// *destroys data*, and a `warn!` is the weakest possible record of that:
+    /// greppable if someone thinks to look, invisible otherwise. It is counted
+    /// too, so a recovery that discarded values is visible without reading the
+    /// log (#233).
+    fn null_replayed_unstorable_values(&self, l0_guard: &mut L0Buffer) {
+        let schema = self.schema_manager.schema();
+        let L0Buffer {
+            vertex_properties,
+            vertex_labels,
+            edge_properties,
+            edge_types,
+            ..
+        } = l0_guard;
+        for (vid, props) in vertex_properties.iter_mut() {
+            for label in vertex_labels.get(vid).into_iter().flatten() {
+                let declared = schema.label_properties(label);
+                null_unstorable(declared, label, props, "vertex", vid.as_u64());
+            }
+        }
+        for (eid, props) in edge_properties.iter_mut() {
+            if let Some(type_name) = edge_types.get(eid) {
+                let declared = schema.properties.get(type_name);
+                null_unstorable(declared, type_name, props, "edge", eid.as_u64());
+            }
+        }
+    }
+
+    /// Record the UNIQUE and NODE KEY keys of every live row of a buffer whose
+    /// rows did not go through the write paths: a replayed one, or a
+    /// transaction's when a constraint was declared while it was open.
+    ///
+    /// Without it, a key that lives only in the WAL would be invisible to the
+    /// probe after recovery (Bug #9 Mechanism B).
     fn rebuild_constraint_index(&self, l0_guard: &mut L0Buffer) {
         let schema = self.schema_manager.schema();
-        // Collect entries first to avoid borrowing `vertex_properties`
-        // immutably while mutating `constraint_index` through the same guard.
-        let mut keys: Vec<(Vec<u8>, Vid)> = Vec::new();
-        for (&vid, props) in &l0_guard.vertex_properties {
-            if l0_guard.vertex_tombstones.contains(&vid) {
-                continue;
-            }
-            let Some(labels) = l0_guard.vertex_labels.get(&vid) else {
-                continue;
-            };
-            for label in labels {
-                for constraint in &schema.constraints {
-                    if !constraint.enabled {
-                        continue;
-                    }
-                    let ConstraintTarget::Label(l) = &constraint.target else {
-                        continue;
-                    };
-                    if l != label {
-                        continue;
-                    }
-                    // Rebuild keys for both Unique and NodeKey (uniqueness half).
-                    let Some(unique_props) = constraint.constraint_type.unique_properties() else {
-                        continue;
-                    };
-                    let mut key_values = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = props.get(prop) {
-                            key_values.push((prop.clone(), val.clone()));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        keys.push((serialize_constraint_key(label, &key_values), vid));
-                    }
-                }
-            }
+        // Collected first: the rows are borrowed from the buffer the slots go
+        // into.
+        let vertices: Vec<(Vid, Vec<KeySlot>)> = l0_guard
+            .vertex_properties
+            .iter()
+            .filter(|(vid, _)| !l0_guard.vertex_tombstones.contains(vid))
+            .filter_map(|(vid, props)| {
+                let labels = l0_guard.vertex_labels.get(vid)?;
+                Some((*vid, vertex_key_slots(&schema, labels, props)))
+            })
+            .collect();
+        let edges: Vec<(Eid, Vec<KeySlot>)> = l0_guard
+            .edge_properties
+            .iter()
+            .filter(|(eid, _)| !l0_guard.tombstones.contains_key(eid))
+            .filter_map(|(eid, props)| {
+                let edge_type = l0_guard.edge_types.get(eid)?;
+                Some((
+                    *eid,
+                    key_slots(&schema, Owner::EdgeType(edge_type), Some(props)),
+                ))
+            })
+            .collect();
+        for (vid, slots) in vertices {
+            l0_guard.record_vertex_keys(vid, slots);
         }
-        for (key, vid) in keys {
-            l0_guard.insert_constraint_key(key, vid);
-        }
-
-        // Same rebuild for edge unique/nodekey keys: `replay_mutations` restores
-        // edge properties/types but never repopulates `edge_constraint_index`, so
-        // a WAL-committed-but-unflushed unique edge key would otherwise be invisible
-        // to the edge full-horizon probe after recovery (edge counterpart of Bug #9
-        // Mechanism B).
-        let mut edge_keys: Vec<(Vec<u8>, Eid)> = Vec::new();
-        for (&eid, props) in &l0_guard.edge_properties {
-            if l0_guard.tombstones.contains_key(&eid) {
-                continue;
-            }
-            let Some(edge_type) = l0_guard.edge_types.get(&eid) else {
-                continue;
-            };
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                let ConstraintTarget::EdgeType(t) = &constraint.target else {
-                    continue;
-                };
-                if t != edge_type {
-                    continue;
-                }
-                let Some(unique_props) = constraint.constraint_type.unique_properties() else {
-                    continue;
-                };
-                let mut key_values = Vec::new();
-                let mut all_present = true;
-                for prop in unique_props {
-                    match props.get(prop) {
-                        Some(val) if !val.is_null() => key_values.push((prop.clone(), val.clone())),
-                        _ => {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                }
-                if all_present && !key_values.is_empty() {
-                    edge_keys.push((serialize_constraint_key(edge_type, &key_values), eid));
-                }
-            }
-        }
-        for (key, eid) in edge_keys {
-            l0_guard.insert_edge_constraint_key(key, eid);
+        for (eid, slots) in edges {
+            l0_guard.record_edge_keys(eid, slots);
         }
     }
 
@@ -1726,6 +2167,71 @@ impl Writer {
         self.xervo_runtime.get().cloned()
     }
 
+    /// Installs the evaluator of generated columns, exactly once.
+    ///
+    /// Without one, a write to a label that has such a column fails.
+    ///
+    /// # Errors
+    ///
+    /// An evaluator is installed already.
+    pub fn set_generated_columns(&self, evaluator: Arc<dyn GeneratedColumns>) -> Result<()> {
+        self.generated_columns
+            .set(evaluator)
+            .map_err(|_| anyhow!("the generated column evaluator is already set"))
+    }
+
+    /// Sets every generated column that `labels` declare in each of `rows`.
+    ///
+    /// Computed from the row's other properties and stored in the declared
+    /// form, a null included, so no older value is left. Every vertex write
+    /// path of this writer calls it, and the bulk writer.
+    ///
+    /// # Errors
+    ///
+    /// An expression fails for a row, its value does not fit the column, or no
+    /// evaluator is installed.
+    pub fn fill_generated_columns(&self, labels: &[String], rows: &mut [Properties]) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        for label in labels {
+            // In name order, so that a row with two failures always reports
+            // the same one.
+            let columns: BTreeMap<&str, &str> = schema
+                .label_properties(label)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, meta)| {
+                    Some((name.as_str(), meta.generation_expression.as_deref()?))
+                })
+                .collect();
+            if columns.is_empty() {
+                continue;
+            }
+            let evaluator = self.generated_columns.get().ok_or_else(|| {
+                anyhow!("label '{label}' has generated columns, and nothing computes them here")
+            })?;
+            for row in rows.iter_mut() {
+                let mut computed = Properties::with_capacity(columns.len());
+                for (name, expression) in &columns {
+                    let value = evaluator
+                        .compute(expression, row)
+                        .with_context(|| format!("generated column of ({expression})"))?;
+                    computed.insert((*name).to_owned(), value);
+                }
+                Self::put_in_declared_form(&schema, [label.as_str()], &mut computed)?;
+                row.extend(computed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a vertex of `label` has columns computed when it is written.
+    fn fills_columns_of(schema: &uni_common::core::schema::Schema, label: &str) -> bool {
+        schema
+            .label_properties(label)
+            .is_some_and(|props| props.values().any(|m| m.generation_expression.is_some()))
+            || !crate::storage::muvera_index::fde_specs_for_label(schema, label).is_empty()
+    }
+
     /// Create a new empty L0 buffer for transaction-scoped mutations.
     ///
     /// Only reads the current version — no exclusive lock required on Writer.
@@ -1735,9 +2241,14 @@ impl Writer {
         let current_version = self.l0_manager.get_current().read().current_version;
         // Transaction mutations are logged to WAL at COMMIT time, not during the transaction.
         let mut buf = L0Buffer::new(current_version, None);
+        // First, so that it is no newer than anything read or stamped below.
+        buf.state_seen = Some(self.storage.store_states().seen());
         // The schema its statements validate against; see
         // `revalidate_declared_properties`.
         buf.validated_schema_version = Some(self.schema_manager.schema().schema_version);
+        // Whether SSI is on or not: a constraint holds either way, and an edge
+        // needs its vertices.
+        buf.loads_seen = Some(self.load_keys.watch());
         // SSI: stamp the OCC read sequence at begin so commit can detect any
         // transaction that committed since. Gated on the runtime `ssi_enabled`
         // toggle — when off, `occ_read_set` stays `None` and every downstream
@@ -1788,34 +2299,18 @@ impl Writer {
     /// Must run under `flush_lock` so the overlay cannot change before the
     /// merge, and BEFORE the durable WAL flush (see the call site).
     fn validate_edge_endpoints_overlay(&self, tx_l0: &L0Buffer) -> Result<()> {
-        let chain = self.l0_manager.get_pending_flush();
-        let current = self.l0_manager.get_current();
+        let chain = self.l0_manager.chain(None);
+        let deleted_in = |l0: &L0Buffer, vid: &Vid| {
+            if l0.vertex_properties.contains_key(vid) {
+                Some(false)
+            } else {
+                l0.vertex_tombstones.contains(vid).then_some(true)
+            }
+        };
         let effectively_deleted = |vid: &Vid| -> bool {
-            if tx_l0.vertex_properties.contains_key(vid) {
-                return false;
-            }
-            if tx_l0.vertex_tombstones.contains(vid) {
-                return true;
-            }
-            {
-                let cur = current.read();
-                if cur.vertex_properties.contains_key(vid) {
-                    return false;
-                }
-                if cur.vertex_tombstones.contains(vid) {
-                    return true;
-                }
-            }
-            for frozen in chain.iter().rev() {
-                let g = frozen.read();
-                if g.vertex_properties.contains_key(vid) {
-                    return false;
-                }
-                if g.vertex_tombstones.contains(vid) {
-                    return true;
-                }
-            }
-            false
+            deleted_in(tx_l0, vid)
+                .or_else(|| chain.find(|l0| deleted_in(l0, vid)))
+                .unwrap_or(false)
         };
         for (eid, (src_vid, dst_vid, _etype)) in &tx_l0.edge_endpoints {
             if tx_l0.tombstones.contains_key(eid) {
@@ -1842,18 +2337,22 @@ impl Writer {
     /// Seed `main_l0` (the current buffer) with the newest pending-overlay
     /// value for each CRDT property the transaction writes, so the commit
     /// merge MERGES against the committed CRDT state instead of shadowing it
-    /// (the carve-out lets concurrent CRDT writers commit on the assumption
-    /// that the merge sees the committed value — true only while that value
-    /// lives in current, not mid-flush on `pending_flush`). No-op when
-    /// nothing is pending or the property already exists in current. Vertex
-    /// properties only, mirroring the carve-out itself.
+    /// (that state lives mid-flush on `pending_flush`, not in current). For
+    /// vertices the OCC carve-out lets concurrent CRDT writers commit on that
+    /// assumption; for edges it matters without conflict detection. No-op when
+    /// nothing is pending or the property already exists in current.
     fn seed_crdt_state_from_chain(&self, tx_l0: &L0Buffer, main_l0: &mut L0Buffer) {
         let chain = self.l0_manager.get_pending_flush();
         if chain.is_empty() {
             return;
         }
+        // Not a property the transaction removed first: its value starts from
+        // empty.
         for (vid, props) in &tx_l0.vertex_properties {
-            Self::seed_crdt_props(&chain, *vid, props, main_l0);
+            Self::seed_crdt_props(&chain, *vid, props, &tx_l0.vertex_removals, main_l0);
+        }
+        for (eid, props) in &tx_l0.edge_properties {
+            Self::seed_edge_crdt_props(&chain, *eid, props, &tx_l0.edge_removals, main_l0);
         }
     }
 
@@ -1862,37 +2361,76 @@ impl Writer {
     /// into the current buffer directly and has the same shadowing hazard
     /// during a flush window.
     fn seed_crdt_props(
-        chain: &[Arc<RwLock<L0Buffer>>],
+        chain: &PendingBuffers,
         vid: Vid,
         props: &Properties,
+        removals: &Removals<Vid>,
         target: &mut L0Buffer,
     ) {
-        for (key, value) in props {
-            if crate::runtime::l0::try_as_crdt(value).is_none() {
-                continue;
+        let seeds = Self::pending_crdt_state(props, target.vertex_properties.get(&vid), |key| {
+            if removals.contains(vid, key) {
+                return None;
             }
-            if target
+            Self::newest_in_chain(chain, |l0| {
+                l0.vertex_properties.get(&vid).and_then(|p| p.get(key))
+            })
+        });
+        if !seeds.is_empty() {
+            target
                 .vertex_properties
-                .get(&vid)
-                .is_some_and(|p| p.contains_key(key))
-            {
-                continue;
-            }
-            // Newest generation first: the first hit is the live state.
-            for frozen in chain.iter().rev() {
-                let g = frozen.read();
-                if let Some(v) = g.vertex_properties.get(&vid).and_then(|p| p.get(key)) {
-                    if crate::runtime::l0::try_as_crdt(v).is_some() {
-                        target
-                            .vertex_properties
-                            .entry(vid)
-                            .or_default()
-                            .insert(key.clone(), v.clone());
-                    }
-                    break;
-                }
-            }
+                .entry(vid)
+                .or_default()
+                .extend(seeds);
         }
+    }
+
+    /// Per-edge form of [`Self::seed_crdt_props`].
+    fn seed_edge_crdt_props(
+        chain: &PendingBuffers,
+        eid: Eid,
+        props: &Properties,
+        removals: &Removals<Eid>,
+        target: &mut L0Buffer,
+    ) {
+        let seeds = Self::pending_crdt_state(props, target.edge_properties.get(&eid), |key| {
+            if removals.contains(eid, key) {
+                return None;
+            }
+            Self::newest_in_chain(chain, |l0| {
+                l0.edge_properties.get(&eid).and_then(|p| p.get(key))
+            })
+        });
+        if !seeds.is_empty() {
+            target.edge_properties.entry(eid).or_default().extend(seeds);
+        }
+    }
+
+    /// The CRDT values of `written` that `current` lacks and `newest` finds.
+    fn pending_crdt_state(
+        written: &Properties,
+        current: Option<&Properties>,
+        newest: impl Fn(&str) -> Option<Value>,
+    ) -> Vec<(String, Value)> {
+        written
+            .iter()
+            .filter(|(key, value)| {
+                crate::runtime::l0::try_as_crdt(value).is_some()
+                    && !current.is_some_and(|p| p.contains_key(*key))
+            })
+            .filter_map(|(key, _)| {
+                newest(key)
+                    .filter(|v| crate::runtime::l0::try_as_crdt(v).is_some())
+                    .map(|v| (key.clone(), v))
+            })
+            .collect()
+    }
+
+    /// The value `get` finds in the newest buffer of `chain` that has one.
+    fn newest_in_chain(
+        chain: &PendingBuffers,
+        get: impl Fn(&L0Buffer) -> Option<&Value>,
+    ) -> Option<Value> {
+        chain.newest_first().find_map(|l0| get(&l0.read()).cloned())
     }
 
     /// Commit an externally-owned transaction L0 buffer.
@@ -2009,6 +2547,22 @@ impl Writer {
         // unless built with `--features failpoints`. (See ssi_resilience tests.)
         fail::fail_point!("commit::after-flush-lock");
 
+        // The flush lock keeps a restore out from here on. One since this
+        // transaction began took away what it read and what it writes to:
+        // with SSI off, or for a transaction begun while the restore waited,
+        // nothing else would notice.
+        let seen = tx_l0_arc.read().state_seen.clone();
+        if let Some(seen) = seen {
+            seen.check()?;
+        }
+
+        // The keys and edges of a bulk load that is being published, or became
+        // visible since this transaction began, are in no buffer; and an edge
+        // and the deletion of its vertex exclude each other. Checked with SSI
+        // off too: an edge must not lose its vertex, nor a delete take along
+        // an edge it never saw. Like the checks below, before any WAL write.
+        self.load_keys.check_commit(&tx_l0_arc.read())?;
+
         // SSI: optimistic conflict detection. This MUST run before any WAL
         // write — `flush_wal()` below is the durable commit point and the WAL
         // has no abort marker, so aborting after it would resurrect this
@@ -2071,70 +2625,34 @@ impl Writer {
             // Lance write completes (the Bug #9A window, here at the
             // commit-time layer) — so every check walks [current, pending…].
             {
-                let pending = self.l0_manager.get_pending_flush();
-                let main_l0 = self.l0_manager.get_current();
-                let overlay: Vec<Arc<RwLock<L0Buffer>>> =
-                    std::iter::once(main_l0).chain(pending).collect();
+                let overlay = self.l0_manager.chain(None);
 
                 // SSI / serializable MERGE: abort if a concurrent transaction has
                 // already committed a row with one of this transaction's unique
                 // keys. Commits serialize here, so this closes the race window
                 // left by the per-insert check. (Empty index → no iterations.)
+                // A holder that this transaction itself moved off the key, or
+                // deleted, does not count.
+                let taken = |what: &str| {
+                    metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
+                    anyhow::Error::new(uni_common::UniError::ConstraintConflict {
+                        message: format!("{what} already committed by a concurrent transaction"),
+                    })
+                };
                 for (key, vid) in &tx_l0.constraint_index {
                     if overlay
-                        .iter()
-                        .any(|b| b.read().has_constraint_key(key, *vid))
+                        .key_holder(key, *vid)
+                        .is_some_and(|holder| !tx_l0.vertex_gave_up_key(key, holder))
                     {
-                        metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
-                        return Err(anyhow::Error::new(
-                            uni_common::UniError::ConstraintConflict {
-                                message: "unique key already committed by a concurrent \
-                                          transaction"
-                                    .to_string(),
-                            },
-                        ));
+                        return Err(taken("unique key"));
                     }
                 }
-
-                // Same serializable guard for edge unique/nodekey keys: abort if a
-                // concurrent transaction committed an edge with one of this
-                // transaction's edge unique keys. (Empty index → no iterations.)
                 for (key, eid) in &tx_l0.edge_constraint_index {
                     if overlay
-                        .iter()
-                        .any(|b| b.read().has_edge_constraint_key(key, *eid))
+                        .edge_key_holder(key, *eid)
+                        .is_some_and(|holder| !tx_l0.edge_gave_up_key(key, holder))
                     {
-                        metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
-                        return Err(anyhow::Error::new(
-                            uni_common::UniError::ConstraintConflict {
-                                message: "unique edge key already committed by a concurrent \
-                                          transaction"
-                                    .to_string(),
-                            },
-                        ));
-                    }
-                }
-
-                // Implicit MERGE phantom guard: a `MERGE` that *created* a node
-                // registered its (label, key-props) here even with no declared
-                // UNIQUE constraint. If a concurrent transaction already committed
-                // the same MERGE key, abort retriably so the two converge to one
-                // node on retry (the loser's MATCH then finds the committed row).
-                // Only MERGE-creates register keys, so a plain CREATE of the same
-                // properties never lands here. (Empty index → no iterations.)
-                for (key, vid) in &tx_l0.merge_guard_index {
-                    if overlay
-                        .iter()
-                        .any(|b| b.read().has_merge_guard_key(key, *vid))
-                    {
-                        metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
-                        return Err(anyhow::Error::new(
-                            uni_common::UniError::ConstraintConflict {
-                                message: "MERGE key already committed by a concurrent \
-                                          transaction"
-                                    .to_string(),
-                            },
-                        ));
+                        return Err(taken("unique edge key"));
                     }
                 }
 
@@ -2142,9 +2660,15 @@ impl Writer {
                 // check ran against an older main L0; re-probe the committed
                 // index here, where commits serialize.
                 for (ext_id, vid) in &tx_l0.extid_index {
-                    let taken = overlay.iter().any(|b| {
-                        matches!(b.read().extid_index.get(ext_id), Some(&owner) if owner != *vid)
-                    });
+                    let holds = |owner: &Vid| {
+                        *owner != *vid
+                            && !tx_l0.vertex_tombstones.contains(owner)
+                            && !tx_l0.vertex_properties.contains_key(owner)
+                            && overlay.ext_id_verdict(*owner, ext_id) != Some(false)
+                    };
+                    let taken = overlay
+                        .newest_first()
+                        .any(|b| b.read().extid_index.get(ext_id).is_some_and(holds));
                     if taken {
                         metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
                         return Err(anyhow::Error::new(
@@ -2165,7 +2689,7 @@ impl Writer {
                 // (Checked against every overlay buffer: conservative if an old
                 // generation held a different variant that a newer commit already
                 // replaced, but an abort+retry is always sound.)
-                for buf in &overlay {
+                for buf in overlay.newest_first() {
                     if let Some(conflict) =
                         crate::runtime::occ::crdt_carveout_overwrite(&tx_l0, &buf.read())
                     {
@@ -2182,6 +2706,26 @@ impl Writer {
         } else {
             None
         };
+
+        // A CRDT value merges with what it finds, but one built on a state that
+        // a concurrent commit removed would bring that state back. Checked with
+        // conflict detection off too: nothing else separates the two there.
+        {
+            let tx_l0 = tx_l0_arc.read();
+            if let Some(what) = self
+                .l0_manager
+                .chain(None)
+                .find(|l0| crate::runtime::occ::built_on_removed_state(&tx_l0, l0))
+            {
+                metrics::counter!("uni_ssi_crdt_aborts_total").increment(1);
+                return Err(uni_common::UniError::SerializationConflict {
+                    message: format!(
+                        "{what} was removed by a concurrent transaction after this one read it"
+                    ),
+                }
+                .into());
+            }
+        }
 
         // Issue #77: an edge whose endpoint is effectively deleted makes the
         // merge below bail. That bail MUST happen before the durable WAL flush —
@@ -2215,9 +2759,16 @@ impl Writer {
                 .validated_schema_version
                 .is_some_and(|v| v != schema.schema_version);
             if stale {
-                let mut tx_l0 = tx_l0_arc.write();
-                self.revalidate_declared_properties(&mut tx_l0, &schema)?;
-                tx_l0.validated_schema_version = Some(schema.schema_version);
+                {
+                    let mut tx_l0 = tx_l0_arc.write();
+                    self.revalidate_declared_properties(&mut tx_l0, &schema)?;
+                    // Keys of constraints declared while the transaction was
+                    // open, so its own rows are probed against each other and
+                    // the merged buffer carries them for later writes.
+                    self.rebuild_constraint_index(&mut tx_l0);
+                }
+                self.revalidate_constraints(&tx_l0_arc).await?;
+                tx_l0_arc.write().validated_schema_version = Some(schema.schema_version);
             }
         }
 
@@ -2228,6 +2779,7 @@ impl Writer {
 
         // 1. Write transaction mutations to WAL BEFORE merging into main L0
         // This ensures durability before visibility.
+        let mut commit_ticket = None;
         {
             let tx_l0 = tx_l0_arc.read();
             let main_l0_arc = self.l0_manager.get_current();
@@ -2255,6 +2807,19 @@ impl Writer {
                 for (vid, properties) in &tx_l0.vertex_properties {
                     if !tx_l0.vertex_tombstones.contains(vid) {
                         let labels = tx_l0.vertex_labels.get(vid).cloned().unwrap_or_default();
+                        // Removed, then written again: the removal is a record
+                        // of its own, or replay would merge the new value with
+                        // the state it replaced.
+                        let refilled = tx_l0.vertex_removals.refilled(*vid, properties);
+                        if !refilled.is_empty() {
+                            pending.push(crate::runtime::wal::Mutation::InsertVertex {
+                                vid: *vid,
+                                properties: nulls_of(&refilled),
+                                labels: labels.clone(),
+                                created_at: tx_l0.vertex_created_at.get(vid).copied(),
+                                updated_at: tx_l0.vertex_updated_at.get(vid).copied(),
+                            });
+                        }
                         pending.push(crate::runtime::wal::Mutation::InsertVertex {
                             vid: *vid,
                             properties: properties.clone(),
@@ -2308,6 +2873,20 @@ impl Writer {
                             tx_l0.edge_properties.get(eid).cloned().unwrap_or_default();
                         let version = tx_l0.edge_versions.get(eid).copied().unwrap_or(0);
                         let edge_type_name = tx_l0.edge_types.get(eid).cloned();
+                        let refilled = tx_l0.edge_removals.refilled(*eid, &properties);
+                        if !refilled.is_empty() {
+                            pending.push(crate::runtime::wal::Mutation::InsertEdge {
+                                src_vid: *src_vid,
+                                dst_vid: *dst_vid,
+                                edge_type: *edge_type,
+                                eid: *eid,
+                                version,
+                                properties: nulls_of(&refilled),
+                                edge_type_name: edge_type_name.clone(),
+                                created_at: tx_l0.edge_created_at.get(eid).copied(),
+                                updated_at: tx_l0.edge_updated_at.get(eid).copied(),
+                            });
+                        }
                         pending.push(crate::runtime::wal::Mutation::InsertEdge {
                             src_vid: *src_vid,
                             dst_vid: *dst_vid,
@@ -2338,12 +2917,18 @@ impl Writer {
                         });
                     }
                 }
-                wal.append_commit(pending)?;
+                commit_ticket = Some((Arc::clone(wal), wal.append_commit(pending)?));
             }
         }
 
-        // 2. Flush WAL to durable storage - THIS IS THE COMMIT POINT
-        let wal_lsn = self.flush_wal().await?;
+        // 2. Flush WAL to durable storage - THIS IS THE COMMIT POINT. The
+        // answer is this commit's own (`flush_commit`): if the flush fails its
+        // mutations are dropped from the WAL buffer, so a later flush cannot
+        // make durable a commit this call reports as failed (#366).
+        let wal_lsn = match commit_ticket {
+            Some((wal, ticket)) => wal.flush_commit(ticket).await?,
+            None => self.flush_wal().await?,
+        };
 
         // Crash-recovery seam: the WAL is durable but main L0 has NOT merged.
         // A crash here must RECOVER the transaction on replay (it is committed),
@@ -2365,7 +2950,7 @@ impl Writer {
         }
 
         // 3. Merge into main L0 and make visible
-        let version = {
+        let (version, committed_edge_types) = {
             // Write-lock the tx buffer: `merge_take` moves its property maps
             // into main L0 instead of cloning them. The commit consumes the
             // transaction, so the drained maps are never observed afterwards;
@@ -2385,6 +2970,8 @@ impl Writer {
             // lacks, so the merge below merges instead of replaces.
             self.seed_crdt_state_from_chain(&tx_l0, &mut main_l0);
             let cascaded = main_l0.merge_take(&mut tx_l0)?;
+            // The merge leaves the keys, edges and deletions in place.
+            self.load_keys.committed(&tx_l0);
             // Edges cascaded off a deleted vertex that live in MAIN L0 — the
             // transaction never touched them, so the tx-scoped mirror below
             // cannot see them.
@@ -2394,8 +2981,13 @@ impl Writer {
             self.mirror_edges_into_adjacency(&tx_l0, &main_l0, main_l0.current_version);
             // This commit's version: read under the buffer's write lock, so no
             // other commit (or bulk-version reservation) interleaves.
-            main_l0.current_version
+            (main_l0.current_version, schemaless_edge_types_of(&tx_l0))
         };
+        // Edges of these types are committed now, so their names are no
+        // longer provisional and the commit's catalog save writes them. Done
+        // outside the buffer locks: the schema lock is never taken under them.
+        self.schema_manager
+            .publish_schemaless_edge_types(&committed_edge_types);
         // Commit order is fixed here, under `flush_lock`: the announcement
         // order follows it whatever the post-commit work does.
         // The ticket carries the commit's WAL LSN: releasing it raises the
@@ -2587,158 +3179,85 @@ impl Writer {
         l0.write().mutation_stats.properties_removed += count;
     }
 
-    /// Validates vertex constraints for the given properties.
-    /// In the new design, label is passed as a parameter since VID no longer embeds label.
-    async fn validate_vertex_constraints_for_label(
-        &self,
-        vid: Vid,
-        properties: &Properties,
-        label: &str,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        self.validate_vertex_constraints_for_label_impl(vid, properties, label, tx_l0)
-            .await
+    /// Count `n` labels a statement added to `vid`, in the buffer it wrote to.
+    pub fn track_labels_added(&self, vid: Vid, n: usize, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) {
+        self.resolve_l0(tx_l0).write().record_labels_added(vid, n);
     }
 
-    async fn validate_vertex_constraints_for_label_impl(
-        &self,
-        vid: Vid,
-        properties: &Properties,
-        label: &str,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        let schema = self.schema_manager.schema();
+    /// Count `n` labels a statement removed from `vid`, in the buffer it wrote
+    /// to.
+    pub fn track_labels_removed(&self, vid: Vid, n: usize, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) {
+        self.resolve_l0(tx_l0).write().record_labels_removed(vid, n);
+    }
 
-        {
-            // 1. Check NOT NULL constraints (from Property definitions).
-            if let Some(props_meta) = schema.properties.get(label) {
-                for (prop_name, meta) in props_meta {
-                    let present = properties.get(prop_name);
+    /// Enters a bulk load, so that it and the commits beside it cannot both
+    /// store one key, or join a vertex and delete it; see
+    /// [`load_keys`](crate::runtime::load_keys).
+    #[must_use]
+    pub fn open_load(&self) -> crate::runtime::load_keys::LoadEntry {
+        self.load_keys.open()
+    }
 
-                    // Declared vector/multi-vector columns: enforce dimensions here so
-                    // writes that bypass the Cypher coercion guard (python bulk insert,
-                    // auto-embed output) can't smuggle in a wrong-length vector that the
-                    // Arrow converters would otherwise null at flush (issue #137).
-                    if let Some(value) = present
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch: property '{}.{}': {}",
-                            label,
-                            prop_name,
-                            e
-                        ));
-                    }
+    /// Reserves a load's keys just before its commit point. Until
+    /// [`LoadEntry::shown`](crate::runtime::load_keys::LoadEntry::shown) or
+    /// [`LoadEntry::withdraw`](crate::runtime::load_keys::LoadEntry::withdraw),
+    /// a transaction or a load that holds one of them cannot commit, nor a
+    /// transaction that deletes a vertex the load's edges join.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::ConstraintConflict` when another commit took one of the keys
+    /// after the load checked them, `UniError::SerializationConflict` when one
+    /// deleted such a vertex.
+    pub async fn claim_load(&self, load: &crate::runtime::load_keys::LoadEntry) -> Result<()> {
+        // A transaction checks the claims, merges and records its keys under
+        // this lock, so none is between two of the three.
+        let _serialized = self.flush_lock.lock().await;
+        Ok(self.load_keys.claim(load)?)
+    }
 
-                    if !meta.nullable && present.is_none_or(|v| v.is_null()) {
-                        log::warn!(
-                            "Constraint violation: Property '{}' cannot be null for label '{}'",
-                            prop_name,
-                            label
-                        );
-                        return Err(anyhow!(
-                            "Constraint violation: Property '{}' cannot be null",
-                            prop_name
-                        ));
-                    }
-                }
-            }
+    /// Starts watching for bulk loads again, for a transaction that moves its
+    /// begin to now.
+    #[must_use]
+    pub fn watch_loads(&self) -> Arc<crate::runtime::load_keys::LoadsSeen> {
+        self.load_keys.watch()
+    }
 
-            // 2. Check Explicit Constraints (Unique, Check, etc.)
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                match &constraint.target {
-                    ConstraintTarget::Label(l) if l == label => {}
-                    _ => continue,
-                }
-
-                match &constraint.constraint_type {
-                    ConstraintType::Unique {
-                        properties: unique_props,
-                    } => {
-                        // Support single and multi-property unique constraints
-                        if !unique_props.is_empty() {
-                            let mut key_values = Vec::new();
-                            let mut missing = false;
-                            for prop in unique_props {
-                                if let Some(val) = properties.get(prop) {
-                                    key_values.push((prop.clone(), val.clone()));
-                                } else {
-                                    missing = true; // Can't enforce if property missing (partial update?)
-                                    // For INSERT, missing means null?
-                                    // If property is nullable, unique constraint typically allows multiple nulls or ignores?
-                                    // For now, only check if ALL keys are present
-                                }
-                            }
-
-                            if !missing {
-                                self.check_unique_constraint_multi(label, &key_values, vid, tx_l0)
-                                    .await?;
-                            }
-                        }
-                    }
-                    ConstraintType::Exists { property } => {
-                        if properties.get(property).is_none_or(|v| v.is_null()) {
-                            log::warn!(
-                                "Constraint violation: Property '{}' must exist for label '{}'",
-                                property,
-                                label
-                            );
-                            return Err(anyhow!(
-                                "Constraint violation: Property '{}' must exist",
-                                property
-                            ));
-                        }
-                    }
-                    ConstraintType::Check { expression } => {
-                        if !uni_common::core::check_constraint::evaluate(expression, properties)? {
-                            return Err(anyhow!(
-                                "CHECK constraint '{}' violated: expression '{}' evaluated to false",
-                                constraint.name,
-                                expression
-                            ));
-                        }
-                    }
-                    ConstraintType::NodeKey {
-                        properties: key_props,
-                    } => {
-                        // Node key = composite uniqueness + NOT NULL on every key
-                        // property. Unlike `Unique` (which skips enforcement when a
-                        // key property is absent), a missing/null key property is
-                        // itself a violation.
-                        if !key_props.is_empty() {
-                            let mut key_values = Vec::with_capacity(key_props.len());
-                            for prop in key_props {
-                                match properties.get(prop) {
-                                    Some(val) if !val.is_null() => {
-                                        key_values.push((prop.clone(), val.clone()));
-                                    }
-                                    _ => {
-                                        return Err(anyhow!(
-                                            "Node key constraint '{}' violated: property '{}' must exist and be non-null for label '{}'",
-                                            constraint.name,
-                                            prop,
-                                            label
-                                        ));
-                                    }
-                                }
-                            }
-                            self.check_unique_constraint_multi(label, &key_values, vid, tx_l0)
-                                .await?;
-                        }
-                    }
-                    _ => {
-                        return Err(anyhow!("Unsupported constraint type"));
-                    }
-                }
-            }
+    /// The probe for keys and `ext_id`s other entities hold, over what a write
+    /// in `tx_l0` (or outside a transaction) can see.
+    #[must_use]
+    pub fn horizon_probe(&self, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) -> HorizonProbe {
+        let properties = self.property_manager.clone().unwrap_or_else(|| {
+            Arc::new(PropertyManager::new(
+                self.storage.clone(),
+                self.schema_manager.clone(),
+                0,
+            ))
+        });
+        HorizonProbe {
+            storage: Arc::clone(&self.storage),
+            properties,
+            schema: self.schema_manager.schema(),
+            chain: self.l0_manager.chain(tx_l0),
+            candidates: Arc::clone(self.l0_manager.key_candidates()),
         }
-        Ok(())
     }
 
-    /// Validates vertex constraints for a vertex with the given labels.
+    /// Scan the edge types with a UNIQUE or relationship-key constraint now, so
+    /// that the first write to one does not wait for it.
+    ///
+    /// Each type costs one pass over its stored edges and 16 bytes an edge; see
+    /// [`KeyCandidates`](crate::runtime::constraints::KeyCandidates).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the edges cannot be read.
+    pub async fn prepare_edge_keys(&self) -> Result<()> {
+        self.horizon_probe(None).prepare_edge_keys().await
+    }
+
+    /// Validates the constraints of one vertex row under every label it has.
+    ///
     /// Labels must be passed explicitly since the vertex may not yet be in L0.
     /// Unknown labels (not in schema) are skipped.
     async fn validate_vertex_constraints(
@@ -2748,570 +3267,81 @@ impl Writer {
         labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        check_property_names(properties, &self.schema_manager.schema())?;
         let schema = self.schema_manager.schema();
-
-        // Validate constraints only for known labels
+        let exclude = HashSet::from([vid.as_u64()]);
+        // Built for the first key met, since most rows have none.
+        let mut probe = None;
         for label in labels {
-            // Skip unknown labels (schemaless support)
-            if schema.get_label_case_insensitive(label).is_none() {
+            if schema.resolve_label(label).is_none() {
                 continue;
             }
-            self.validate_vertex_constraints_for_label(vid, properties, label, tx_l0)
-                .await?;
+            let owner = Owner::Label(label);
+            let keys = check_row(&schema, owner, properties, &|prop| {
+                self.filled_by_deferred_embedding(&schema, label, prop, properties)
+            })?;
+            if keys.is_empty() {
+                continue;
+            }
+            let keys: Vec<&RowKey> = keys.iter().collect();
+            let probe = probe.get_or_insert_with(|| self.horizon_probe(tx_l0));
+            if let Some((at, holder)) = probe.first_held_key(owner, &keys, &exclude).await? {
+                return Err(duplicate_key(
+                    &schema,
+                    owner,
+                    keys[at],
+                    &format!("vertex {holder}"),
+                    "",
+                ));
+            }
         }
-
-        // Check global ext_id uniqueness if ext_id is provided
         if let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str()) {
-            self.check_extid_globally_unique(ext_id, vid, tx_l0).await?;
+            let probe = probe.get_or_insert_with(|| self.horizon_probe(tx_l0));
+            if let Some((_, holder)) = probe.first_held_ext_id(&[ext_id], &exclude).await? {
+                return Err(constraint_violation(format!(
+                    "ext_id '{ext_id}' already exists (vertex {holder:?})"
+                )));
+            }
         }
-
         Ok(())
     }
 
-    /// Collect ext_ids and unique constraint keys from an iterator of vertex properties.
-    ///
-    /// Used to build a constraint key index from L0 buffers for batch validation.
-    fn collect_constraint_keys_from_properties<'a>(
-        properties_iter: impl Iterator<Item = &'a Properties>,
-        label: &str,
-        constraints: &[uni_common::core::schema::Constraint],
-        existing_keys: &mut HashMap<String, HashSet<String>>,
-        existing_extids: &mut HashSet<String>,
-    ) {
-        for props in properties_iter {
-            if let Some(ext_id) = props.get("ext_id").and_then(|v| v.as_str()) {
-                existing_extids.insert(ext_id.to_string());
-            }
-
-            for constraint in constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                if let ConstraintTarget::Label(l) = &constraint.target {
-                    if l != label {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-
-                // Collect keys for both Unique and NodeKey (uniqueness half).
-                if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                    let mut key_parts = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = props.get(prop) {
-                            key_parts.push(format!("{}:{}", prop, val));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        let key = key_parts.join("|");
-                        existing_keys
-                            .entry(constraint.name.clone())
-                            .or_default()
-                            .insert(key);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Records one batch row's composite constraint key, erroring if it
-    /// collides with an existing L0 key or with an earlier row in the batch.
-    ///
-    /// Shared by the `Unique` and `NodeKey` arms of
-    /// [`Writer::validate_vertex_batch_constraints`] — the two differ only in
-    /// how the key is built, not in how it is checked.
-    fn record_batch_constraint_key(
-        constraint_name: &str,
-        label: &str,
-        key: String,
-        idx: usize,
-        existing_keys: &HashMap<String, HashSet<String>>,
-        batch_keys: &mut HashMap<String, HashMap<String, usize>>,
-    ) -> Result<()> {
-        // Check against existing L0 keys
-        if let Some(keys) = existing_keys.get(constraint_name)
-            && keys.contains(&key)
-        {
-            return Err(anyhow!(
-                "Constraint violation at index {}: Duplicate composite key for label '{}' (constraint '{}')",
-                idx,
-                label,
-                constraint_name
-            ));
-        }
-
-        // Check for duplicates within batch
-        let batch_constraint_keys = batch_keys.entry(constraint_name.to_string()).or_default();
-        if let Some(first_idx) = batch_constraint_keys.get(&key) {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate key '{}' in batch at indices {} and {}",
-                key,
-                first_idx,
-                idx
-            ));
-        }
-        batch_constraint_keys.insert(key, idx);
-        Ok(())
-    }
-
-    /// Validates constraints for a batch of vertices efficiently.
-    ///
-    /// This method builds an in-memory index from L0 buffers ONCE instead of scanning
-    /// per vertex, reducing complexity from O(n²) to O(n) for bulk inserts.
-    ///
-    /// # Arguments
-    /// * `vids` - VIDs of vertices being inserted
-    /// * `properties_batch` - Properties for each vertex
-    /// * `label` - Label for all vertices (assumes single label for now)
-    ///
-    /// # Performance
-    /// For N vertices with unique constraints:
-    /// - Old approach: O(N²) - scan L0 buffer N times
-    /// - New approach: O(N) - scan L0 buffer once, build HashSet, check each vertex in O(1)
+    /// Validates the constraints of a batch of vertices that all carry
+    /// `labels`, with one probe per constraint for the whole batch.
     async fn validate_vertex_batch_constraints(
         &self,
         vids: &[Vid],
         properties_batch: &[Properties],
-        label: &str,
+        labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        if vids.len() != properties_batch.len() {
-            return Err(anyhow!("VID/properties length mismatch"));
-        }
         let schema = self.schema_manager.schema();
-        for properties in properties_batch {
-            check_property_names(properties, &schema)?;
+        let exclude: HashSet<u64> = vids.iter().map(|v| v.as_u64()).collect();
+        let mut batch = BatchCheck::new("at index");
+        for label in labels {
+            batch
+                .check_rows(
+                    &schema,
+                    Owner::Label(label),
+                    properties_batch.iter(),
+                    &self.horizon_probe(tx_l0),
+                    &exclude,
+                )
+                .await?;
         }
-
-        // 1. Validate NOT NULL constraints for each vertex
-        if let Some(props_meta) = schema.properties.get(label) {
-            for (idx, properties) in properties_batch.iter().enumerate() {
-                for (prop_name, meta) in props_meta {
-                    // Enforce declared vector dimensions on the batch path too — the
-                    // python bulk API reaches here without the Cypher guard (issue #137).
-                    if let Some(value) = properties.get(prop_name)
-                        && let Err(e) = meta.r#type.check_vector_dims(value)
-                    {
-                        return Err(anyhow!(
-                            "vector dimension mismatch at index {}: property '{}.{}': {}",
-                            idx,
-                            label,
-                            prop_name,
-                            e
-                        ));
-                    }
-                    if !meta.nullable && properties.get(prop_name).is_none_or(|v| v.is_null()) {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: Property '{}' cannot be null",
-                            idx,
-                            prop_name
-                        ));
-                    }
-                }
-            }
-        }
-
-        // 2. Build constraint key index from L0 buffers (ONCE for entire batch)
-        //
-        // From the transaction's own buffer, `current`, and the pending-flush
-        // buffers (rows rotated off `current` but not yet in Lance; skipping
-        // them left the Bug #9A window open). Only each vid's newest version
-        // counts: a pending buffer still holding a vid's old `ext_id` or key
-        // after a newer buffer changed or deleted it must not refuse a write
-        // that reuses the freed value. Pass one finds the buffer that decides
-        // each vid; pass two collects keys from those versions alone. One
-        // buffer lock is held at a time, as before.
-        let mut existing_keys: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut existing_extids: HashSet<String> = HashSet::new();
-        let l0_buffers = self.l0_buffers_newest_first(tx_l0);
-        // vid -> index of the buffer whose version of it is newest; `None`
-        // for a tombstone.
-        let mut decided_by: HashMap<Vid, Option<usize>> = HashMap::new();
-        for (i, l0) in l0_buffers.iter().enumerate() {
-            let guard = l0.read();
-            for vid in &guard.vertex_tombstones {
-                decided_by.entry(*vid).or_insert(None);
-            }
-            for vid in guard.vertex_properties.keys() {
-                decided_by.entry(*vid).or_insert(Some(i));
-            }
-        }
-        for (i, l0) in l0_buffers.iter().enumerate() {
-            let guard = l0.read();
-            Self::collect_constraint_keys_from_properties(
-                guard
-                    .vertex_properties
-                    .iter()
-                    .filter(|(vid, _)| decided_by.get(*vid) == Some(&Some(i)))
-                    .map(|(_, props)| props),
-                label,
-                &schema.constraints,
-                &mut existing_keys,
-                &mut existing_extids,
-            );
-        }
-
-        // 3. Check batch vertices against index AND check for duplicates within batch
-        let mut batch_keys: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        let mut batch_extids: HashMap<String, usize> = HashMap::new();
-
-        // Probe the main vertex table once for the whole batch rather than once
-        // per vertex (#220). Ordering is unchanged: the per-vertex checks below
-        // still run in index order and still report the first offending index,
-        // and the error semantics are those of the singular probe — an absent
-        // table is `Ok`, a failed scan is an error, because a uniqueness probe
-        // that reads as "no duplicate" on an I/O failure admits the duplicate
-        // it exists to reject (#233).
-        let flushed_extids = {
-            let wanted: Vec<String> = properties_batch
-                .iter()
-                .filter_map(|p| p.get("ext_id").and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
-            MainVertexDataset::find_by_ext_ids_counted(self.storage.backend(), &wanted, None, None)
-                .await?
-        };
-        let l0_newest_first = self.l0_buffers_newest_first(tx_l0);
-
-        for (idx, (_vid, properties)) in vids.iter().zip(properties_batch.iter()).enumerate() {
-            // Check ext_id uniqueness
-            if let Some(ext_id) = properties.get("ext_id").and_then(|v| v.as_str()) {
-                if existing_extids.contains(ext_id) {
-                    return Err(anyhow!(
-                        "Constraint violation at index {}: ext_id '{}' already exists",
-                        idx,
-                        ext_id
-                    ));
-                }
-                if let Some(first_idx) = batch_extids.get(ext_id) {
-                    return Err(anyhow!(
-                        "Constraint violation: ext_id '{}' duplicated in batch at indices {} and {}",
-                        ext_id,
-                        first_idx,
-                        idx
-                    ));
-                }
-                // Also check the main vertices table — the L0 scans above
-                // miss vertices already flushed to L1, so without this a
-                // batch insert (e.g. a fork promote onto primary) silently
-                // twins a duplicate ext_id instead of erroring. Mirrors the
-                // single-vertex `check_extid_globally_unique`.
-                // #233 Tier 1: this was `if let Ok(Some(..))`, so a failed
-                // probe read as "no duplicate" and the constraint admitted the
-                // very duplicate it exists to reject — silently, on an I/O
-                // error. `find_by_ext_id` already answers `Ok(None)` when the
-                // table is absent (see `main_vertex.rs`), so every `Err` here
-                // is a genuine failure with no benign case to absorb.
-                if let Some(found_vid) = flushed_extids.get(ext_id)
-                    && Self::l0_ext_id_verdict(&l0_newest_first, *found_vid, ext_id) != Some(false)
-                {
-                    return Err(anyhow!(
-                        "Constraint violation at index {}: ext_id '{}' already exists (vertex {:?})",
-                        idx,
-                        ext_id,
-                        found_vid
-                    ));
-                }
-                batch_extids.insert(ext_id.to_string(), idx);
-            }
-
-            // Check unique constraints
-            for constraint in &schema.constraints {
-                if !constraint.enabled {
-                    continue;
-                }
-                if let ConstraintTarget::Label(l) = &constraint.target {
-                    if l != label {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-
-                match &constraint.constraint_type {
-                    ConstraintType::Unique {
-                        properties: unique_props,
-                    } => {
-                        let mut key_parts = Vec::new();
-                        let mut all_present = true;
-                        for prop in unique_props {
-                            if let Some(val) = properties.get(prop) {
-                                key_parts.push(format!("{}:{}", prop, val));
-                            } else {
-                                all_present = false;
-                                break;
-                            }
-                        }
-
-                        // Unlike NodeKey, a missing key property is not a
-                        // violation for Unique — the row is simply skipped.
-                        if all_present {
-                            Self::record_batch_constraint_key(
-                                &constraint.name,
-                                label,
-                                key_parts.join("|"),
-                                idx,
-                                &existing_keys,
-                                &mut batch_keys,
-                            )?;
-                        }
-                    }
-                    ConstraintType::Exists { property }
-                        if properties.get(property).is_none_or(|v| v.is_null()) =>
-                    {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: Property '{}' must exist",
-                            idx,
-                            property
-                        ));
-                    }
-                    ConstraintType::Check { expression }
-                        if !uni_common::core::check_constraint::evaluate(
-                            expression, properties,
-                        )? =>
-                    {
-                        return Err(anyhow!(
-                            "Constraint violation at index {}: CHECK constraint '{}' violated",
-                            idx,
-                            constraint.name
-                        ));
-                    }
-                    ConstraintType::NodeKey {
-                        properties: key_props,
-                    } => {
-                        // NOT-NULL half: every key property must be present and
-                        // non-null (a missing key is a violation, unlike Unique).
-                        // Uniqueness half: same in-batch + L0 dedup as Unique.
-                        let mut key_parts = Vec::with_capacity(key_props.len());
-                        for prop in key_props {
-                            match properties.get(prop) {
-                                Some(val) if !val.is_null() => {
-                                    key_parts.push(format!("{}:{}", prop, val));
-                                }
-                                _ => {
-                                    return Err(anyhow!(
-                                        "Constraint violation at index {}: node key '{}' requires property '{}' to exist and be non-null",
-                                        idx,
-                                        constraint.name,
-                                        prop
-                                    ));
-                                }
-                            }
-                        }
-                        Self::record_batch_constraint_key(
-                            &constraint.name,
-                            label,
-                            key_parts.join("|"),
-                            idx,
-                            &existing_keys,
-                            &mut batch_keys,
-                        )?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 4. Check storage for unique constraints (can batch this into a single query)
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            if let ConstraintTarget::Label(l) = &constraint.target {
-                if l != label {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-
-            // Probe flushed storage for both Unique and NodeKey (uniqueness half).
-            if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                // Build compound OR filter for all batch vertices
-                let mut or_filters = Vec::new();
-                let mut batch_key_sets: Vec<Vec<(String, Value)>> = Vec::new();
-                for properties in properties_batch.iter() {
-                    let mut and_parts = Vec::new();
-                    let mut key_set = Vec::new();
-                    let mut all_present = true;
-                    for prop in unique_props {
-                        if let Some(val) = properties.get(prop) {
-                            let Some(scalar) = constraint_scalar(val) else {
-                                all_present = false;
-                                break;
-                            };
-                            and_parts.push(FilterExpr::equals(prop.as_str(), scalar));
-                            key_set.push((prop.clone(), val.clone()));
-                        } else {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if all_present {
-                        or_filters.push(FilterExpr::all(and_parts));
-                        batch_key_sets.push(key_set);
-                    }
-                }
-
-                #[cfg(feature = "lance-backend")]
-                if !or_filters.is_empty() {
-                    let filter = FilterExpr::all([
-                        FilterExpr::any_of(or_filters),
-                        FilterExpr::not_deleted(),
-                        FilterExpr::negate(FilterExpr::one_of(
-                            "_vid",
-                            vids.iter().map(|v| Scalar::UInt(v.as_u64())),
-                        )),
-                    ]);
-
-                    // Flushed rows matching a batch key are candidates, resolved
-                    // to their current values by `vertex_key_held`. A missing
-                    // table means nothing is flushed yet — the L0/pending/tx
-                    // checks above covered in-memory rows — and any backend
-                    // error aborts the write rather than failing open.
-                    let exclude: HashSet<Vid> = vids.iter().copied().collect();
-                    if self
-                        .vertex_key_held(
-                            label,
-                            Vec::new(),
-                            filter,
-                            &batch_key_sets,
-                            &exclude,
-                            tx_l0,
-                        )
-                        .await?
-                    {
-                        return Err(anyhow!(
-                            "Constraint violation: Duplicate composite key for label '{}' in storage (constraint '{}')",
-                            label,
-                            constraint.name
-                        ));
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        batch
+            .check_ext_ids(
+                properties_batch.iter(),
+                &self.horizon_probe(tx_l0),
+                &exclude,
+            )
+            .await
     }
 
-    /// Checks that ext_id is globally unique across all vertices.
-    ///
-    /// Searches L0 buffers (current, transaction, pending) and the main vertices table
-    /// to ensure no other vertex uses this ext_id.
+    /// Get vertex labels as a write in `tx_l0` sees them: the newest buffer
+    /// that knows the vertex answers, and storage when none does.
     ///
     /// # Errors
-    ///
-    /// Returns error if another vertex with the same ext_id exists.
-    async fn check_extid_globally_unique(
-        &self,
-        ext_id: &str,
-        current_vid: Vid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        // Check L0 buffers: transaction, current, and pending flush, newest
-        // first, which is the order `l0_ext_id_verdict` reads them in.
-        let l0_buffers_to_check = self.l0_buffers_newest_first(tx_l0);
-
-        for l0 in &l0_buffers_to_check {
-            // O(1) per buffer via the maintained `extid_index` (the previous
-            // full `vertex_properties` scan made constrained ingest O(n²)).
-            // A buffer's index is current only for that buffer: a newer one
-            // may have moved the vid off this `ext_id` or deleted it.
-            let hit = l0.read().extid_index.get(ext_id).copied();
-            if let Some(vid) = hit
-                && vid != current_vid
-                && Self::l0_ext_id_verdict(&l0_buffers_to_check, vid, ext_id) != Some(false)
-            {
-                return Err(anyhow!(
-                    "Constraint violation: ext_id '{}' already exists (vertex {:?})",
-                    ext_id,
-                    vid
-                ));
-            }
-        }
-
-        // Check main vertices table (if it exists)
-        // Pass None for global uniqueness check (not snapshot-isolated)
-        let backend = self.storage.backend();
-        // #233 Tier 1: see the batch path above — a failed probe must not
-        // read as "no duplicate". A flushed holder whose newer L0 version
-        // gave the `ext_id` up, or deleted the vertex, no longer holds it.
-        if let Some(found_vid) = MainVertexDataset::find_by_ext_id(backend, ext_id, None).await?
-            && found_vid != current_vid
-            && Self::l0_ext_id_verdict(&l0_buffers_to_check, found_vid, ext_id) != Some(false)
-        {
-            return Err(anyhow!(
-                "Constraint violation: ext_id '{}' already exists (vertex {:?})",
-                ext_id,
-                found_vid
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// The L0 buffers a write can see, newest first: the transaction's own,
-    /// then `current`, then the pending-flush buffers from newest to oldest.
-    fn l0_buffers_newest_first(
-        &self,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Vec<Arc<RwLock<L0Buffer>>> {
-        let mut buffers: Vec<Arc<RwLock<L0Buffer>>> = tx_l0.cloned().into_iter().collect();
-        buffers.push(self.l0_manager.get_current());
-        // `get_pending_flush` lists the buffers oldest first.
-        buffers.extend(self.l0_manager.get_pending_flush().into_iter().rev());
-        buffers
-    }
-
-    /// Whether `vid` holds `ext_id` according to the newest L0 buffer that
-    /// says anything about it; `None` when no buffer does, so a flushed
-    /// answer stands.
-    ///
-    /// A tombstone answers `false`. A complete property map answers whether
-    /// its `ext_id` is that string.
-    fn l0_ext_id_verdict(
-        buffers_newest_first: &[Arc<RwLock<L0Buffer>>],
-        vid: Vid,
-        ext_id: &str,
-    ) -> Option<bool> {
-        for l0 in buffers_newest_first {
-            let guard = l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Some(false);
-            }
-            let Some(props) = guard.vertex_properties.get(&vid) else {
-                continue;
-            };
-            match props.get("ext_id") {
-                Some(v) => return Some(v.as_str() == Some(ext_id)),
-                None => return Some(false),
-            }
-        }
-        None
-    }
-
-    /// Helper to get vertex labels from L0 buffer.
-    fn get_vertex_labels_from_l0(&self, vid: Vid) -> Option<Vec<String>> {
-        let l0 = self.l0_manager.get_current();
-        let l0_guard = l0.read();
-        // Check if vertex is tombstoned (deleted) - if so, return None
-        if l0_guard.vertex_tombstones.contains(&vid) {
-            return None;
-        }
-        l0_guard.get_vertex_labels(vid).map(|l| l.to_vec())
-    }
-
-    /// Get vertex labels from all sources: current L0, pending L0s, and storage.
-    /// This is the proper way to read vertex labels after a flush, as it checks both
-    /// in-memory buffers and persisted storage.
-    ///
-    /// # Errors
-    /// Returns an error if the storage read in step 4 fails. `Ok(None)` means
+    /// Returns an error if the storage read fails. `Ok(None)` means
     /// the vertex genuinely carries no labels (or is tombstoned); it never
     /// means the labels could not be read. #233 Tier 1: this returned a bare
     /// `Option` and mapped a failed read to `None` via `.ok().flatten()`, so
@@ -3322,63 +3352,114 @@ impl Writer {
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<Option<Vec<String>>> {
-        // 1. Check current L0
-        if let Some(labels) = self.get_vertex_labels_from_l0(vid) {
-            return Ok(Some(labels));
+        match self.l0_manager.chain(tx_l0).vertex_labels(vid) {
+            LayerAnswer::Known(labels) => Ok(Some(labels)),
+            LayerAnswer::Deleted => Ok(None),
+            LayerAnswer::Unknown => self.find_vertex_labels_in_storage(vid).await,
         }
-
-        // 2. Check transaction L0 if present
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Ok(None);
-            }
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(Some(labels.to_vec()));
-            }
-        }
-
-        // 3. Check pending flush L0s
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if guard.vertex_tombstones.contains(&vid) {
-                return Ok(None);
-            }
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(Some(labels.to_vec()));
-            }
-        }
-
-        // 4. Check storage
-        self.find_vertex_labels_in_storage(vid).await
     }
 
-    /// Helper to get edge type from L0 buffer.
-    fn get_edge_type_from_l0(&self, eid: Eid) -> Option<String> {
-        let l0 = self.l0_manager.get_current();
-        let l0_guard = l0.read();
-        l0_guard.get_edge_type(eid).map(|s| s.to_string())
+    /// The labels of those of `vids` that exist, as a write in `tx_l0` sees
+    /// them. A vertex that was deleted, or never created, is not in the map; one
+    /// without labels has an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage read fails.
+    pub async fn labels_of_existing(
+        &self,
+        vids: &HashSet<Vid>,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<HashMap<Vid, Vec<String>>> {
+        /// VIDs per storage read.
+        const BATCH: usize = 8_192;
+        let chain = self.l0_manager.chain(tx_l0);
+        let mut found = HashMap::with_capacity(vids.len());
+        let mut unknown = Vec::new();
+        for &vid in vids {
+            match chain.vertex_labels(vid) {
+                LayerAnswer::Known(labels) => {
+                    found.insert(vid, labels);
+                }
+                LayerAnswer::Deleted => {}
+                // Exact here: the index lags only what the buffers hold.
+                LayerAnswer::Unknown => match self.storage.get_labels_from_index(vid) {
+                    Some(labels) => {
+                        found.insert(vid, labels);
+                    }
+                    None => unknown.push(vid),
+                },
+            }
+        }
+        for batch in unknown.chunks(BATCH) {
+            found.extend(
+                MainVertexDataset::find_batch_labels_by_vids(
+                    self.storage.backend(),
+                    batch,
+                    None::<u64>,
+                )
+                .await?,
+            );
+        }
+        Ok(found)
     }
 
-    /// Look up the edge type ID (u32) for an EID from the L0 buffer's edge endpoints.
-    /// Falls back to the transaction L0 if available.
+    /// Refuse new edges of `edge_type` when an endpoint does not exist.
+    ///
+    /// For the batch APIs, which take vertex ids from the caller; a statement's
+    /// endpoints are vertices it matched or created. An endpoint the type
+    /// declares labels for is left to the label check, which a vertex that does
+    /// not exist cannot pass.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first such endpoint; a failed read.
+    pub async fn check_endpoints_exist(
+        &self,
+        edge_type: &str,
+        endpoints: impl IntoIterator<Item = (Vid, Vid)>,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        let (any_src, any_dst) = schema
+            .resolve_edge_type(edge_type)
+            .map_or((true, true), |m| {
+                (m.src_labels.is_empty(), m.dst_labels.is_empty())
+            });
+        let unchecked: Vec<(Vid, &str)> = endpoints
+            .into_iter()
+            .flat_map(|(src, dst)| {
+                [
+                    any_src.then_some((src, "source")),
+                    any_dst.then_some((dst, "target")),
+                ]
+            })
+            .flatten()
+            .collect();
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let vids: HashSet<Vid> = unchecked.iter().map(|(vid, _)| *vid).collect();
+        let existing = self.labels_of_existing(&vids, tx_l0).await?;
+        match unchecked
+            .into_iter()
+            .find(|(vid, _)| !existing.contains_key(vid))
+        {
+            Some((vid, endpoint)) => Err(missing_endpoint(edge_type, endpoint, vid)),
+            None => Ok(()),
+        }
+    }
+
+    /// Look up the edge type ID (u32) for an EID in the unflushed buffers a
+    /// write in `tx_l0` sees; `None` for an edge only storage knows.
     pub fn get_edge_type_id_from_l0(
         &self,
         eid: Eid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Option<u32> {
-        // Check transaction L0 first
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if let Some((_, _, etype)) = guard.get_edge_endpoint_full(eid) {
-                return Some(etype);
-            }
-        }
-        // Fall back to main L0
-        let l0 = self.l0_manager.get_current();
-        let l0_guard = l0.read();
-        l0_guard
-            .get_edge_endpoint_full(eid)
+        self.l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.get_edge_endpoint_full(eid))
             .map(|(_, _, etype)| etype)
     }
 
@@ -3393,219 +3474,12 @@ impl Writer {
         self.resolve_l0(tx_l0).write().set_edge_type(eid, type_name);
     }
 
-    async fn check_unique_constraint_multi(
-        &self,
-        label: &str,
-        key_values: &[(String, Value)],
-        current_vid: Vid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        if self
-            .unique_key_exists_full_horizon(label, key_values, Some(current_vid), tx_l0)
-            .await?
-        {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate composite key for label '{}'",
-                label
-            ));
-        }
-        Ok(())
-    }
-
-    /// Reports whether a UNIQUE composite key already exists across the full write horizon.
-    ///
-    /// Probes every layer a duplicate could hide in — the current L0 buffer, any
-    /// pending-flush buffers, an optional transaction-local L0, and committed
-    /// storage (L1/L2). `exclude_vid` is the vertex being checked so it never
-    /// conflicts with itself; pass `None` when the caller is inserting a
-    /// brand-new vertex that has no VID yet (e.g. the bulk loader), so nothing is
-    /// excluded. This is the single lookup surface shared by the Writer's own
-    /// `check_unique_constraint_multi` and the bulk loader's validation, so both
-    /// write channels observe committed-but-unflushed keys (finding uni-bulk D6).
+    /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints).
+    /// `properties` is the edge's full row.
     ///
     /// # Errors
-    /// Returns an error if a storage backend probe fails; the check fails closed
-    /// rather than silently treating the key as absent.
-    pub async fn unique_key_exists_full_horizon(
-        &self,
-        label: &str,
-        key_values: &[(String, Value)],
-        exclude_vid: Option<Vid>,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        // Serialize constraint key once for O(1) lookups
-        let key = serialize_constraint_key(label, key_values);
-
-        // Sentinel for the in-memory `has_constraint_key` comparisons when there
-        // is no self to exclude: u64::MAX is never an allocated VID, so any real
-        // key hit compares unequal and counts. (The storage probe below omits
-        // the `_vid !=` clause entirely rather than emit an out-of-range literal.)
-        let exclude = exclude_vid.unwrap_or_else(|| Vid::new(u64::MAX));
-
-        // Every layer yields *candidates*: vertices that held this key at some
-        // point. Whether one still holds it is decided below against its
-        // current, fully resolved properties — a key index entry or a storage
-        // row can outlive the value (an unflushed delete or SET, or an older
-        // appended row version).
-        let mut l0_candidates: Vec<Vid> = Vec::new();
-
-        // 1. Check L0 (in-memory) using O(1) constraint index
-        {
-            let l0 = self.l0_manager.get_current();
-            let l0_guard = l0.read();
-            if l0_guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(l0_guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // 1b. Check pending-flush buffers (Bug #9A). A flush rotates a key's
-        // buffer onto `pending_flush` and installs a fresh empty current
-        // buffer; until the rotated rows reach Lance the key is invisible to
-        // both the current-buffer check above and the storage check below, so
-        // a duplicate could slip through that flush window. Mirror the read
-        // paths (e.g. `check_extid_globally_unique`, `get_vertex_labels`) that
-        // already consult `pending_flush`.
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // Check Transaction L0
-        if let Some(tx_l0) = tx_l0 {
-            let tx_l0_guard = tx_l0.read();
-            if tx_l0_guard.has_constraint_key(&key, exclude) {
-                l0_candidates.extend(tx_l0_guard.constraint_index.get(&key).copied());
-            }
-        }
-
-        // 2. Check Storage (L1/L2)
-        let mut parts: Vec<FilterExpr> = key_values
-            .iter()
-            .map(|(prop, val)| {
-                FilterExpr::equals(
-                    prop.as_str(),
-                    constraint_scalar(val).unwrap_or(Scalar::Null),
-                )
-            })
-            .collect();
-        parts.push(FilterExpr::not_deleted());
-        // Exclude the vertex's own row only when it has a VID; a brand-new insert
-        // (bulk) has none, and emitting `_vid != u64::MAX` would overflow the
-        // filter's i64 literal parsing.
-        if let Some(vid) = exclude_vid {
-            parts.push(FilterExpr::compare(
-                "_vid",
-                CmpOp::NotEq,
-                Scalar::UInt(vid.as_u64()),
-            ));
-        }
-        let filter = FilterExpr::all(parts);
-
-        // 2. Check Storage (L1/L2) through the `StorageBackend` (branch-aware,
-        // correct `.lance` path). Skip cleanly when the table is not yet
-        // flushed; propagate any real backend error instead of failing open.
-        let exclude_set: HashSet<Vid> = exclude_vid.into_iter().collect();
-        self.vertex_key_held(
-            label,
-            l0_candidates,
-            filter,
-            std::slice::from_ref(&key_values.to_vec()),
-            &exclude_set,
-            tx_l0,
-        )
-        .await
-    }
-
-    /// Whether a live vertex of `label` other than those in `exclude` holds one
-    /// of `keys` right now.
-    ///
-    /// Candidates come from `l0_candidates` and from the flushed rows matching
-    /// `storage_filter`; each is resolved to its current properties (L0
-    /// tombstones and overrides, latest row version) and conflicts only if
-    /// those still equal a key in full. Counting matching rows instead reported
-    /// a key as taken after its owner was deleted but not yet flushed, and after
-    /// a flushed `SET` moved it — vertex tables are append-only, so the older
-    /// row version stays and still matches.
-    ///
-    /// # Errors
-    /// Propagates backend and property-resolution failures; the check fails
-    /// closed rather than treating a key as free.
-    async fn vertex_key_held(
-        &self,
-        label: &str,
-        l0_candidates: Vec<Vid>,
-        storage_filter: FilterExpr,
-        keys: &[Vec<(String, Value)>],
-        exclude: &HashSet<Vid>,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        let mut candidates: HashSet<Vid> = l0_candidates.into_iter().collect();
-        #[cfg(feature = "lance-backend")]
-        {
-            let backend = self.storage.backend();
-            let table = table_names::vertex_table_name(label);
-            if backend.table_exists(&table).await? {
-                let Some(_) = self.property_manager.as_ref() else {
-                    // No resolver wired: keep the conservative row count.
-                    let count = backend.count_rows(&table, Some(&storage_filter)).await?;
-                    return Ok(count > 0 || !candidates.is_empty());
-                };
-                let batches = backend
-                    .scan(
-                        crate::backend::types::ScanRequest::all(&table)
-                            .with_columns(vec!["_vid".to_string()])
-                            .with_filter(storage_filter),
-                    )
-                    .await?;
-                for batch in &batches {
-                    if let Some(col) = batch
-                        .column_by_name("_vid")
-                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
-                    {
-                        candidates.extend(col.iter().flatten().map(Vid::new));
-                    }
-                }
-            }
-        }
-        candidates.retain(|v| !exclude.contains(v));
-        if candidates.is_empty() {
-            return Ok(false);
-        }
-        let Some(pm) = self.property_manager.as_ref() else {
-            return Ok(true);
-        };
-        let key_props: Vec<String> = keys
-            .iter()
-            .flat_map(|k| k.iter().map(|(p, _)| p.clone()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let candidates: Vec<Vid> = candidates.into_iter().collect();
-        let ctx = self.get_query_context(tx_l0).await;
-        let current = pm
-            .get_batch_vertex_props_for_label_projected(
-                &candidates,
-                label,
-                ctx.as_ref(),
-                Some(&key_props),
-            )
-            .await?;
-        Ok(current.values().any(|props| {
-            keys.iter()
-                .any(|key| key.iter().all(|(p, v)| props.get(p) == Some(v)))
-        }))
-    }
-
-    /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints):
-    /// enforces declared `Unique` / `NodeKey` constraints on an edge type before
-    /// the write. `NodeKey` additionally requires every key property present and
-    /// non-null; `Unique` skips enforcement when a key property is absent.
-    ///
-    /// # Errors
-    /// Returns an error if a key property collides with another live edge, or (for
-    /// `NodeKey`) if a key property is missing/null.
+    /// `UniError::Constraint` when a key collides with another live edge, a
+    /// required property is missing or null, or a CHECK evaluates to false.
     async fn validate_edge_constraints(
         &self,
         eid: Eid,
@@ -3614,204 +3488,137 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                ConstraintTarget::EdgeType(t) if t == edge_type_name => {}
-                _ => continue,
-            }
-            match &constraint.constraint_type {
-                ConstraintType::Unique {
-                    properties: unique_props,
-                } => {
-                    if unique_props.is_empty() {
-                        continue;
-                    }
-                    let mut key_values = Vec::with_capacity(unique_props.len());
-                    let mut missing = false;
-                    for prop in unique_props {
-                        match properties.get(prop) {
-                            Some(val) => key_values.push((prop.clone(), val.clone())),
-                            None => {
-                                missing = true; // Unique skips enforcement on a missing key.
-                                break;
-                            }
-                        }
-                    }
-                    if !missing {
-                        self.check_unique_edge_constraint_multi(
-                            edge_type_name,
-                            &key_values,
-                            eid,
-                            tx_l0,
-                        )
-                        .await?;
-                    }
-                }
-                ConstraintType::NodeKey {
-                    properties: key_props,
-                } => {
-                    if key_props.is_empty() {
-                        continue;
-                    }
-                    let mut key_values = Vec::with_capacity(key_props.len());
-                    for prop in key_props {
-                        match properties.get(prop) {
-                            Some(val) if !val.is_null() => {
-                                key_values.push((prop.clone(), val.clone()))
-                            }
-                            _ => {
-                                return Err(anyhow!(
-                                    "Relationship key constraint '{}' violated: property '{}' must exist and be non-null for edge type '{}'",
-                                    constraint.name,
-                                    prop,
-                                    edge_type_name
-                                ));
-                            }
-                        }
-                    }
-                    self.check_unique_edge_constraint_multi(
-                        edge_type_name,
-                        &key_values,
-                        eid,
-                        tx_l0,
-                    )
-                    .await?;
-                }
-                // Edge `Exists`/`Check` are out of scope for the uniqueness family.
-                _ => {}
-            }
+        let owner = Owner::EdgeType(edge_type_name);
+        let keys = check_row(&schema, owner, properties, &|_| false)?;
+        if keys.is_empty() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Registers an edge's declared `Unique`/`NodeKey` key values into the L0 edge
-    /// constraint index, the edge analogue of the vertex index-population inside
-    /// `insert_vertex_with_labels`. A key with a missing/null member is not
-    /// registered (it cannot participate in a satisfied unique key).
-    fn populate_edge_constraint_index(
-        &self,
-        eid: Eid,
-        edge_type_name: &str,
-        properties: &Properties,
-        l0: &Arc<RwLock<L0Buffer>>,
-    ) {
-        let schema = self.schema_manager.schema();
-        let mut guard = l0.write();
-        for constraint in &schema.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-            match &constraint.target {
-                ConstraintTarget::EdgeType(t) if t == edge_type_name => {}
-                _ => continue,
-            }
-            let Some(key_props) = constraint.constraint_type.unique_properties() else {
-                continue;
-            };
-            let mut key_values = Vec::with_capacity(key_props.len());
-            let mut all_present = true;
-            for prop in key_props {
-                match properties.get(prop) {
-                    Some(val) if !val.is_null() => key_values.push((prop.clone(), val.clone())),
-                    _ => {
-                        all_present = false;
-                        break;
-                    }
-                }
-            }
-            if all_present && !key_values.is_empty() {
-                let key = serialize_constraint_key(edge_type_name, &key_values);
-                guard.insert_edge_constraint_key(key, eid);
-            }
-        }
-    }
-
-    /// Edge analogue of [`check_unique_constraint_multi`](Self::check_unique_constraint_multi):
-    /// errors if `key_values` collide with another live edge of `edge_type`.
-    async fn check_unique_edge_constraint_multi(
-        &self,
-        edge_type: &str,
-        key_values: &[(String, Value)],
-        current_eid: Eid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<()> {
-        if self
-            .unique_edge_key_exists_full_horizon(edge_type, key_values, Some(current_eid), tx_l0)
+        let keys: Vec<&RowKey> = keys.iter().collect();
+        match self
+            .horizon_probe(tx_l0)
+            .first_held_key(owner, &keys, &HashSet::from([eid.as_u64()]))
             .await?
         {
-            return Err(anyhow!(
-                "Constraint violation: Duplicate composite key for edge type '{}'",
-                edge_type
-            ));
+            Some((at, holder)) => Err(duplicate_key(
+                &schema,
+                owner,
+                keys[at],
+                &format!("edge {holder}"),
+                "",
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    /// Reports whether a UNIQUE composite key already exists across the full write
-    /// horizon for an *edge type* — the edge counterpart of
-    /// [`unique_key_exists_full_horizon`](Self::unique_key_exists_full_horizon).
+    /// Replace the labels of `vid` (`SET n:Label`, `REMOVE n:Label`), taking back
+    /// the keys it held under every label it loses.
     ///
-    /// Probes the same layers (current L0, pending-flush buffers, optional
-    /// transaction L0, then committed storage), keyed to an `Eid`. `exclude_eid`
-    /// is the edge being checked so it never conflicts with itself; pass `None`
-    /// for a brand-new edge with no self to exclude. The committed-storage half is
-    /// delegated to [`PropertyManager::flushed_edge_key_conflict`], which resolves
-    /// the LSM delta table's latest-version-per-eid liveness correctly.
+    /// `previous` are the labels before the change and `labels` the whole new
+    /// set. Written to `tx_l0`, or to the main buffer without one.
+    ///
+    /// Returns the labels it gains that declare a constraint or a property. The caller passes
+    /// them to [`Self::hold_to_labels`] once the statement has written the rest
+    /// of the vertex: `SET n:Person, n.name = 'A'` is one change, and the label
+    /// may require the name.
+    pub async fn relabel_vertex(
+        &self,
+        vid: Vid,
+        previous: &[String],
+        labels: &[String],
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Vec<String> {
+        let schema = self.schema_manager.schema();
+        let slots = previous
+            .iter()
+            .filter(|l| !labels.contains(l))
+            .flat_map(|l| key_slots(&schema, Owner::Label(l), None))
+            .collect();
+        {
+            let _flush_lock_guard = match tx_l0 {
+                // As every write outside a transaction: a rotation between
+                // resolving the buffer and writing would lose the change.
+                None => Some(self.flush_lock.lock().await),
+                Some(_) => None,
+            };
+            let l0 = self.resolve_l0(tx_l0);
+            let mut guard = l0.write();
+            guard.relabel_vertex(vid, previous, labels);
+            guard.record_vertex_keys(vid, slots);
+        }
+        let declares_a_rule =
+            |label: &str| {
+                schema.constraints.iter().any(|c| {
+                    c.enabled && matches!(&c.target, ConstraintTarget::Label(t) if t == label)
+                }) || schema
+                    .label_properties(label)
+                    .is_some_and(|p| !p.is_empty())
+            };
+        labels
+            .iter()
+            .filter(|l| !previous.contains(l) && declares_a_rule(l))
+            .cloned()
+            .collect()
+    }
+
+    /// Hold `vid`, as it is now, to the declared types and the constraints of
+    /// the labels it gained, and record the keys it holds under them.
+    ///
+    /// When a gained label has columns the engine fills from the others (a
+    /// generated property, a MUVERA encoding), the vertex's row is written
+    /// again, whole, so that it has them.
     ///
     /// # Errors
-    /// Returns an error if a storage probe fails — fails closed rather than
-    /// silently treating the key as absent.
-    pub async fn unique_edge_key_exists_full_horizon(
+    ///
+    /// The write path's type error when a label declares a property with a type
+    /// that cannot hold the vertex's value: its label table could not store the
+    /// row, and the flush would refuse every other write with it.
+    /// `UniError::Constraint` when the vertex violates a constraint; a failed
+    /// read.
+    pub async fn hold_to_labels(
         &self,
-        edge_type: &str,
-        key_values: &[(String, Value)],
-        exclude_eid: Option<Eid>,
+        vid: Vid,
+        gained: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
-    ) -> Result<bool> {
-        let key = serialize_constraint_key(edge_type, key_values);
-        // Sentinel: u64::MAX is never an allocated EID, so with no self to exclude
-        // any real key hit compares unequal and counts.
-        let exclude = exclude_eid.unwrap_or_else(|| Eid::new(u64::MAX));
-
-        // 1. Current in-memory L0 index.
-        if self
-            .l0_manager
-            .get_current()
-            .read()
-            .has_edge_constraint_key(&key, exclude)
-        {
-            return Ok(true);
+    ) -> Result<()> {
+        if gained.is_empty() {
+            return Ok(());
         }
-
-        // 1b. Pending-flush buffers (closes the flush-window leak, mirroring the
-        // vertex probe's Bug #9A handling).
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            if pending_l0.read().has_edge_constraint_key(&key, exclude) {
-                return Ok(true);
+        let props = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
+        let schema = self.schema_manager.schema();
+        for label in gained {
+            let Some(declared) = schema.label_properties(label) else {
+                continue;
+            };
+            // In name order, so that a row with two always reports the same.
+            let mut values: Vec<_> = props.iter().filter(|(_, v)| !v.is_null()).collect();
+            values.sort_unstable_by_key(|(name, _)| *name);
+            for (name, value) in values {
+                if let Some(meta) = declared.get(name) {
+                    crate::storage::declared_values::coerce(name, &meta.r#type, value.clone())?;
+                }
             }
         }
-
-        // 1c. Transaction-local L0.
-        if let Some(tx_l0) = tx_l0
-            && tx_l0.read().has_edge_constraint_key(&key, exclude)
+        if gained.iter().any(|l| Self::fills_columns_of(&schema, l))
+            && let Some(labels) = self.get_vertex_labels(vid, tx_l0).await?
         {
-            return Ok(true);
+            let mut row = props;
+            uni_common::core::schema::drop_engine_columns(&mut row);
+            // Checks the constraints and records the keys as well.
+            self.update_vertex_with_labels(vid, row, &labels, tx_l0)
+                .await?;
+            return Ok(());
         }
-
-        // 2. Committed storage (LSM delta), resolved for latest-version liveness.
-        #[cfg(feature = "lance-backend")]
-        if let Some(pm) = &self.property_manager
-            && pm
-                .flushed_edge_key_conflict(edge_type, key_values, exclude_eid)
-                .await?
-        {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.validate_vertex_constraints(vid, &props, gained, tx_l0)
+            .await?;
+        let slots = vertex_key_slots(&schema, gained, &props);
+        let _flush_lock_guard = match tx_l0 {
+            None => Some(self.flush_lock.lock().await),
+            Some(_) => None,
+        };
+        self.resolve_l0(tx_l0)
+            .write()
+            .record_vertex_keys(vid, slots);
+        Ok(())
     }
 
     /// Apply write backpressure from the flush-generation count (`l1_runs`).
@@ -3943,44 +3750,84 @@ impl Writer {
         &self,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Option<QueryContext> {
-        Some(QueryContext::new_with_pending(
-            self.l0_manager.get_current(),
-            tx_l0.cloned(),
-            self.l0_manager.get_pending_flush(),
-        ))
+        Some(self.l0_manager.chain(tx_l0).query_context())
     }
 
-    /// Layer-1 CRDT variant enforcement, shared by the single-vertex and batch
-    /// write paths.
+    /// Rewrites every declared property of `owners` in `properties` into its
+    /// declared form, refusing an invalid CRDT.
     ///
-    /// Rejects a declared CRDT property written as a parsed CRDT value
-    /// (`Value::Map`) whose variant differs from the schema's declared variant.
-    /// A mismatch would make the commit-time merge silently overwrite instead of
-    /// merge, and the OCC CRDT carve-out (`occ::crdt_carveout_overwrite` /
-    /// `WriteSet::from_l0`) would hide it as a lost update — so it must be caught
-    /// at write time, on *every* write path. `try_as_crdt` is `Map`-gated, so the
-    /// JSON-string (Cypher) form and non-CRDT values pass through untouched: they
-    /// are never carved out and stay conflictable.
-    fn enforce_crdt_variants(
-        props_meta: &std::collections::HashMap<String, uni_common::core::schema::PropertyMeta>,
-        properties: &Properties,
+    /// Shared by every vertex and edge write path of this writer and by the
+    /// bulk writer, which stages rows without going through it. A CRDT goes
+    /// through [`crdt_declared_form`]; every other declared value through
+    /// [`DataType::declared_form`](uni_common::core::schema::DataType::declared_form)
+    /// (a float list in a `VECTOR` column becomes a `Vector`, an integer in a
+    /// float column a float), which is what a Cypher write stores. A value its
+    /// type does not admit goes through the statement write rule
+    /// ([`declared_values::coerce`](crate::storage::declared_values::coerce)):
+    /// converted where a statement converts it (ISO text in a temporal column),
+    /// refused otherwise. The batch and bulk APIs skipped that rule, so such a
+    /// value committed and then failed every flush.
+    ///
+    /// The content UID is hashed from the row as written, and hashes a
+    /// `Vector` and a `List` (or a CRDT's JSON text and its map) differently:
+    /// a row written in another form had a UID no Cypher-written copy of it
+    /// matched, so fork diff and promote paired neither. A CRDT written as JSON
+    /// text used to be stored as the text, so an unflushed row held a `String`
+    /// where a flushed one holds the CRDT map.
+    ///
+    /// The CRDT variant check matters for the merge: a mismatched variant makes
+    /// the commit-time merge overwrite instead of merge, and the OCC CRDT
+    /// carve-out (`occ::crdt_carveout_overwrite` / `WriteSet::from_l0`) would
+    /// hide that as a lost update.
+    ///
+    /// A property declared by several owners is rewritten for each, in order;
+    /// the rewrite is idempotent.
+    ///
+    /// # Errors
+    /// A declared CRDT property holds an invalid payload, another variant, or
+    /// a value that is not a CRDT; a declared property holds a value its type
+    /// cannot store, a date and time outside the range of a timestamp included
+    /// (`UniError::Type`); or a property holds a reference into a query's
+    /// memory instead of a value (`cypher_value_codec::refuse_handle`). Every
+    /// write path passes here, which is why the last two are checked here.
+    pub fn put_in_declared_form<'a>(
+        schema: &uni_common::core::schema::Schema,
+        owners: impl IntoIterator<Item = &'a str>,
+        properties: &mut Properties,
     ) -> Result<()> {
-        for (key, value) in properties {
-            let Some(meta) = props_meta.get(key) else {
+        for (key, value) in properties.iter() {
+            uni_common::cypher_value_codec::refuse_handle(value)
+                .with_context(|| format!("property '{key}'"))?;
+        }
+        for owner in owners {
+            let Some(props_meta) = schema.properties.get(owner) else {
                 continue;
             };
-            let uni_common::core::schema::DataType::Crdt(expected) = &meta.r#type else {
-                continue;
-            };
-            if let Some(crdt) = crate::runtime::l0::try_as_crdt(value)
-                && crdt.type_name() != expected.type_name()
-            {
-                return Err(anyhow::Error::new(uni_common::UniError::Constraint {
-                    message: format!(
-                        "CRDT property '{key}' must be written as a {} value",
-                        expected.type_name()
-                    ),
-                }));
+            for (key, meta) in props_meta {
+                let Some(value) = properties.get_mut(key) else {
+                    continue;
+                };
+                let taken = std::mem::replace(value, Value::Null);
+                *value = match &meta.r#type {
+                    uni_common::core::schema::DataType::Crdt(expected) => {
+                        crdt_declared_form(key, expected, taken)?
+                    }
+                    // Wrong vector dimensions are left to the checks that
+                    // name the row and the lengths.
+                    other
+                        if other.accepts(&taken)
+                            && other.check_datetime_range(&taken).is_ok()
+                            && !matches!(
+                                (other, &taken),
+                                (uni_common::DataType::Timestamp, Value::String(_))
+                            ) =>
+                    {
+                        other.declared_form(taken)
+                    }
+                    other => other.declared_form(crate::storage::declared_values::coerce_typed(
+                        key, other, taken,
+                    )?),
+                };
             }
         }
         Ok(())
@@ -3988,8 +3835,9 @@ impl Writer {
 
     /// Prepare a vertex for upsert by merging CRDT properties with existing values.
     ///
-    /// When `label` is provided, uses it directly to look up property metadata.
-    /// Otherwise falls back to discovering the label from L0 buffers and storage.
+    /// A property is merged when any of the vertex's `labels` declares it a
+    /// CRDT; with no `labels` given, they are discovered from the L0 buffers
+    /// and storage.
     ///
     /// # Errors
     ///
@@ -3998,7 +3846,7 @@ impl Writer {
         &self,
         vid: Vid,
         properties: &mut Properties,
-        label: Option<&str>,
+        labels: &[String],
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let Some(pm) = &self.property_manager else {
@@ -4007,52 +3855,36 @@ impl Writer {
 
         let schema = self.schema_manager.schema();
 
-        // Resolve label: use provided label or discover from L0/storage
-        let discovered_labels;
-        let label_name = if let Some(l) = label {
-            Some(l)
+        let discovered;
+        let labels = if labels.is_empty() {
+            discovered = self
+                .get_vertex_labels(vid, tx_l0)
+                .await?
+                .unwrap_or_default();
+            discovered.as_slice()
         } else {
-            discovered_labels = self.get_vertex_labels(vid, tx_l0).await?;
-            discovered_labels
-                .as_ref()
-                .and_then(|l| l.first().map(|s| s.as_str()))
+            labels
         };
 
-        let Some(label_str) = label_name else {
-            return Ok(());
-        };
-        let Some(props_meta) = schema.properties.get(label_str) else {
-            return Ok(());
-        };
-
-        // Identify CRDT properties in the insert data
+        let typing = schema.typing_labels(labels);
+        // A CRDT declared on any label of the vertex merges; checking only
+        // the first label overwrote one declared on another.
+        // A null removes the property; merged with what is there, it did not.
         let crdt_keys: Vec<String> = properties
-            .keys()
-            .filter(|key| {
-                props_meta.get(*key).is_some_and(|meta| {
-                    matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                })
+            .iter()
+            .filter(|(key, value)| {
+                !value.is_null() && Self::is_declared_crdt(&schema, &typing, key)
             })
-            .cloned()
+            .map(|(key, _)| key.clone())
             .collect();
 
         if crdt_keys.is_empty() {
             return Ok(());
         }
 
-        // Enforce that each declared CRDT property written as a parsed CRDT value
-        // (`Value::Map`) carries its declared variant. A mismatched variant makes
-        // `merge_crdt_properties` overwrite rather than merge at commit, and the
-        // OCC carve-out (`occ::crdt_carveout_overwrite` / `WriteSet::from_l0`)
-        // would hide that as a silent lost update — reject it at the source.
-        //
-        // Only the `Map` form is checked: it is exactly the form the carve-out
-        // applies to (`try_as_crdt` is `Map`-gated). A CRDT written as a JSON
-        // string (the Cypher form) or a non-CRDT value is never carved out — it
-        // stays conflictable — so it poses no carve-out soundness risk and is left
-        // to the existing merge/parse path. This is the declared-property half of
-        // the layered fix; the commit-time check covers undeclared CRDT-shaped values.
-        Self::enforce_crdt_variants(props_meta, properties)?;
+        // The write path put every declared CRDT in its declared form before
+        // this (`put_in_declared_form`), so `merge_crdt_values` merges
+        // validated values.
 
         let ctx = self.get_query_context(tx_l0).await;
         for key in crdt_keys {
@@ -4067,44 +3899,176 @@ impl Writer {
         Ok(())
     }
 
+    /// `props` without the CRDTs among `refilled`, or `None` when there are
+    /// none: the row a flush writes for their removal.
+    fn removal_row(
+        schema: &uni_common::core::schema::Schema,
+        owner: &[String],
+        refilled: Vec<String>,
+        props: &Properties,
+    ) -> Option<Properties> {
+        let mut row = None;
+        for key in refilled {
+            if Self::is_declared_crdt(schema, owner, &key) {
+                row.get_or_insert_with(|| props.clone())
+                    .insert(key, Value::Null);
+            }
+        }
+        row
+    }
+
+    /// Whether any of `labels` declares `key` as a CRDT property.
+    fn is_declared_crdt(
+        schema: &uni_common::core::schema::Schema,
+        labels: &[String],
+        key: &str,
+    ) -> bool {
+        labels.iter().any(|label| {
+            schema
+                .properties
+                .get(label.as_str())
+                .and_then(|props| props.get(key))
+                .is_some_and(|meta| {
+                    matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
+                })
+        })
+    }
+
+    /// Merge the CRDT properties an edge rewrite writes with the state the edge
+    /// already has, in whichever layer that is.
+    ///
+    /// The row written is the edge's whole new state: a flush appends it, and
+    /// readers and compaction take the newest row of an edge, so a value stored
+    /// unmerged replaced the earlier state at the next flush. A null (a
+    /// `REMOVE`) is not merged, or the property could not be removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored state cannot be read or merged.
     async fn prepare_edge_upsert(
         &self,
         eid: Eid,
+        edge_type: &str,
         properties: &mut Properties,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        if let Some(pm) = &self.property_manager {
-            let schema = self.schema_manager.schema();
-            // Get edge type from L0 buffer instead of from EID
-            let type_name = self.get_edge_type_from_l0(eid);
+        let Some(pm) = &self.property_manager else {
+            return Ok(());
+        };
+        let schema = self.schema_manager.schema();
+        let owner = [edge_type.to_string()];
+        let crdts: Vec<(&String, &mut Value)> = properties
+            .iter_mut()
+            .filter(|(key, value)| !value.is_null() && Self::is_declared_crdt(&schema, &owner, key))
+            .collect();
+        if crdts.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.get_query_context(tx_l0).await;
+        if l0_visibility::is_edge_deleted(eid, ctx.as_ref()) {
+            return Ok(());
+        }
 
-            if let Some(ref t_name) = type_name
-                && let Some(props_meta) = schema.properties.get(t_name)
-            {
-                let mut crdt_keys = Vec::new();
-                for key in properties.keys() {
-                    if let Some(meta) = props_meta.get(key)
-                        && matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                    {
-                        crdt_keys.push(key.clone());
-                    }
-                }
+        // A buffer that has the property has its whole state: every write that
+        // reached one went through here.
+        let merge = |existing: Value, value: &mut Value| -> Result<()> {
+            if !existing.is_null() {
+                *value = pm.merge_crdt_values(&existing, value)?;
+            }
+            Ok(())
+        };
+        let mut stored = Vec::new();
+        for (key, value) in crdts {
+            match l0_visibility::lookup_edge_prop(eid, key, ctx.as_ref()) {
+                Some(existing) => merge(existing, value)?,
+                None => stored.push((key, value)),
+            }
+        }
+        if stored.is_empty() {
+            return Ok(());
+        }
 
-                if !crdt_keys.is_empty() {
-                    let ctx = self.get_query_context(tx_l0).await;
-                    for key in crdt_keys {
-                        let existing = pm.get_edge_prop(eid, &key, ctx.as_ref()).await?;
-
-                        if !existing.is_null()
-                            && let Some(val) = properties.get_mut(&key)
-                        {
-                            *val = pm.merge_crdt_values(&existing, val)?;
-                        }
-                    }
-                }
+        fail::fail_point!("writer::edge-crdt-read", |_| Err(anyhow!(
+            "writer::edge-crdt-read injected failure"
+        )));
+        // Read in one batch by the statement ([`Self::carry_stored_edge_crdts`]),
+        // else here, uncached: a stale state would lose what followed it.
+        let carried = tx_l0.and_then(|l0| l0.read().stored_edge_crdt_hints.get(&eid).cloned());
+        let existing = match carried {
+            Some(props) => props,
+            None => pm
+                .stored_edge_props(eid, edge_type, ctx.as_ref())
+                .await?
+                .unwrap_or_default(),
+        };
+        for (key, value) in stored {
+            if let Some(existing) = existing.get(key) {
+                merge(existing.clone(), value)?;
             }
         }
         Ok(())
+    }
+
+    /// Hand the transaction's writes the CRDT state of the edges a statement is
+    /// about to update, as the statement's own batched read found it, so each
+    /// update merges without a storage read.
+    ///
+    /// Replaces what an earlier statement left. Without a transaction there is
+    /// no snapshot to keep the state current until the write, so nothing is
+    /// kept and each update reads it.
+    pub fn carry_stored_edge_crdts(
+        &self,
+        read: &HashMap<Eid, Properties>,
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) {
+        let Some(tx_l0) = tx_l0 else {
+            return;
+        };
+        let schema = self.schema_manager.schema();
+        let any_declared = schema.edge_types.keys().any(|t| {
+            schema.properties.get(t).is_some_and(|props| {
+                props
+                    .values()
+                    .any(|meta| matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_)))
+            })
+        });
+        let hints = if any_declared {
+            read.iter()
+                .map(|(eid, props)| {
+                    let crdts = props
+                        .iter()
+                        .filter(|(_, v)| crate::runtime::l0::try_as_crdt(v).is_some())
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    (*eid, crdts)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        tx_l0.write().stored_edge_crdt_hints = hints;
+    }
+
+    /// Refuse a label the schema does not declare, under `strict_schema`.
+    ///
+    /// Before the row reaches the buffer: refused after, a write outside a
+    /// transaction reported an error and stayed.
+    fn check_strict_labels(&self, labels: &[String]) -> Result<()> {
+        if !self.config.strict_schema {
+            return Ok(());
+        }
+        let schema = self.schema_manager.schema();
+        match labels
+            .iter()
+            .filter(|label| !uni_common::config::SYSTEM_LABELS.contains(&label.as_str()))
+            .find(|label| schema.resolve_label(label).is_none())
+        {
+            Some(label) => Err(anyhow!(
+                "Label '{label}' is not defined in the schema (strict_schema is enabled){}",
+                schema.label_hint(label)
+            )),
+            None => Ok(()),
+        }
     }
 
     #[instrument(skip(self, properties), level = "trace")]
@@ -4187,6 +4151,18 @@ impl Writer {
         write.await
     }
 
+    /// Refuse a write to a vertex carrying a label that plugin label
+    /// storage serves (see [`StorageManager::plugin_storage_write_refusal`]).
+    fn refuse_plugin_storage_write(&self, labels: &[String]) -> Result<()> {
+        match self
+            .storage
+            .plugin_storage_write_refusal(labels.iter().map(String::as_str))
+        {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
+    }
+
     /// Body of [`Self::insert_vertex_with_labels`] (`create`) and
     /// [`Self::update_vertex_with_labels`].
     async fn write_vertex_row(
@@ -4198,6 +4174,10 @@ impl Writer {
         create: bool,
     ) -> Result<Properties> {
         let start = std::time::Instant::now();
+        // The caller's properties, before anything the engine adds.
+        check_property_names(&properties)?;
+        self.refuse_plugin_storage_write(labels)?;
+        self.check_strict_labels(labels)?;
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
 
@@ -4209,25 +4189,26 @@ impl Writer {
 
         // A created row gets the DDL `DEFAULT` of each property it does not
         // name, before the NOT NULL check and the embedding of its sources.
-        if create {
-            self.schema_manager
-                .schema()
-                .apply_property_defaults(labels.iter().map(String::as_str), &mut properties);
+        {
+            let schema = self.schema_manager.schema();
+            let typing = schema.typing_labels(labels);
+            let typing = || typing.iter().map(String::as_str);
+            if create {
+                schema.apply_property_defaults(typing(), &mut properties);
+            }
+            Self::put_in_declared_form(&schema, typing(), &mut properties)?;
         }
 
-        if !self.try_defer_embedding(labels, &properties, vid, tx_l0) {
-            self.process_embeddings_for_labels(labels, &mut properties)
+        let defer_embedding = self.defers_embedding(labels, &properties);
+        if !defer_embedding {
+            self.fill_auto_embeddings(labels, std::slice::from_mut(&mut properties))
                 .await?;
         }
+        self.fill_generated_columns(labels, std::slice::from_mut(&mut properties))?;
         self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
             .await?;
-        self.prepare_vertex_upsert(
-            vid,
-            &mut properties,
-            labels.first().map(|s| s.as_str()),
-            tx_l0,
-        )
-        .await?;
+        self.prepare_vertex_upsert(vid, &mut properties, labels, tx_l0)
+            .await?;
 
         // An update keeps the vertex's creation stamp: a flushed vertex's comes
         // from storage, since no buffer holds it.
@@ -4263,8 +4244,14 @@ impl Writer {
             if tx_l0.is_none() {
                 let pending = self.l0_manager.get_pending_flush();
                 if !pending.is_empty() {
-                    Self::seed_crdt_props(&pending, vid, &properties, &mut l0_guard);
+                    // The current buffer's own removals: a value it lacks
+                    // because it was removed there is not in the pending ones.
+                    let removals = l0_guard.vertex_removals.clone();
+                    Self::seed_crdt_props(&pending, vid, &properties, &removals, &mut l0_guard);
                 }
+            }
+            if defer_embedding {
+                l0_guard.pending_embeddings.insert(vid, labels.to_vec());
             }
             if create {
                 l0_guard.insert_vertex_with_labels(vid, properties, labels);
@@ -4277,54 +4264,12 @@ impl Writer {
                 );
             }
 
-            // Populate constraint index for O(1) duplicate detection
-            let schema = self.schema_manager.schema();
-            for label in &labels_copy {
-                if schema.get_label_case_insensitive(label).is_none() {
-                    if self.config.strict_schema {
-                        return Err(anyhow::anyhow!(
-                            "Label '{}' is not defined in the schema \
-                             (strict_schema is enabled).",
-                            label
-                        ));
-                    }
-                    continue; // Schemaless: skip unknown labels.
-                }
-
-                // For each unique constraint on this label, insert into constraint index
-                for constraint in &schema.constraints {
-                    if !constraint.enabled {
-                        continue;
-                    }
-                    if let ConstraintTarget::Label(l) = &constraint.target {
-                        if l != label {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-
-                    // Index keys for both Unique and NodeKey (uniqueness half), so
-                    // the full-horizon probe sees prior NodeKey rows too.
-                    if let Some(unique_props) = constraint.constraint_type.unique_properties() {
-                        let mut key_values = Vec::new();
-                        let mut all_present = true;
-                        for prop in unique_props {
-                            if let Some(val) = properties_copy.get(prop) {
-                                key_values.push((prop.clone(), val.clone()));
-                            } else {
-                                all_present = false;
-                                break;
-                            }
-                        }
-
-                        if all_present {
-                            let key = serialize_constraint_key(label, &key_values);
-                            l0_guard.insert_constraint_key(key, vid);
-                        }
-                    }
-                }
-            }
+            let slots = vertex_key_slots(
+                &self.schema_manager.schema(),
+                &labels_copy,
+                &properties_copy,
+            );
+            l0_guard.record_vertex_keys(vid, slots);
         }
 
         metrics::counter!("uni_l0_buffer_mutations_total").increment(1);
@@ -4339,15 +4284,40 @@ impl Writer {
         Ok(properties_copy)
     }
 
+    /// Replace `vid`'s whole row by `props`: a property the vertex has and
+    /// `props` lacks is removed.
+    ///
+    /// Buffers merge rows key by key, so a row that merely leaves a property out
+    /// keeps the value an unflushed row of the vertex has. The columns the
+    /// engine fills are left to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_vertex_with_labels`]; a failed read of the current row.
+    pub async fn replace_vertex_row(
+        &self,
+        vid: Vid,
+        mut props: Properties,
+        labels: &[String],
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<Properties> {
+        let current = self.horizon_probe(tx_l0).current_vertex_props(vid).await?;
+        for (key, value) in current {
+            if !value.is_null() && !uni_common::core::schema::is_engine_column_name(&key) {
+                props.entry(key).or_insert(Value::Null);
+            }
+        }
+        self.update_vertex_with_labels(vid, props, labels, tx_l0)
+            .await
+    }
+
     /// Whether a buffer this write sees (its transaction's, the current one,
     /// or one being flushed) already holds `vid`'s creation stamp.
     fn created_at_in_buffers(&self, vid: Vid, tx_l0: Option<&Arc<RwLock<L0Buffer>>>) -> bool {
-        tx_l0
-            .cloned()
-            .into_iter()
-            .chain(std::iter::once(self.l0_manager.get_current()))
-            .chain(self.l0_manager.get_pending_flush())
-            .any(|l0| l0.read().vertex_created_at.contains_key(&vid))
+        self.l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.vertex_created_at.contains_key(&vid).then_some(()))
+            .is_some()
     }
 
     /// The flushed creation stamps of `vids`: the earliest over each live
@@ -4418,7 +4388,7 @@ impl Writer {
     }
 
     /// Refresh auto-embed targets for a `SET` write whose `touched_keys`
-    /// include an embed *source* column: drop stale target embeddings from `props`
+    /// include an embed *source* column: null stale target embeddings in `props`
     /// (so they re-embed) and add them to `touched_keys`. Public so the query
     /// executor can apply it on the coalesced write before storing it. No-op for
     /// non-SET writes / non-embed labels.
@@ -4481,7 +4451,10 @@ impl Writer {
         }
         .unwrap_or_default();
         let mut merged = existing;
+        uni_common::core::schema::drop_engine_columns(&mut merged);
+        let mut touched_keys: HashSet<String> = touched.keys().cloned().collect();
         merged.extend(touched);
+        self.refresh_embed_targets(&mut merged, &mut touched_keys, labels);
         self.update_vertex_with_labels(vid, merged, labels, tx_l0)
             .await
             .map(|_| ())
@@ -4495,7 +4468,8 @@ impl Writer {
     /// # Performance Improvements
     /// - Batch VID allocation: 1 call instead of N calls
     /// - Batch constraint validation: O(N) instead of O(N²)
-    /// - Batch embedding generation: 1 API call per config instead of N calls
+    /// - Batch embedding generation: one model call per embedding config and
+    ///   chunk of [`AUTO_EMBED_CHUNK`] rows, for every label, instead of one per row
     /// - Transaction wrapping: Automatic flush deferral, atomicity
     ///
     /// # Arguments
@@ -4534,6 +4508,12 @@ impl Writer {
             return Ok(Vec::new());
         }
 
+        // The callers' properties, before anything the engine adds.
+        for properties in &properties_batch {
+            check_property_names(properties)?;
+        }
+        self.check_strict_labels(&labels)?;
+
         // Batch operations — writes go directly to the resolved L0.
         // Atomicity is guaranteed by the caller holding the writer lock.
         let result = async {
@@ -4548,90 +4528,91 @@ impl Writer {
             // DDL `DEFAULT`s for properties a row does not name.
             {
                 let schema = self.schema_manager.schema();
-                if schema.has_property_defaults(labels.iter().map(String::as_str)) {
+                let typing = schema.typing_labels(&labels);
+                if schema.has_property_defaults(typing.iter().map(String::as_str)) {
                     for props in properties_batch.iter_mut() {
-                        schema.apply_property_defaults(labels.iter().map(String::as_str), props);
+                        schema.apply_property_defaults(typing.iter().map(String::as_str), props);
                     }
                 }
             }
 
-            // Batch embedding generation (1 API call per config)
-            self.process_embeddings_for_batch(&labels, &mut properties_batch)
-                .await?;
-
-            // Batch constraint validation (O(N) instead of O(N²))
-            let label = labels
-                .first()
-                .ok_or_else(|| anyhow!("No labels provided"))?;
-            self.validate_vertex_batch_constraints(&vids, &properties_batch, label, tx_l0)
-                .await?;
-
-            // Batch prepare (CRDT merging if needed)
-            // Check schema once: skip entirely if no CRDT properties for this label.
-            // For new vertices (freshly allocated VIDs), there are no existing CRDT
-            // values to merge, so the per-vertex lookup is unnecessary in that case.
-            let has_crdt_fields = {
+            // Every declared CRDT in its declared form, before anything reads it.
+            {
                 let schema = self.schema_manager.schema();
-                schema
-                    .properties
-                    .get(label.as_str())
-                    .is_some_and(|props_meta| {
-                        props_meta.values().any(|meta| {
-                            matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                        })
+                let typing = schema.typing_labels(&labels);
+                for props in properties_batch.iter_mut() {
+                    Self::put_in_declared_form(&schema, typing.iter().map(String::as_str), props)?;
+                }
+            }
+
+            // Batch embedding generation: one inference per config and chunk,
+            // for every label.
+            self.fill_auto_embeddings(&labels, &mut properties_batch)
+                .await?;
+            self.fill_generated_columns(&labels, &mut properties_batch)?;
+
+            // Batch constraint validation (O(N) instead of O(N²)), for every
+            // label; the CRDT merge below also reads every label, so neither
+            // needs a single "first" label any more.
+            if labels.is_empty() {
+                return Err(anyhow!("No labels provided"));
+            }
+            self.validate_vertex_batch_constraints(&vids, &properties_batch, &labels, tx_l0)
+                .await?;
+
+            // Batch prepare (CRDT merging if needed): every CRDT property any of
+            // the labels declares, read through the first label declaring it.
+            // For new vertices (freshly allocated VIDs) there are no existing
+            // CRDT values to merge, and the lookup finds none.
+            //
+            // The reader has to be the CRDT-aware batched one. The generic
+            // `get_batch_vertex_props_for_label` lets an L0 overlay win a key
+            // outright where the singular reader merges it with storage, so on
+            // a partial overlay it answers with storage's replica dropped —
+            // and merging the incoming value against *that* writes a counter
+            // that has gone backwards. Pinned by
+            // `bugs::issue_220_crdt_reader_equivalence` (#220 site 4).
+            // Variant enforcement (G3) ran above, with the declared-form
+            // rewrite, on every row (`put_in_declared_form`).
+            let crdt_keys_by_label: Vec<(String, Vec<String>)> = {
+                let schema = self.schema_manager.schema();
+                let mut seen: HashSet<String> = HashSet::new();
+                labels
+                    .iter()
+                    .filter_map(|label| {
+                        let keys: Vec<String> = schema
+                            .properties
+                            .get(label.as_str())
+                            .map(|props_meta| {
+                                props_meta
+                                    .iter()
+                                    .filter(|(key, meta)| {
+                                        matches!(
+                                            meta.r#type,
+                                            uni_common::core::schema::DataType::Crdt(_)
+                                        ) && !seen.contains(key.as_str())
+                                    })
+                                    .map(|(key, _)| key.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        seen.extend(keys.iter().cloned());
+                        (!keys.is_empty()).then(|| (label.clone(), keys))
                     })
+                    .collect()
             };
 
-            if has_crdt_fields {
-                // Layer-1 variant enforcement (G3): the batch path must reject a
-                // declared-CRDT variant mismatch exactly as the single-vertex
-                // `prepare_vertex_upsert` does. Without this, a wrong-variant CRDT
-                // written via batch import slips past write-time validation and
-                // the OCC carve-out then masks the overwrite as a lost update.
-                {
-                    let schema = self.schema_manager.schema();
-                    if let Some(props_meta) = schema.properties.get(label.as_str()) {
-                        for props in &properties_batch {
-                            Self::enforce_crdt_variants(props_meta, props)?;
-                        }
-                    }
-                }
-
-                // Batch fetch existing CRDT values: collect VIDs that need merging,
-                // then query once via PropertyManager instead of per-vertex lookups.
-                //
-                // The reader has to be the CRDT-aware batched one. The generic
-                // `get_batch_vertex_props_for_label` lets an L0 overlay win a key
-                // outright where the singular reader merges it with storage, so on
-                // a partial overlay it answers with storage's replica dropped —
-                // and merging the incoming value against *that* writes a counter
-                // that has gone backwards. Pinned by
-                // `bugs::issue_220_crdt_reader_equivalence` (#220 site 4).
-                let schema = self.schema_manager.schema();
-                let crdt_keys: Vec<String> = schema
-                    .properties
-                    .get(label.as_str())
-                    .map(|props_meta| {
-                        props_meta
-                            .iter()
-                            .filter(|(_, meta)| {
-                                matches!(meta.r#type, uni_common::core::schema::DataType::Crdt(_))
-                            })
-                            .map(|(key, _)| key.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if let Some(pm) = &self.property_manager
-                    && !crdt_keys.is_empty()
-                {
-                    let ctx = self.get_query_context(tx_l0).await;
+            if let Some(pm) = &self.property_manager
+                && !crdt_keys_by_label.is_empty()
+            {
+                let ctx = self.get_query_context(tx_l0).await;
+                for (label, crdt_keys) in &crdt_keys_by_label {
                     let existing_by_vid = pm
-                        .get_batch_vertex_crdt_props(&vids, label, &crdt_keys, ctx.as_ref())
+                        .get_batch_vertex_crdt_props(&vids, label, crdt_keys, ctx.as_ref())
                         .await?;
                     for (vid, props) in vids.iter().zip(&mut properties_batch) {
-                        for key in &crdt_keys {
-                            if props.contains_key(key) {
+                        for key in crdt_keys {
+                            if props.get(key).is_some_and(|v| !v.is_null()) {
                                 // Absent means the same thing the singular
                                 // reader's null did: nothing to merge against.
                                 let Some(existing) =
@@ -4660,42 +4641,9 @@ impl Writer {
                 for (vid, props) in vids.iter().zip(properties_batch.iter()) {
                     l0_guard.insert_vertex_with_labels(*vid, props.clone(), &labels);
 
-                    // Populate the L0 constraint index so a later single insert
-                    // (or commit-time probe) sees this batch row's unique keys via
-                    // has_constraint_key. The single-vertex path does this; the
-                    // batch path formerly did not, silently twinning unique keys.
-                    for label in &labels {
-                        for constraint in &schema.constraints {
-                            if !constraint.enabled {
-                                continue;
-                            }
-                            let ConstraintTarget::Label(l) = &constraint.target else {
-                                continue;
-                            };
-                            if l != label {
-                                continue;
-                            }
-                            // Index keys for both Unique and NodeKey.
-                            if let Some(unique_props) =
-                                constraint.constraint_type.unique_properties()
-                            {
-                                let mut key_values = Vec::new();
-                                let mut all_present = true;
-                                for prop in unique_props {
-                                    if let Some(val) = props.get(prop) {
-                                        key_values.push((prop.clone(), val.clone()));
-                                    } else {
-                                        all_present = false;
-                                        break;
-                                    }
-                                }
-                                if all_present {
-                                    let key = serialize_constraint_key(label, &key_values);
-                                    l0_guard.insert_constraint_key(key, *vid);
-                                }
-                            }
-                        }
-                    }
+                    // So that a later write, or the commit, sees this row's
+                    // unique keys.
+                    l0_guard.record_vertex_keys(*vid, vertex_key_slots(&schema, &labels, props));
                 }
             }
 
@@ -4738,6 +4686,9 @@ impl Writer {
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
         let start = std::time::Instant::now();
+        if let Some(provided) = labels.as_deref() {
+            self.refuse_plugin_storage_write(provided)?;
+        }
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
         self.freeze_for_non_tx_write_if_pinned(tx_l0).await; // C1 (G4)
@@ -4752,6 +4703,9 @@ impl Writer {
         let has_labels = {
             let l0_guard = self.resolve_l0(tx_l0);
             let guard = l0_guard.read();
+            if let Some(known) = guard.vertex_labels.get(&vid) {
+                self.refuse_plugin_storage_write(known)?;
+            }
             guard.vertex_labels.contains_key(&vid)
         };
 
@@ -4761,20 +4715,12 @@ impl Writer {
             // Caller provided labels — skip the lookup entirely
             Some(provided)
         } else {
-            // Discover labels from pending flush L0s, then storage
-            let mut found = None;
-            for pending_l0 in self.l0_manager.get_pending_flush() {
-                let pending_guard = pending_l0.read();
-                if let Some(l) = pending_guard.get_vertex_labels(vid) {
-                    found = Some(l.to_vec());
-                    break;
-                }
-            }
-            if found.is_none() {
-                found = self.find_vertex_labels_in_storage(vid).await?;
-            }
-            found
+            // The transaction's buffer does not know them; ask what is under it.
+            self.get_vertex_labels(vid, tx_l0).await?
         };
+        if let Some(found) = backfill_labels.as_deref() {
+            self.refuse_plugin_storage_write(found)?;
+        }
 
         // Test-only seam (no-op without the `failpoints` feature): pause a
         // non-transactional delete AFTER the awaited label discovery but BEFORE
@@ -5062,22 +5008,10 @@ impl Writer {
             })
         };
 
-        let buffered = tx_l0
-            .and_then(|l0| l0.read().get_edge_endpoint_full(eid))
-            .or_else(|| {
-                self.l0_manager
-                    .get_current()
-                    .read()
-                    .get_edge_endpoint_full(eid)
-            })
-            .or_else(|| {
-                // Newest pending buffer first: a later rewrite wins.
-                self.l0_manager
-                    .get_pending_flush()
-                    .iter()
-                    .rev()
-                    .find_map(|l0| l0.read().get_edge_endpoint_full(eid))
-            });
+        let buffered = self
+            .l0_manager
+            .chain(tx_l0)
+            .find(|l0| l0.get_edge_endpoint_full(eid));
         if let Some((src, dst, ty)) = buffered {
             if (src, dst, ty) == (src_vid, dst_vid, edge_type) {
                 return Ok(());
@@ -5157,31 +5091,32 @@ impl Writer {
         {
             return Ok(None);
         }
-        if !self
-            .adjacency_manager
-            .has_csr(edge_type, Direction::Outgoing)
-        {
-            let reads = l0
-                .read()
-                .edge_identity_memo
-                .storage_reads
-                .get(&edge_type)
-                .copied()
-                .unwrap_or(0);
-            if reads < Self::IDENTITY_STORAGE_READS_BEFORE_WARM {
-                return Ok(None);
+        // Held across the read below, so the CSR is not evicted in between.
+        let lease = match self.adjacency_manager.lease(edge_type, Direction::Outgoing) {
+            Some(lease) => lease,
+            None => {
+                let reads = l0
+                    .read()
+                    .edge_identity_memo
+                    .storage_reads
+                    .get(&edge_type)
+                    .copied()
+                    .unwrap_or(0);
+                if reads < Self::IDENTITY_STORAGE_READS_BEFORE_WARM {
+                    return Ok(None);
+                }
+                self.storage
+                    .warm_adjacency_coalesced(
+                        edge_type,
+                        Direction::Outgoing,
+                        self.storage.snapshot_version_hwm(),
+                    )
+                    .await?
             }
-            self.storage
-                .warm_adjacency_coalesced(
-                    edge_type,
-                    Direction::Outgoing,
-                    self.storage.snapshot_version_hwm(),
-                )
-                .await?;
-        }
-        let neighbors = self
-            .adjacency_manager
-            .get_neighbors(src, edge_type, Direction::Outgoing);
+        };
+        let neighbors =
+            self.adjacency_manager
+                .get_neighbors(src, edge_type, Direction::Outgoing, &lease);
         let mut guard = l0.write();
         let memo = &mut guard.edge_identity_memo;
         let (identities, scanned) = (memo.identities.len(), memo.scanned.len());
@@ -5200,26 +5135,21 @@ impl Writer {
     }
 
     /// Labels of an edge endpoint as the writing transaction sees them: its
-    /// own buffer first, then the committed buffers, then storage.
-    async fn endpoint_labels(
+    /// own buffer first, then the committed buffers, then storage. Empty for a
+    /// vertex without labels and for one that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage cannot be read.
+    pub async fn endpoint_labels(
         &self,
         vid: Vid,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<Vec<String>> {
-        if let Some(tx_l0) = tx_l0 {
-            let guard = tx_l0.read();
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(labels.to_vec());
-            }
-        }
-        if let Some(labels) = self.get_vertex_labels_from_l0(vid) {
-            return Ok(labels);
-        }
-        for pending_l0 in self.l0_manager.get_pending_flush() {
-            let guard = pending_l0.read();
-            if let Some(labels) = guard.get_vertex_labels(vid) {
-                return Ok(labels.to_vec());
-            }
+        match self.l0_manager.chain(tx_l0).vertex_labels(vid) {
+            LayerAnswer::Known(labels) => return Ok(labels),
+            LayerAnswer::Deleted => return Ok(Vec::new()),
+            LayerAnswer::Unknown => {}
         }
         if let Some(labels) = self.storage.get_labels_from_index(vid) {
             return Ok(labels);
@@ -5248,7 +5178,9 @@ impl Writer {
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
         let meta = match edge_type_name {
-            Some(name) => schema.edge_types.get(name).map(|m| (name.to_string(), m)),
+            Some(name) => schema
+                .resolve_edge_type(name)
+                .map(|m| (name.to_string(), m)),
             None => schema
                 .edge_types
                 .iter()
@@ -5267,14 +5199,9 @@ impl Writer {
             }
             let labels = self.endpoint_labels(vid, tx_l0).await?;
             if !labels.iter().any(|l| allowed.contains(l)) {
-                return Err(anyhow::Error::new(
-                    uni_common::UniError::EdgeEndpointViolation {
-                        edge_type: name,
-                        endpoint: endpoint.to_string(),
-                        labels,
-                        allowed: allowed.clone(),
-                    },
-                ));
+                return Err(anyhow::Error::new(uni_common::UniError::edge_endpoint(
+                    &name, endpoint, &labels, allowed,
+                )));
             }
         }
         Ok(())
@@ -5294,7 +5221,21 @@ impl Writer {
         create: bool,
     ) -> Result<()> {
         let start = std::time::Instant::now();
-        check_property_names(&properties, &self.schema_manager.schema())?;
+        check_property_names(&properties)?;
+        if create && self.config.strict_schema {
+            let schema = self.schema_manager.schema();
+            let declared = match edge_type_name.as_deref() {
+                Some(name) => schema.resolve_edge_type(name).is_some(),
+                None => schema.edge_type_name_by_id(edge_type).is_some(),
+            };
+            if !declared {
+                let name = edge_type_name.unwrap_or_else(|| edge_type.to_string());
+                return Err(anyhow!(
+                    "Edge type '{name}' is not defined in the schema (strict_schema is enabled){}",
+                    schema.edge_type_hint(&name)
+                ));
+            }
+        }
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
         self.freeze_for_non_tx_write_if_pinned(tx_l0).await; // C1 (G4)
@@ -5304,28 +5245,72 @@ impl Writer {
                 .schema()
                 .apply_property_defaults([type_name], &mut properties);
         }
-        self.prepare_edge_upsert(eid, &mut properties, tx_l0)
-            .await?;
+        // The type is resolved from its id when the caller passed no name, so
+        // no path skips the declared form or the constraint check by omitting it.
+        let constrained_type = edge_type_name.clone().or_else(|| {
+            self.schema_manager
+                .schema()
+                .edge_type_name_by_id(edge_type)
+                .map(str::to_string)
+        });
+        if let Some(type_name) = constrained_type.as_deref() {
+            Self::put_in_declared_form(
+                &self.schema_manager.schema(),
+                [type_name],
+                &mut properties,
+            )?;
+        }
+        // A new edge has no earlier state to merge with.
+        if !create && let Some(type_name) = constrained_type.as_deref() {
+            self.prepare_edge_upsert(eid, type_name, &mut properties, tx_l0)
+                .await?;
+        }
 
-        // Enforce declared edge-type UNIQUE / NODE KEY constraints across the full
-        // write horizon before the edge lands, then register its keys so later
-        // writes (this tx and concurrent ones) observe it. Schemaless edges (no
-        // type name) carry no declared constraints and are skipped.
-        if let Some(type_name) = edge_type_name.as_deref() {
+        // Enforce the edge type's declared constraints (UNIQUE / NODE KEY
+        // across the full write horizon, EXISTS / CHECK on the row) before the
+        // edge lands; its keys are registered as it does, so later writes (this
+        // tx and concurrent ones) observe it.
+        if let Some(type_name) = constrained_type.as_deref() {
             self.validate_edge_constraints(eid, type_name, &properties, tx_l0)
                 .await?;
         }
 
-        let l0 = self.resolve_l0(tx_l0);
-        if let Some(type_name) = edge_type_name.as_deref() {
-            self.populate_edge_constraint_index(eid, type_name, &properties, &l0);
-        }
-        if create {
-            l0.write()
-                .insert_edge(src_vid, dst_vid, edge_type, eid, properties, edge_type_name)?;
+        let keys = match constrained_type.as_deref() {
+            Some(type_name) => key_slots(
+                &self.schema_manager.schema(),
+                Owner::EdgeType(type_name),
+                Some(&properties),
+            ),
+            None => Vec::new(),
+        };
+        // Without a transaction, hold `flush_lock` so a flush cannot rotate the
+        // buffer between resolving it and writing: the row would land in a
+        // buffer already being flushed and be lost (as `write_vertex_row`).
+        let flush_lock_guard = if tx_l0.is_none() {
+            Some(self.flush_lock.lock().await)
         } else {
-            l0.write()
-                .update_edge(src_vid, dst_vid, edge_type, eid, properties, edge_type_name)?;
+            None
+        };
+        let l0 = self.resolve_l0(tx_l0);
+        // Test seam: a flush that rotates the buffer here loses the edge.
+        fail::fail_point!("nontx::edge-before-write");
+        {
+            let mut guard = l0.write();
+            if tx_l0.is_none() {
+                let pending = self.l0_manager.get_pending_flush();
+                if !pending.is_empty() {
+                    let removals = guard.edge_removals.clone();
+                    Self::seed_edge_crdt_props(&pending, eid, &properties, &removals, &mut guard);
+                }
+            }
+            if create {
+                guard.insert_edge(src_vid, dst_vid, edge_type, eid, properties, edge_type_name)?;
+            } else {
+                guard.update_edge(src_vid, dst_vid, edge_type, eid, properties, edge_type_name)?;
+            }
+            // Once the edge is in: registered first, an edge the buffer refused
+            // (a deleted endpoint) kept its key from a valid one.
+            guard.record_edge_keys(eid, keys);
         }
 
         // Dual-write to AdjacencyManager overlay (survives flush).
@@ -5334,7 +5319,12 @@ impl Writer {
             let version = l0.read().current_version;
             self.adjacency_manager
                 .insert_edge(src_vid, dst_vid, eid, edge_type, version);
+            // A write to main L0 is committed as it lands, so its schemaless
+            // type is published here; a transaction's are at its commit.
+            self.schema_manager
+                .publish_schemaless_edge_types(&[edge_type]);
         }
+        drop(flush_lock_guard);
 
         metrics::counter!("uni_l0_buffer_mutations_total").increment(1);
         self.update_metrics();
@@ -5361,7 +5351,14 @@ impl Writer {
         self.check_write_pressure(tx_l0).await?;
         self.check_transaction_memory(tx_l0)?;
         self.freeze_for_non_tx_write_if_pinned(tx_l0).await; // C1 (G4)
+        // As `write_edge_row`: a rotation in between would lose the delete.
+        let flush_lock_guard = if tx_l0.is_none() {
+            Some(self.flush_lock.lock().await)
+        } else {
+            None
+        };
         let l0 = self.resolve_l0(tx_l0);
+        fail::fail_point!("nontx::edge-before-write");
 
         l0.write().delete_edge(eid, src_vid, dst_vid, edge_type)?;
 
@@ -5371,6 +5368,7 @@ impl Writer {
             self.adjacency_manager
                 .add_tombstone(eid, src_vid, dst_vid, edge_type, version);
         }
+        drop(flush_lock_guard);
         metrics::counter!("uni_l0_buffer_mutations_total").increment(1);
         self.update_metrics();
 
@@ -5452,29 +5450,19 @@ impl Writer {
         Ok(())
     }
 
-    /// Process embeddings for a vertex using labels passed directly.
-    /// Use this when labels haven't been stored to L0 yet.
-    async fn process_embeddings_for_labels(
-        &self,
-        labels: &[String],
-        properties: &mut Properties,
-    ) -> Result<()> {
-        let label_name = labels.first().map(|s| s.as_str());
-        self.process_embeddings_impl(label_name, properties).await
-    }
-
     /// Phase B: if `defer_embeddings` is enabled in `UniConfig` and the
     /// vertex has an embedding config that hasn't been satisfied by the
-    /// caller-provided properties, enqueue the VID in
-    /// `L0Buffer::pending_embeddings` and return `true`. The caller then
-    /// skips `process_embeddings_for_labels` and the embedding is computed
+    /// caller-provided properties, return `true`: the caller enqueues the VID in
+    /// `L0Buffer::pending_embeddings` along with its row (not before, or a
+    /// refused write would leave it queued) and
+    /// skips [`Self::fill_auto_embeddings`] and the embedding is computed
     /// in a single batched call at flush time via
     /// `drain_pending_embeddings`.
     ///
     /// Returns `false` (caller falls back to today's per-row eager embed)
     /// if any of:
     ///  - the flag is off,
-    ///  - no label has an embedding config,
+    ///  - none of the vertex's labels has an embedding config,
     ///  - the user already provided the target property (matches the
     ///    existing skip-if-present semantics at writer.rs:2727).
     ///
@@ -5484,54 +5472,71 @@ impl Writer {
     /// the same tx as a SET on the source column must run with the flag
     /// off; opt in only when no such reads happen between write and
     /// commit.
-    fn try_defer_embedding(
+    /// Whether `prop` of a `label` row is filled by a deferred auto-embedding
+    /// at flush, so a write may omit it although it is required.
+    ///
+    /// With `defer_embeddings`, a row missing an auto-embedded column is
+    /// queued ([`Self::defers_embedding`]) and embedded when its buffer
+    /// flushes, before anything is stored. The column is then filled exactly
+    /// when the eager path would fill it now: the row has source text (a
+    /// string in one of the source properties). A row without source text is
+    /// not filled, so its required column stays missing and is refused.
+    fn filled_by_deferred_embedding(
         &self,
-        labels: &[String],
+        schema: &uni_common::core::schema::Schema,
+        label: &str,
+        prop: &str,
         properties: &Properties,
-        vid: Vid,
-        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> bool {
         if !self.config.defer_embeddings {
             return false;
         }
-        let Some(label) = labels.first() else {
-            return false;
+        let has_source = |cfg: &uni_common::core::schema::EmbeddingConfig| {
+            cfg.source_properties
+                .iter()
+                .any(|src| properties.get(src).and_then(Value::as_str).is_some())
         };
-
-        let schema = self.schema_manager.schema();
-        let mut has_unsatisfied_cfg = false;
-        for idx in &schema.indexes {
-            let unsatisfied = match idx {
-                IndexDefinition::Vector(v_cfg) => {
-                    v_cfg.label == *label
-                        && v_cfg.embedding_config.is_some()
-                        && !properties.contains_key(&v_cfg.property)
-                }
-                IndexDefinition::Sparse(s_cfg) => {
-                    s_cfg.label == *label
-                        && s_cfg.embedding_config.is_some()
-                        && !properties.contains_key(&s_cfg.property)
-                }
-                _ => false,
-            };
-            if unsatisfied {
-                has_unsatisfied_cfg = true;
-                break;
+        schema.indexes.iter().any(|idx| match idx {
+            IndexDefinition::Vector(v) => {
+                v.label == label
+                    && v.property == prop
+                    && v.embedding_config.as_ref().is_some_and(has_source)
             }
-        }
-        if !has_unsatisfied_cfg {
+            IndexDefinition::Sparse(s) => {
+                s.label == label
+                    && s.property == prop
+                    && s.embedding_config.as_ref().is_some_and(has_source)
+            }
+            _ => false,
+        })
+    }
+
+    fn defers_embedding(&self, labels: &[String], properties: &Properties) -> bool {
+        if !self.config.defer_embeddings || labels.is_empty() {
             return false;
         }
 
-        let l0 = self.resolve_l0(tx_l0);
-        let mut guard = l0.write();
-        guard.pending_embeddings.insert(vid, label.clone());
-        true
+        // Every label is checked: a later label's config counts as much as
+        // the first's.
+        let schema = self.schema_manager.schema();
+        schema.indexes.iter().any(|idx| match idx {
+            IndexDefinition::Vector(v_cfg) => {
+                labels.contains(&v_cfg.label)
+                    && v_cfg.embedding_config.is_some()
+                    && !has_value(properties, &v_cfg.property)
+            }
+            IndexDefinition::Sparse(s_cfg) => {
+                labels.contains(&s_cfg.label)
+                    && s_cfg.embedding_config.is_some()
+                    && !has_value(properties, &s_cfg.property)
+            }
+            _ => false,
+        })
     }
 
     /// Drain `pending_embeddings` from the rotated old-L0 right before
-    /// `flush_stream_l1` reads it. Groups by label, issues one batched
-    /// `process_embeddings_for_batch` call per label, and writes the
+    /// `flush_stream_l1` reads it. Groups by label set, issues one
+    /// [`Self::fill_auto_embeddings`] call per label set, and writes the
     /// resulting embedding vectors into each VID's `vertex_properties`
     /// map. After this returns, the flush proceeds against an L0 that
     /// looks no different from one whose embeddings were generated
@@ -5540,22 +5545,22 @@ impl Writer {
     /// Idempotent: a VID whose embedding was already materialized
     /// (e.g., by on-demand read paths in a future Phase B revision) is
     /// detected via `properties.contains_key(target_prop)` inside
-    /// `process_embeddings_for_batch` (writer.rs:~2650), so re-running
+    /// [`Self::fill_auto_embeddings`], so re-running
     /// the drain is safe.
     async fn drain_pending_embeddings(&self, old_l0_arc: &Arc<RwLock<L0Buffer>>) -> Result<()> {
-        let by_label: HashMap<String, Vec<Vid>> = {
+        let by_labels: HashMap<Vec<String>, Vec<Vid>> = {
             let guard = old_l0_arc.read();
             if guard.pending_embeddings.is_empty() {
                 return Ok(());
             }
-            let mut m: HashMap<String, Vec<Vid>> = HashMap::new();
-            for (vid, label) in &guard.pending_embeddings {
-                m.entry(label.clone()).or_default().push(*vid);
+            let mut m: HashMap<Vec<String>, Vec<Vid>> = HashMap::new();
+            for (vid, labels) in &guard.pending_embeddings {
+                m.entry(labels.clone()).or_default().push(*vid);
             }
             m
         };
 
-        for (label, vids) in by_label {
+        for (labels, vids) in by_labels {
             let mut properties_batch: Vec<Properties> = {
                 let guard = old_l0_arc.read();
                 vids.iter()
@@ -5569,7 +5574,7 @@ impl Writer {
                     .collect()
             };
 
-            self.process_embeddings_for_batch(std::slice::from_ref(&label), &mut properties_batch)
+            self.fill_auto_embeddings(&labels, &mut properties_batch)
                 .await?;
 
             let mut guard = old_l0_arc.write();
@@ -5589,7 +5594,8 @@ impl Writer {
     /// Fixed-Dimensional Encoding from each row's source multi-vector and inject it into
     /// that row's `vertex_properties` (so the normal column builder writes the
     /// `__fde_*` column with no hot-path change). Every row flushes whole, so a `SET` of the
-    /// source column carries the recomputed FDE.
+    /// source column carries the recomputed FDE. A row whose source is gone, or cannot be
+    /// encoded, loses the FDE it may have carried: the column never outlives its source.
     ///
     /// No-op when the schema has no MUVERA index. Unlike auto-embed, the FDE is a pure,
     /// deterministic, in-process transform — no runtime/embedding service needed.
@@ -5618,8 +5624,14 @@ impl Writer {
                     .get(&vid)
                     .and_then(|p| p.get(&spec.source_prop))
                 {
-                    Some(v) => crate::storage::muvera_index::value_to_multivec(v),
-                    None => continue, // source absent → leave the FDE column NULL
+                    Some(v) if !v.is_null() => crate::storage::muvera_index::value_to_multivec(v),
+                    // Source absent: the FDE column is NULL.
+                    _ => {
+                        if let Some(props) = guard.vertex_properties.get_mut(&vid) {
+                            props.remove(&spec.derived_col);
+                        }
+                        continue;
+                    }
                 };
                 // A source token with the wrong dimension makes `encode_doc` error.
                 // Skipping the row (leaving the FDE column NULL → ranks last under the
@@ -5651,6 +5663,9 @@ impl Writer {
                             "muvera.fde.skip_malformed: leaving FDE NULL for a source \
                              multi-vector that failed encoding"
                         );
+                        if let Some(props) = guard.vertex_properties.get_mut(&vid) {
+                            props.remove(&spec.derived_col);
+                        }
                         continue;
                     }
                 };
@@ -5728,81 +5743,113 @@ impl Writer {
         Ok(())
     }
 
-    /// Process embeddings for a batch of vertices efficiently.
+    /// Fills every auto-embedded column `rows` lacks, for every label in
+    /// `labels` that declares one.
     ///
-    /// Groups vertices by embedding config and makes batched API calls to the
-    /// embedding service instead of calling once per vertex.
+    /// For each label, the label's vector and sparse indexes with an embedding
+    /// config are grouped by `(alias, source properties)`. A row takes part in
+    /// a group when it has at least one source text and misses at least one of
+    /// the group's target columns; a target the caller supplied is never
+    /// overwritten. Each group's texts go to the model in chunks of
+    /// [`AUTO_EMBED_CHUNK`], so the model's batch is bounded by the chunk, not
+    /// by the caller's batch. A group with dense and multi-vector (or sparse)
+    /// targets is a single-pass hybrid source: one inference fills all of them.
     ///
-    /// # Performance
-    /// For N vertices with embedding config:
-    /// - Old approach: N API calls to embedding service
-    /// - New approach: 1 API call per embedding config (usually 1 total)
-    async fn process_embeddings_for_batch(
+    /// Every label is covered, not only the first: a `:Chunk:Doc` vertex is
+    /// embedded for `Doc`'s config. A later label whose targets an earlier one
+    /// already filled costs no inference.
+    ///
+    /// Values are stored in their declared form (`Value::Vector`, a list of
+    /// `Value::Vector`, `Value::SparseVector`), the form a Cypher write
+    /// stores, so the content UID of an auto-embedded row does not depend on
+    /// the path that wrote it.
+    ///
+    /// Used by every vertex write path of this writer, and by the bulk writer
+    /// before it allocates ids or checks constraints.
+    ///
+    /// # Errors
+    ///
+    /// The Uni-Xervo runtime is not configured while a row needs an embedding,
+    /// the model fails, or the model's output width does not match the
+    /// declared column. On error `rows` may hold some filled targets; callers
+    /// discard the rows (no write takes effect).
+    pub async fn fill_auto_embeddings(
         &self,
         labels: &[String],
-        properties_batch: &mut [Properties],
+        rows: &mut [Properties],
     ) -> Result<()> {
-        let Some(label) = labels.first().map(|s| s.as_str()) else {
+        if rows.is_empty() {
             return Ok(());
-        };
+        }
         let schema = self.schema_manager.schema();
+        for label in labels {
+            let groups = collect_embed_groups(&schema, label);
+            for (key, group) in groups {
+                self.fill_embed_group(&schema, label, &key.0, &group, rows)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 
-        // Group auto-embed targets by (alias, source). A group with both a dense Vector and a
-        // multi-vector List<Vector> column is a single-pass hybrid source: one inference fills
-        // both. Non-mixed groups use the dense / multi-vector embedder as before.
-        let groups = collect_embed_groups(&schema, label);
-        if groups.is_empty() {
+    /// One `(alias, sources)` group of [`Self::fill_auto_embeddings`].
+    async fn fill_embed_group(
+        &self,
+        schema: &uni_common::core::schema::Schema,
+        label: &str,
+        alias: &str,
+        group: &EmbedGroupSpec,
+        rows: &mut [Properties],
+    ) -> Result<()> {
+        let want_dense = !group.dense.is_empty();
+        let want_multi = !group.multi.is_empty();
+        let want_sparse = !group.sparse.is_empty();
+
+        // A row needs this group's inference if it has the source text and is
+        // still missing at least one of the group's target columns. A target
+        // given as `null` is missing, as a Cypher property set to null is.
+        let mut input_texts: Vec<String> = Vec::new();
+        let mut needs: Vec<usize> = Vec::new();
+        for (idx, properties) in rows.iter().enumerate() {
+            let all_present = group
+                .dense
+                .iter()
+                .chain(group.multi.iter())
+                .chain(group.sparse.iter())
+                .all(|t| has_value(properties, t));
+            if all_present {
+                continue;
+            }
+            let inputs: Vec<&str> = group
+                .source_properties
+                .iter()
+                .filter_map(|src| properties.get(src).and_then(Value::as_str))
+                .collect();
+            if inputs.is_empty() {
+                continue;
+            }
+            let text = inputs.join(" ");
+            let text = match &group.document_prefix {
+                Some(prefix) => format!("{prefix}{text}"),
+                None => text,
+            };
+            input_texts.push(text);
+            needs.push(idx);
+        }
+        if input_texts.is_empty() {
             return Ok(());
         }
 
-        for (key, group) in groups {
-            let alias = &key.0;
-            let want_dense = !group.dense.is_empty();
-            let want_multi = !group.multi.is_empty();
-            let want_sparse = !group.sparse.is_empty();
+        let runtime = self
+            .xervo_runtime
+            .get()
+            .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
 
-            // A row needs this group's inference if it has the source text and is still missing
-            // at least one of the group's target columns (user-supplied values are preserved).
-            let mut input_texts: Vec<String> = Vec::new();
-            let mut needs: Vec<usize> = Vec::new();
-            for (idx, properties) in properties_batch.iter().enumerate() {
-                let all_present = group
-                    .dense
-                    .iter()
-                    .chain(group.multi.iter())
-                    .chain(group.sparse.iter())
-                    .all(|t| properties.contains_key(t));
-                if all_present {
-                    continue;
-                }
-                let mut inputs = Vec::new();
-                for src in &group.source_properties {
-                    if let Some(val) = properties.get(src)
-                        && let Some(s) = val.as_str()
-                    {
-                        inputs.push(s.to_string());
-                    }
-                }
-                if inputs.is_empty() {
-                    continue;
-                }
-                let text = inputs.join(" ");
-                let text = match &group.document_prefix {
-                    Some(prefix) => format!("{prefix}{text}"),
-                    None => text,
-                };
-                input_texts.push(text);
-                needs.push(idx);
-            }
-            if input_texts.is_empty() {
-                continue;
-            }
-
-            let runtime = self
-                .xervo_runtime
-                .get()
-                .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
-            let input_refs: Vec<&str> = input_texts.iter().map(|s| s.as_str()).collect();
+        for (chunk_texts, chunk_rows) in input_texts
+            .chunks(AUTO_EMBED_CHUNK)
+            .zip(needs.chunks(AUTO_EMBED_CHUNK))
+        {
+            let input_refs: Vec<&str> = chunk_texts.iter().map(String::as_str).collect();
             let (dense, multi, sparse) = embed_group(
                 runtime,
                 alias,
@@ -5813,142 +5860,102 @@ impl Writer {
             )
             .await?;
 
-            // Reject a schema/model width mismatch before inserting anything — on the
-            // deferred (flush-time) path this is the only guard between the model output
-            // and the fail-closed column builders (issue #137).
+            // Reject a schema/model width mismatch before inserting anything:
+            // on the deferred (flush-time) path this is the only guard between
+            // the model output and the fail-closed column builders (#137).
             if let Some(d) = dense.as_ref() {
                 for vec in d {
-                    Self::check_dense_embed_dims(&schema, label, alias, &group.dense, vec.len())?;
+                    Self::check_dense_embed_dims(schema, label, alias, &group.dense, vec.len())?;
                 }
             }
             if let Some(m) = multi.as_ref() {
                 for tokens in m {
-                    Self::check_multi_embed_dims(&schema, label, alias, &group.multi, tokens)?;
+                    Self::check_multi_embed_dims(schema, label, alias, &group.multi, tokens)?;
                 }
             }
 
-            for (i, &row) in needs.iter().enumerate() {
+            for (i, &row) in chunk_rows.iter().enumerate() {
+                let props = &mut rows[row];
                 if let Some(vec) = dense.as_ref().and_then(|d| d.get(i)) {
                     for t in &group.dense {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), Value::Vector(vec.clone()));
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), Value::Vector(vec.clone()));
                         }
                     }
                 }
                 if let Some(tokens) = multi.as_ref().and_then(|m| m.get(i)) {
                     let mv = multivec_to_value(tokens);
                     for t in &group.multi {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), mv.clone());
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), mv.clone());
                         }
                     }
                 }
                 if let Some(pairs) = sparse.as_ref().and_then(|s| s.get(i)) {
                     let sv = sparse_pairs_to_value(pairs);
                     for t in &group.sparse {
-                        if !properties_batch[row].contains_key(t) {
-                            properties_batch[row].insert(t.clone(), sv.clone());
+                        if !has_value(props, t) {
+                            props.insert(t.clone(), sv.clone());
                         }
                     }
                 }
             }
         }
-
         Ok(())
     }
 
-    async fn process_embeddings_impl(
-        &self,
-        label_name: Option<&str>,
-        properties: &mut Properties,
-    ) -> Result<()> {
-        let schema = self.schema_manager.schema();
-
-        let Some(label) = label_name else {
-            return Ok(());
-        };
-
-        // Same (alias, source) grouping as the deferred path: a mixed dense + multi-vector
-        // group is a single-pass hybrid source (one inference fills both columns).
-        let groups = collect_embed_groups(&schema, label);
-        if groups.is_empty() {
-            log::info!("No embedding config found for label {}", label);
-            return Ok(());
-        }
-
-        for (key, group) in groups {
-            let alias = &key.0;
-            // Skip if every target already present (user-supplied values win).
-            if group
-                .dense
+    /// Re-check every row a transaction carries against the constraints
+    /// declared now, for a commit whose statements ran against an older
+    /// schema; see the call in [`Self::commit_transaction_l0_sequenced`].
+    ///
+    /// A constraint declaration checks the rows already committed
+    /// (`CREATE CONSTRAINT` refuses when one violates it); a transaction open
+    /// across it wrote rows that check could not see, validated against the
+    /// schema without the constraint. They are held to it here, under
+    /// `flush_lock` and before the WAL append, exactly as a write after the
+    /// declaration would be. Runs only when the schema version moved, so the
+    /// common commit pays nothing.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first row that violates a constraint.
+    async fn revalidate_constraints(&self, tx_l0_arc: &Arc<RwLock<L0Buffer>>) -> Result<()> {
+        type VertexRow = (Vid, Properties, Vec<String>);
+        let (vertices, edges): (Vec<VertexRow>, Vec<(Eid, String, Properties)>) = {
+            let tx_l0 = tx_l0_arc.read();
+            let vertices = tx_l0
+                .vertex_properties
                 .iter()
-                .chain(group.multi.iter())
-                .chain(group.sparse.iter())
-                .all(|t| properties.contains_key(t))
-            {
-                continue;
-            }
-
-            let mut inputs = Vec::new();
-            for src in &group.source_properties {
-                if let Some(val) = properties.get(src)
-                    && let Some(s) = val.as_str()
-                {
-                    inputs.push(s.to_string());
-                }
-            }
-            if inputs.is_empty() {
-                continue;
-            }
-            let text = inputs.join(" ");
-            let text = match &group.document_prefix {
-                Some(prefix) => format!("{prefix}{text}"),
-                None => text,
-            };
-
-            let runtime = self
-                .xervo_runtime
-                .get()
-                .ok_or_else(|| anyhow!("Uni-Xervo runtime not configured for auto-embedding"))?;
-            let want_dense = !group.dense.is_empty();
-            let want_multi = !group.multi.is_empty();
-            let want_sparse = !group.sparse.is_empty();
-            let (dense, multi, sparse) = embed_group(
-                runtime,
-                alias,
-                &[text.as_str()],
-                want_dense,
-                want_multi,
-                want_sparse,
-            )
-            .await?;
-
-            if let Some(vec) = dense.as_ref().and_then(|d| d.first()) {
-                // Alias-naming guard for the schema/model width mismatch (issue #137).
-                Self::check_dense_embed_dims(&schema, label, alias, &group.dense, vec.len())?;
-                for t in &group.dense {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), Value::Vector(vec.clone()));
-                    }
-                }
-            }
-            if let Some(tokens) = multi.as_ref().and_then(|m| m.first()) {
-                Self::check_multi_embed_dims(&schema, label, alias, &group.multi, tokens)?;
-                let mv = multivec_to_value(tokens);
-                for t in &group.multi {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), mv.clone());
-                    }
-                }
-            }
-            if let Some(pairs) = sparse.as_ref().and_then(|s| s.first()) {
-                let sv = sparse_pairs_to_value(pairs);
-                for t in &group.sparse {
-                    if !properties.contains_key(t) {
-                        properties.insert(t.clone(), sv.clone());
-                    }
-                }
-            }
+                .filter(|(vid, _)| !tx_l0.vertex_tombstones.contains(vid))
+                .filter_map(|(vid, props)| {
+                    tx_l0
+                        .vertex_labels
+                        .get(vid)
+                        .map(|labels| (*vid, props.clone(), labels.clone()))
+                })
+                .collect();
+            let edges = tx_l0
+                .edge_properties
+                .iter()
+                .filter(|(eid, _)| !tx_l0.tombstones.contains_key(eid))
+                .filter_map(|(eid, props)| {
+                    let type_name = tx_l0.edge_types.get(eid).cloned().or_else(|| {
+                        tx_l0.edge_endpoints.get(eid).and_then(|(_, _, t)| {
+                            self.schema_manager.edge_type_name_by_id_unified(*t)
+                        })
+                    })?;
+                    Some((*eid, type_name, props.clone()))
+                })
+                .collect();
+            (vertices, edges)
+        };
+        for (vid, props, labels) in &vertices {
+            self.validate_vertex_constraints(*vid, props, labels, Some(tx_l0_arc))
+                .await?;
+        }
+        for (eid, type_name, props) in &edges {
+            self.validate_edge_constraints(*eid, type_name, props, Some(tx_l0_arc))
+                .await?;
         }
         Ok(())
     }
@@ -5999,14 +6006,13 @@ impl Writer {
             for (name, value) in props.iter_mut() {
                 let Some(declared) = labels.iter().find_map(|l| {
                     schema
-                        .properties
-                        .get(l)
+                        .label_properties(l)
                         .and_then(|p| p.get(name))
                         .map(|m| &m.r#type)
                 }) else {
                     continue;
                 };
-                if declared.accepts(value) && declared.check_vector_dims(value).is_ok() {
+                if declared.stores_as_is(value) {
                     continue;
                 }
                 *value = coerce(name, declared, value.clone())
@@ -6029,7 +6035,7 @@ impl Writer {
                 let Some(declared) = declared_props.get(name).map(|m| &m.r#type) else {
                     continue;
                 };
-                if declared.accepts(value) && declared.check_vector_dims(value).is_ok() {
+                if declared.stores_as_is(value) {
                     continue;
                 }
                 *value = coerce(name, declared, value.clone())
@@ -6114,7 +6120,6 @@ impl Writer {
                 .or_insert(LabelSnapshot {
                     version: 0,
                     count: 0,
-                    lance_version: 0,
                 })
                 .count += rows as u64;
         }
@@ -6409,15 +6414,50 @@ impl Writer {
     ///
     /// `UniError::SnapshotNotFound` for an unknown id. Refused on a fork,
     /// while the database has forks (`UniError::RestoreBlockedByForks`),
-    /// while a transaction is open, while a bulk load is publishing, for a
+    /// while a transaction is open or a bulk load is publishing
+    /// (`UniError::RestoreBlocked`), for a
     /// snapshot without a restore point (one written by an ordinary flush),
     /// and for one whose restore point predates catalog recording. Otherwise
-    /// any failing step; from step 3 on, reopening completes the restore.
+    /// any failing step; from the intent of step 3 on, reopening completes the
+    /// restore, and this handle serves nothing any more.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropped before the intent, the future leaves everything as it was. From
+    /// there on the restore goes on to its end without its caller
+    /// ([`Self::set_task_tracker`]).
     ///
     /// [`StorageManager::pause_index_builds`]: crate::storage::manager::StorageManager::pause_index_builds
     ///
     /// [`RestoreIntent`]: crate::snapshot::manager::RestoreIntent
-    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()> {
+    pub async fn restore_snapshot(self: &Arc<Self>, snapshot_id: &str) -> Result<()> {
+        let (writer, id) = (Arc::clone(self), snapshot_id.to_string());
+        attended(self.task_tracker.get(), |caller| async move {
+            writer.restore_for(&caller, &id).await
+        })
+        .await
+    }
+
+    /// Keeps everything else off the store until the value returned is
+    /// dropped. The caller has the turn of a restore.
+    async fn hold_store(&self) -> Result<StoreHeld> {
+        let in_progress = RestoreInProgress::set(&self.restore_in_progress);
+        self.drain_async_flushes().await?;
+        // Same order as `create_snapshot`. Pausing index builds waits for a
+        // build under way to record its outcome, so none straddles the
+        // replacement.
+        let builds = self.storage.pause_index_builds().await;
+        let compaction = self.storage.pause_compaction().await?;
+        Ok(StoreHeld {
+            _commits: self.declaration_lock().await?,
+            _compaction: compaction,
+            _builds: builds,
+            _in_progress: in_progress,
+        })
+    }
+
+    /// [`Self::restore_snapshot`], in the task it runs in.
+    async fn restore_for(&self, caller: &Caller, snapshot_id: &str) -> Result<()> {
         // A restore rewinds tables before it publishes: refuse it outright on
         // a handle that may no longer write.
         self.storage.write_fence().check()?;
@@ -6451,24 +6491,26 @@ impl Writer {
             );
         };
 
-        let _in_progress = RestoreInProgress::set(&self.restore_in_progress);
-        self.drain_async_flushes().await?;
-        // Same order as `create_snapshot`. Pausing index builds waits for a
-        // build under way to record its outcome, so none straddles the
-        // rewind.
-        let _builds = self.storage.pause_index_builds().await;
-        let _paused = self.storage.pause_compaction().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        // Waits for a running schema change and is refused by a publishing bulk
+        // load; both wait for this restore from here on. Before any lock that
+        // they take.
+        let states = Arc::clone(self.storage.store_states());
+        let turn = caller
+            .while_waiting(async { Ok(states.begin_restore().await?) })
+            .await?;
+        let _held = caller.while_waiting(self.hold_store()).await?;
 
         let open = self.adjacency_manager.pinned_versions().distinct_pinned();
         if open > 0 {
-            anyhow::bail!(
-                "restore_snapshot refused: transactions are open (pinned at {open} version(s)); \
-                 commit or roll them back first"
-            );
+            return Err(restore_blocked(format!(
+                "transactions are open (pinned at {open} version(s)); commit or roll them back \
+                 first"
+            )));
         }
         if !self.storage.bulk_gate().hidden().is_empty() {
-            anyhow::bail!("restore_snapshot refused: a bulk load is publishing");
+            // Dropped part way through its publish, or handed to the
+            // background: it has no turn to wait for.
+            return Err(restore_blocked("a bulk load is publishing".to_string()));
         }
         // A fork being created captured its fork point under `flush_lock`
         // and registers itself only afterwards. Bumping the epoch before
@@ -6482,7 +6524,9 @@ impl Writer {
         self.flush_inline_under_lock(None).await?;
         self.ensure_no_failed_flush()?;
         if !self.l0_manager.get_pending_flush().is_empty() {
-            anyhow::bail!("restore_snapshot refused: an earlier flush left L0 unflushed");
+            return Err(restore_blocked(
+                "an earlier flush left L0 unflushed".to_string(),
+            ));
         }
         // A CSR compaction folding overlay segments (the flush may just have
         // started one) must not finish after the reset below and reinstall
@@ -6518,13 +6562,42 @@ impl Writer {
             .wrapping_add(1);
         manifest.version_high_water_mark = current.version_high_water_mark;
         manifest.wal_high_water_mark = current.wal_high_water_mark;
+        manifest.restores = current.restores + 1;
         sm.save_snapshot(&manifest).await?;
         let intent = RestoreIntent {
             snapshot_id: snapshot_id.to_string(),
             manifest_id: manifest.snapshot_id.clone(),
             rebuild_indexes_for: restore::indexes_needing_rebuild(&catalog.indexes, &point),
         };
-        sm.save_restore_intent(&intent).await?;
+        // From the intent on, the next open rewinds whatever else happens here:
+        // what this handle served until then is gone, and nothing is served
+        // until the new state is whole.
+        let fence = self.storage.write_fence();
+        let what = format!("restore of snapshot {snapshot_id}");
+        let replacing = caller.begin(|| turn.replace(fence, &what))?;
+        let replace = self.replace_state(&point, &target, manifest, &intent);
+        if let Err(e) = replace.await {
+            replacing.fail(&e);
+            return Err(e);
+        }
+        replacing.finish();
+        info!(snapshot_id, "restored snapshot");
+        Ok(())
+    }
+
+    /// Steps 3 (from the intent) to 7 of [`Self::restore_snapshot`], which holds
+    /// the locks they need.
+    async fn replace_state(
+        &self,
+        point: &crate::snapshot::manager::RestorePoint,
+        target: &SnapshotManifest,
+        manifest: SnapshotManifest,
+        intent: &crate::snapshot::manager::RestoreIntent,
+    ) -> Result<()> {
+        use crate::snapshot::restore;
+
+        let sm = self.storage.snapshot_manager();
+        sm.save_restore_intent(intent).await?;
         // Durable before any table moves: a crash after the first rollback is
         // completed only if reopening finds the intent and its manifest.
         self.fsync_catalog(vec![
@@ -6540,24 +6613,19 @@ impl Writer {
         let unit = self.storage.read_cut().open_unit(&manifest.snapshot_id);
         let rewind: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
             Box::pin(async {
-                restore::rewind_storage(&self.storage, &point, &target).await?;
+                restore::rewind_storage(&self.storage, point, target).await?;
                 // Saved again: the manifest names the rewound tables'
                 // versions (the read cut), known only now.
                 sm.save_snapshot(&manifest).await?;
-                sm.set_latest_snapshot(&manifest.snapshot_id).await
+                self.storage
+                    .replace_vid_labels_at_publish(&manifest.snapshot_id)
+                    .await?;
+                sm.set_latest_snapshot(&manifest.snapshot_id).await?;
+                // Test-only seam: the restored rows are read from here on.
+                fail::fail_point!("restore::after-publish");
+                Ok(())
             });
-        if let Err(e) =
-            crate::storage::read_cut::in_unit(manifest.snapshot_id.clone(), rewind).await
-        {
-            // Some tables may be rewound and others not, and only the next
-            // open (which finds the intent) completes the restore: this handle
-            // must write nothing more over the half-rewound store.
-            self.storage.write_fence().trip(format!(
-                "restore of snapshot {snapshot_id} failed part way ({e}); reopen the database to \
-                 complete it"
-            ));
-            return Err(e);
-        }
+        crate::storage::read_cut::in_unit(manifest.snapshot_id.clone(), rewind).await?;
         drop(unit);
         let local_root = self.storage.local_fs_root();
         let barrier_id = manifest.snapshot_id.clone();
@@ -6572,19 +6640,330 @@ impl Writer {
         .map_err(|e| anyhow!("fsync restored snapshot pointer: task failed: {e}"))??;
         *self.cached_manifest.lock() = Some(manifest);
 
-        // 6.
-        self.adjacency_manager.reset();
-        self.storage.reload_vid_labels_index().await?;
+        // 6. A statement that began before may still be reading a CSR, and
+        // would install the old edges after the reset.
+        self.storage
+            .bulk_gate()
+            .supersede(|| self.adjacency_manager.reset());
+        self.storage.settle_vid_labels().await?;
         if let Some(pm) = self.property_manager.as_ref() {
             pm.clear_cache().await;
         }
         self.storage.backend().clear_cache();
         self.storage.cardinality().invalidate_all();
+        self.l0_manager.key_candidates().invalidate();
         self.committed_writes.lock().fence(&self.commit_sequence);
 
         // 7.
-        restore::finish(&self.storage, &intent).await?;
-        info!(snapshot_id, "restored snapshot");
+        restore::finish(&self.storage, intent).await
+    }
+
+    /// Renames or drops a declared property in every row and in the catalog.
+    ///
+    /// A label and an edge type of one name share their properties, so the
+    /// change reaches nodes and relationships of that name.
+    ///
+    /// `running` is the statement that asks for it. A transaction goes on with
+    /// its own writes changed the same way; every other statement, transaction
+    /// and bulk load that began before ends with `UniError::StoreRestored`, as
+    /// for a restore, since what it read has other columns now.
+    ///
+    /// In order, in the turn of a restore ([`StoreStates::begin_restore`]) and
+    /// with commits, flushes, compaction and index builds held off: L0 is
+    /// flushed; the rows are looked at for what is in the way; an intent is
+    /// stored; the tables change as one read-cut unit, and the manifest that
+    /// names them is published; the catalog is saved. See
+    /// [`crate::storage::property_change`] for the tables and for a crash.
+    ///
+    /// [`StoreStates::begin_restore`]: crate::storage::store_state::StoreStates::begin_restore
+    ///
+    /// # Errors
+    ///
+    /// `UniError::PropertyChangeBlocked`, naming everything in the way: an
+    /// index, constraint or generated column on the property; a fork, whose
+    /// branches keep the columns they were made with; rows that have a value
+    /// under the new name, or another label that declares the property; a bulk
+    /// load that publishes. `UniError::StoreRestored` when the state `running`
+    /// began in is gone. The property is not declared, or cannot have the new
+    /// name. Refused on a fork. Otherwise any failing step; from the intent on
+    /// this handle serves nothing any more, and reopening settles the change.
+    ///
+    /// # Cancellation
+    ///
+    /// As for [`Self::restore_snapshot`]: dropped before the intent, the future
+    /// leaves everything as it was, and from there on the change goes on to its
+    /// end.
+    pub async fn change_property(
+        self: &Arc<Self>,
+        change: PropertyChange,
+        running: RunningStatement,
+    ) -> Result<()> {
+        let writer = Arc::clone(self);
+        attended(self.task_tracker.get(), |caller| async move {
+            writer.change_for(&caller, &change, &running).await
+        })
+        .await
+    }
+
+    /// [`Self::change_property`], in the task it runs in.
+    async fn change_for(
+        &self,
+        caller: &Caller,
+        change: &PropertyChange,
+        running: &RunningStatement,
+    ) -> Result<()> {
+        use crate::storage::property_change;
+
+        let fence = self.storage.write_fence();
+        fence.check()?;
+        if self.fork_id.is_some() || self.storage.fork_scope().is_some() {
+            anyhow::bail!(
+                "schema DDL is not supported on a forked session; rename or drop the property on \
+                 the primary database, once its forks are dropped"
+            );
+        }
+        if change.renamed_to.as_ref() == Some(&change.property) {
+            // Its own name: nothing to do, but the property must exist.
+            property_change::changed(&self.storage.schema_manager().schema(), change)?;
+            return Ok(());
+        }
+        // Up front too, before anything waits or is flushed.
+        self.refuse_property_change(change).await?;
+
+        // The turn of a restore, for the reasons a restore has one; see
+        // `restore_snapshot`, which this follows step by step.
+        let states = Arc::clone(self.storage.store_states());
+        let turn = caller
+            .while_waiting(async {
+                states.begin_restore().await.map_err(|e| match e {
+                    uni_common::UniError::RestoreBlocked { reason } => {
+                        change.blocked(vec![reason]).into()
+                    }
+                    other => other.into(),
+                })
+            })
+            .await?;
+        if let Some(seen) = &running.seen {
+            seen.check()?;
+        }
+        let _held = caller.while_waiting(self.hold_store()).await?;
+        if !self.storage.bulk_gate().hidden().is_empty() {
+            return Err(change
+                .blocked(vec!["a bulk load is publishing".to_string()])
+                .into());
+        }
+        // Before the forks are read again; see `restore_epoch`.
+        self.restore_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.refuse_property_change(change).await?;
+        self.flush_inline_under_lock(None).await?;
+        self.ensure_no_failed_flush()?;
+        if !self.l0_manager.get_pending_flush().is_empty() {
+            return Err(change
+                .blocked(vec!["an earlier flush left L0 unflushed".to_string()])
+                .into());
+        }
+        // The unit below must be all that its manifest adds.
+        self.storage.publish_cut().await?;
+
+        let blockers = caller
+            .while_waiting(self.blockers_in_rows(change, running))
+            .await?;
+        if !blockers.is_empty() {
+            return Err(change.blocked(blockers).into());
+        }
+
+        let current = self
+            .cached_manifest
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow!("no manifest after the flush of a property change"))?;
+        let mut manifest = current.clone();
+        manifest.snapshot_id = Uuid::new_v4().to_string();
+        manifest.name = None;
+        manifest.created_at = Utc::now();
+        manifest.parent_snapshot = Some(current.snapshot_id);
+        manifest.restores += 1;
+        // The version the catalog has once it holds the change.
+        let catalog = self.storage.schema_manager().schema();
+        manifest.schema_version = property_change::changed(&catalog, change)?.schema_version;
+        if change.covers_nodes(&catalog) {
+            // The rows keep the UIDs of the content they had.
+            manifest.writer_features.retain(|f| {
+                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
+            });
+        }
+
+        let what = format!(
+            "{} of property '{}' of '{}'",
+            change.verb(),
+            change.property,
+            change.entity
+        );
+        let replacing = caller.begin(|| turn.replace(fence, &what))?;
+        let replaced = async {
+            self.replace_property(change, manifest).await?;
+            self.change_running(change, running).await
+        };
+        if let Err(e) = replaced.await {
+            replacing.fail(&e);
+            return Err(e);
+        }
+        replacing.finish();
+        let of_buffer = running
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.read().state_seen.clone());
+        for seen in running.seen.iter().chain(of_buffer.as_ref()) {
+            seen.catch_up();
+        }
+        info!(what, "changed a property in the stored rows");
+        Ok(())
+    }
+
+    /// Refuses `change` for what the catalog and the fork registry say.
+    async fn refuse_property_change(&self, change: &PropertyChange) -> Result<()> {
+        let schema = self.storage.schema_manager().schema();
+        let mut blockers = crate::storage::property_change::blockers_in_catalog(&schema, change)?;
+        if let Some(registry) = self.storage.fork_registry() {
+            // Keyed by name in a `BTreeMap`, so already sorted.
+            let forks = registry.snapshot().await.forks.into_keys();
+            blockers.extend(forks.map(|name| format!("fork '{name}'")));
+        }
+        if blockers.is_empty() {
+            return Ok(());
+        }
+        Err(change.blocked(blockers).into())
+    }
+
+    /// What in the rows is in the way of `change`: the stored ones, everything
+    /// committed being flushed, and those of the transaction of `running`.
+    async fn blockers_in_rows(
+        &self,
+        change: &PropertyChange,
+        running: &RunningStatement,
+    ) -> Result<Vec<String>> {
+        use crate::storage::property_change;
+
+        let mut blockers = property_change::blockers_in_storage(&self.storage, change).await?;
+        let Some(tx) = &running.transaction else {
+            return Ok(blockers);
+        };
+        let labels = self.labels_for(tx).await?;
+        let schema = self.storage.schema_manager().schema();
+        let mut found = property_change::RowsInTheWay::default();
+        if change.covers_nodes(&schema) {
+            let labeled = tx.read().vids_with_labels();
+            let committed = self.labels_of_existing(&labeled, None).await?;
+            tx.read()
+                .look_for_relabeled_nodes(change, &committed, &mut found);
+        }
+        tx.read()
+            .look_for_rows_in_the_way(&schema, change, &labels, &mut found);
+        let uncommitted = found.into_blockers(change);
+        blockers.extend(
+            uncommitted
+                .into_iter()
+                .map(|b| format!("in this transaction, {b}")),
+        );
+        Ok(blockers)
+    }
+
+    /// The labels of the vertices with properties in `buffer` that it does not
+    /// name itself.
+    async fn labels_for(
+        &self,
+        buffer: &Arc<RwLock<L0Buffer>>,
+    ) -> Result<HashMap<Vid, Vec<String>>> {
+        let vids = buffer.read().vids_without_labels();
+        self.labels_of_existing(&vids, None).await
+    }
+
+    /// The part of [`Self::change_property`] that a crash leaves to the next
+    /// open: the intent, the tables, `manifest` and the catalog.
+    async fn replace_property(
+        &self,
+        change: &PropertyChange,
+        manifest: SnapshotManifest,
+    ) -> Result<()> {
+        use crate::snapshot::manager::PROPERTY_CHANGE_INTENT_FILE;
+        use crate::storage::property_change::{self, PropertyChangeIntent};
+
+        let sm = self.storage.snapshot_manager();
+        let tables = async {
+            let id = manifest.snapshot_id.clone();
+            sm.save_property_change_intent(&PropertyChangeIntent {
+                change: change.clone(),
+                manifest_id: id.clone(),
+            })
+            .await?;
+            self.fsync_catalog(vec![PROPERTY_CHANGE_INTENT_FILE.to_string()])
+                .await?;
+            // As for a restore: what the unit commits is read only once the
+            // manifest it is named by is, and a catalog save in between
+            // publishes none of it.
+            let unit = self.storage.read_cut().open_unit(&id);
+            let publish: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
+            > = Box::pin(async {
+                let rewritten = property_change::change_tables(&self.storage, change).await?;
+                debug!(rewritten, "rewrote the properties of the changed rows");
+                self.storage.replace_vid_labels_at_publish(&id).await?;
+                sm.save_snapshot(&manifest).await?;
+                sm.set_latest_snapshot(&id).await?;
+                // Test-only seam: the tables have changed, the catalog not.
+                fail::fail_point!("property-change::after-publish");
+                Ok(())
+            });
+            crate::storage::read_cut::in_unit(id.clone(), publish).await?;
+            drop(unit);
+            let local_root = self.storage.local_fs_root();
+            tokio::task::spawn_blocking(move || {
+                crate::snapshot::manager::fsync_snapshot_pointer(local_root.as_deref(), None, &id)
+            })
+            .await
+            .map_err(|e| anyhow!("fsync the pointer to a manifest: task failed: {e}"))??;
+            Ok(())
+        };
+        // Boxed: the state machine of the storage step is large.
+        self.storage
+            .schema_manager()
+            .transact(|draft| change.record(draft), |_| Box::pin(tables))
+            .await?;
+        *self.cached_manifest.lock() = Some(manifest);
+        crate::snapshot::restore::sync_catalog_file(&self.storage).await?;
+        sm.clear_property_change_intent().await?;
+
+        self.storage.settle_vid_labels().await?;
+        if let Some(pm) = self.property_manager.as_ref() {
+            pm.clear_cache().await;
+        }
+        self.storage.backend().clear_cache();
+        self.storage.cardinality().invalidate_all();
+        self.l0_manager.key_candidates().invalidate();
+        Ok(())
+    }
+
+    /// Makes `change` in what the transaction of `running` holds in memory: its
+    /// own writes, and the flushed buffers it goes on reading.
+    async fn change_running(
+        &self,
+        change: &PropertyChange,
+        running: &RunningStatement,
+    ) -> Result<()> {
+        // Collected: the lazy iterator, held across an await, is not `Send` for
+        // every lifetime.
+        let buffers: Vec<&Arc<RwLock<L0Buffer>>> = running
+            .view
+            .iter()
+            .flat_map(|view| std::iter::once(&view.main).chain(view.extra.oldest_first()))
+            .chain(&running.transaction)
+            .collect();
+        for buffer in buffers {
+            let labels = self.labels_for(buffer).await?;
+            let schema = self.storage.schema_manager().schema();
+            buffer.write().change_property(&schema, change, &labels);
+        }
         Ok(())
     }
 
@@ -6732,6 +7111,8 @@ impl Writer {
     /// check.
     ///
     /// # Errors
+    /// Fails when an earlier flush has failed: its committed rows are in no
+    /// table version.
     /// Propagates flush failures from `flush_inline_under_lock` and any
     /// per-dataset version read failure from `lance_branch::current_version`.
     ///
@@ -6745,10 +7126,18 @@ impl Writer {
         parent_branches: &BTreeMap<String, String>,
     ) -> Result<ForkPoint> {
         if let Some(coord) = self.flush_coordinator.as_ref() {
-            let _ = coord.drain(self.config.drop_fork_drain_timeout).await;
+            // Only shortens the hold on `flush_lock` below. Under steady writes
+            // new flushes keep arriving and this can give up; the flush under
+            // the lock still waits for every earlier stream's turn.
+            if let Err(e) = coord.drain(self.config.drop_fork_drain_timeout).await {
+                debug!("fork point: {e}; waiting for the flushes under the lock");
+            }
         }
         let _flush_lock_guard = self.flush_lock.lock().await;
         self.flush_inline_under_lock(None).await?;
+        // Every earlier stream has ended. One that failed left committed rows
+        // in an L0 no fork reads: the fork would be created without them.
+        self.ensure_no_failed_flush()?;
 
         // Still under `flush_lock`: capture the allocator HWM, the MVCC
         // version HWM, and every existing dataset's Lance version so
@@ -7569,8 +7958,33 @@ impl Writer {
             // cannot take a partial MergeInsert.
             let backend = self.storage.head_backend();
 
+            // As for a vertex below: the removal of a CRDT the same buffer
+            // wrote again is a row of its own.
+            let removal_rows: Vec<L1Entry> = {
+                let old_l0 = old_l0_arc.read();
+                let owner = [edge_type_name.clone()];
+                entries
+                    .iter()
+                    .filter(|e| matches!(e.op, Op::Insert))
+                    .filter_map(|e| {
+                        let properties = Self::removal_row(
+                            &schema,
+                            &owner,
+                            old_l0.edge_removals.refilled(e.eid, &e.properties),
+                            &e.properties,
+                        )?;
+                        Some(L1Entry {
+                            properties,
+                            version: e.version.saturating_sub(1),
+                            ..e.clone()
+                        })
+                    })
+                    .collect()
+            };
+            let stored: Vec<L1Entry> = entries.iter().cloned().chain(removal_rows).collect();
+
             // FWD run (sorted by src_vid)
-            let mut fwd_entries = entries.clone();
+            let mut fwd_entries = stored.clone();
             fwd_entries.sort_by_key(|e| e.src_vid);
             let fwd_ds = self.storage.delta_dataset(&edge_type_name, "fwd")?;
             if !fwd_entries.is_empty() {
@@ -7580,7 +7994,7 @@ impl Writer {
             fwd_ds.ensure_eid_index(backend).await?;
 
             // BWD run (sorted by dst_vid)
-            let mut bwd_entries = entries.clone();
+            let mut bwd_entries = stored;
             bwd_entries.sort_by_key(|e| e.dst_vid);
             let bwd_ds = self.storage.delta_dataset(&edge_type_name, "bwd")?;
             if !bwd_entries.is_empty() {
@@ -7597,12 +8011,9 @@ impl Writer {
                     .or_insert(EdgeSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.version += 1;
             current_snap.count += entries.len() as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
 
             // Note: No CSR invalidation needed. AdjacencyManager's overlay
             // already has these edges via dual-write in insert_edge/delete_edge.
@@ -7735,6 +8146,27 @@ impl Writer {
                 }
             }
 
+            // A row per vertex whose CRDT was removed and written again in this
+            // buffer, saying that it was removed: readers and compaction merge a
+            // CRDT across a vertex's rows, from the last one without it.
+            let removal_rows: Vec<(Vid, Vec<String>, Properties, u64)> = {
+                let old_l0 = old_l0_arc.read();
+                let owner = [label_name.to_string()];
+                vertices
+                    .iter()
+                    .filter(|(_, _, _, deleted, _)| !deleted)
+                    .filter_map(|(vid, labels, props, _, version)| {
+                        let row = Self::removal_row(
+                            &schema,
+                            &owner,
+                            old_l0.vertex_removals.refilled(*vid, props),
+                            props,
+                        )?;
+                        Some((*vid, labels.clone(), row, version.saturating_sub(1)))
+                    })
+                    .collect()
+            };
+
             let mut v_data = Vec::new();
             let mut d_data = Vec::new();
             let mut ver_data = Vec::new();
@@ -7760,6 +8192,11 @@ impl Writer {
                 v_data.push((*vid, vec![label_name.to_string()], Properties::new()));
                 d_data.push(true);
                 ver_data.push(*version);
+            }
+            for (vid, labels, props, version) in removal_rows {
+                v_data.push((vid, labels, props));
+                d_data.push(false);
+                ver_data.push(version);
             }
             if !v_data.is_empty() {
                 let batch = ds.build_record_batch_with_timestamps(
@@ -7798,12 +8235,9 @@ impl Writer {
                     .or_insert(LabelSnapshot {
                         version: 0,
                         count: 0,
-                        lance_version: 0,
                     });
             current_snap.version += 1;
             current_snap.count += v_data.len() as u64;
-            // LanceDB tables don't expose Lance version directly
-            current_snap.lance_version = 0;
 
             // Invalidate table cache to ensure next read picks up new version
             self.storage.invalidate_table_cache(label_name);
@@ -7849,9 +8283,8 @@ impl Writer {
                     uid_mappings.push((uid, *vid));
                 }
 
-                if !uid_mappings.is_empty()
-                    && let Ok(uid_index) = self.storage.uid_index(label_name)
-                {
+                if !uid_mappings.is_empty() {
+                    let uid_index = self.storage.uid_index(label_name)?;
                     // Stamp mappings with this flush's MVCC version so a later
                     // re-create of the same UID deterministically outranks the
                     // stale mapping (review C3).
@@ -8165,16 +8598,19 @@ impl Writer {
         // drive `l1_runs` past the hard limit, and the next write — a
         // transaction's first `SET` — stalled until compaction caught up:
         // ~10 s for a 250 ms statement (`bugs::issue_311_tx_index_rekey`).
+        // Reaching `compaction.max_l1_runs` starts a compaction pass now,
+        // not at the background task's next tick.
         if old_l0_arc.read().holds_flushable_data() {
-            let mut status = uni_common::sync::acquire_mutex(
-                &shared.storage.compaction_status,
-                "compaction_status",
-            )?;
-            status.l1_runs += 1;
+            shared.storage.note_flush_generation()?;
         }
 
         // Q. Trigger CSR compaction if enough frozen segments have accumulated.
+        // Each successful flush freezes the overlay into one segment, so the
+        // threshold counts flushes. Nothing else creates frozen segments: the
+        // count used to stay at zero and compaction never ran, so the overlay
+        // and the shadow CSR grew for the life of the process.
         let am = shared.adjacency_manager.clone();
+        am.freeze_active();
         if am.should_compact(shared.compaction_config.frozen_segments_compact_threshold) {
             let previous_still_running = {
                 let guard = shared.compaction_handle.read();
@@ -8195,8 +8631,22 @@ impl Writer {
                 // Blocking pool, not the executor: the rebuild is synchronous,
                 // CPU-bound and holds `compact_lock` throughout, so on a worker
                 // it stalled every task scheduled there for its duration.
+                // What the manifest just published: compaction may drop
+                // overlay entries of never-warmed (or evicted) relationship
+                // types that storage now serves at the read cut, except the
+                // versions of bulk loads readers do not see yet.
+                let mut excluded: std::collections::HashSet<u64> =
+                    manifest.unpublished_bulk_versions.iter().copied().collect();
+                excluded.extend(shared.storage.bulk_gate().snapshot().1.iter().copied());
+                // Nor does storage hold what an earlier flush that failed or
+                // was dropped left pending, below this manifest's version.
+                excluded.extend(shared.l0_manager.pending_edge_versions());
+                let published = crate::storage::adjacency_manager::PublishedThrough {
+                    version: manifest.version_high_water_mark,
+                    excluded,
+                };
                 let handle = tokio::task::spawn_blocking(move || {
-                    am.compact();
+                    am.compact(&published);
                     am.gc_shadow(gc_version);
                 });
                 *shared.compaction_handle.write() = Some(handle);
@@ -8400,26 +8850,73 @@ impl FinalizeFn for WriterFinalizer {
     }
 }
 
-/// Map a constraint key's [`Value`] onto a [`Scalar`] literal.
-///
-/// `None` for anything with no scalar equivalent (list, map, vector, null).
-/// The two constraint probes differ in what they do with that: the batch check
-/// abandons the row entirely, while the full-horizon check probes with SQL
-/// NULL — preserving each site's prior behavior exactly.
-fn constraint_scalar(value: &Value) -> Option<Scalar> {
-    match value {
-        Value::String(s) => Some(Scalar::Str(s.clone())),
-        Value::Int(n) => Some(Scalar::Int(*n)),
-        Value::Float(f) => Some(Scalar::Float(*f)),
-        Value::Bool(b) => Some(Scalar::Bool(*b)),
-        _ => None,
-    }
+/// The refusal of an edge to a vertex that does not exist.
+#[must_use]
+pub fn missing_endpoint(edge_type: &str, endpoint: &str, vid: Vid) -> anyhow::Error {
+    constraint_violation(format!(
+        "{endpoint} vertex {} of an edge of type '{edge_type}' does not exist",
+        vid.as_u64()
+    ))
+}
+
+/// What a row holds under the constraints of each of `labels`.
+fn vertex_key_slots(
+    schema: &uni_common::core::schema::Schema,
+    labels: &[String],
+    props: &Properties,
+) -> Vec<KeySlot> {
+    labels
+        .iter()
+        .flat_map(|l| key_slots(schema, Owner::Label(l), Some(props)))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// The bytes of a log of the first format are a list of numbers: only the
+    /// declared type tells them from one.
+    #[test]
+    fn a_replayed_list_is_bytes_only_where_they_are_declared() {
+        use crate::runtime::wal::Mutation;
+        use uni_common::DataType;
+        use uni_common::core::schema::Schema;
+
+        let list = Value::List(vec![Value::Int(1), Value::Int(255)]);
+        let mut schema = Schema::default();
+        let declared = |ty: DataType| -> uni_common::core::schema::PropertyMeta {
+            serde_json::from_value(serde_json::json!({
+                "type": ty, "nullable": true, "added_in": 1, "state": "Active"
+            }))
+            .expect("a property of the catalog")
+        };
+        schema.properties.insert(
+            "L".to_owned(),
+            HashMap::from([
+                ("b".to_owned(), declared(DataType::Bytes)),
+                ("v".to_owned(), declared(DataType::CypherValue)),
+            ]),
+        );
+        let mut mutations = vec![Mutation::InsertVertex {
+            vid: Vid::new(1),
+            labels: vec!["L".to_owned()],
+            properties: ["b", "v", "undeclared"]
+                .into_iter()
+                .map(|key| (key.to_owned(), list.clone()))
+                .collect(),
+            created_at: None,
+            updated_at: None,
+        }];
+        restore_replayed_bytes(&schema, &mut mutations);
+        let Mutation::InsertVertex { properties, .. } = &mutations[0] else {
+            panic!("{:?}", mutations[0]);
+        };
+        assert_eq!(properties["b"], Value::Bytes(vec![1, 255]));
+        assert_eq!(properties["v"], list);
+        assert_eq!(properties["undeclared"], list);
+    }
 
     /// Test that commit_transaction writes mutations to WAL before merging to main L0.
     /// This verifies fix for issue #137 (transaction commit atomicity).
@@ -8765,7 +9262,7 @@ mod tests {
         let adjacency = storage.adjacency_manager();
         assert_eq!(
             adjacency
-                .get_neighbors(src, etype, Direction::Outgoing)
+                .get_neighbors_best_effort(src, etype, Direction::Outgoing)
                 .len(),
             1,
             "control: the edge was never mirrored in the first place, so this \
@@ -8778,7 +9275,7 @@ mod tests {
 
         assert!(
             adjacency
-                .get_neighbors(src, etype, Direction::Outgoing)
+                .get_neighbors_best_effort(src, etype, Direction::Outgoing)
                 .is_empty(),
             "the cascade tombstoned the edge in L0 but left it live in the \
              adjacency overlay, so a traversal would still return a \

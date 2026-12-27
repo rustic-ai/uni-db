@@ -18,9 +18,10 @@
 //!    O(out-degree) entry scan.
 //! 2. **Frozen segments** — a `Vec<Arc<FrozenCsrSegment>>`. Each frozen segment is a
 //!    plain `HashMap` (lock-free read). The read iterates this vec; each segment is
-//!    short-circuited via [`FrozenCsrSegment::has_entries_for`] when it contributed
-//!    no edges of the queried `(edge_type, direction)`, AND its tombstones map is
-//!    empty. Both checks are O(1).
+//!    short-circuited when it contributed no edges of the queried
+//!    `(edge_type, direction)` (the lookup of its inserts misses, and the same
+//!    lookup serves the read when it hits), AND its tombstones map is empty.
+//!    Both checks are O(1).
 //! 3. **Active overlay** — single `RwLock<L0CsrSegment>` taken once per read; same
 //!    short-circuits applied as for frozen segments.
 //!
@@ -33,16 +34,18 @@
 //! tombstone — even for an unrelated edge type — must run the `retain` pass against
 //! `result`, because tombstones can shadow edges materialized from layers below.
 
-use crate::storage::adjacency_overlay::{FrozenCsrSegment, L0CsrSegment};
+use crate::storage::adjacency_budget::{
+    AdjacencyBudget, CsrKey, CsrLease, CsrLeaseHolder, SlotTable,
+};
+use crate::storage::adjacency_overlay::{FrozenCsrSegment, L0CsrSegment, OverlayTombstone};
 use crate::storage::csr::MainCsr;
 use crate::storage::direction::Direction;
 use crate::storage::manager::StorageManager;
 use crate::storage::shadow_csr::{ShadowCsr, ShadowEdge};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use uni_common::core::id::{Eid, Vid};
 
 /// Versions currently pinned by in-flight readers, and how far semantic
@@ -227,31 +230,117 @@ impl Drop for PinGuard {
 }
 
 /// Deduplicate `(offset, neighbor, eid, version)` entries by `Eid`, keeping the
-/// entry with the highest version for each. Multiple versions of the same edge
-/// can coexist in L2+L1, across L1 runs, and across frozen overlay segments.
+/// entry with the lowest version for each. Multiple versions of the same edge
+/// can coexist in L2+L1, across L1 runs, and across frozen overlay segments:
+/// a property update re-records the edge at the update's version.
+///
+/// The version kept is the CSR entry's `created_version`, which pinned readers
+/// test (`RowVisibility::admits`) to decide whether the edge exists for them.
+/// An edge exists from its creation, so the lowest version is the one to keep.
+/// Keeping the highest made an edge updated after a reader's pin invisible to
+/// that reader as soon as a warm or a compaction merged the two versions: a
+/// transaction that began before another transaction's `SET r.w` stopped
+/// traversing `r` at all.
 fn dedup_entries_by_eid(entries: &mut Vec<(u64, Vid, Eid, u64)>) {
     use std::collections::hash_map::Entry;
 
-    let mut best: HashMap<Eid, usize> = HashMap::new();
-    for (idx, (_, _, eid, ver)) in entries.iter().enumerate() {
-        match best.entry(*eid) {
+    // Warms and compactions run this over every entry of a CSR, so it hashes
+    // each entry once, with a hasher suited to integer ids (eids are
+    // allocated by this database, not supplied by a client), and skips the
+    // removal pass when no eid repeats, the usual case.
+    let mut best: rustc_hash::FxHashMap<Eid, usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    for (idx, &(_, _, eid, ver)) in entries.iter().enumerate() {
+        match best.entry(eid) {
             Entry::Vacant(e) => {
                 e.insert(idx);
             }
             Entry::Occupied(mut e) => {
-                if *ver > entries[*e.get()].3 {
+                if ver < entries[*e.get()].3 {
                     e.insert(idx);
                 }
             }
         }
     }
-    let keep: HashSet<usize> = best.into_values().collect();
-    let mut idx = 0;
-    entries.retain(|_| {
-        let k = keep.contains(&idx);
-        idx += 1;
-        k
-    });
+    if best.len() == entries.len() {
+        return;
+    }
+    let mut keep = vec![false; entries.len()];
+    for idx in best.into_values() {
+        keep[idx] = true;
+    }
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().unwrap_or(false));
+}
+
+/// What storage publishes at the read cut a compaction runs after: every
+/// overlay entry at or below `version`, except the versions in `excluded`
+/// (bulk loads not yet published).
+///
+/// Lets [`AdjacencyManager::compact`] drop overlay entries of an
+/// `(edge_type, direction)` with no Main CSR, which the next warm reads from
+/// storage anyway.
+#[derive(Clone, Debug, Default)]
+pub struct PublishedThrough {
+    /// The published manifest's version high-water mark.
+    pub version: u64,
+    /// Versions at or below `version` that readers still do not see.
+    pub excluded: HashSet<u64>,
+}
+
+impl PublishedThrough {
+    /// Storage publishes every overlay entry: compaction folds all of them
+    /// into the Main CSRs that exist and drops the rest. For callers that know
+    /// everything is flushed (and for tests of the merge itself).
+    #[must_use]
+    pub fn everything() -> Self {
+        Self {
+            version: u64::MAX,
+            excluded: HashSet::new(),
+        }
+    }
+
+    /// Storage publishes no overlay entry yet: compaction keeps every insert
+    /// and tombstone in the overlay and only moves tombstones to the shadow.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            version: 0,
+            excluded: HashSet::from([0]),
+        }
+    }
+
+    /// Whether an overlay entry written at `version` is in storage at the cut.
+    #[must_use]
+    pub fn covers(&self, version: u64) -> bool {
+        version <= self.version && !self.excluded.contains(&version)
+    }
+}
+
+/// One overlay segment's inserts for a key: `vid -> [(neighbor, eid, version)]`.
+type OverlayNeighbors = HashMap<Vid, Vec<(Vid, Eid, u64)>>;
+
+/// Registration of one warm in [`AdjacencyManager`]'s in-flight set, removed
+/// on drop (the warm may fail or be cancelled at any await).
+struct WarmInFlight<'a> {
+    map: &'a DashMap<CsrKey, usize>,
+    key: CsrKey,
+}
+
+impl<'a> WarmInFlight<'a> {
+    fn register(map: &'a DashMap<CsrKey, usize>, key: CsrKey) -> Self {
+        *map.entry(key).or_insert(0) += 1;
+        Self { map, key }
+    }
+}
+
+impl Drop for WarmInFlight<'_> {
+    fn drop(&mut self) {
+        self.map.remove_if_mut(&self.key, |_, count| {
+            *count -= 1;
+            *count == 0
+        });
+    }
 }
 
 /// Unified adjacency manager for the dual-CSR architecture.
@@ -260,9 +349,27 @@ fn dedup_entries_by_eid(entries: &mut Vec<(u64, Vid, Eid, u64)>) {
 /// (in-memory mutations), and Shadow CSR (deleted edges for time-travel).
 /// Data flush never invalidates or rebuilds the CSR.
 pub struct AdjacencyManager {
-    /// Main CSR per `(edge_type, direction)` — all alive edges.
-    /// Edge type is u32 with bit 31 = 0 for schema'd, 1 for schemaless.
-    main_csr: DashMap<(u32, Direction), Arc<MainCsr>>,
+    /// Main CSR per `(edge_type, direction)` — all alive edges — with its
+    /// byte accounting and leases. Edge type is u32 with bit 31 = 0 for
+    /// schema'd, 1 for schemaless. See [`crate::storage::adjacency_budget`].
+    slots: Arc<SlotTable>,
+
+    /// Whether every neighbor read must be covered by a [`CsrLease`]
+    /// (checked in debug builds). On for every manager a `StorageManager`
+    /// builds; off for [`Self::new`], whose unit tests read the overlay
+    /// directly.
+    strict_leases: bool,
+
+    /// Warms reading storage right now, per key.
+    ///
+    /// A warm that started reading before a flush published may install a CSR
+    /// without that flush's edges, so compaction leaves every overlay entry of
+    /// a key with a warm in flight where it is: neither folded into a CSR the
+    /// warm will replace nor dropped as published. A warm that registers after
+    /// compaction looked here started after the flush published (compaction
+    /// runs after the publish), so its read already holds what compaction
+    /// takes out of the overlay.
+    warms_in_flight: DashMap<CsrKey, usize>,
 
     /// Freshness stamp for each cached Main CSR: the summed Lance versions of
     /// the L2 adjacency and L1 delta tables it was built from.
@@ -290,12 +397,6 @@ pub struct AdjacencyManager {
     /// shadow GC. See [`PinnedVersions`].
     pinned_versions: Arc<PinnedVersions>,
 
-    /// Current approximate memory usage in bytes.
-    current_bytes: AtomicUsize,
-
-    /// Maximum memory budget in bytes.
-    max_bytes: usize,
-
     /// Coalescing locks for warm() operations — prevents cache stampede.
     /// Key: (edge_type_id, Direction), Value: Mutex guard for that warm operation.
     warm_guards: DashMap<(u32, Direction), Arc<tokio::sync::Mutex<()>>>,
@@ -303,6 +404,25 @@ pub struct AdjacencyManager {
     /// Serializes `compact()` so two compactions can't interleave their
     /// freeze→snapshot→clear sequences and lose a frozen segment. (review H12)
     compact_lock: parking_lot::Mutex<()>,
+}
+
+/// Both overlay layers, held still for one read. See
+/// [`AdjacencyManager::overlay`].
+struct Overlay<'a> {
+    /// Edges written since the last freeze.
+    active: RwLockReadGuard<'a, L0CsrSegment>,
+    /// Frozen segments, oldest first.
+    frozen: RwLockReadGuard<'a, Vec<Arc<FrozenCsrSegment>>>,
+}
+
+/// How a neighbor read covers the Main CSR it reads.
+#[derive(Clone, Copy)]
+enum Cover<'a> {
+    /// The reader's own leases; a strict manager asserts (debug builds) that
+    /// one is on the slot read.
+    Leased(&'a dyn CsrLeaseHolder),
+    /// Whatever is cached; no lease required (`*_best_effort` reads).
+    BestEffort,
 }
 
 /// Puts a neighbor list in the order the read paths promise: ascending by
@@ -333,21 +453,97 @@ fn into_canonical_order(neighbors: &mut Vec<(Vid, Eid)>) {
     }
 }
 
+/// Whether `table` is stored; a lookup that fails is an error, never `false`.
+async fn table_stored(
+    backend: &dyn crate::backend::traits::StorageBackend,
+    table: &str,
+) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    backend
+        .table_exists(table)
+        .await
+        .with_context(|| format!("adjacency warm: checking for `{table}` failed"))
+}
+
 impl AdjacencyManager {
-    /// Creates a new adjacency manager with the given memory budget.
+    /// Creates a standalone adjacency manager with its own budget of
+    /// `max_bytes`, whose reads need no lease.
+    ///
+    /// For tests of the manager itself. A `StorageManager` builds its managers
+    /// with [`Self::with_budget`].
     pub fn new(max_bytes: usize) -> Self {
+        Self::build(AdjacencyBudget::new(max_bytes), false)
+    }
+
+    /// Creates an adjacency manager drawing on a shared `budget`.
+    ///
+    /// Every read of a Main CSR must be covered by a [`CsrLease`] the reader
+    /// took through a warm ([`Self::warm`], [`Self::warm_coalesced`]) or
+    /// [`Self::lease`]; debug builds assert it.
+    pub fn with_budget(budget: Arc<AdjacencyBudget>) -> Self {
+        Self::build(budget, true)
+    }
+
+    fn build(budget: Arc<AdjacencyBudget>, strict_leases: bool) -> Self {
         Self {
-            main_csr: DashMap::new(),
+            slots: SlotTable::new(budget),
+            strict_leases,
+            warms_in_flight: DashMap::new(),
             csr_source_stamp: DashMap::new(),
             active_overlay: Arc::new(RwLock::new(L0CsrSegment::new())),
             frozen_segments: RwLock::new(Vec::new()),
             shadow: ShadowCsr::new(),
             pinned_versions: Arc::new(PinnedVersions::default()),
-            current_bytes: AtomicUsize::new(0),
-            max_bytes,
             warm_guards: DashMap::new(),
             compact_lock: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// Takes both overlay layers for one read. **Take it before reading a Main
+    /// CSR, and hold it until the last layer is read.**
+    ///
+    /// Edges move from the active overlay into a frozen segment
+    /// ([`Self::freeze_active`]) and from there into a Main CSR
+    /// ([`Self::compact`], which installs the CSR before it drains the
+    /// segments). A read that took the layers one after another could look at
+    /// each just before or after an edge moved, and miss it in both. With this
+    /// view held nothing moves; an edge drained before it was taken is in the
+    /// CSR read after it.
+    ///
+    /// The active overlay is locked first, as [`Self::freeze_active`] and
+    /// [`Self::compact`] do; the other order could deadlock with them.
+    fn overlay(&self) -> Overlay<'_> {
+        let active = self.active_overlay.read();
+        let frozen = self.frozen_segments.read();
+        Overlay { active, frozen }
+    }
+
+    /// The Main CSR a read of `key` merges, if one is installed.
+    ///
+    /// In a manager with strict leases, debug builds assert that the
+    /// reader's own leases include one on `key`'s slot: a slot it does not
+    /// lease may be evicted between its warm and this read (another query's
+    /// lease ends when that query does), and a missing slot means it never
+    /// warmed, so either way the read would return only the overlay's edges.
+    /// Release builds do not evaluate the check.
+    fn csr_for_read(&self, key: CsrKey, cover: Cover<'_>) -> Option<Arc<MainCsr>> {
+        // One map lookup serves both the read and the lease check: this runs
+        // once per neighbor read, so a second lookup (a SipHash of the key)
+        // was a measurable share of a debug build's traversal cost.
+        let slot = self.slots.map.get(&key);
+        debug_assert!(
+            match cover {
+                Cover::BestEffort => true,
+                Cover::Leased(reader) =>
+                    !self.strict_leases || slot.as_ref().is_some_and(|s| reader.holds(s.slot_id())),
+            },
+            "adjacency read of (edge_type {}, {:?}) without a CSR lease of the reader's \
+             own: warm the type through a lease-returning call, hold the lease while \
+             reading, and pass it with the read",
+            key.0,
+            key.1
+        );
+        slot.map(|slot| Arc::clone(&slot.csr))
     }
 
     /// Returns neighbors for the current state (hot path, no version filtering).
@@ -362,16 +558,51 @@ impl AdjacencyManager {
     /// flushed or still buffered — only because this order does not depend on
     /// hash seeds or on which layer holds an edge. It used to come out of a
     /// fresh `HashMap` per call, and 30 runs of one query returned 2 paths.
-    pub fn get_neighbors(&self, vid: Vid, edge_type: u32, direction: Direction) -> Vec<(Vid, Eid)> {
+    ///
+    /// The caller must hold a [`CsrLease`] on each `(edge_type, direction)`
+    /// it reads (from a warm), and pass its leases as `reader`, or the result
+    /// may lack the edges in storage; debug builds assert it.
+    pub fn get_neighbors(
+        &self,
+        vid: Vid,
+        edge_type: u32,
+        direction: Direction,
+        reader: &dyn CsrLeaseHolder,
+    ) -> Vec<(Vid, Eid)> {
+        self.neighbors_impl(vid, edge_type, direction, Cover::Leased(reader))
+    }
+
+    /// [`Self::get_neighbors`] for a caller that tolerates an incomplete
+    /// answer: whatever Main CSR happens to be cached plus the overlay, with
+    /// no lease required. A key that is not cached (never warmed, or evicted)
+    /// yields only its overlay edges. For probes whose "not found" means
+    /// "inconclusive", never for answers.
+    pub fn get_neighbors_best_effort(
+        &self,
+        vid: Vid,
+        edge_type: u32,
+        direction: Direction,
+    ) -> Vec<(Vid, Eid)> {
+        self.neighbors_impl(vid, edge_type, direction, Cover::BestEffort)
+    }
+
+    fn neighbors_impl(
+        &self,
+        vid: Vid,
+        edge_type: u32,
+        direction: Direction,
+        cover: Cover<'_>,
+    ) -> Vec<(Vid, Eid)> {
         // Layers are appended in age order and tombstones applied in place, so
         // the vector goes through exactly the states the old per-eid map did,
         // minus the hashing; `into_canonical_order` then removes the repeats a
         // map would have merged.
         let mut result: Vec<(Vid, Eid)> = Vec::new();
+        let Overlay { active, frozen } = self.overlay();
 
         for &dir in direction.expand() {
             // 1. Main CSR
-            if let Some(csr) = self.main_csr.get(&(edge_type, dir)) {
+            if let Some(csr) = self.csr_for_read((edge_type, dir), cover) {
                 result.extend(
                     csr.get_entries(vid)
                         .iter()
@@ -384,16 +615,14 @@ impl AdjacencyManager {
             // AND no tombstones at all — both is_empty checks are O(1) on plain HashMaps,
             // so this is a strict speedup that scales away with frozen-segment count
             // when most segments don't touch the queried edge type. See issue #55.
-            for segment in self.frozen_segments.read().iter() {
-                let has_inserts = segment.has_entries_for(edge_type, dir);
+            for segment in frozen.iter() {
+                // One lookup decides the skip and serves the read.
+                let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
-                if !has_inserts && !has_tombstones {
+                if inserts.is_none() && !has_tombstones {
                     continue;
                 }
-                if has_inserts
-                    && let Some(adj) = segment.inserts.get(&(edge_type, dir))
-                    && let Some(neighbors) = adj.get(&vid)
-                {
+                if let Some(neighbors) = inserts.and_then(|adj| adj.get(&vid)) {
                     result.extend(neighbors.iter().map(|&(neighbor, eid, _)| (neighbor, eid)));
                 }
                 // Apply tombstones against ALL prior results (Main CSR + older segments).
@@ -405,13 +634,9 @@ impl AdjacencyManager {
             }
 
             // 3. Active overlay — add inserts, then remove tombstones.
-            // Same short-circuits as the frozen branch, plus we hold the read lock
-            // for the whole branch so DashMap atomic-op cost is paid once, not twice.
-            let active = self.active_overlay.read();
-            let active_has_inserts = active.has_entries_for(edge_type, dir);
+            // Same short-circuits as the frozen branch.
             let active_has_tombstones = !active.tombstones.is_empty();
-            if active_has_inserts
-                && let Some(adj) = active.inserts.get(&(edge_type, dir))
+            if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
             {
                 result.extend(neighbors.iter().map(|&(neighbor, eid, _)| (neighbor, eid)));
@@ -435,9 +660,10 @@ impl AdjacencyManager {
         edge_type: u32,
         direction: Direction,
         version: u64,
+        reader: &dyn CsrLeaseHolder,
     ) -> Vec<(Vid, Eid)> {
         let visibility = crate::storage::bulk_gate::RowVisibility::at_most(Some(version));
-        self.get_neighbors_visible(vid, edge_type, direction, &visibility)
+        self.get_neighbors_visible(vid, edge_type, direction, &visibility, reader)
     }
 
     /// Returns the neighbors a reader with `visibility` sees.
@@ -447,19 +673,46 @@ impl AdjacencyManager {
     /// `created_version`, applies the frozen and active overlays with the
     /// same test, and resurrects Shadow CSR entries deleted after the
     /// reader's ceiling.
+    ///
+    /// `reader` is the caller's leases, as for [`Self::get_neighbors`].
     pub fn get_neighbors_visible(
         &self,
         vid: Vid,
         edge_type: u32,
         direction: Direction,
         visibility: &crate::storage::bulk_gate::RowVisibility,
+        reader: &dyn CsrLeaseHolder,
+    ) -> Vec<(Vid, Eid)> {
+        self.neighbors_visible_impl(vid, edge_type, direction, visibility, Cover::Leased(reader))
+    }
+
+    /// [`Self::get_neighbors_visible`] with the best-effort contract of
+    /// [`Self::get_neighbors_best_effort`].
+    pub fn get_neighbors_visible_best_effort(
+        &self,
+        vid: Vid,
+        edge_type: u32,
+        direction: Direction,
+        visibility: &crate::storage::bulk_gate::RowVisibility,
+    ) -> Vec<(Vid, Eid)> {
+        self.neighbors_visible_impl(vid, edge_type, direction, visibility, Cover::BestEffort)
+    }
+
+    fn neighbors_visible_impl(
+        &self,
+        vid: Vid,
+        edge_type: u32,
+        direction: Direction,
+        visibility: &crate::storage::bulk_gate::RowVisibility,
+        cover: Cover<'_>,
     ) -> Vec<(Vid, Eid)> {
         // Same accumulation and ordering contract as `get_neighbors`.
         let mut result: Vec<(Vid, Eid)> = Vec::new();
+        let Overlay { active, frozen } = self.overlay();
 
         for &dir in direction.expand() {
             // 1. Main CSR — filter by created_version
-            if let Some(csr) = self.main_csr.get(&(edge_type, dir)) {
+            if let Some(csr) = self.csr_for_read((edge_type, dir), cover) {
                 result.extend(
                     csr.get_entries(vid)
                         .iter()
@@ -470,16 +723,14 @@ impl AdjacencyManager {
 
             // 2. Frozen segments — filter inserts by version, apply tombstones.
             // Same skip-irrelevant-segment short-circuit as get_neighbors. See issue #55.
-            for segment in self.frozen_segments.read().iter() {
-                let has_inserts = segment.has_entries_for(edge_type, dir);
+            for segment in frozen.iter() {
+                // One lookup decides the skip and serves the read.
+                let inserts = segment.inserts.get(&(edge_type, dir));
                 let has_tombstones = !segment.tombstones.is_empty();
-                if !has_inserts && !has_tombstones {
+                if inserts.is_none() && !has_tombstones {
                     continue;
                 }
-                if has_inserts
-                    && let Some(adj) = segment.inserts.get(&(edge_type, dir))
-                    && let Some(neighbors) = adj.get(&vid)
-                {
+                if let Some(neighbors) = inserts.and_then(|adj| adj.get(&vid)) {
                     result.extend(
                         neighbors
                             .iter()
@@ -498,11 +749,8 @@ impl AdjacencyManager {
             }
 
             // 3. Active overlay — add version-filtered inserts, then apply tombstones
-            let active = self.active_overlay.read();
-            let active_has_inserts = active.has_entries_for(edge_type, dir);
             let active_has_tombstones = !active.tombstones.is_empty();
-            if active_has_inserts
-                && let Some(adj) = active.inserts.get(&(edge_type, dir))
+            if let Some(adj) = active.inserts.get(&(edge_type, dir))
                 && let Some(neighbors) = adj.get(&vid)
             {
                 for &(neighbor, eid, ver) in neighbors {
@@ -546,27 +794,28 @@ impl AdjacencyManager {
     /// source with no live neighbor. Reads the same layers the two neighbor
     /// reads do (Main CSR, frozen and active overlays, and the shadow CSR for
     /// versioned reads), so a layer cannot be read by one and missed here.
+    ///
+    /// `reader` is the caller's leases, as for [`Self::get_neighbors`].
     pub fn collect_source_vids(
         &self,
         edge_type: u32,
         direction: Direction,
         include_shadow: bool,
         out: &mut HashSet<Vid>,
+        reader: &dyn CsrLeaseHolder,
     ) {
+        let Overlay { active, frozen } = self.overlay();
         for &dir in direction.expand() {
-            if let Some(csr) = self.main_csr.get(&(edge_type, dir)) {
+            if let Some(csr) = self.csr_for_read((edge_type, dir), Cover::Leased(reader)) {
                 out.extend(csr.vids_with_entries());
             }
-            for segment in self.frozen_segments.read().iter() {
+            for segment in frozen.iter() {
                 if let Some(adj) = segment.inserts.get(&(edge_type, dir)) {
                     out.extend(adj.keys().copied());
                 }
             }
-            {
-                let active = self.active_overlay.read();
-                if let Some(adj) = active.inserts.get(&(edge_type, dir)) {
-                    out.extend(adj.keys().copied());
-                }
+            if let Some(adj) = active.inserts.get(&(edge_type, dir)) {
+                out.extend(adj.keys().copied());
             }
             if include_shadow {
                 self.shadow.collect_vids(edge_type, dir, out);
@@ -587,18 +836,32 @@ impl AdjacencyManager {
         active.add_tombstone(eid, src, dst, edge_type, version);
     }
 
-    /// Sets the Main CSR for a specific edge type and direction.
+    /// Installs `csr` as the Main CSR for a specific edge type and direction,
+    /// replacing any there, and returns a lease on it.
     ///
-    /// Used by `warm()` to install a freshly built CSR from storage.
-    pub fn set_main_csr(&self, edge_type: u32, direction: Direction, csr: MainCsr) {
-        let size = csr.memory_usage();
-        self.main_csr.insert((edge_type, direction), Arc::new(csr));
-        self.current_bytes.fetch_add(size, Ordering::Relaxed);
+    /// The byte budget is charged the difference between the new CSR and the
+    /// one it replaces. The returned lease keeps the slot from being evicted;
+    /// drop it at once when nothing reads the CSR yet.
+    pub fn set_main_csr(&self, edge_type: u32, direction: Direction, csr: MainCsr) -> CsrLease {
+        self.slots.install((edge_type, direction), Arc::new(csr))
     }
 
-    /// Checks whether a Main CSR exists for the given edge type and direction.
+    /// Checks whether a current Main CSR is cached for the given edge type and
+    /// direction: installed, and not invalidated since.
     pub fn has_csr(&self, edge_type: u32, direction: Direction) -> bool {
-        self.main_csr.contains_key(&(edge_type, direction))
+        self.slots
+            .map
+            .get(&(edge_type, direction))
+            .is_some_and(|slot| !slot.stale)
+    }
+
+    /// Takes a lease on the cached Main CSR for `edge_type` and `direction`,
+    /// if a current one is installed.
+    ///
+    /// While the lease is held the CSR is not evicted. `None` means the caller
+    /// must warm (see [`Self::warm_coalesced`]).
+    pub fn lease(&self, edge_type: u32, direction: Direction) -> Option<CsrLease> {
+        self.slots.lease((edge_type, direction))
     }
 
     /// Checks whether the cached Main CSR is still current.
@@ -613,7 +876,7 @@ impl AdjacencyManager {
         direction: Direction,
     ) -> bool {
         let key = (edge_type, direction);
-        if !self.main_csr.contains_key(&key) {
+        if !self.has_csr(edge_type, direction) {
             return true;
         }
         let Some(stamped) = self.csr_source_stamp.get(&key).map(|v| *v) else {
@@ -637,8 +900,11 @@ impl AdjacencyManager {
     /// semantic compaction that fails part way has already changed an unknown
     /// subset of the tables and reports none of them, so re-warming only the
     /// tables it names would leave the rest stale (#233).
+    ///
+    /// A CSR a reader holds a lease on stays readable by that reader until the
+    /// next warm replaces it; it no longer counts as cached.
     pub fn invalidate_all_csr(&self) {
-        self.main_csr.clear();
+        self.slots.invalidate_all();
         self.csr_source_stamp.clear();
     }
 
@@ -654,17 +920,19 @@ impl AdjacencyManager {
         let _compact_guard = self.compact_lock.lock();
         *self.active_overlay.write() = L0CsrSegment::new();
         self.frozen_segments.write().clear();
-        self.main_csr.clear();
+        self.slots.clear();
         self.csr_source_stamp.clear();
         self.warm_guards.clear();
         self.shadow.clear();
-        self.current_bytes.store(0, Ordering::Relaxed);
     }
 
     /// Drops the cached Main CSR so the next warm re-reads from storage.
+    ///
+    /// When a reader holds a lease on it, the CSR stays readable by that
+    /// reader until the next warm replaces it, but no longer counts as cached.
     pub fn invalidate_csr(&self, edge_type: u32, direction: Direction) {
         let key = (edge_type, direction);
-        self.main_csr.remove(&key);
+        self.slots.invalidate(key);
         self.csr_source_stamp.remove(&key);
         self.warm_guards.remove(&key);
     }
@@ -686,7 +954,7 @@ impl AdjacencyManager {
         let schema = storage.schema_manager().schema();
         let edge_type_name = schema.edge_type_name_by_id_unified(edge_type)?;
         let labels: Vec<String> = {
-            let meta = schema.edge_types.get(&edge_type_name);
+            let meta = schema.resolve_edge_type(&edge_type_name);
             match (direction, meta) {
                 (Direction::Outgoing, Some(m)) => m.src_labels.clone(),
                 (Direction::Incoming, Some(m)) => m.dst_labels.clone(),
@@ -736,7 +1004,7 @@ impl AdjacencyManager {
     pub fn is_active_for(&self, edge_type: u32, direction: Direction) -> bool {
         let active = self.active_overlay.read();
         direction.expand().iter().any(|&d| {
-            self.main_csr.contains_key(&(edge_type, d)) || active.has_entries_for(edge_type, d)
+            self.slots.map.contains_key(&(edge_type, d)) || active.has_entries_for(edge_type, d)
         })
     }
 
@@ -759,11 +1027,12 @@ impl AdjacencyManager {
     /// ```
     #[must_use]
     pub fn known_edge_type_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self.main_csr.iter().map(|entry| entry.key().0).collect();
-        for entry in self.active_overlay.read().inserts.iter() {
+        let Overlay { active, frozen } = self.overlay();
+        let mut ids: Vec<u32> = self.slots.map.iter().map(|entry| entry.key().0).collect();
+        for entry in active.inserts.iter() {
             ids.push(entry.key().0);
         }
-        for segment in self.frozen_segments.read().iter() {
+        for segment in frozen.iter() {
             ids.extend(segment.inserts.keys().map(|&(etype, _dir)| etype));
         }
         ids.sort_unstable();
@@ -780,17 +1049,18 @@ impl AdjacencyManager {
     #[must_use]
     pub fn approx_edge_count(&self, edge_type: u32) -> usize {
         let key = (edge_type, Direction::Outgoing);
-        let main = self.main_csr.get(&key).map_or(0, |csr| csr.num_edges());
-        let frozen: usize = self
-            .frozen_segments
-            .read()
+        let Overlay { active, frozen } = self.overlay();
+        let main = self
+            .slots
+            .map
+            .get(&key)
+            .map_or(0, |slot| slot.csr.num_edges());
+        let frozen: usize = frozen
             .iter()
             .filter_map(|seg| seg.inserts.get(&key))
             .map(|adj| adj.values().map(Vec::len).sum::<usize>())
             .sum();
-        let active = self
-            .active_overlay
-            .read()
+        let active = active
             .inserts
             .get(&key)
             .map_or(0, |adj| adj.values().map(Vec::len).sum());
@@ -807,143 +1077,282 @@ impl AdjacencyManager {
         self.frozen_segment_count() >= threshold
     }
 
-    /// Compacts frozen overlay segments into the Main CSR.
+    /// Freezes the active overlay into a new frozen segment, when it holds
+    /// anything.
     ///
-    /// Freezes the active overlay, merges all frozen segments with the
-    /// existing Main CSR, moves tombstoned edges to Shadow CSR, and
-    /// atomically swaps in the new Main CSR.
+    /// Called after every successful flush, so that
+    /// `compaction.frozen_segments_compact_threshold` counts flushes: frozen
+    /// segments are created nowhere else in production, and without this the
+    /// count never reached the threshold, so the overlay and the shadow CSR
+    /// (whose GC runs after compaction) grew for the life of the process.
     ///
-    /// CRITICAL: Frozen segments remain readable until the new CSR is installed,
-    /// eliminating the visibility gap where edges would be invisible.
-    pub fn compact(&self) {
+    /// Does not wait for a running compaction: the push happens under the
+    /// active overlay's write lock, as compaction's own freeze does, so frozen
+    /// segments stay in write order, which the read path's tombstone pass
+    /// depends on.
+    pub fn freeze_active(&self) {
+        let mut active = self.active_overlay.write();
+        if active.inserts.is_empty() && active.tombstones.is_empty() {
+            return;
+        }
+        let frozen = Arc::new(std::mem::take(&mut *active).freeze());
+        self.frozen_segments.write().push(frozen);
+    }
+
+    /// Compacts frozen overlay segments into the Main CSRs.
+    ///
+    /// Freezes the active overlay, records every overlay tombstone in the
+    /// Shadow CSR, and folds the inserts `published` says storage holds into
+    /// the Main CSR of each `(edge_type, direction)` that has one.
+    ///
+    /// Invariant: **a Main CSR never holds the only copy of an edge.** A CSR is
+    /// rebuilt from storage whenever it is evicted, invalidated or re-warmed,
+    /// so an unpublished edge folded into it would be lost then. Inserts that
+    /// storage does not publish yet stay in a residual frozen segment.
+    ///
+    /// An `(edge_type, direction)` with overlay entries but no Main CSR (never
+    /// warmed, or evicted) gets no CSR: one built from the overlay alone would
+    /// hide every edge already in storage, because a reader warms only keys
+    /// without one. Its published entries are dropped (the next warm reads them
+    /// from storage) and the rest stay in the residual.
+    ///
+    /// CRITICAL: Frozen segments remain readable until the new CSRs and the
+    /// residual are installed, so there is no window where edges are invisible.
+    pub fn compact(&self, published: &PublishedThrough) {
         // Serialize compaction: two concurrent compacts would each freeze, take
         // their own snapshot, then clear — the second clear wiping segments the
         // first had not yet merged. (review H12)
         let _compact_guard = self.compact_lock.lock();
 
-        // Step 1: Freeze active overlay and push to frozen list
-        let frozen = {
+        // Step 1: Freeze active overlay and push to frozen list, under the
+        // active write lock so segments stay in write order (see
+        // `freeze_active`).
+        {
             let mut active = self.active_overlay.write();
-            let old = std::mem::take(&mut *active);
-            Arc::new(old.freeze())
-        };
-        self.frozen_segments.write().push(frozen);
+            let frozen = Arc::new(std::mem::take(&mut *active).freeze());
+            self.frozen_segments.write().push(frozen);
+        }
 
         // Step 2: CLONE frozen segments for building (DON'T drain yet)
         // This ensures they remain readable during CSR construction
         let segments = self.frozen_segments.read().clone();
 
-        // Step 3: Collect all (edge_type, direction) keys from segments + existing CSRs
-        let mut all_keys: HashSet<(u32, Direction)> = HashSet::new();
+        // Step 3: every tombstone in the snapshot. Each goes to the Shadow CSR
+        // under both directions (pinned readers resolve deleted edges there,
+        // and the rebuilt Main CSRs below no longer list them); the shadow
+        // ignores an eid it already holds, so a tombstone carried over in the
+        // residual and seen again by a later compaction is not duplicated.
+        let mut tombstones: HashMap<Eid, OverlayTombstone> = HashMap::new();
         for segment in &segments {
-            for key in segment.inserts.keys() {
-                all_keys.insert(*key);
+            for (eid, ts) in &segment.tombstones {
+                tombstones.insert(*eid, ts.clone());
             }
         }
-        for entry in self.main_csr.iter() {
-            all_keys.insert(*entry.key());
+        // Before the segments are drained: they and the CSRs still say when each
+        // deleted edge was created, which a reader pinned in between needs.
+        let created = self.creation_versions(&segments, &tombstones);
+        for (eid, ts) in &tombstones {
+            for direction in [Direction::Outgoing, Direction::Incoming] {
+                // ShadowCsr is keyed by the queried vid for the direction,
+                // exactly like the CSRs themselves: by src for Outgoing, by dst
+                // for Incoming — otherwise a time-travel read looks up the
+                // wrong vid and the deleted edge is not resurrected.
+                let (key_vid, neighbor_vid) = if direction == Direction::Incoming {
+                    (ts.dst_vid, ts.src_vid)
+                } else {
+                    (ts.src_vid, ts.dst_vid)
+                };
+                self.shadow.add_deleted_edge(
+                    key_vid,
+                    ShadowEdge {
+                        neighbor_vid,
+                        eid: *eid,
+                        edge_type: ts.edge_type,
+                        created_version: created.get(eid).copied(),
+                        deleted_version: ts.version,
+                    },
+                    direction,
+                );
+            }
         }
+        let tombstone_types: HashSet<u32> = tombstones.values().map(|ts| ts.edge_type).collect();
+        let covered = |version: u64| published.covers(version);
 
-        // Step 4: For each key, merge
-        for (edge_type, direction) in all_keys {
+        // Step 4: the keys the snapshot touches, split by whether a Main CSR
+        // is installed. A CSR whose type only lost edges is rebuilt too.
+        let mut touched: HashSet<CsrKey> = HashSet::new();
+        for segment in &segments {
+            touched.extend(segment.inserts.keys().copied());
+        }
+        // Keys with a warm reading storage keep every overlay entry; see
+        // `warms_in_flight`.
+        let mut keep_all: HashSet<CsrKey> = self
+            .warms_in_flight
+            .iter()
+            .filter(|e| *e.value() > 0)
+            .map(|e| *e.key())
+            .collect();
+        let warm: Vec<(CsrKey, Arc<MainCsr>)> = self
+            .slots
+            .map
+            .iter()
+            .filter(|e| touched.contains(e.key()) || tombstone_types.contains(&e.key().0))
+            .filter(|e| !keep_all.contains(e.key()))
+            .map(|e| (*e.key(), Arc::clone(&e.value().csr)))
+            .collect();
+
+        // Step 5: merge each warm key. Only inserts storage publishes go into
+        // the Main CSR: a CSR is rebuilt from storage whenever it is evicted,
+        // invalidated or re-warmed, so an edge whose only copy it held would
+        // be lost then. Every other insert stays in the residual below.
+        for (key, old_csr) in warm {
+            let (edge_type, direction) = key;
             let mut entries: Vec<(u64, Vid, Eid, u64)> = Vec::new();
-            let mut max_offset: u64 = 0;
-
-            // Collect all tombstone EIDs
-            let mut tombstoned_eids: HashSet<Eid> = HashSet::new();
-            for segment in &segments {
-                for (eid, ts) in &segment.tombstones {
-                    if ts.edge_type == edge_type {
-                        tombstoned_eids.insert(*eid);
-
-                        // Move to shadow CSR. ShadowCsr is keyed by the queried
-                        // vid for the direction, exactly like the CSRs themselves
-                        // (Incoming is keyed by dst with neighbor src — see the
-                        // insert at `insert_edge(dst, src, .., Incoming)` and the
-                        // get_neighbors_at_version swap). Key by src for Outgoing,
-                        // by dst for Incoming — otherwise a time-travel read after
-                        // compaction looks up the wrong vid and the tombstone is
-                        // invisible (deleted edge resurrected).
-                        let (key_vid, neighbor_vid) = if direction == Direction::Incoming {
-                            (ts.dst_vid, ts.src_vid)
-                        } else {
-                            (ts.src_vid, ts.dst_vid)
-                        };
-                        self.shadow.add_deleted_edge(
-                            key_vid,
-                            ShadowEdge {
-                                neighbor_vid,
-                                eid: *eid,
-                                edge_type,
-                                created_version: 0, // unknown; overlay tombstones don't track creation version
-                                deleted_version: ts.version,
-                            },
-                            direction,
-                        );
+            for vid in old_csr.vids_with_entries() {
+                for entry in old_csr.get_entries(vid) {
+                    if !tombstones.contains_key(&entry.eid) {
+                        entries.push((
+                            vid.as_u64(),
+                            entry.neighbor_vid,
+                            entry.eid,
+                            entry.created_version,
+                        ));
                     }
                 }
             }
-
-            // Add entries from old Main CSR
-            if let Some(old_csr) = self.main_csr.get(&(edge_type, direction)) {
-                for vid_offset in 0..old_csr.num_vertices() {
-                    let vid = Vid::new(vid_offset as u64);
-                    for entry in old_csr.get_entries(vid) {
-                        if !tombstoned_eids.contains(&entry.eid) {
-                            entries.push((
-                                vid_offset as u64,
-                                entry.neighbor_vid,
-                                entry.eid,
-                                entry.created_version,
-                            ));
-                            max_offset = max_offset.max(vid_offset as u64);
-                        }
-                    }
-                }
-            }
-
-            // Overlay frozen segments (oldest first)
             for segment in &segments {
                 if let Some(adj) = segment.inserts.get(&(edge_type, direction)) {
                     for (vid, neighbors) in adj {
                         for &(neighbor, eid, version) in neighbors {
-                            if !tombstoned_eids.contains(&eid) {
-                                let offset = vid.as_u64();
-                                entries.push((offset, neighbor, eid, version));
-                                max_offset = max_offset.max(offset);
+                            if !tombstones.contains_key(&eid) && covered(version) {
+                                entries.push((vid.as_u64(), neighbor, eid, version));
                             }
                         }
                     }
                 }
             }
-
             dedup_entries_by_eid(&mut entries);
+            let new_csr = Arc::new(MainCsr::from_edge_entries(entries));
 
-            // Build new Main CSR and install
-            let new_csr = MainCsr::from_edge_entries(max_offset as usize, entries);
-            let size = new_csr.memory_usage();
-
-            // Remove old size, add new
-            if let Some(old) = self.main_csr.get(&(edge_type, direction)) {
-                self.current_bytes
-                    .fetch_sub(old.memory_usage(), Ordering::Relaxed);
+            // Install only over the CSR this merge started from. If a warm (or
+            // an eviction) changed the slot meanwhile, the merge is not built
+            // on what readers now see, so the key's overlay entries stay in the
+            // residual instead, all of them.
+            if !self.slots.replace_if(key, new_csr, &old_csr) {
+                keep_all.insert(key);
             }
-
-            self.main_csr
-                .insert((edge_type, direction), Arc::new(new_csr));
-            self.current_bytes.fetch_add(size, Ordering::Relaxed);
         }
 
-        // Step 5: drain EXACTLY the segments we snapshotted in Step 2 — not a
+        // Step 6: the residual segment. It keeps every insert storage does
+        // not publish yet (and, for a key whose CSR changed under this
+        // compaction, every insert), and every tombstone storage does not
+        // publish yet. A published insert leaves the overlay: folded into its
+        // key's Main CSR above, or, for a key without one, left to the next
+        // warm, which reads it from storage.
+        let mut residual_inserts: HashMap<CsrKey, OverlayNeighbors> = HashMap::new();
+        for segment in &segments {
+            for (key, adj) in &segment.inserts {
+                let keep_everything = keep_all.contains(key);
+                for (vid, neighbors) in adj {
+                    for &(neighbor, eid, version) in neighbors {
+                        if tombstones.contains_key(&eid) {
+                            // Deleted: kept for pinned readers by the shadow.
+                            continue;
+                        }
+                        if !keep_everything && covered(version) {
+                            continue;
+                        }
+                        residual_inserts
+                            .entry(*key)
+                            .or_default()
+                            .entry(*vid)
+                            .or_default()
+                            .push((neighbor, eid, version));
+                    }
+                }
+            }
+        }
+        // A type whose inserts were all kept keeps its tombstones too: the warm
+        // that made it so may have read storage before the deletes in it, and
+        // its CSR would list the deleted edges with nothing left to hide them.
+        let keep_types: HashSet<u32> = keep_all.iter().map(|&(edge_type, _)| edge_type).collect();
+        let residual_tombstones: HashMap<Eid, OverlayTombstone> = tombstones
+            .into_iter()
+            .filter(|(_, ts)| !covered(ts.version) || keep_types.contains(&ts.edge_type))
+            .collect();
+        let residual =
+            (!residual_inserts.is_empty() || !residual_tombstones.is_empty()).then(|| {
+                Arc::new(FrozenCsrSegment {
+                    inserts: residual_inserts,
+                    tombstones: residual_tombstones,
+                })
+            });
+
+        // Step 7: drain EXACTLY the segments we snapshotted in Step 2 — not a
         // blanket clear(). A concurrent `freeze()` may have pushed a new frozen
         // segment after the snapshot; that segment was NOT merged into the new
         // CSR, so clearing it would silently lose its topology. Retain anything
-        // not in the snapshot (compared by Arc identity). (review H12)
+        // not in the snapshot (compared by Arc identity). (review H12) The
+        // residual goes in under the same lock, oldest first, so no reader sees
+        // the drain without it.
         let snapshot_ptrs: HashSet<*const FrozenCsrSegment> =
             segments.iter().map(Arc::as_ptr).collect();
-        self.frozen_segments
-            .write()
-            .retain(|s| !snapshot_ptrs.contains(&Arc::as_ptr(s)));
+        let mut frozen = self.frozen_segments.write();
+        frozen.retain(|s| !snapshot_ptrs.contains(&Arc::as_ptr(s)));
+        if let Some(residual) = residual {
+            frozen.insert(0, residual);
+        }
+    }
+
+    /// The lowest version at which `segments` and the Main CSRs list each edge
+    /// in `tombstones`; an edge none of them lists is absent.
+    ///
+    /// Reads each deleted edge's endpoint once however many of its edges were
+    /// deleted, so deleting a hub's edges stays linear in its degree.
+    fn creation_versions(
+        &self,
+        segments: &[Arc<FrozenCsrSegment>],
+        tombstones: &HashMap<Eid, OverlayTombstone>,
+    ) -> HashMap<Eid, u64> {
+        let mut created: HashMap<Eid, u64> = HashMap::new();
+        let mut note = |eid: Eid, version: u64| {
+            if tombstones.contains_key(&eid) {
+                created
+                    .entry(eid)
+                    .and_modify(|known| *known = version.min(*known))
+                    .or_insert(version);
+            }
+        };
+        let mut ends: HashMap<CsrKey, HashSet<Vid>> = HashMap::new();
+        for ts in tombstones.values() {
+            for (direction, vid) in [
+                (Direction::Outgoing, ts.src_vid),
+                (Direction::Incoming, ts.dst_vid),
+            ] {
+                ends.entry((ts.edge_type, direction))
+                    .or_default()
+                    .insert(vid);
+            }
+        }
+        for (key, vids) in &ends {
+            let csr = self.slots.map.get(key).map(|slot| Arc::clone(&slot.csr));
+            for &vid in vids {
+                if let Some(csr) = &csr {
+                    for entry in csr.get_entries(vid) {
+                        note(entry.eid, entry.created_version);
+                    }
+                }
+                for segment in segments {
+                    if let Some(neighbors) = segment.inserts.get(key).and_then(|adj| adj.get(&vid))
+                    {
+                        for &(_, eid, version) in neighbors {
+                            note(eid, version);
+                        }
+                    }
+                }
+            }
+        }
+        created
     }
 
     /// Warms the Main CSR from storage (L2 adjacency + L1 delta) for a specific edge type and direction.
@@ -958,30 +1367,36 @@ impl AdjacencyManager {
     /// read while a bulk load was hidden must not outlive the load's release,
     /// and one read while it was half published must not be installed after
     /// it was hidden. On a change the read is repeated under the new state.
+    ///
+    /// While it reads, the key is registered in flight, so a concurrent
+    /// compaction leaves its overlay entries in place (see `warms_in_flight`).
+    ///
+    /// Returns a lease on the installed CSR, taken before anything could
+    /// evict it; hold it while reading.
     pub async fn warm(
         &self,
         storage: &StorageManager,
         edge_type_id: u32,
         direction: Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CsrLease> {
         loop {
             let (epoch, hidden) = storage.bulk_gate().snapshot();
             let visibility = crate::storage::bulk_gate::RowVisibility::new(
                 version,
                 storage.with_excluded_versions(hidden),
             );
-            if self
+            if let Some(lease) = self
                 .warm_once(storage, edge_type_id, direction, &visibility, epoch)
                 .await?
             {
-                return Ok(());
+                return Ok(lease);
             }
         }
     }
 
-    /// One read of the CSR under `visibility`; returns whether it was
-    /// installed (the gate was still at `epoch`).
+    /// One read of the CSR under `visibility`; returns a lease on it when it
+    /// was installed (the gate was still at `epoch`).
     async fn warm_once(
         &self,
         storage: &StorageManager,
@@ -989,7 +1404,8 @@ impl AdjacencyManager {
         direction: Direction,
         visibility: &crate::storage::bulk_gate::RowVisibility,
         epoch: u64,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<CsrLease>> {
+        let _in_flight = WarmInFlight::register(&self.warms_in_flight, (edge_type_id, direction));
         // Stamp *before* reading. A write landing mid-warm then leaves the CSR
         // looking stale and it is re-read on the next query; stamping after the
         // read would record the post-write version against a pre-write CSR and
@@ -1005,7 +1421,7 @@ impl AdjacencyManager {
 
         // Determine which labels to load adjacency for based on edge type metadata
         let labels_to_load: Vec<String> = {
-            let edge_meta = schema.edge_types.get(&edge_type_name);
+            let edge_meta = schema.resolve_edge_type(&edge_type_name);
             match (direction, edge_meta) {
                 (Direction::Outgoing, Some(meta)) => meta.src_labels.clone(),
                 (Direction::Incoming, Some(meta)) => meta.dst_labels.clone(),
@@ -1023,80 +1439,81 @@ impl AdjacencyManager {
         use arrow_array::{ListArray, UInt8Array, UInt64Array};
 
         let mut entries: Vec<(u64, Vid, Eid, u64)> = Vec::new();
-        let mut deleted_eids = HashSet::new();
+        // Each deletion with the vertex it is listed under, held back until
+        // every insert is read: the shadow records when the edge was created.
+        let mut deleted: Vec<(Vid, Direction, ShadowEdge)> = Vec::new();
 
         for &read_dir in direction.expand() {
             let dir_str = read_dir.as_str();
             for label_name in &labels_to_load {
                 // 1. Read L2 (Adjacency Dataset)
-                let adj_ds = storage.adjacency_dataset(&edge_type_name, label_name, dir_str);
+                let adj_ds = storage.adjacency_dataset(&edge_type_name, label_name, dir_str)?;
                 let backend = storage.backend();
+                let adj_table_name = adj_ds.table_name();
 
-                if let Ok(adj_ds) = adj_ds {
-                    let adj_table_name = adj_ds.table_name();
-                    let adj_exists = backend.table_exists(&adj_table_name).await.unwrap_or(false);
+                // Fail closed, as for the scans below: a failed lookup
+                // read as "no table" cached a CSR without its edges and
+                // stamped it current.
+                if table_stored(backend, &adj_table_name).await? {
+                    // Unfiltered: L2 rows carry no `_version`, and a
+                    // version filter on them is a schema error. Semantic
+                    // compaction folds no delta above the oldest pinned
+                    // version (`StorageManager::begin_compaction_merge`) and
+                    // never runs while a bulk load is hidden, so every
+                    // edge in L2 is visible to every reader of it.
+                    let request = crate::backend::types::ScanRequest::all(&adj_table_name);
 
-                    if adj_exists {
-                        // Unfiltered: L2 rows carry no `_version`, and a
-                        // version filter on them is a schema error. Semantic
-                        // compaction folds no delta above the oldest pinned
-                        // version (`StorageManager::begin_compaction_merge`) and
-                        // never runs while a bulk load is hidden, so every
-                        // edge in L2 is visible to every reader of it.
-                        let request = crate::backend::types::ScanRequest::all(&adj_table_name);
+                    // Fail closed: a transient scan error must abort the warm,
+                    // not `unwrap_or_default()` into an empty L2 read that then
+                    // gets cached as the adjacency CSR — that silently drops
+                    // every base edge for this type until restart (review #3b).
+                    let batches: Vec<arrow_array::RecordBatch> = backend.scan(request).await?;
 
-                        // Fail closed: a transient scan error must abort the warm,
-                        // not `unwrap_or_default()` into an empty L2 read that then
-                        // gets cached as the adjacency CSR — that silently drops
-                        // every base edge for this type until restart (review #3b).
-                        let batches: Vec<arrow_array::RecordBatch> = backend.scan(request).await?;
+                    for batch in batches {
+                        let src_col = batch
+                            .column_by_name("src_vid")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap();
+                        let neighbors_list = batch
+                            .column_by_name("neighbors")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .unwrap();
+                        let eids_list = batch
+                            .column_by_name("edge_ids")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .unwrap();
 
-                        for batch in batches {
-                            let src_col = batch
-                                .column_by_name("src_vid")
-                                .unwrap()
+                        for i in 0..batch.num_rows() {
+                            let src_offset = src_col.value(i);
+                            let neighbors_array_ref = neighbors_list.value(i);
+                            let neighbors = neighbors_array_ref
                                 .as_any()
                                 .downcast_ref::<UInt64Array>()
                                 .unwrap();
-                            let neighbors_list = batch
-                                .column_by_name("neighbors")
-                                .unwrap()
+                            let eids_array_ref = eids_list.value(i);
+                            let eids = eids_array_ref
                                 .as_any()
-                                .downcast_ref::<ListArray>()
-                                .unwrap();
-                            let eids_list = batch
-                                .column_by_name("edge_ids")
-                                .unwrap()
-                                .as_any()
-                                .downcast_ref::<ListArray>()
+                                .downcast_ref::<UInt64Array>()
                                 .unwrap();
 
-                            for i in 0..batch.num_rows() {
-                                let src_offset = src_col.value(i);
-                                let neighbors_array_ref = neighbors_list.value(i);
-                                let neighbors = neighbors_array_ref
-                                    .as_any()
-                                    .downcast_ref::<UInt64Array>()
-                                    .unwrap();
-                                let eids_array_ref = eids_list.value(i);
-                                let eids = eids_array_ref
-                                    .as_any()
-                                    .downcast_ref::<UInt64Array>()
-                                    .unwrap();
-
-                                for j in 0..neighbors.len() {
-                                    // L2 adjacency rows don't carry per-edge _version.
-                                    // Version 0 means "from base storage": visible at
-                                    // every version, which holds because compaction
-                                    // folds nothing above the oldest pin (see the scan
-                                    // above).
-                                    entries.push((
-                                        src_offset,
-                                        Vid::from(neighbors.value(j)),
-                                        Eid::from(eids.value(j)),
-                                        0,
-                                    ));
-                                }
+                            for j in 0..neighbors.len() {
+                                // L2 adjacency rows don't carry per-edge _version.
+                                // Version 0 means "from base storage": visible at
+                                // every version, which holds because compaction
+                                // folds nothing above the oldest pin (see the scan
+                                // above).
+                                entries.push((
+                                    src_offset,
+                                    Vid::from(neighbors.value(j)),
+                                    Eid::from(eids.value(j)),
+                                    0,
+                                ));
                             }
                         }
                     }
@@ -1108,11 +1525,7 @@ impl AdjacencyManager {
             let backend = storage.backend();
             let delta_table_name = delta_ds.table_name();
 
-            if backend
-                .table_exists(&delta_table_name)
-                .await
-                .unwrap_or(false)
-            {
+            if table_stored(backend, &delta_table_name).await? {
                 let mut request = crate::backend::types::ScanRequest::all(&delta_table_name);
                 if let Some(filter) = visibility.filter() {
                     request = request.with_filter(filter);
@@ -1173,18 +1586,17 @@ impl AdjacencyManager {
                             if op == 0 {
                                 entries.push((key_vid.as_u64(), neighbor_vid, eid, row_version));
                             } else {
-                                deleted_eids.insert(eid);
-                                self.shadow.add_deleted_edge(
+                                deleted.push((
                                     key_vid,
+                                    read_dir,
                                     ShadowEdge {
                                         neighbor_vid,
                                         eid,
                                         edge_type: edge_type_id,
-                                        created_version: 0,
+                                        created_version: None,
                                         deleted_version: row_version,
                                     },
-                                    read_dir,
-                                );
+                                ));
                             }
                         }
                     }
@@ -1193,17 +1605,40 @@ impl AdjacencyManager {
         }
 
         // Filter out deleted edges
-        if !deleted_eids.is_empty() {
-            entries.retain(|(_, _, eid, _)| !deleted_eids.contains(eid));
+        if !deleted.is_empty() {
+            // The lowest version storage lists each deleted edge at; an edge
+            // that reached storage only as a deletion has none.
+            let mut created: HashMap<Eid, Option<u64>> = deleted
+                .iter()
+                .map(|(_, _, edge)| (edge.eid, None))
+                .collect();
+            entries.retain(|&(_, _, eid, version)| match created.get_mut(&eid) {
+                Some(lowest) => {
+                    *lowest = Some(lowest.map_or(version, |known| known.min(version)));
+                    false
+                }
+                None => true,
+            });
+            for (vid, dir, edge) in deleted {
+                let created_version = created[&edge.eid];
+                self.shadow.add_deleted_edge(
+                    vid,
+                    ShadowEdge {
+                        created_version,
+                        ..edge
+                    },
+                    dir,
+                );
+            }
         }
 
         dedup_entries_by_eid(&mut entries);
 
         // Build MainCsr
-        let max_offset = entries.iter().map(|(o, _, _, _)| *o).max().unwrap_or(0);
-        let csr = MainCsr::from_edge_entries(max_offset as usize, entries);
+        let csr = Arc::new(MainCsr::from_edge_entries(entries));
         let installed = storage.bulk_gate().install_if_current(epoch, || {
-            self.set_main_csr(edge_type_id, direction, csr);
+            let lease = self.slots.install((edge_type_id, direction), csr);
+            self.slots.budget().record_warm();
             match source_stamp {
                 Some(v) => {
                     self.csr_source_stamp.insert((edge_type_id, direction), v);
@@ -1214,9 +1649,10 @@ impl AdjacencyManager {
                     self.csr_source_stamp.remove(&(edge_type_id, direction));
                 }
             }
+            lease
         });
 
-        Ok(installed.is_some())
+        Ok(installed)
     }
 
     /// Coalesced warm() operation to prevent cache stampede (Issue #13).
@@ -1224,16 +1660,19 @@ impl AdjacencyManager {
     /// Uses double-checked locking: fast-path checks if CSR already loaded,
     /// then acquires per-(edge_type, direction) lock to ensure only one concurrent
     /// warm() per adjacency key. Other readers wait for the first warm() to complete.
+    ///
+    /// Returns a lease on the CSR, cached or freshly built; hold it while
+    /// reading.
     pub async fn warm_coalesced(
         &self,
         storage: &StorageManager,
         edge_type_id: u32,
         direction: Direction,
         version: Option<u64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CsrLease> {
         // Fast path: already loaded
-        if self.has_csr(edge_type_id, direction) {
-            return Ok(());
+        if let Some(lease) = self.lease(edge_type_id, direction) {
+            return Ok(lease);
         }
 
         // Coalesce: only one concurrent warm per (type, dir)
@@ -1246,22 +1685,63 @@ impl AdjacencyManager {
         let _lock = guard.lock().await;
 
         // Double-check after acquiring lock
-        if self.has_csr(edge_type_id, direction) {
-            return Ok(());
+        if let Some(lease) = self.lease(edge_type_id, direction) {
+            return Ok(lease);
         }
 
         self.warm(storage, edge_type_id, direction, version).await
     }
 
-    /// Returns the current approximate memory usage in bytes.
+    /// Bytes this manager holds: its cached Main CSRs plus the shadow CSR's
+    /// estimate.
+    ///
+    /// Only the Main CSRs are charged to the cache budget; the shadow is
+    /// reported here and in [`Self::shadow_bytes`] so its retention stays
+    /// visible.
     pub fn memory_usage(&self) -> usize {
-        // `current_bytes` accounts only for the main CSR — every mutation of it
-        // is on a `main_csr` path. Shadow retention was therefore invisible to
-        // the budget and could never trip `max_bytes`, which is how an
-        // unbounded leak there went unnoticed. Counted approximately rather
-        // than tracked incrementally: the shadow is small when healthy, and an
-        // exact counter would need hooks on every retain in `gc`.
-        self.current_bytes.load(Ordering::Relaxed) + self.shadow.approx_bytes()
+        self.slots.bytes() + self.shadow.approx_bytes()
+    }
+
+    /// Bytes of this manager's cached Main CSRs.
+    pub fn csr_bytes(&self) -> usize {
+        self.slots.bytes()
+    }
+
+    /// Estimated bytes of the shadow CSR (deleted edges kept for pinned
+    /// readers). Not charged to the cache budget.
+    pub fn shadow_bytes(&self) -> usize {
+        self.shadow.approx_bytes()
+    }
+
+    /// Estimated bytes of the active and frozen overlay segments: edges no
+    /// compaction has folded into a Main CSR yet. Not charged to the cache
+    /// budget, since they are the only in-memory copy of those edges.
+    pub fn overlay_bytes(&self) -> usize {
+        const ENTRY: usize = std::mem::size_of::<(Vid, Eid, u64)>();
+        const TOMBSTONE: usize =
+            std::mem::size_of::<OverlayTombstone>() + std::mem::size_of::<Eid>();
+        let mut total = 0;
+        {
+            let active = self.active_overlay.read();
+            for bucket in active.inserts.iter() {
+                total += bucket.value().values().map(Vec::len).sum::<usize>() * ENTRY;
+                total += bucket.value().len() * std::mem::size_of::<Vid>();
+            }
+            total += active.tombstones.len() * TOMBSTONE;
+        }
+        for segment in self.frozen_segments.read().iter() {
+            for adj in segment.inserts.values() {
+                total += adj.values().map(Vec::len).sum::<usize>() * ENTRY;
+                total += adj.len() * std::mem::size_of::<Vid>();
+            }
+            total += segment.tombstones.len() * TOMBSTONE;
+        }
+        total
+    }
+
+    /// The budget this manager's cached Main CSRs draw on.
+    pub fn budget(&self) -> Arc<AdjacencyBudget> {
+        Arc::clone(self.slots.budget())
     }
 
     /// The pinned-version registry backing shadow GC.
@@ -1295,9 +1775,16 @@ impl AdjacencyManager {
         self.shadow.entry_count()
     }
 
-    /// Returns the maximum memory budget in bytes.
+    /// Returns the cache budget in bytes (shared with every manager drawing
+    /// on the same [`AdjacencyBudget`]).
     pub fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.slots.budget().max_bytes()
+    }
+
+    /// The installed Main CSR for `key`, for tests.
+    #[cfg(test)]
+    fn main_csr_for_test(&self, key: (u32, Direction)) -> Option<Arc<MainCsr>> {
+        self.slots.map.get(&key).map(|slot| Arc::clone(&slot.csr))
     }
 
     /// Provides access to the shadow CSR for time-travel queries.
@@ -1309,10 +1796,10 @@ impl AdjacencyManager {
 impl std::fmt::Debug for AdjacencyManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdjacencyManager")
-            .field("main_csr_count", &self.main_csr.len())
+            .field("main_csr_count", &self.slots.map.len())
             .field("frozen_segments", &self.frozen_segments.read().len())
-            .field("current_bytes", &self.current_bytes.load(Ordering::Relaxed))
-            .field("max_bytes", &self.max_bytes)
+            .field("csr_bytes", &self.slots.bytes())
+            .field("budget", self.slots.budget())
             .finish()
     }
 }
@@ -1320,6 +1807,35 @@ impl std::fmt::Debug for AdjacencyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::adjacency_budget::{CsrLeaseSet, NoCsrLease};
+
+    /// Each eid keeps its lowest version; among equal versions the first seen
+    /// wins; the survivors keep their input order.
+    #[test]
+    fn dedup_keeps_lowest_version_first_seen_in_input_order() {
+        let e = |offset: u64, neighbor: u64, eid: u64, ver: u64| {
+            (offset, Vid::new(neighbor), Eid::new(eid), ver)
+        };
+        let mut entries = vec![
+            e(3, 30, 7, 5),
+            e(1, 10, 9, 2),
+            e(3, 31, 7, 4),
+            e(2, 20, 8, 6),
+            e(1, 11, 9, 2),
+            e(3, 32, 7, 9),
+        ];
+        dedup_entries_by_eid(&mut entries);
+        assert_eq!(
+            entries,
+            vec![e(1, 10, 9, 2), e(3, 31, 7, 4), e(2, 20, 8, 6)]
+        );
+
+        // No eid repeats: every entry stays, in order.
+        let unique = vec![e(2, 20, 4, 1), e(0, 10, 1, 3), e(1, 11, 2, 2)];
+        let mut copy = unique.clone();
+        dedup_entries_by_eid(&mut copy);
+        assert_eq!(copy, unique);
+    }
 
     #[test]
     fn test_insert_and_get_neighbors() {
@@ -1330,12 +1846,12 @@ mod tests {
 
         am.insert_edge(src, dst, eid, 1, 1);
 
-        let neighbors = am.get_neighbors(src, 1, Direction::Outgoing);
+        let neighbors = am.get_neighbors(src, 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0], (dst, eid));
 
         // Incoming direction
-        let incoming = am.get_neighbors(dst, 1, Direction::Incoming);
+        let incoming = am.get_neighbors(dst, 1, Direction::Incoming, &NoCsrLease);
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0], (src, eid));
     }
@@ -1344,16 +1860,13 @@ mod tests {
     fn test_main_csr_lookup() {
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(
-            1,
-            vec![
-                (0, Vid::new(10), Eid::new(100), 1),
-                (1, Vid::new(20), Eid::new(101), 2),
-            ],
-        );
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(10), Eid::new(100), 1),
+            (1, Vid::new(20), Eid::new(101), 2),
+        ]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0], (Vid::new(10), Eid::new(100)));
     }
@@ -1363,13 +1876,13 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Main CSR has one edge
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Overlay adds another
         am.insert_edge(Vid::new(0), Vid::new(20), Eid::new(101), 1, 2);
 
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 2);
 
         let eids: HashSet<Eid> = n.iter().map(|(_, e)| *e).collect();
@@ -1384,7 +1897,7 @@ mod tests {
         am.insert_edge(Vid::new(0), Vid::new(10), Eid::new(100), 1, 1);
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 2);
 
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert!(n.is_empty());
     }
 
@@ -1393,22 +1906,19 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Main CSR with two edges at different versions
-        let csr = MainCsr::from_edge_entries(
-            0,
-            vec![
-                (0, Vid::new(10), Eid::new(100), 1),
-                (0, Vid::new(20), Eid::new(101), 5),
-            ],
-        );
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(10), Eid::new(100), 1),
+            (0, Vid::new(20), Eid::new(101), 5),
+        ]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // At version 3: only first edge visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3, &NoCsrLease);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0], (Vid::new(10), Eid::new(100)));
 
         // At version 5: both visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5, &NoCsrLease);
         assert_eq!(n.len(), 2);
     }
 
@@ -1423,20 +1933,55 @@ mod tests {
                 neighbor_vid: Vid::new(10),
                 eid: Eid::new(100),
                 edge_type: 1,
-                created_version: 1,
+                created_version: Some(1),
                 deleted_version: 5,
             },
             Direction::Outgoing,
         );
 
         // At version 3: shadow edge should be visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3, &NoCsrLease);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0], (Vid::new(10), Eid::new(100)));
 
         // At version 5: deleted, not visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5, &NoCsrLease);
         assert!(n.is_empty());
+    }
+
+    /// An edge created at 5 and deleted at 8 does not exist at 3, also once
+    /// compaction moved it to the shadow.
+    #[test]
+    fn a_deleted_edge_is_absent_before_its_creation() {
+        let am = AdjacencyManager::new(1 << 20);
+        let (src, dst, eid) = (Vid::new(1), Vid::new(2), Eid::new(100));
+        am.insert_edge(src, dst, eid, 1, 5);
+        am.add_tombstone(eid, src, dst, 1, 8);
+        let at = |v: u64| am.get_neighbors_at_version(src, 1, Direction::Outgoing, v, &NoCsrLease);
+        let views = || [3, 5, 7, 8].map(|v| at(v).len());
+        assert_eq!(views(), [0, 1, 1, 0], "before compaction, at 3, 5, 7, 8");
+        am.compact(&PublishedThrough::everything());
+        assert_eq!(views(), [0, 1, 1, 0], "after compaction, at 3, 5, 7, 8");
+    }
+
+    /// A compaction beside a warm of the type keeps the type's deletions: the
+    /// warm may have read storage before them.
+    #[test]
+    fn a_deletion_outlives_a_warm_in_flight() {
+        let am = AdjacencyManager::new(1 << 20);
+        let (src, dst, eid) = (Vid::new(1), Vid::new(2), Eid::new(100));
+        am.add_tombstone(eid, src, dst, 1, 8);
+        {
+            let _reading = WarmInFlight::register(&am.warms_in_flight, (1, Direction::Outgoing));
+            am.compact(&PublishedThrough::everything());
+            // What the warm read before the delete was published.
+            let csr = MainCsr::from_edge_entries(vec![(src.as_u64(), dst, eid, 5)]);
+            let _lease = am.set_main_csr(1, Direction::Outgoing, csr);
+        }
+        let read = || am.get_neighbors(src, 1, Direction::Outgoing, &NoCsrLease);
+        assert_eq!(read(), [], "with the warm's CSR installed");
+        am.compact(&PublishedThrough::everything());
+        assert_eq!(read(), [], "after the next compaction");
     }
 
     /// H12: concurrent compaction must never drop an edge. `compact()` is the
@@ -1455,7 +2000,7 @@ mod tests {
                 for i in 1..=n {
                     am.insert_edge(Vid::new(0), Vid::new(i), Eid::new(i), 1, i);
                     if i % 8 == 0 {
-                        am.compact();
+                        am.compact(&PublishedThrough::nothing());
                     }
                 }
             })
@@ -1464,16 +2009,16 @@ mod tests {
             let am = am.clone();
             std::thread::spawn(move || {
                 for _ in 0..40 {
-                    am.compact();
+                    am.compact(&PublishedThrough::nothing());
                     std::thread::yield_now();
                 }
             })
         };
         inserter.join().unwrap();
         compactor.join().unwrap();
-        am.compact();
+        am.compact(&PublishedThrough::nothing());
 
-        let neighbors = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let neighbors = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         let got: HashSet<u64> = neighbors.iter().map(|(v, _)| v.as_u64()).collect();
         for i in 1..=n {
             assert!(
@@ -1484,23 +2029,126 @@ mod tests {
         assert_eq!(got.len(), n as usize, "no spurious or duplicate neighbors");
     }
 
+    /// An edge is in every read that starts after its insert returned, while
+    /// flushes freeze the overlay and compactions fold it into the Main CSR.
+    #[test]
+    fn a_read_during_freeze_and_compaction_misses_no_edge() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        const EDGES: u64 = 4_000;
+        const HUB: u64 = 0;
+        let am = AdjacencyManager::new(usize::MAX);
+        let _ = am.set_main_csr(
+            1,
+            Direction::Outgoing,
+            MainCsr::from_edge_entries(Vec::new()),
+        );
+        let _ = am.set_main_csr(
+            1,
+            Direction::Incoming,
+            MainCsr::from_edge_entries(Vec::new()),
+        );
+        // Edges `1..=inserted` run from `HUB` to a vertex of their own.
+        let inserted = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let missed: [AtomicU64; 3] = std::array::from_fn(|_| AtomicU64::new(0));
+
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for n in 1..=EDGES {
+                    am.insert_edge(Vid::new(HUB), Vid::new(n), Eid::new(n), 1, n);
+                    inserted.store(n, Ordering::Release);
+                    if n % 8 == 0 {
+                        am.freeze_active();
+                    }
+                    if n % 64 == 0 {
+                        am.compact(&PublishedThrough::everything());
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    let everything =
+                        crate::storage::bulk_gate::RowVisibility::at_most(Some(u64::MAX));
+                    while !done.load(Ordering::Acquire) {
+                        let least = inserted.load(Ordering::Acquire) as usize;
+                        let hub = Vid::new(HUB);
+                        let current = am
+                            .get_neighbors(hub, 1, Direction::Outgoing, &NoCsrLease)
+                            .len();
+                        let least_visible = inserted.load(Ordering::Acquire) as usize;
+                        let visible = am
+                            .get_neighbors_visible(
+                                hub,
+                                1,
+                                Direction::Outgoing,
+                                &everything,
+                                &NoCsrLease,
+                            )
+                            .len();
+                        let least_sources = inserted.load(Ordering::Acquire) as usize;
+                        let mut sources = HashSet::new();
+                        am.collect_source_vids(
+                            1,
+                            Direction::Incoming,
+                            false,
+                            &mut sources,
+                            &NoCsrLease,
+                        );
+                        for (count, seen, least) in [
+                            (&missed[0], current, least),
+                            (&missed[1], visible, least_visible),
+                            (&missed[2], sources.len(), least_sources),
+                        ] {
+                            count.fetch_add(u64::from(seen < least), Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        let missed = missed.map(AtomicU64::into_inner);
+        assert_eq!(
+            missed, [0; 3],
+            "reads that missed an edge (get_neighbors, get_neighbors_visible, collect_source_vids)"
+        );
+    }
+
     #[test]
     fn test_compact_merges_into_main_csr() {
         let am = AdjacencyManager::new(1024 * 1024);
+        // A warmed key: compaction folds overlay edges into its Main CSR.
+        // (A key with no Main CSR keeps them in the overlay instead; see
+        // `compact_cold_key_keeps_edges_in_overlay`.)
+        let _ = am.set_main_csr(
+            1,
+            Direction::Outgoing,
+            MainCsr::from_edge_entries(Vec::new()),
+        );
 
         // Insert edges into overlay
         am.insert_edge(Vid::new(0), Vid::new(10), Eid::new(100), 1, 1);
         am.insert_edge(Vid::new(0), Vid::new(20), Eid::new(101), 1, 2);
 
         // Compact: overlay → Main CSR
-        am.compact();
+        am.compact(&PublishedThrough::everything());
 
-        // Frozen segments should be empty after compaction
+        // Everything is published, so nothing stays in the overlay: the
+        // Outgoing edges are in the Main CSR now, and the Incoming ones, whose
+        // direction has no Main CSR, are left to the next warm, which reads
+        // them from storage.
         assert_eq!(am.frozen_segment_count(), 0);
 
         // Edges should still be accessible via Main CSR
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 2);
+        assert_eq!(
+            am.main_csr_for_test((1, Direction::Outgoing))
+                .unwrap()
+                .num_edges(),
+            2
+        );
 
         assert!(am.has_csr(1, Direction::Outgoing));
     }
@@ -1510,17 +2158,17 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Set up Main CSR with one edge
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Add new edge + tombstone for old edge in overlay
         am.insert_edge(Vid::new(0), Vid::new(20), Eid::new(101), 1, 2);
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 3);
 
-        am.compact();
+        am.compact(&PublishedThrough::everything());
 
         // Only the new edge should remain
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0], (Vid::new(20), Eid::new(101)));
     }
@@ -1547,7 +2195,7 @@ mod tests {
     fn test_empty_manager() {
         let am = AdjacencyManager::new(1024 * 1024);
         assert!(
-            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing)
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
                 .is_empty()
         );
         assert!(!am.has_csr(1, Direction::Outgoing));
@@ -1559,18 +2207,18 @@ mod tests {
         let am = AdjacencyManager::new(1024 * 1024);
 
         // Edge already compacted into Main CSR
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Verify edge is visible before deletion
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 1);
 
         // Delete via overlay tombstone (simulates Writer::delete_edge dual-write)
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 2);
 
         // Tombstone in overlay must remove edge from Main CSR results
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert!(
             n.is_empty(),
             "Edge should be removed by overlay tombstone, got {:?}",
@@ -1583,17 +2231,17 @@ mod tests {
         // Same scenario but via get_neighbors_at_version
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 5);
 
         // At version 3: edge created at v1, tombstone at v5 → visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 3, &NoCsrLease);
         assert_eq!(n.len(), 1);
 
         // At version 5: tombstone applies → not visible
-        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5);
+        let n = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 5, &NoCsrLease);
         assert!(
             n.is_empty(),
             "Edge should be removed by overlay tombstone at version 5"
@@ -1605,8 +2253,8 @@ mod tests {
         // Edge in Main CSR, tombstone in a frozen segment
         let am = AdjacencyManager::new(1024 * 1024);
 
-        let csr = MainCsr::from_edge_entries(0, vec![(0, Vid::new(10), Eid::new(100), 1)]);
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(100), 1)]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
 
         // Add tombstone to active overlay, then compact to freeze it
         am.add_tombstone(Eid::new(100), Vid::new(0), Vid::new(10), 1, 2);
@@ -1620,7 +2268,7 @@ mod tests {
         }
 
         // The frozen segment's tombstone should remove the Main CSR edge
-        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let n = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert!(n.is_empty(), "Frozen tombstone should remove Main CSR edge");
     }
 
@@ -1644,14 +2292,16 @@ mod tests {
         am.insert_edge(src, dst_b, eid_b, etype, 7);
 
         // Query at version 2 → neither edge visible
-        let neighbors_v2 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 2);
+        let neighbors_v2 =
+            am.get_neighbors_at_version(src, etype, Direction::Outgoing, 2, &NoCsrLease);
         assert!(
             neighbors_v2.is_empty(),
             "No edges should be visible at version 2"
         );
 
         // Query at version 5 → only edge A visible
-        let neighbors_v5 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 5);
+        let neighbors_v5 =
+            am.get_neighbors_at_version(src, etype, Direction::Outgoing, 5, &NoCsrLease);
         assert_eq!(
             neighbors_v5.len(),
             1,
@@ -1661,7 +2311,8 @@ mod tests {
         assert_eq!(neighbors_v5[0].1, eid_a, "Edge A ID should match");
 
         // Query at version 7 → both edges visible
-        let neighbors_v7 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 7);
+        let neighbors_v7 =
+            am.get_neighbors_at_version(src, etype, Direction::Outgoing, 7, &NoCsrLease);
         assert_eq!(
             neighbors_v7.len(),
             2,
@@ -1669,7 +2320,8 @@ mod tests {
         );
 
         // Query at version 10 → both edges visible
-        let neighbors_v10 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 10);
+        let neighbors_v10 =
+            am.get_neighbors_at_version(src, etype, Direction::Outgoing, 10, &NoCsrLease);
         assert_eq!(
             neighbors_v10.len(),
             2,
@@ -1688,14 +2340,14 @@ mod tests {
         let etype = 1;
 
         // Set up Main CSR with edge at version 1
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
-        am.set_main_csr(etype, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
+        let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
         // Insert same Eid into overlay at version 3 (update scenario)
         am.insert_edge(src, dst, eid, etype, 3);
 
         // get_neighbors should return only 1 edge (repeats of an eid are merged)
-        let neighbors = am.get_neighbors(src, etype, Direction::Outgoing);
+        let neighbors = am.get_neighbors(src, etype, Direction::Outgoing, &NoCsrLease);
         assert_eq!(
             neighbors.len(),
             1,
@@ -1704,11 +2356,17 @@ mod tests {
         assert_eq!(neighbors[0], (dst, eid));
     }
 
+    /// The same eid in the Main CSR at version 1 and in the overlay at version
+    /// 5 (a property update re-records the edge): after compaction it is one
+    /// entry that exists from its creation, so a reader pinned between the
+    /// two versions still traverses it.
+    ///
+    /// This test used to assert the opposite (the merged entry took version 5
+    /// and readers pinned at 1 to 4 lost the edge). That made a transaction
+    /// that began before another transaction's `SET r.w` stop seeing `r` once
+    /// a compaction or a re-warm merged the versions.
     #[test]
-    fn test_compact_deduplicates_edges_keeps_highest_version() {
-        // Test Issue #41: Same Eid at v1 in CSR and v5 in overlay
-        // After compact: get_neighbors_at_version(v5) → visible
-        //               get_neighbors_at_version(v1) → NOT visible (compaction kept v5)
+    fn test_compact_deduplicates_edges_keeps_creation_version() {
         let am = AdjacencyManager::new(1024 * 1024);
 
         let src = Vid::new(0);
@@ -1717,43 +2375,33 @@ mod tests {
         let etype = 1;
 
         // Set up Main CSR with edge at version 1
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
-        am.set_main_csr(etype, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
+        let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
-        // Insert same Eid into overlay at version 5 (newer version)
+        // The same Eid re-recorded in the overlay at version 5.
         am.insert_edge(src, dst, eid, etype, 5);
 
-        // Before compact: both versions exist in different layers
-        // After compact: only highest version (v5) should remain
+        am.compact(&PublishedThrough::everything());
 
-        am.compact();
-
-        // At version 5: edge should be visible (highest version kept)
-        let neighbors_v5 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 5);
-        assert_eq!(neighbors_v5.len(), 1, "Edge should be visible at version 5");
-        assert_eq!(neighbors_v5[0], (dst, eid));
-
-        // At version 4: edge should still be visible (v5 edge has created_version=5)
-        // Actually, the edge at v5 replaces v1, so the edge has version 5
-        // So at version 4, we should NOT see it
-        let neighbors_v4 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 4);
         assert_eq!(
-            neighbors_v4.len(),
-            0,
-            "After compaction, only version 5 exists; version 4 should not see it"
+            am.main_csr_for_test((etype, Direction::Outgoing))
+                .unwrap()
+                .num_edges(),
+            1,
+            "one entry per eid after compaction"
         );
-
-        // At version 1: edge should NOT be visible (old version discarded)
-        let neighbors_v1 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 1);
-        assert_eq!(
-            neighbors_v1.len(),
-            0,
-            "Old version discarded during compaction deduplication"
-        );
-
-        // At version 6: edge should be visible (v5 edge still exists)
-        let neighbors_v6 = am.get_neighbors_at_version(src, etype, Direction::Outgoing, 6);
-        assert_eq!(neighbors_v6.len(), 1, "Edge should be visible at version 6");
+        for version in [1, 4, 5, 6] {
+            let neighbors =
+                am.get_neighbors_at_version(src, etype, Direction::Outgoing, version, &NoCsrLease);
+            assert_eq!(
+                neighbors,
+                vec![(dst, eid)],
+                "the edge exists from version 1, so a reader at {version} sees it"
+            );
+        }
+        let before_creation =
+            am.get_neighbors_at_version(src, etype, Direction::Outgoing, 0, &NoCsrLease);
+        assert!(before_creation.is_empty(), "{before_creation:?}");
     }
 
     /// Test that tombstone filtering is O(result_size), not O(tombstone_count).
@@ -1785,7 +2433,7 @@ mod tests {
         // Query neighbors of vertex_a
         // With O(T) scan, this would iterate 100 tombstones
         // With O(result) scan, this only checks 5 edges against tombstone map
-        let neighbors = am.get_neighbors(vertex_a, etype, Direction::Outgoing);
+        let neighbors = am.get_neighbors(vertex_a, etype, Direction::Outgoing, &NoCsrLease);
 
         // Verify all 5 edges are returned correctly
         assert_eq!(
@@ -1802,7 +2450,7 @@ mod tests {
         }
 
         // Verify vertex_b has no neighbors (all tombstoned)
-        let b_neighbors = am.get_neighbors(vertex_b, etype, Direction::Outgoing);
+        let b_neighbors = am.get_neighbors(vertex_b, etype, Direction::Outgoing, &NoCsrLease);
         assert_eq!(
             b_neighbors.len(),
             0,
@@ -1850,26 +2498,42 @@ mod tests {
         assert_eq!(am.frozen_segment_count(), 50);
 
         // Hot path: returns exactly the one LINK edge.
-        let n = am.get_neighbors(participant, link_etype, Direction::Outgoing);
+        let n = am.get_neighbors(participant, link_etype, Direction::Outgoing, &NoCsrLease);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0], (session, link_eid));
 
         // Snapshot path: same answer at a version that includes segment #17.
-        let n_at = am.get_neighbors_at_version(participant, link_etype, Direction::Outgoing, 100);
+        let n_at = am.get_neighbors_at_version(
+            participant,
+            link_etype,
+            Direction::Outgoing,
+            100,
+            &NoCsrLease,
+        );
         assert_eq!(n_at.len(), 1);
         assert_eq!(n_at[0], (session, link_eid));
 
         // Snapshot path: at a version BEFORE segment #17 was created (#17's
         // version is 18), the edge must not be visible.
-        let n_before =
-            am.get_neighbors_at_version(participant, link_etype, Direction::Outgoing, 17);
+        let n_before = am.get_neighbors_at_version(
+            participant,
+            link_etype,
+            Direction::Outgoing,
+            17,
+            &NoCsrLease,
+        );
         assert!(n_before.is_empty());
 
         // The unrelated `unrelated_etype` edges must still be reachable —
         // short-circuiting must not have hidden them from their own queries.
         // i=18 was an unrelated insert (i=17 was the LINK), so Vid(1018) is
         // a valid source for an unrelated edge.
-        let unrelated = am.get_neighbors(Vid::new(1018), unrelated_etype, Direction::Outgoing);
+        let unrelated = am.get_neighbors(
+            Vid::new(1018),
+            unrelated_etype,
+            Direction::Outgoing,
+            &NoCsrLease,
+        );
         assert_eq!(unrelated.len(), 1);
     }
 
@@ -1886,8 +2550,8 @@ mod tests {
         let etype: u32 = 1;
 
         // Edge exists in Main CSR.
-        let csr = MainCsr::from_edge_entries(0, vec![(0, dst, eid, 1)]);
-        am.set_main_csr(etype, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![(0, dst, eid, 1)]);
+        let _ = am.set_main_csr(etype, Direction::Outgoing, csr);
 
         // Add a tombstone in the active overlay deleting the Main CSR edge.
         am.add_tombstone(eid, src, dst, etype, 2);
@@ -1903,7 +2567,7 @@ mod tests {
         };
         am.frozen_segments.write().push(frozen);
 
-        let n = am.get_neighbors(src, etype, Direction::Outgoing);
+        let n = am.get_neighbors(src, etype, Direction::Outgoing, &NoCsrLease);
         assert!(
             n.is_empty(),
             "tombstone in frozen segment must still hide Main CSR edge"
@@ -1936,10 +2600,10 @@ mod tests {
                 continue;
             }
         }
-        am.set_main_csr(
+        let _ = am.set_main_csr(
             1,
             Direction::Outgoing,
-            MainCsr::from_edge_entries(0, csr_entries),
+            MainCsr::from_edge_entries(csr_entries),
         );
         let frozen = {
             let mut active = am.active_overlay.write();
@@ -1961,11 +2625,17 @@ mod tests {
         let (am, expected) = layered_fixture(60);
         for _ in 0..30 {
             assert_eq!(
-                am.get_neighbors(Vid::new(0), 1, Direction::Outgoing),
+                am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease),
                 expected
             );
             assert_eq!(
-                am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, u64::MAX),
+                am.get_neighbors_at_version(
+                    Vid::new(0),
+                    1,
+                    Direction::Outgoing,
+                    u64::MAX,
+                    &NoCsrLease
+                ),
                 expected
             );
         }
@@ -1977,14 +2647,11 @@ mod tests {
     #[test]
     fn get_neighbors_sorted_output_keeps_dedup_and_tombstones() {
         let am = AdjacencyManager::new(1024 * 1024);
-        let csr = MainCsr::from_edge_entries(
-            0,
-            vec![
-                (0, Vid::new(9), Eid::new(5), 1),
-                (0, Vid::new(3), Eid::new(7), 1),
-            ],
-        );
-        am.set_main_csr(1, Direction::Outgoing, csr);
+        let csr = MainCsr::from_edge_entries(vec![
+            (0, Vid::new(9), Eid::new(5), 1),
+            (0, Vid::new(3), Eid::new(7), 1),
+        ]);
+        let _ = am.set_main_csr(1, Direction::Outgoing, csr);
         // Same edge again in the overlay (dual-write), a new one, a deleted one.
         am.insert_edge(Vid::new(0), Vid::new(9), Eid::new(5), 1, 2);
         am.insert_edge(Vid::new(0), Vid::new(3), Eid::new(2), 1, 2);
@@ -1992,7 +2659,7 @@ mod tests {
         // Self-loop, seen once outgoing and once incoming.
         am.insert_edge(Vid::new(0), Vid::new(0), Eid::new(11), 1, 2);
 
-        let out = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing);
+        let out = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
         assert_eq!(
             out,
             vec![
@@ -2001,9 +2668,10 @@ mod tests {
                 (Vid::new(9), Eid::new(5)),
             ]
         );
-        let both = am.get_neighbors(Vid::new(0), 1, Direction::Both);
+        let both = am.get_neighbors(Vid::new(0), 1, Direction::Both, &NoCsrLease);
         assert_eq!(both, out);
-        let at_v2 = am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 2);
+        let at_v2 =
+            am.get_neighbors_at_version(Vid::new(0), 1, Direction::Outgoing, 2, &NoCsrLease);
         assert_eq!(
             at_v2,
             vec![
@@ -2015,6 +2683,375 @@ mod tests {
         );
     }
 
+    fn one_edge_csr(eid: u64) -> MainCsr {
+        MainCsr::from_edge_entries(vec![(0, Vid::new(10), Eid::new(eid), 1)])
+    }
+
+    /// C1: installing a CSR over another must charge the difference, not the
+    /// sum, or every re-warm inflates the byte counter.
+    #[test]
+    fn replacing_csr_does_not_double_count() {
+        let am = AdjacencyManager::new(1 << 30);
+        let size = one_edge_csr(1).memory_usage();
+        let _ = am.set_main_csr(1, Direction::Outgoing, one_edge_csr(1));
+        let _ = am.set_main_csr(1, Direction::Outgoing, one_edge_csr(2));
+        assert_eq!(am.memory_usage(), size);
+    }
+
+    /// C2: dropping cached CSRs must give their bytes back.
+    #[test]
+    fn invalidate_releases_bytes() {
+        let am = AdjacencyManager::new(1 << 30);
+        let _ = am.set_main_csr(1, Direction::Outgoing, one_edge_csr(1));
+        let _ = am.set_main_csr(2, Direction::Outgoing, one_edge_csr(2));
+        am.invalidate_csr(1, Direction::Outgoing);
+        assert_eq!(am.memory_usage(), one_edge_csr(2).memory_usage());
+        am.invalidate_all_csr();
+        assert_eq!(am.memory_usage(), 0);
+    }
+
+    /// C3: a compaction and an install racing on one key must leave the byte
+    /// counter equal to the size of the CSR that ended up installed.
+    #[test]
+    fn concurrent_install_and_compact_keep_the_counter_exact() {
+        let am = Arc::new(AdjacencyManager::new(1 << 30));
+        let _ = am.set_main_csr(1, Direction::Outgoing, one_edge_csr(1));
+        std::thread::scope(|scope| {
+            let installer = Arc::clone(&am);
+            scope.spawn(move || {
+                for i in 0..2_000u64 {
+                    // Alternate sizes so a lost update shows in the counter.
+                    let entries: Vec<_> = (0..(i % 7 + 1))
+                        .map(|j| (0u64, Vid::new(10 + j), Eid::new(1_000_000 + i * 8 + j), 1))
+                        .collect();
+                    let _ = installer.set_main_csr(
+                        1,
+                        Direction::Outgoing,
+                        MainCsr::from_edge_entries(entries),
+                    );
+                }
+            });
+            let compactor = Arc::clone(&am);
+            scope.spawn(move || {
+                for i in 0..2_000u64 {
+                    compactor.insert_edge(Vid::new(0), Vid::new(3), Eid::new(i + 1), 1, 1);
+                    compactor.compact(&PublishedThrough::everything());
+                }
+            });
+        });
+        let installed: usize = am
+            .known_edge_type_ids()
+            .iter()
+            .flat_map(|&t| [(t, Direction::Outgoing), (t, Direction::Incoming)])
+            .filter_map(|key| am.main_csr_for_test(key))
+            .map(|csr| csr.memory_usage())
+            .sum();
+        assert_eq!(am.memory_usage(), installed);
+    }
+
+    /// H1: compacting overlay edges of an `(edge_type, direction)` with no
+    /// Main CSR (never warmed, or evicted) must not install a CSR built from
+    /// the overlay alone. With a CSR present, readers skip the warm from
+    /// storage, so every edge already in storage would vanish from reads.
+    #[test]
+    fn compact_cold_key_keeps_edges_in_overlay() {
+        let am = AdjacencyManager::new(1 << 30);
+        am.insert_edge(Vid::new(0), Vid::new(10), Eid::new(100), 1, 1);
+        am.compact(&PublishedThrough::nothing());
+        assert!(
+            !am.has_csr(1, Direction::Outgoing),
+            "a compaction installed a Main CSR for a never-warmed key"
+        );
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease),
+            vec![(Vid::new(10), Eid::new(100))],
+            "the overlay edge must still be read until a warm folds storage in"
+        );
+    }
+
+    /// A Main CSR never holds the only copy of an edge: compaction folds only
+    /// published inserts into it, so replacing it with a fresh read of storage
+    /// (an eviction and re-warm, an invalidation, a semantic-compaction
+    /// re-warm) loses nothing. It used to fold every overlay insert, and the
+    /// unflushed ones vanished at the next re-warm.
+    #[test]
+    fn compaction_keeps_unpublished_edges_out_of_the_main_csr() {
+        let am = AdjacencyManager::new(1 << 30);
+        let lease = am.set_main_csr(
+            1,
+            Direction::Outgoing,
+            MainCsr::from_edge_entries(Vec::new()),
+        );
+        // Version 2 is flushed and published; version 10 is not.
+        am.insert_edge(Vid::new(0), Vid::new(1), Eid::new(1), 1, 2);
+        am.insert_edge(Vid::new(0), Vid::new(2), Eid::new(2), 1, 10);
+        am.compact(&PublishedThrough {
+            version: 5,
+            excluded: HashSet::new(),
+        });
+        let csr = am.main_csr_for_test((1, Direction::Outgoing)).unwrap();
+        assert_eq!(csr.num_edges(), 1, "only the published edge is folded");
+        // A re-warm replaces the CSR with what storage holds: the published edge.
+        drop(am.set_main_csr(
+            1,
+            Direction::Outgoing,
+            MainCsr::from_edge_entries(vec![(0, Vid::new(1), Eid::new(1), 2)]),
+        ));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease),
+            vec![(Vid::new(1), Eid::new(1)), (Vid::new(2), Eid::new(2))],
+            "the unflushed edge survives the CSR's replacement"
+        );
+        drop(lease);
+    }
+
+    /// H1, second half: overlay entries of a key with no Main CSR that the
+    /// published read cut covers are dropped (the next warm reads them from
+    /// storage); newer entries and unpublished tombstones stay.
+    #[test]
+    fn compact_cold_key_drops_only_published_entries() {
+        let am = AdjacencyManager::new(1 << 30);
+        am.insert_edge(Vid::new(0), Vid::new(10), Eid::new(100), 1, 2);
+        am.insert_edge(Vid::new(0), Vid::new(11), Eid::new(101), 1, 5);
+        am.insert_edge(Vid::new(0), Vid::new(12), Eid::new(102), 1, 3);
+        am.add_tombstone(Eid::new(103), Vid::new(0), Vid::new(13), 1, 6);
+        let published = PublishedThrough {
+            version: 3,
+            // Version 3 is a bulk load readers do not see yet.
+            excluded: HashSet::from([3]),
+        };
+        am.compact(&published);
+        assert!(!am.has_csr(1, Direction::Outgoing));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease),
+            vec![(Vid::new(11), Eid::new(101)), (Vid::new(12), Eid::new(102))],
+        );
+        let frozen = am.frozen_segments.read();
+        assert_eq!(frozen.len(), 1);
+        assert!(frozen[0].tombstones.contains_key(&Eid::new(103)));
+    }
+
+    /// The post-flush freeze is what makes the compaction threshold count
+    /// flushes; an empty overlay adds no segment.
+    #[test]
+    fn freeze_active_adds_a_segment_only_when_the_overlay_holds_something() {
+        let am = AdjacencyManager::new(1 << 30);
+        am.freeze_active();
+        assert_eq!(am.frozen_segment_count(), 0);
+        am.insert_edge(Vid::new(0), Vid::new(1), Eid::new(1), 1, 1);
+        am.freeze_active();
+        am.insert_edge(Vid::new(0), Vid::new(2), Eid::new(2), 1, 2);
+        am.freeze_active();
+        assert!(am.should_compact(2));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
+                .len(),
+            2
+        );
+    }
+
+    fn csr_of(edges: u64, first_eid: u64) -> MainCsr {
+        MainCsr::from_edge_entries(
+            (0..edges)
+                .map(|j| (0u64, Vid::new(10 + j), Eid::new(first_eid + j), 1))
+                .collect(),
+        )
+    }
+
+    /// Unleased CSRs are evicted, least recently leased first, until the total
+    /// fits the budget.
+    #[test]
+    fn install_over_budget_evicts_lru_unleased() {
+        let size = csr_of(100, 0).memory_usage();
+        let am = AdjacencyManager::new(size * 2);
+        drop(am.set_main_csr(1, Direction::Outgoing, csr_of(100, 0)));
+        drop(am.set_main_csr(2, Direction::Outgoing, csr_of(100, 1_000)));
+        // Touch 1, so 2 is now the least recently used.
+        drop(am.lease(1, Direction::Outgoing).unwrap());
+        drop(am.set_main_csr(3, Direction::Outgoing, csr_of(100, 2_000)));
+        assert!(am.has_csr(1, Direction::Outgoing));
+        assert!(!am.has_csr(2, Direction::Outgoing));
+        assert!(am.has_csr(3, Direction::Outgoing));
+        assert!(am.csr_bytes() <= size * 2);
+        assert_eq!(am.budget().evictions(), 1);
+        assert_eq!(am.budget().used_bytes(), am.csr_bytes());
+    }
+
+    /// A CSR a reader holds a lease on is never evicted, whatever its age.
+    #[test]
+    fn leased_csr_is_never_evicted() {
+        let size = csr_of(100, 0).memory_usage();
+        let am = AdjacencyManager::new(size * 2);
+        let held = am.set_main_csr(1, Direction::Outgoing, csr_of(100, 0));
+        drop(am.set_main_csr(2, Direction::Outgoing, csr_of(100, 1_000)));
+        drop(am.set_main_csr(3, Direction::Outgoing, csr_of(100, 2_000)));
+        drop(am.set_main_csr(4, Direction::Outgoing, csr_of(100, 3_000)));
+        assert!(
+            am.has_csr(1, Direction::Outgoing),
+            "a leased CSR was evicted"
+        );
+        assert!(am.csr_bytes() <= size * 2);
+        drop(held);
+    }
+
+    /// A CSR larger than the whole budget is admitted for the reader that
+    /// needs it, counted, and evicted when its last lease drops.
+    #[test]
+    fn oversize_csr_admitted_then_evicted_on_release() {
+        let am = AdjacencyManager::new(64);
+        let lease = am.set_main_csr(1, Direction::Outgoing, csr_of(100, 0));
+        assert!(am.has_csr(1, Direction::Outgoing));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
+                .len(),
+            100
+        );
+        assert_eq!(am.budget().oversize_admissions(), 1);
+        drop(lease);
+        assert!(!am.has_csr(1, Direction::Outgoing));
+        assert_eq!(am.csr_bytes(), 0);
+        assert_eq!(am.budget().used_bytes(), 0);
+    }
+
+    /// Invalidating a leased CSR keeps it readable by the lease holder but
+    /// stops counting it as cached; the next install replaces it in place.
+    #[test]
+    fn invalidating_a_leased_csr_keeps_it_for_its_reader() {
+        let am = AdjacencyManager::new(1 << 30);
+        let lease = am.set_main_csr(1, Direction::Outgoing, csr_of(3, 0));
+        am.invalidate_csr(1, Direction::Outgoing);
+        assert!(!am.has_csr(1, Direction::Outgoing));
+        assert!(am.lease(1, Direction::Outgoing).is_none());
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
+                .len(),
+            3
+        );
+        drop(am.set_main_csr(1, Direction::Outgoing, csr_of(4, 100)));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
+                .len(),
+            4
+        );
+        assert_eq!(am.csr_bytes(), csr_of(4, 100).memory_usage());
+        drop(lease);
+    }
+
+    /// Managers built on one budget share it: a pinned view or fork's CSRs
+    /// count against the primary's budget and can evict its unleased ones.
+    #[test]
+    fn managers_sharing_a_budget_evict_across_each_other() {
+        let size = csr_of(100, 0).memory_usage();
+        let budget = AdjacencyBudget::new(size * 2);
+        let primary = AdjacencyManager::with_budget(Arc::clone(&budget));
+        let view = AdjacencyManager::with_budget(Arc::clone(&budget));
+        drop(primary.set_main_csr(1, Direction::Outgoing, csr_of(100, 0)));
+        drop(view.set_main_csr(1, Direction::Outgoing, csr_of(100, 1_000)));
+        drop(view.set_main_csr(2, Direction::Outgoing, csr_of(100, 2_000)));
+        assert!(!primary.has_csr(1, Direction::Outgoing));
+        assert!(budget.used_bytes() <= size * 2);
+        assert_eq!(budget.used_bytes(), primary.csr_bytes() + view.csr_bytes());
+        drop(view);
+        assert_eq!(budget.used_bytes(), primary.csr_bytes());
+    }
+
+    /// A strict manager refuses (in debug builds) a neighbor read that holds
+    /// no lease: that read could race an eviction and miss stored edges.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without a CSR lease")]
+    fn strict_manager_asserts_a_lease_on_read() {
+        let am = AdjacencyManager::with_budget(AdjacencyBudget::new(1 << 30));
+        drop(am.set_main_csr(1, Direction::Outgoing, csr_of(3, 0)));
+        let _ = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease);
+    }
+
+    /// The lease checked is the reader's own: a lease another reader holds on
+    /// the key does not cover a reader that never warmed it, since it ends
+    /// when that reader is done and the CSR may then be evicted under this
+    /// one.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without a CSR lease of the reader's own")]
+    fn strict_manager_asserts_the_readers_own_lease() {
+        let am = AdjacencyManager::with_budget(AdjacencyBudget::new(1 << 30));
+        let _another_readers = am.set_main_csr(1, Direction::Outgoing, csr_of(3, 0));
+        let mine = am.set_main_csr(2, Direction::Outgoing, csr_of(3, 0));
+        let _ = am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &mine);
+    }
+
+    /// A reader that leases the key it reads passes the check, whether the
+    /// lease came from the install or from a later `lease` call, and through a
+    /// replacement of the CSR.
+    #[test]
+    fn strict_manager_accepts_the_readers_own_lease() {
+        let am = AdjacencyManager::with_budget(AdjacencyBudget::new(1 << 30));
+        let installed = am.set_main_csr(1, Direction::Outgoing, csr_of(3, 0));
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &installed)
+                .len(),
+            3
+        );
+        let leased = am.lease(1, Direction::Outgoing).expect("cached");
+        drop(installed);
+        drop(am.set_main_csr(1, Direction::Outgoing, csr_of(4, 0)));
+        let mut set = CsrLeaseSet::new();
+        set.push(leased);
+        assert_eq!(
+            am.get_neighbors(Vid::new(0), 1, Direction::Outgoing, &set)
+                .len(),
+            4
+        );
+    }
+
+    /// Readers holding leases never see fewer neighbors than the oracle while
+    /// another thread churns installs far over the budget.
+    #[test]
+    fn eviction_lease_race_stress() {
+        let size = csr_of(50, 0).memory_usage();
+        let am = Arc::new(AdjacencyManager::with_budget(AdjacencyBudget::new(
+            size * 3,
+        )));
+        for t in 0..8u32 {
+            drop(am.set_main_csr(t, Direction::Outgoing, csr_of(50, u64::from(t) * 1_000)));
+        }
+        std::thread::scope(|scope| {
+            for reader in 0..4u32 {
+                let am = Arc::clone(&am);
+                scope.spawn(move || {
+                    for i in 0..2_000u32 {
+                        let t = (i + reader) % 8;
+                        // Re-install when evicted, as a warm would.
+                        let lease = am.lease(t, Direction::Outgoing).unwrap_or_else(|| {
+                            am.set_main_csr(
+                                t,
+                                Direction::Outgoing,
+                                csr_of(50, u64::from(t) * 1_000),
+                            )
+                        });
+                        let n = am.get_neighbors(Vid::new(0), t, Direction::Outgoing, &lease);
+                        assert_eq!(n.len(), 50, "a leased CSR lost edges");
+                        drop(lease);
+                    }
+                });
+            }
+            let churn = Arc::clone(&am);
+            scope.spawn(move || {
+                for i in 0..2_000u32 {
+                    let t = 100 + i % 16;
+                    drop(churn.set_main_csr(t, Direction::Outgoing, csr_of(50, 1_000_000)));
+                }
+            });
+        });
+        assert!(
+            am.csr_bytes() <= size * 3,
+            "{} > {}",
+            am.csr_bytes(),
+            size * 3
+        );
+        assert_eq!(am.budget().used_bytes(), am.csr_bytes());
+    }
+
     /// Micro-benchmark for the neighbor read path; run in release with
     /// `--run-ignored only -E 'test(get_neighbors_cost)'`.
     #[test]
@@ -2024,11 +3061,10 @@ mod tests {
             let (am, expected) = layered_fixture(degree);
             // Main-CSR-only variant: the common flushed-and-compacted case.
             let csr_only = AdjacencyManager::new(64 * 1024 * 1024);
-            csr_only.set_main_csr(
+            let _ = csr_only.set_main_csr(
                 1,
                 Direction::Outgoing,
                 MainCsr::from_edge_entries(
-                    0,
                     expected.iter().map(|&(v, e)| (0u64, v, e, 1u64)).collect(),
                 ),
             );
@@ -2037,7 +3073,9 @@ mod tests {
                 let start = std::time::Instant::now();
                 let mut sink = 0usize;
                 for _ in 0..iters {
-                    sink += m.get_neighbors(Vid::new(0), 1, Direction::Outgoing).len();
+                    sink += m
+                        .get_neighbors(Vid::new(0), 1, Direction::Outgoing, &NoCsrLease)
+                        .len();
                 }
                 let ns = start.elapsed().as_nanos() as f64 / iters as f64;
                 eprintln!("degree={degree:4} {name:9} {ns:9.1} ns/call (sink {sink})");

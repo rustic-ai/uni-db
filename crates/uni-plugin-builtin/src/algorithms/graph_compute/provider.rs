@@ -55,18 +55,21 @@ fn gcpagerank_args() -> Vec<NamedArgType> {
         NamedArgType {
             // Opaque because it accepts a single vid *or* an array of vids.
             name: "sourceVid".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: "The personalization seed vertex (or an array of seed vertices).".to_owned(),
         },
         NamedArgType {
             name: "alpha".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Float64),
             default: Some(ScalarValue::Float64(Some(DEFAULT_ALPHA))),
             doc: "Damping factor in [0, 1); defaults to 0.85.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes} projection filter.".to_owned(),
@@ -160,6 +163,7 @@ fn parse_config(config_json: &str) -> Result<(Vec<Vid>, f64, GraphProjectionSpec
         Some(serde_json::Value::Object(cfg)) => {
             GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcpagerank")?;
             GraphProjectionSpec::from_config_object(cfg)
+                .map_err(|e| FnError::new(0x802, e.to_string()).with_cause(e))?
         }
         _ => GraphProjectionSpec::default(),
     };
@@ -200,7 +204,7 @@ impl AlgorithmProvider for GraphComputePageRankProvider {
         let stream = futures::stream::once(async move {
             let graph = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("gcpagerank: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("gcpagerank", e))?;
 
             // Install the native-work budget: an explicit grant is authoritative
             // and may raise the ceiling; otherwise the size-derived default (§9).
@@ -214,7 +218,7 @@ impl AlgorithmProvider for GraphComputePageRankProvider {
             // with Timeout (0x867) once this instant passes, checked in `charge`.
             let deadline_at = deadline_ms
                 .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 super::next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("gcpagerank: {e}")))?,
                 budget,

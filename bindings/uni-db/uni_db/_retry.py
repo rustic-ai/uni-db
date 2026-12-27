@@ -16,16 +16,15 @@ import asyncio
 import random
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from typing import Any
 
 from ._uni_db import (  # type: ignore[attr-defined]
     UniCommitTimeoutError,
     UniConstraintConflictError,
     UniLockTimeoutError,
+    UniStoreRestoredError,
     UniTransactionConflictError,
 )
-
-T = TypeVar("T")
 
 #: Exception types classified as transient contention — safe to retry with a
 #: fresh transaction. Mirrors Rust's ``UniError::is_retriable``.
@@ -34,6 +33,7 @@ RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (
     UniConstraintConflictError,
     UniLockTimeoutError,
     UniCommitTimeoutError,
+    UniStoreRestoredError,
 )
 
 #: Defaults mirroring Rust's ``RetryOptions::default()``.
@@ -52,7 +52,7 @@ def _backoff_delay(attempt: int, base: float, cap: float, jitter: float) -> floa
     return delay
 
 
-def transact_with_retry(
+def transact_with_retry[T](
     session: Any,
     fn: Callable[[Any], T],
     *,
@@ -121,7 +121,7 @@ def execute_with_retry(
     )
 
 
-async def async_transact_with_retry(
+async def async_transact_with_retry[T](
     session: Any,
     fn: Callable[[Any], Awaitable[T]],
     *,

@@ -60,9 +60,9 @@ crate-type = ["cdylib"]
 [dependencies]
 extism-pdk = "1"
 serde_json = "1"
-arrow = { version = "57", default-features = false, features = ["ipc"] }
-arrow-array = "57"
-arrow-schema = "57"
+arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+arrow-array = "58.4.1"
+arrow-schema = "58.4.1"
 
 [profile.release]
 opt-level = "s"
@@ -134,14 +134,24 @@ encodes the result batch back to Arrow IPC bytes:
 ```rust
 #[plugin_fn]
 pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
-    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     let out_batch =
-        compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     let out_bytes =
-        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x101))?;
     Ok(out_bytes)
 }
 ```
+
+A failing call reaches the caller as an `FnError` whose `code` is the guest's
+return code when it is a plugin code (`0x100` and above) and whose message is
+the guest's error text. Codes `0..=0xFF` are reserved for the framework: a guest
+that returns one, or traps, is reported with `FnError::CODE_GUEST_FAILED` (`0x06`)
+and the guest's message. A call stopped by a limit is reported with
+`FnError::CODE_RESOURCE_LIMIT` (`0x04`) and `UniError::PluginLimitExceeded` as its
+cause. The manifest may lower the limits with `fuel_per_call`, `timeout_ms` and
+`memory_max_pages`; one that asks for more than the host allows is refused. See
+[Quotas](../trust-and-capabilities.md#quotas).
 
 `decode_input` reads the four `Float64` input columns with an
 `arrow::ipc::reader::StreamReader`; `encode_output` writes the single
@@ -206,8 +216,12 @@ registry.
     The returned dict has the same shape as `load_wasm_component`:
     `plugin_id`, `version`, `scalars_registered`, `aggregates_registered`,
     `procedures_registered`, `algorithms_registered`, `effective_capabilities`,
-    and `denied_capabilities`. Pass `grants=["Network", ...]` to grant
-    capability-gated host functions; only grants that also appear in the
+    and `denied_capabilities`. Pass `grants=["ScalarFn", "Network"]` to grant
+    capability-gated host functions. A `grants` list *replaces* the default
+    `ScalarFn` / `AggregateFn` / `Procedure` set, and the same list gates which
+    surfaces may register, so list the surface grants your plugin needs
+    alongside the host-function grants: `grants=["Network"]` alone fails with
+    `CapabilityRequired` when the plugin registers its scalar. Only grants that also appear in the
     plugin's manifest end up in `effective_capabilities`, the rest of the
     manifest's requests land in `denied_capabilities`.
 
@@ -268,6 +282,13 @@ any other plugin function. The host encodes the call's arguments as an Arrow IPC
 returned Arrow IPC batch — for the geo example, invoking
 `ai.example.geo.haversine` with Paris and London coordinates returns
 ≈343.556 km.
+
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
 
 ## WASM Component Model vs Extism
 

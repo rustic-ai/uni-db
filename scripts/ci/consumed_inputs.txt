@@ -1,0 +1,96 @@
+# Inputs are consumed or refused. check_source_patterns.py's `consumed-inputs`
+# rule reads this file; see its docstring for what each kind checks.
+#
+#   destructure FILE FN STRUCT       FN destructures STRUCT naming every field
+#   ignore FILE FN STRUCT.FIELD      one `_` binding allowed in that pattern
+#   pending FILE FN STRUCT           not exhaustive yet; the reason names the
+#                                    issue that makes it so
+#   options FILE FN                  FN reads its option map through OptionMap
+#                                    and calls finish()
+#   live FILE STRUCT                 every pub field of STRUCT is read somewhere
+#   dead STRUCT.FIELD                a known-dead field and its owner issue
+#
+# Every line ends with ` -- reason`. A `pending` or `dead` reason names an
+# issue (`#123`); the rule refuses one that does not.
+
+# --- Single-consumer sites: exhaustive destructure ---------------------------
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateFullTextIndex -- the only consumer of the FULLTEXT DDL node; a new field must reach the index config
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateInvertedIndex -- the only consumer of the INVERTED DDL node
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateJsonFtsIndex -- the only consumer of the JSON FULLTEXT DDL node
+destructure crates/uni-bulk/src/appender.rs AppenderBuilder::build AppenderBuilder -- every appender option must reach the bulk writer it builds
+destructure crates/uni-query/src/query/executor/write.rs execute_create_constraint CreateConstraint -- the only consumer of the CREATE CONSTRAINT node: IF NOT EXISTS, the name and the relationship target must reach `name_new_constraint`
+destructure crates/uni-query/src/query/executor/write.rs execute_drop_constraint DropConstraint -- the only consumer of the DROP CONSTRAINT node: IF EXISTS must reach the draft
+destructure crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition -- every edge-type property modifier (NOT NULL, UNIQUE, description) must reach the draft
+ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.data_type -- consumed by `prevalidate_property_definitions` into `types` before the draft closure
+ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.default -- consumed by `evaluate_property_defaults` into `defaults` before the draft closure
+destructure crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- the compiler is the only consumer of the EXPLAIN RULE node: every field must reach the compiled command
+destructure crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- the compiler is the only consumer of the ABDUCE node: every field must reach the compiled command
+
+destructure crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- every builder input must be read when the database opens (`schema_file` was not)
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- `options` (index type) and `where_clause` (refused) were dropped
+destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- the only consumer of the VECTOR DDL node; its options go through `vector_ddl_options`
+destructure bindings/uni-db/src/builders.rs SessionQueryBuilder::explain SessionQueryBuilder -- sync Python explain forwards every builder input (it dropped the params)
+destructure bindings/uni-db/src/builders.rs SessionLocyBuilder::explain SessionLocyBuilder -- sync Python Locy explain forwards params and config (it dropped them)
+destructure bindings/uni-db/src/async_api.rs AsyncSessionQueryBuilder::explain AsyncSessionQueryBuilder -- async Python explain forwards every builder input
+destructure bindings/uni-db/src/async_api.rs AsyncSessionLocyBuilder::explain AsyncSessionLocyBuilder -- async Python Locy explain forwards params and config
+
+# --- Option maps read through uni_common::options::OptionMap -----------------
+options crates/uni-query/src/nlp.rs ExtractOptions::from_value -- uni.nlp.extract / uni.nlp.entities options and the Python extract_facts / extract_entities keywords
+options crates/uni-query-functions/src/similar_to.rs parse_options -- similar_to options, shared by all four evaluators (SimilarToExecExpr, expr_eval, locy_eval, the DataFusion UDF)
+options crates/uni-query/src/query/df_graph/search_procedures.rs parse_search_options -- uni.search options: the method selects the fusion keys, the configured arms the rest
+options crates/uni-query/src/query/df_graph/search_procedures.rs parse_search_arms -- uni.search properties map (vector / fts / sparse arms)
+options crates/uni-query/src/query/df_graph/search_procedures.rs extract_sparse_query -- {indices, values} sparse query map (uni.sparse.query query, uni.search sparse_query)
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_vector_query -- uni.vector.query options (dense and multi-vector paths)
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_fts_query -- uni.fts.query options
+options crates/uni-query/src/query/df_graph/search_procedures.rs run_sparse_query -- uni.sparse.query options
+options crates/uni-query/src/procedures_plugin/algo.rs build_arg_vec -- uni.algo.* config map: every algorithm-specific argument by name and type, graphRef weight routing
+options crates/uni-algo/src/projection_input.rs parse_graph_ref_in -- graphRef map of uni.algo.* and uni.graph.project, per Native / Cypher / Named variant
+options crates/uni-query/src/procedures_plugin/graph.rs project_options -- uni.graph.project config map (no option defined yet)
+options crates/uni-query/src/query/planner.rs vector_ddl_options -- CREATE VECTOR INDEX OPTIONS (dense via the shared vector parser, and type 'sparse')
+options crates/uni-query/src/query/planner.rs scalar_index_ddl_type -- CREATE INDEX OPTIONS (`type`)
+options crates/uni-query/src/query/executor/copy.rs CopyOptions::parse -- COPY TO / COPY FROM WITH {..}
+options crates/uni-query/src/query/executor/ddl_procedures.rs parse_index_config -- uni.schema.createIndex config and createLabel `indexes` entries
+options crates/uni-query/src/query/executor/ddl_procedures.rs parse_label_config -- uni.schema.createLabel / createEdgeType config
+options bindings/uni-db/src/core.rs create_index_definition_from_config -- Python schema-builder index config dicts
+options crates/uni-plugin/src/traits/algorithm.rs GraphProjectionSpec::from_config_object -- projection keys of a guest algorithm's trailing config (and each scope, and uni.algo.gcpagerank), per Native / Cypher / Named mode; the algorithm's own keys stay its signature's
+options crates/uni-plugin-builtin/src/algorithms/bridge.rs read_provider_config -- config map of the first-party providers uni.path.expand, uni.algo.reachability, uni.algo.pagerank, uni.algo.sssp, uni.algo.gcoverlap, uni.algo.gcwalks
+options crates/uni-query/src/nlp/analyze.rs AnalyzeOptions::from_value -- uni.nlp.words / uni.nlp.sentences options and the Python analyze_words / analyze_sentences keywords
+options crates/uni-query/src/query/planner.rs QueryPlanner::parse_fulltext_options -- CREATE FULLTEXT INDEX OPTIONS: tokenizer, analyzer filters and with_positions, every value typed
+options crates/uni-plugin-builtin/src/procedures/periodic.rs parse_iterate_options -- uni.periodic.iterate options_json: batchSize, params, parallel (only false)
+
+# --- Wide shared structs: every field is read somewhere ----------------------
+live crates/uni-common/src/config.rs UniConfig -- database configuration, Rust builder and Python config dict
+live crates/uni-common/src/config.rs CompactionConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs IndexRebuildConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs WriteThrottleConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs WriterLeaseConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs ObjectStoreConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs FileSandboxConfig -- nested in UniConfig
+live crates/uni-common/src/config.rs PluginLimits -- nested in UniConfig
+live crates/uni-common/src/config.rs PluginRuntimeLimits -- nested in UniConfig
+live crates/uni-common/src/config.rs RuntimeLimits -- one runtime of PluginRuntimeLimits
+live crates/uni-common/src/config.rs ServerConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
+live crates/uni-locy/src/config.rs LocyConfig -- Locy evaluation configuration, Rust and Python
+live crates/uni/src/api/plugin_trust.rs PluginTrustConfig -- plugin signature and pinning policy
+live crates/uni-bulk/src/bulk.rs BulkConfig -- bulk loader options, Rust and Python
+live crates/uni-plugin-host/src/observability.rs OtelConfig -- plugin tracing export
+live crates/uni-plugin/src/circuit_breaker.rs BreakerConfig -- plugin circuit breaker
+live crates/uni-plugin/src/traits/scalar.rs FnSignature -- what a plugin function declares
+live crates/uni-plugin/src/traits/aggregate.rs AggSignature -- what a plugin aggregate declares
+live crates/uni-plugin/src/traits/window.rs WindowSignature -- what a plugin window function declares
+live crates/uni-plugin/src/traits/procedure.rs ProcedureSignature -- what a plugin procedure declares
+live crates/uni-plugin/src/traits/procedure.rs NamedArgType -- one argument a procedure declares
+live crates/uni-plugin/src/traits/algorithm.rs AlgorithmSignature -- what an algorithm declares
+live crates/uni-plugin/src/traits/locy.rs GenSignature -- what a Locy generator declares
+live crates/uni-plugin/src/traits/locy.rs PredSignature -- what a Locy predicate declares
+live crates/uni-plugin/src/traits/trigger.rs TriggerSubscription -- the events a trigger selects
+live crates/uni-store/src/runtime/writer.rs WriterConfig -- deprecated (read by nothing; removed in 8.0.0): every field is #[deprecated]
+live crates/uni-common/src/core/schema/index_types.rs VectorIndexConfig -- vector index definition (DDL, procedures, Python)
+live crates/uni-common/src/core/schema/index_types.rs SparseVectorIndexConfig -- sparse index definition
+live crates/uni-common/src/core/schema/index_types.rs FullTextIndexConfig -- full-text index definition
+live crates/uni-common/src/core/schema/index_types.rs InvertedIndexConfig -- inverted index definition
+live crates/uni-common/src/core/schema/index_types.rs JsonFtsIndexConfig -- JSON full-text index definition
+live crates/uni-common/src/core/schema/index_types.rs ScalarIndexConfig -- scalar index definition
+live crates/uni-common/src/core/schema/index_types.rs EmbeddingConfig -- auto-embedding definition
+live crates/uni-common/src/core/schema/index_types.rs AnalyzerConfig -- full-text analyzer definition
+live crates/uni-common/src/core/schema/index_types.rs IndexMetadata -- index build status

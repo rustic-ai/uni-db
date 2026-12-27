@@ -223,6 +223,10 @@ fn write_probes(l: &str, r: &str) -> Vec<(String, String)> {
             "Int(9), Int(9)".into(),
         ),
         (
+            "MATCH (n:L {id: 2}) SET n += {_foo: 9} RETURN n._foo, properties(n)['_foo']",
+            "Int(9), Int(9)".into(),
+        ),
+        (
             "MATCH (n:L {id: 2}) SET n += {_baz: 3} RETURN keys(n)",
             "[String(\"_baz\"),String(\"_foo\"),String(\"id\"),String(\"name\")]".into(),
         ),

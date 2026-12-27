@@ -14,7 +14,7 @@ use uni_plugin_builtin::algorithms::bridge::host_bridge_from_storage;
 /// L0 — mirroring the real CALL path (`algo.rs::L0Manager::from_snapshot`),
 /// which snapshots the writer's current L0 + pending-flush generations. Without
 /// this the bridge is built with `l0 = None` and only sees flushed storage.
-fn l0_aware_bridge(
+pub(super) fn l0_aware_bridge(
     db: &Uni,
     caps: CapabilitySet,
 ) -> anyhow::Result<uni_plugin_builtin::algorithms::bridge::AlgorithmHostBridge> {
@@ -31,7 +31,7 @@ fn broad_caps() -> CapabilitySet {
         Capability::GraphCompute,
         Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         },
     ])
 }

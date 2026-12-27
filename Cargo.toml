@@ -79,7 +79,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "6.0.0"
+version = "7.0.0"
 edition = "2024"
 # Floor is set by our deps, not by the edition: `lance` declares
 # `rust-version = "1.91.0"` and `datafusion` declares `1.88.0`, so 1.91 is the
@@ -91,7 +91,10 @@ edition = "2024"
 # Raised 1.91 -> 1.96 on 2026-10-19: wasmtime/wasmtime-wasi 49 (the first major
 # with the RUSTSEC-2026-0352/0359/0362/0363 fixes that extism also supports,
 # via extism 1.41) declare `rust-version = "1.96.0"`.
-rust-version = "1.96"
+# Raised 1.96 -> 1.97 on 2026-12-20: wasmtime/wasmtime-wasi 50 (the first major
+# with the RUSTSEC-2026-0633..0643/0646..0648 fixes that extism also supports,
+# via extism 1.42; 49.x got no backport) declare `rust-version = "1.97.0"`.
+rust-version = "1.97"
 authors = ["Dragonscale Industries Inc. <dev@dragonscale.ai>"]
 license = "Apache-2.0"
 repository = "https://github.com/rustic-ai/uni-db"
@@ -100,33 +103,48 @@ documentation = "https://rustic-ai.github.io/uni-db"
 keywords = ["graph", "database", "cypher", "vector", "embedded"]
 categories = ["database", "data-structures"]
 
+# Workspace lint defaults. Crates opt in with `[lints] workspace = true`.
+#
+# `wildcard_enum_match_arm` is allowed here, as clippy allows it by default,
+# so that the per-function `#[deny(clippy::wildcard_enum_match_arm)]` on the
+# matches that must stay exhaustive stands out (RFC 2026-12-19 section 5.1):
+# `LogicalPlan::children` / `children_mut`, `uni_cypher::visit::walk_*`,
+# `Clause::is_write` and the like. A new `LogicalPlan` or `Clause` variant then
+# fails to compile until each of those decides how to handle it.
+[workspace.lints.clippy]
+wildcard_enum_match_arm = "allow"
+
 [workspace.dependencies]
-uni-common = { path = "crates/uni-common", version = "6.0.0" }
-uni-store = { path = "crates/uni-store", version = "6.0.0" }
-uni-algo = { path = "crates/uni-algo", version = "6.0.0" }
-uni-query = { path = "crates/uni-query", version = "6.0.0" }
-uni-query-functions = { path = "crates/uni-query-functions", version = "6.0.0" }
-uni-cli = { path = "crates/uni-cli", version = "6.0.0" }
-uni-db = { path = "crates/uni", version = "6.0.0", default-features = false }
-uni-crdt = { path = "crates/uni-crdt", version = "6.0.0" }
-uni-cypher = { path = "crates/uni-cypher", version = "6.0.0" }
-uni-locy = { path = "crates/uni-locy", version = "6.0.0" }
-uni-btic = { path = "crates/uni-btic", version = "6.0.0" }
-uni-sparse-vector = { path = "crates/uni-sparse-vector", version = "6.0.0" }
-uni-plugin = { path = "crates/uni-plugin", version = "6.0.0" }
-uni-plugin-builtin = { path = "crates/uni-plugin-builtin", version = "6.0.0" }
-uni-plugin-apoc-core = { path = "crates/uni-plugin-apoc-core", version = "6.0.0" }
-uni-plugin-wasm = { path = "crates/uni-plugin-wasm", version = "6.0.0" }
-uni-plugin-wasm-rt = { path = "crates/uni-plugin-wasm-rt", version = "6.0.0" }
-uni-plugin-extism = { path = "crates/uni-plugin-extism", version = "6.0.0" }
-uni-plugin-rhai = { path = "crates/uni-plugin-rhai", version = "6.0.0" }
-uni-plugin-pyo3 = { path = "crates/uni-plugin-pyo3", version = "6.0.0" }
-uni-plugin-custom = { path = "crates/uni-plugin-custom", version = "6.0.0" }
-uni-plugin-conformance = { path = "crates/uni-plugin-conformance", version = "6.0.0" }
-uni-plugin-host = { path = "crates/uni-plugin-host", version = "6.0.0" }
-uni-sidecar = { path = "crates/uni-sidecar", version = "6.0.0" }
-uni-bulk = { path = "crates/uni-bulk", version = "6.0.0" }
-uni-fork = { path = "crates/uni-fork", version = "6.0.0" }
+# The crates of this workspace are released together and use each other's
+# internals, so each asks for the exact version of the others. With a plain
+# "X.Y.Z", cargo pairs a crate of one release with a newer minor release of
+# another, which does not compile. `check_version_consistency.py` checks it.
+uni-common = { path = "crates/uni-common", version = "=7.0.0" }
+uni-store = { path = "crates/uni-store", version = "=7.0.0" }
+uni-algo = { path = "crates/uni-algo", version = "=7.0.0" }
+uni-query = { path = "crates/uni-query", version = "=7.0.0" }
+uni-query-functions = { path = "crates/uni-query-functions", version = "=7.0.0" }
+uni-cli = { path = "crates/uni-cli", version = "=7.0.0" }
+uni-db = { path = "crates/uni", version = "=7.0.0", default-features = false }
+uni-crdt = { path = "crates/uni-crdt", version = "=7.0.0" }
+uni-cypher = { path = "crates/uni-cypher", version = "=7.0.0" }
+uni-locy = { path = "crates/uni-locy", version = "=7.0.0" }
+uni-btic = { path = "crates/uni-btic", version = "=7.0.0" }
+uni-sparse-vector = { path = "crates/uni-sparse-vector", version = "=7.0.0" }
+uni-plugin = { path = "crates/uni-plugin", version = "=7.0.0" }
+uni-plugin-builtin = { path = "crates/uni-plugin-builtin", version = "=7.0.0" }
+uni-plugin-apoc-core = { path = "crates/uni-plugin-apoc-core", version = "=7.0.0" }
+uni-plugin-wasm = { path = "crates/uni-plugin-wasm", version = "=7.0.0" }
+uni-plugin-wasm-rt = { path = "crates/uni-plugin-wasm-rt", version = "=7.0.0" }
+uni-plugin-extism = { path = "crates/uni-plugin-extism", version = "=7.0.0" }
+uni-plugin-rhai = { path = "crates/uni-plugin-rhai", version = "=7.0.0" }
+uni-plugin-pyo3 = { path = "crates/uni-plugin-pyo3", version = "=7.0.0" }
+uni-plugin-custom = { path = "crates/uni-plugin-custom", version = "=7.0.0" }
+uni-plugin-conformance = { path = "crates/uni-plugin-conformance", version = "=7.0.0" }
+uni-plugin-host = { path = "crates/uni-plugin-host", version = "=7.0.0" }
+uni-sidecar = { path = "crates/uni-sidecar", version = "=7.0.0" }
+uni-bulk = { path = "crates/uni-bulk", version = "=7.0.0" }
+uni-fork = { path = "crates/uni-fork", version = "=7.0.0" }
 
 # LOCK PIN (transitive, not listed here): `time` is held at =0.3.47 in
 # Cargo.lock — time 0.3.48 adds `impl From<X> for <X as ModifierValue>::Type`
@@ -135,11 +153,13 @@ uni-fork = { path = "crates/uni-fork", version = "6.0.0" }
 # `cargo update -p time --precise 0.3.47` until aws-smithy-types ships a fix.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_ignored = "0.1"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
 thiserror = "2"
 arrow = { version = "58.4.1", features = ["prettyprint"] }
 arrow-array = "58.4.1"
+arrow-buffer = "58.4.1"
 arrow-schema = "58.4.1"
 arrow-row = "58.4.1"
 lance = { version = "14.0.2", default-features = false, features = ["aws", "azure", "gcp"] }
@@ -174,6 +194,9 @@ ulid = { version = "1.2", features = ["serde"] }
 chrono = "0.4.45"
 chrono-tz = "0.10"
 rustc-hash = "2.1"
+# Recursions as deep as the caller's data grow their stack instead of
+# overflowing it.
+stacker = "0.1"
 bytes = "1.11"
 parking_lot = "0.12"
 rand = "0.10"
@@ -185,7 +208,7 @@ regex = "1.12"
 regex-syntax = "0.8"
 regex-automata = "0.4"
 metrics = "0.24"
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 rustyline = "18"
 colored = "3"

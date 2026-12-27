@@ -146,7 +146,7 @@ mod tests {
 
     fn kms_caps(pattern: &str) -> CapabilitySet {
         CapabilitySet::from_iter_of([Capability::Kms {
-            key_ids: vec![pattern.into()],
+            key_ids: uni_plugin::AllowList::only([pattern]).unwrap(),
         }])
     }
 

@@ -48,7 +48,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectStorePath;
 use uni_common::core::fork::ForkId;
 
-use crate::runtime::id_allocator::IdAllocator;
+use crate::runtime::id_allocator::{AllocatorOptions, IdAllocator};
 
 /// Default batch size — matches the primary allocator's default
 /// (`UniBuilder::build` reserves 1000 IDs at a time).
@@ -80,8 +80,27 @@ pub async fn new_for_fork(
     fork_id: &ForkId,
     batch_size: u64,
 ) -> Result<IdAllocator> {
+    open_for_fork(store, fork_id, batch_size, (0, 0)).await
+}
+
+/// [`new_for_fork`] for an allocator that never starts below `floor`, a
+/// `(vid, eid)`, whatever its file says.
+///
+/// # Errors
+///
+/// Same as [`new_for_fork`].
+pub async fn open_for_fork(
+    store: Arc<dyn ObjectStore>,
+    fork_id: &ForkId,
+    batch_size: u64,
+    floor: (u64, u64),
+) -> Result<IdAllocator> {
     let path = id_allocator_path(fork_id);
-    IdAllocator::new(store, path, batch_size).await
+    let options = AllocatorOptions {
+        floor,
+        ..AllocatorOptions::default()
+    };
+    IdAllocator::open(store, path, batch_size, options).await
 }
 
 /// Convenience for callers who want an `Arc<IdAllocator>`.
@@ -121,24 +140,27 @@ pub async fn new_for_fork_arc(
 ///
 /// # Errors
 ///
-/// - Object-store IO failure on the fork's path.
+/// - Object-store IO failure on the fork's path, including a failure to read
+///   whether the file exists; the file is then left as it is.
 pub async fn bootstrap_fork_from_primary_hwm(
     store: Arc<dyn ObjectStore>,
     fork_id: &ForkId,
     vid_hwm: u64,
     eid_hwm: u64,
 ) -> Result<()> {
-    use crate::store_utils::{DEFAULT_TIMEOUT, get_with_timeout, put_with_timeout};
+    use crate::store_utils::{DEFAULT_TIMEOUT, get_with_timeout, is_not_found, put_with_timeout};
 
     let target = id_allocator_path(fork_id);
 
     // Skip if the fork's allocator already exists — bootstrap is a
     // creation-time operation, not an open-time one.
-    if get_with_timeout(&store, &target, DEFAULT_TIMEOUT)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    // Only a file that is absent is written: one that could not be read may
+    // hold ids the fork has since handed out, and replacing it would hand them
+    // out again.
+    match get_with_timeout(&store, &target, DEFAULT_TIMEOUT).await {
+        Ok(_) => return Ok(()),
+        Err(e) if is_not_found(&e) => {}
+        Err(e) => return Err(e.context(format!("could not read `{target}`"))),
     }
 
     // Build a manifest that sets next_*_batch to primary's HWM. The

@@ -6,6 +6,11 @@
 //! Every `UniError` variant maps to a dedicated Python exception class rooted
 //! under `UniError(Exception)`.  This lets Python callers write
 //! `except uni_db.UniLabelNotFoundError` instead of matching on message strings.
+//!
+//! [`uni_error_to_pyerr`] names every variant: it carries
+//! `#[deny(clippy::wildcard_enum_match_arm)]` (enforced by the
+//! `exhaustive-match` rule in `scripts/ci/check_source_patterns.py`), so a new
+//! `UniError` variant fails clippy until it is mapped here.
 
 use pyo3::prelude::*;
 use pyo3::{create_exception, exceptions::PyException};
@@ -113,6 +118,28 @@ create_exception!(
 create_exception!(_uni_db, UniQueryError, UniError, "Query execution error.");
 create_exception!(
     _uni_db,
+    UniEphemeralWriteError,
+    UniQueryError,
+    "A write targeted an ephemeral (in-query, return-only) node or edge, such \
+     as one `uni.create.vNode` minted. Carries `kind` (`node` or `edge`) and `id`."
+);
+create_exception!(
+    _uni_db,
+    UniTriggerRejectedError,
+    UniError,
+    "A synchronous before-mutation or before-commit trigger rejected the \
+     commit. Carries `trigger` and `reason`."
+);
+create_exception!(
+    _uni_db,
+    UniModelCalibrationNotRegisteredError,
+    UniQueryError,
+    "A Locy model declares `CALIBRATION <method>` but the classifier registered \
+     under its name carries no calibrator of that method. Carries `model`, \
+     `declared` and `registered`."
+);
+create_exception!(
+    _uni_db,
     UniParameterMissingError,
     UniQueryError,
     "A query refers to a `$parameter` the call did not supply. Carries \
@@ -128,6 +155,14 @@ create_exception!(
     UniTransactionError,
     "The operation cannot run in a transaction that holds uncommitted writes, \
      because its effect is not transactional. Carries `operation` and `reason`."
+);
+create_exception!(
+    _uni_db,
+    UniTransactionRollbackOnlyError,
+    UniTransactionError,
+    "A previous statement in this transaction failed, so it can only be rolled \
+     back: every further statement and `commit()` is refused. Roll back and \
+     retry in a fresh transaction."
 );
 create_exception!(
     _uni_db,
@@ -193,6 +228,15 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniGraphComputeIncompleteError,
+    UniError,
+    "A graph algorithm stopped before completing: its wall-clock deadline, its \
+     iteration cap or its native-work budget ran out. Carries `reason` \
+     (`timeout`, `iteration_limit` or `exhausted`), `algorithm`, `elapsed_ms`, \
+     `iterations`, `work_charged` and `work_budget`."
+);
+create_exception!(
+    _uni_db,
     UniLocyIncompleteError,
     UniError,
     "Locy evaluation stopped before completing (timeout or iteration limit). \
@@ -231,6 +275,20 @@ create_exception!(
     UniPermissionDeniedError,
     UniError,
     "Permission denied."
+);
+create_exception!(
+    _uni_db,
+    UniAuthorizationDeniedError,
+    UniPermissionDeniedError,
+    "An authorization policy denied the operation for the session's principal \
+     (attribute: reason)."
+);
+create_exception!(
+    _uni_db,
+    UniAuthenticationError,
+    UniError,
+    "The credentials matched no authentication provider, or the provider \
+     rejected them (attribute: reason)."
 );
 
 // Storage & I/O
@@ -302,6 +360,13 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniForkNameInvalidError,
+    UniInvalidArgumentError,
+    "The fork name is empty, all whitespace, too long, or contains control \
+     characters; nothing was created (attribute: reason)."
+);
+create_exception!(
+    _uni_db,
     UniForkAlreadyExistsError,
     UniError,
     "Session::fork(name).new_() called against an existing fork."
@@ -328,6 +393,31 @@ create_exception!(
 );
 create_exception!(
     _uni_db,
+    UniRestoreBlockedError,
+    UniError,
+    "restore_snapshot refused because of what runs beside it: an open \
+     transaction, a publishing bulk load or a failed flush. Nothing was \
+     restored. Carries `reason: str`."
+);
+create_exception!(
+    _uni_db,
+    UniStoreRestoredError,
+    UniError,
+    "A snapshot was restored, or a property renamed or dropped, since this \
+     statement, transaction or bulk load began. Nothing of it was applied. \
+     Retriable."
+);
+create_exception!(
+    _uni_db,
+    UniPropertyChangeBlockedError,
+    UniError,
+    "ALTER ... RENAME PROPERTY or DROP PROPERTY refused because of what uses \
+     the property or the new name. Nothing was changed. Carries \
+     `entity: str`, `property: str`, `change: str` (\"rename\" or \"drop\") \
+     and `blockers: list[str]`."
+);
+create_exception!(
+    _uni_db,
     UniForkHasChildrenError,
     UniError,
     "drop_fork refused because nested children exist. Use drop_fork_cascade. \
@@ -339,6 +429,15 @@ create_exception!(
     UniError,
     "drop_fork / drop_fork_cascade refused because a fork has tags; nothing \
      was dropped. Untag it first. Carries `name: str` and `tags: list[str]`."
+);
+create_exception!(
+    _uni_db,
+    UniForkDamagedError,
+    UniError,
+    "Opening or reading a fork failed because files it needs are not where it \
+     looks for them. The primary graph and the fork's other tables still read. \
+     Carries `name: str`, `state: str` (`damaged`, `moved` or `copied`), \
+     `tables: list[str]` and `missing: int`, the files with rows that are missing."
 );
 create_exception!(
     _uni_db,
@@ -391,6 +490,85 @@ create_exception!(
      before retrying. Carries `load_id: str` and `reason: str` attributes."
 );
 
+create_exception!(
+    _uni_db,
+    UniBulkLoadFailedError,
+    UniError,
+    "An insert, append or flush of a bulk load failed after it had taken rows, so the load \
+     cannot be committed. Nothing of it was stored; start a new load. Carries \
+     `load_id: str` and `reason: str` (the first failure) attributes."
+);
+
+create_exception!(
+    _uni_db,
+    UniBulkLoadBlockedByTriggerError,
+    UniError,
+    "A bulk load was refused because a synchronous before-trigger watches what it writes: \
+     a load's events are emitted only once it is visible, too late for the trigger to veto \
+     it. Nothing of the load was written. Load with `skip_before_triggers(True)` to load \
+     anyway without running those triggers. Carries `trigger: str` and `target: str` \
+     (`label 'A'` / `edge type 'R'`)."
+);
+
+create_exception!(
+    _uni_db,
+    UniBulkLoadUnsupportedError,
+    UniError,
+    "The storage backend cannot run a bulk load (it cannot stage rows). Use transactional \
+     writes instead. Carries `reason: str`."
+);
+
+create_exception!(
+    _uni_db,
+    UniForkWritesNotYetSupportedError,
+    UniError,
+    "A write through a fork was refused because the fork cannot take writes."
+);
+
+create_exception!(
+    _uni_db,
+    UniPluginError,
+    UniError,
+    "A plugin install, reload or removal was refused. Carries `plugin: str` and `reason: str` \
+     (`already_installed`, `not_installed`, `abi_unsupported`, `scope_unsupported`, \
+     `dependency_missing`, `in_use`, `init_failed`, `surface_unsupported`, \
+     `manifest_mismatch`, `guest_reload`, `trigger_predicate`, `limit_above_host`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginInitError,
+    UniPluginError,
+    "A plugin's init() failed; nothing of it was installed (reason `init_failed`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginInUseError,
+    UniPluginError,
+    "Another installed plugin depends on this one (reason `in_use`); remove the dependents first."
+);
+create_exception!(
+    _uni_db,
+    UniPluginDependencyError,
+    UniPluginError,
+    "A non-optional `depends_on` entry is not installed at a satisfying version (reason \
+     `dependency_missing`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginAbiError,
+    UniPluginError,
+    "The plugin manifest's `abi` range matches no ABI the host supports (reason \
+     `abi_unsupported`)."
+);
+create_exception!(
+    _uni_db,
+    UniPluginLimitError,
+    UniError,
+    "A call into a guest plugin went over a limit and was stopped. Carries `plugin: str` and \
+     `limit: str`, the `plugin_limits` key that sets it (`call_timeout`, `fuel_per_call`, \
+     `max_memory_bytes`, `max_output_bytes`, `max_call_depth`, `max_concurrent_calls`)."
+);
+
 // ============================================================================
 // Error conversion
 // ============================================================================
@@ -410,6 +588,9 @@ pub fn warn_shutdown_failed(py: Python<'_>, e: &PyErr) {
     }
 }
 
+///
+/// Every variant is named: a new one fails clippy here until it is mapped.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
     use uni_common::UniError::*;
     let msg = e.to_string();
@@ -426,7 +607,9 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         SerializationConflict { .. } => UniTransactionConflictError::new_err(msg),
         ConstraintConflict { .. } => UniConstraintConflictError::new_err(msg),
         LockTimeout { .. } => UniLockTimeoutError::new_err(msg),
+        StoreRestored => UniStoreRestoredError::new_err(msg),
         TransactionAlreadyCompleted => UniTransactionAlreadyCompletedError::new_err(msg),
+        TransactionRollbackOnly => UniTransactionRollbackOnlyError::new_err(msg),
         ReadOnly { .. } => UniReadOnlyError::new_err(msg),
         StoreLocked { store, holder } => {
             let err = UniStoreLockedError::new_err(msg);
@@ -480,6 +663,9 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         }
         DatabaseLocked => UniDatabaseLockedError::new_err(msg),
         Timeout { .. } => UniTimeoutError::new_err(msg),
+        // A fork drop whose pending flushes did not drain within
+        // `drop_fork_drain_timeout`: a timeout, retriable once they finish.
+        PendingFlushTimeout { .. } => UniTimeoutError::new_err(msg),
         LocyIncomplete { detail } => {
             fork_err_with(UniLocyIncompleteError::new_err(msg), |py, val| {
                 val.setattr("reason", detail.reason.as_str())?;
@@ -503,6 +689,17 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        GraphComputeIncomplete { detail } => {
+            fork_err_with(UniGraphComputeIncompleteError::new_err(msg), |_py, val| {
+                val.setattr("reason", detail.reason.as_str())?;
+                val.setattr("algorithm", detail.algorithm.as_str())?;
+                val.setattr("elapsed_ms", detail.elapsed_ms)?;
+                val.setattr("iterations", detail.iterations)?;
+                val.setattr("work_charged", detail.work_charged)?;
+                val.setattr("work_budget", detail.work_budget)?;
+                Ok(())
+            })
+        }
         Type { .. } => UniTypeError::new_err(msg),
         Constraint { .. } => UniConstraintError::new_err(msg),
         Storage { .. } => UniStorageError::new_err(msg),
@@ -520,6 +717,29 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         StaleDerivedFacts { .. } => UniStaleDerivedFactsError::new_err(msg),
         RuleConflict { .. } => UniRuleConflictError::new_err(msg),
         HookRejected { .. } => UniHookRejectedError::new_err(msg),
+        TriggerRejected { trigger, reason } => {
+            fork_err_with(UniTriggerRejectedError::new_err(msg), |_py, val| {
+                val.setattr("trigger", trigger)?;
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        AuthenticationFailed { reason } => {
+            fork_err_with_attrs::<UniAuthenticationError>(msg, &[("reason", reason)])
+        }
+        AuthorizationDenied { reason } => {
+            fork_err_with_attrs::<UniAuthorizationDeniedError>(msg, &[("reason", reason)])
+        }
+        EphemeralWriteAttempt { kind, id } => {
+            fork_err_with(UniEphemeralWriteError::new_err(msg), |_py, val| {
+                val.setattr("kind", kind)?;
+                val.setattr("id", id)?;
+                Ok(())
+            })
+        }
+        ForkNameInvalid { reason } => {
+            fork_err_with_attrs::<UniForkNameInvalidError>(msg, &[("reason", reason)])
+        }
 
         // Fork lifecycle (Phase 4b). The four payload-bearing variants
         // get their fields attached as Python attributes so callers can
@@ -553,9 +773,39 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
+        RestoreBlocked { reason } => {
+            fork_err_with(UniRestoreBlockedError::new_err(msg), |_py, val| {
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        PropertyChangeBlocked {
+            entity,
+            property,
+            change,
+            blockers,
+        } => fork_err_with(UniPropertyChangeBlockedError::new_err(msg), |py, val| {
+            val.setattr("entity", entity)?;
+            val.setattr("property", property)?;
+            val.setattr("change", change)?;
+            val.setattr("blockers", pyo3::types::PyList::new(py, &blockers)?)?;
+            Ok(())
+        }),
         ForkTagged { name, tags } => fork_err_with(UniForkTaggedError::new_err(msg), |py, val| {
             val.setattr("name", name)?;
             val.setattr("tags", pyo3::types::PyList::new(py, &tags)?)?;
+            Ok(())
+        }),
+        ForkDamaged {
+            name,
+            state,
+            tables,
+            missing,
+        } => fork_err_with(UniForkDamagedError::new_err(msg), |py, val| {
+            val.setattr("name", name)?;
+            val.setattr("state", state.as_str())?;
+            val.setattr("tables", pyo3::types::PyList::new(py, &tables)?)?;
+            val.setattr("missing", missing)?;
             Ok(())
         }),
         ForkSubtreeInUse { blockers } => {
@@ -579,13 +829,33 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
-        ForkWritesNotYetSupported => UniError::new_err(msg),
-        // Only a storage backend that cannot stage refuses a bulk load, and every
-        // backend a Python database opens stages.
-        BulkLoadUnsupported { .. } => UniError::new_err(msg),
-        // Synchronous before-triggers are a Rust-side surface; the message
-        // names the trigger and the label or edge type.
-        BulkLoadBlockedByTrigger { .. } => UniError::new_err(msg),
+        // No arm here maps to the base `UniError`: `check_rust_python_parity.py`
+        // refuses one. Each of these three has no Python entry point today
+        // (the fork-write gate is gone, every backend a Python database opens
+        // stages, and only a Rust trigger plugin can be a synchronous
+        // before-trigger), and each still gets its own class.
+        ForkWritesNotYetSupported => UniForkWritesNotYetSupportedError::new_err(msg),
+        BulkLoadUnsupported { reason } => {
+            fork_err_with(UniBulkLoadUnsupportedError::new_err(msg), |_py, val| {
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        BulkLoadFailed { load_id, reason } => {
+            fork_err_with(UniBulkLoadFailedError::new_err(msg), |_py, val| {
+                val.setattr("load_id", load_id)?;
+                val.setattr("reason", reason)?;
+                Ok(())
+            })
+        }
+        BulkLoadBlockedByTrigger { trigger, target } => fork_err_with(
+            UniBulkLoadBlockedByTriggerError::new_err(msg),
+            |_py, val| {
+                val.setattr("trigger", trigger)?;
+                val.setattr("target", target)?;
+                Ok(())
+            },
+        ),
         BulkCommitIncomplete { load_id, message } => {
             fork_err_with(UniBulkCommitIncompleteError::new_err(msg), |_py, val| {
                 val.setattr("load_id", load_id)?;
@@ -631,6 +901,19 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
             val.setattr("requested", requested)?;
             Ok(())
         }),
+        ModelCalibrationNotRegistered {
+            model,
+            declared,
+            registered,
+        } => fork_err_with(
+            UniModelCalibrationNotRegisteredError::new_err(msg),
+            |_py, val| {
+                val.setattr("model", model)?;
+                val.setattr("declared", declared)?;
+                val.setattr("registered", registered)?;
+                Ok(())
+            },
+        ),
         ParameterMissing { names } => {
             fork_err_with(UniParameterMissingError::new_err(msg), |py, val| {
                 val.setattr("names", pyo3::types::PyList::new(py, &names)?)?;
@@ -655,7 +938,41 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
                 Ok(())
             })
         }
-        // Catch-all for future variants (non_exhaustive)
+        PluginRefused { plugin, reason, .. } => {
+            use uni_common::PluginRefusal as R;
+            let err = match reason {
+                R::InitFailed => UniPluginInitError::new_err(msg),
+                R::InUse => UniPluginInUseError::new_err(msg),
+                R::DependencyMissing => UniPluginDependencyError::new_err(msg),
+                R::AbiUnsupported => UniPluginAbiError::new_err(msg),
+                R::AlreadyInstalled
+                | R::NotInstalled
+                | R::ScopeUnsupported
+                | R::SurfaceUnsupported
+                | R::ManifestMismatch
+                | R::GuestReload
+                | R::TriggerPredicate
+                | R::LimitAboveHost => UniPluginError::new_err(msg),
+                // `PluginRefusal` is `#[non_exhaustive]`: the arm is required,
+                // and the deny above fails clippy while a refusal is unnamed.
+                _ => UniPluginError::new_err(msg),
+            };
+            fork_err_with(err, |_py, val| {
+                val.setattr("plugin", plugin)?;
+                val.setattr("reason", reason.as_str())?;
+                Ok(())
+            })
+        }
+        PluginLimitExceeded { plugin, limit, .. } => {
+            fork_err_with(UniPluginLimitError::new_err(msg), |_py, val| {
+                val.setattr("plugin", plugin)?;
+                val.setattr("limit", limit.as_str())?;
+                Ok(())
+            })
+        }
+        // `UniError` is `#[non_exhaustive]`, so the arm is required; it
+        // matches nothing while every variant is named above, which
+        // `#[deny(clippy::wildcard_enum_match_arm)]` enforces.
         _ => UniError::new_err(msg),
     }
 }
@@ -743,10 +1060,14 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         // Query & parse
         UniParseError,
         UniQueryError,
+        UniEphemeralWriteError,
+        UniTriggerRejectedError,
+        UniModelCalibrationNotRegisteredError,
         UniParameterMissingError,
         UniTypeError,
         // Transaction
         UniTransactionError,
+        UniTransactionRollbackOnlyError,
         UniUncommittedWritesError,
         UniTransactionConflictError,
         UniTransactionAlreadyCompletedError,
@@ -760,12 +1081,15 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniWriteStalledError,
         UniRegexBacktrackLimitError,
         UniLocyIncompleteError,
+        UniGraphComputeIncompleteError,
         // Access control
         UniReadOnlyError,
         UniStoreLockedError,
         UniStaleWalError,
         UniWriterFencedError,
         UniPermissionDeniedError,
+        UniAuthorizationDeniedError,
+        UniAuthenticationError,
         // Storage & I/O
         UniStorageError,
         UniIOError,
@@ -785,19 +1109,35 @@ pub fn register_exceptions(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> 
         UniLocyRuntimeError,
         // Fork lifecycle (Phase 4b)
         UniForkNotFoundError,
+        UniForkNameInvalidError,
         UniForkAlreadyExistsError,
         UniForkInUseError,
         UniForkInflightTxError,
         UniForkHasChildrenError,
         UniForkTaggedError,
+        UniForkDamagedError,
         UniForkSubtreeInUseError,
         UniRestoreBlockedByForksError,
+        UniRestoreBlockedError,
+        UniStoreRestoredError,
+        UniPropertyChangeBlockedError,
         UniForkBudgetExceededError,
         UniForkCorruptRegistryError,
         UniForkLifecycleError,
         // Bulk load commit outcomes
         UniBulkCommitIncompleteError,
         UniBulkCommitOutcomeUnknownError,
+        UniBulkLoadFailedError,
+        UniBulkLoadBlockedByTriggerError,
+        UniBulkLoadUnsupportedError,
+        UniForkWritesNotYetSupportedError,
+        // Plugin lifecycle
+        UniPluginError,
+        UniPluginInitError,
+        UniPluginInUseError,
+        UniPluginDependencyError,
+        UniPluginAbiError,
+        UniPluginLimitError,
     );
 
     Ok(())

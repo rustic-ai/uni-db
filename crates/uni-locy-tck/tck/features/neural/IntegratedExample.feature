@@ -36,7 +36,10 @@ Feature: DEEP_LOCY.md §16 integrated example — neural + ALONG + MNOR + MPROD
              (sub)-[:SUPPLIED_BY {base_reliability: 0.8}]->(s2),
              (asm)-[:REQUIRES]->(sub)
       """
-    And a registered mock classifier "supplier_risk_scorer" returning 0.5
+    # §16 declares CALIBRATION platt_scaling, so the classifier is served
+    # through a fitted Platt calibrator: slope 1 and intercept logit(0.2)
+    # map the raw 0.5 to 0.2.
+    And a registered Platt-calibrated mock classifier "supplier_risk_scorer" returning 0.5 with slope 1.0 and intercept -1.3862943611198906
     When evaluating the following Locy program with neural_predicates_preview:
       """
       CREATE MODEL supplier_risk_scorer AS
@@ -62,11 +65,11 @@ Feature: DEEP_LOCY.md §16 integrated example — neural + ALONG + MNOR + MPROD
         FOLD joint = MPROD(avail)
         YIELD KEY asm, joint
       """
-    # Hand-computed for sub-part SubPart:
-    #   path1 reliability: 0.9 * (1 - 0.5) = 0.45
-    #   path2 reliability: 0.8 * (1 - 0.5) = 0.40
-    #   part_availability MNOR: 1 - (1 - 0.45)(1 - 0.40) = 1 - 0.33 = 0.67
-    #   assembly_availability MPROD over 1 sub: 0.67
+    # Hand-computed for sub-part SubPart, with the calibrated risk 0.2:
+    #   path1 reliability: 0.9 * (1 - 0.2) = 0.72
+    #   path2 reliability: 0.8 * (1 - 0.2) = 0.64
+    #   part_availability MNOR: 1 - (1 - 0.72)(1 - 0.64) = 1 - 0.1008 = 0.8992
+    #   assembly_availability MPROD over 1 sub: 0.8992
     Then evaluation should succeed
-    And the derived relation 'part_availability' should contain a fact where avail is approximately 0.67 within 0.000001
-    And the derived relation 'assembly_availability' should contain a fact where joint is approximately 0.67 within 0.000001
+    And the derived relation 'part_availability' should contain a fact where avail is approximately 0.8992 within 0.000001
+    And the derived relation 'assembly_availability' should contain a fact where joint is approximately 0.8992 within 0.000001

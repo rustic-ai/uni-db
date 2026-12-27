@@ -16,7 +16,7 @@ A guest-authored graph algorithm needs three grants and should declare two slice
 | --- | --- |
 | `Algorithm` | Register the algorithm so `CALL` can resolve it. |
 | `GraphCompute` | Drive the kernels. |
-| `HostQuery` | Project a graph from the store. Without it you can compute over a graph you were *handed*, but cannot project one yourself. |
+| `HostQuery` | Project a graph from the store. Without it you can compute over a graph you were *handed*, but cannot project one yourself. Its `scopes` limit which labels and edge types; under a list, name both `nodeLabels` and `edgeTypes`. |
 
 **Slices** are versioned kernel families, checked at registration. Declaring them buys a clear load-time failure (`0x86A`, naming the slice) instead of a mysterious unknown-kernel error at call time.
 
@@ -102,6 +102,14 @@ No more generating the plugin once per arity, and no more padding unused slots w
     ```
 
     **Migration:** name `nodeLabels` / `edgeTypes` (the recommended pattern — unaffected), or add `{projectAll: true}` where you relied on the old whole-graph default. First-party `uni.algo.gc*` procedures opt into the whole graph automatically; third-party guests must scope explicitly or pass `projectAll: true`.
+
+The trailing projection-config object is honoured or refused, never partly read. Its graph-reference keys are read as strictly as a `uni.algo.*` `graphRef`: a mistyped value
+(`nodeLabels: 7`, a non-string list element, `includeReverse: 'no'`), both `edgeTypes` and its
+alias `relationshipTypes`, keys of two modes (Native `nodeLabels`/`edgeTypes` beside Cypher
+`nodeQuery`/`edgeQuery`/`weightColumn` or Named `name`), or a Native-only knob
+(`nodeProperties`, `edgeProperties`, `projectAll`, `weightProperty`) on a Cypher or Named
+projection is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`).
+Keys that are not projection keys belong to the algorithm and are checked by its own signature.
 
 Two further guardrails make a mis-scoped or mis-sized projection fail with a clear message instead of a downstream surprise:
 
@@ -394,7 +402,7 @@ quietly misleading you.
 | `expand(g, frontier, dir, exclude)` | Neighbor expansion, direction-optimized. `dir` is `"out"`, `"in"`, or `"both"`. `exclude` is a vertex set to skip — pass your visited mask to get a BFS step. |
 | `spmv(g, m, semiring, dir)` | Sparse matrix-vector product over a named semiring: `reachability`, `shortest_path`, `propagate`, `linear_algebra`, `min_max`. `dir` accepts `"both"`; with `"both"` the product is **unweighted** (the reverse CSR carries no weights). |
 | `reach_fixpoint(g, seeds, dir)` | The full reachable set from `seeds` — BFS run to fixpoint in one native `O(V+E)` call, so a guest never hand-writes the frontier loop (and can't accidentally write the `O(V·E)` version). |
-| `expand_masked(g, frontier, dir, exclude, edge_mask)` / `spmv_masked(g, vec, semiring, edge_mask)` | The same, restricted to an edge mask — the result equals the kernel run on the subgraph of exactly the masked edges. |
+| `expand_masked(g, frontier, dir, exclude, edge_mask)` / `spmv_masked(g, vec, semiring, edge_mask)` | The same, restricted to an edge mask — the result equals the kernel run on the subgraph of exactly the masked edges. **Python takes a different order:** `gc.expand_masked(g, frontier, dir, edge_mask, exclude=0)`, with the mask before the optional visited set. Rhai, WASM and Extism use the order shown. |
 | `expand_sampled(g, frontier, dir, exclude, prob, seed, iter)` | Frontier-scoped lazy sampled expansion: draws a Bernoulli only for the **current** frontier's out-edges (vs `sample_edges`, which eagerly draws all `E`). Out-direction only. The efficient percolation / influence-cascade primitive. |
 | `next_bucket(dist, delta, bucket)` | Delta-stepping bucket selection. |
 
@@ -411,6 +419,7 @@ quietly misleading you.
 | `sample_edges_undirected(g, prob, seed, iter)` | Like `sample_edges`, but both half-edges of an undirected pair (`u→v` and `v→u`) share **one** Bernoulli draw, keyed on the canonical unordered endpoint pair — so an undirected link is up-or-down as a unit. For simple undirected graphs (not multigraphs with parallel edges). |
 | `edge_mask_window(vals, lo, hi)` | Threshold an `[E]` column into a mask — e.g. a temporal window. |
 | `edge_intersect` / `edge_union` | Mask algebra. |
+| `segmented_reduce(values, groups)` | Group a `[V]` map by a label map and reduce, **bitwise-identical regardless of vertex order or partitioning**. |
 
 !!! note "Selecting edges by a stored class — use `edge_mask_window`"
 
@@ -423,7 +432,6 @@ quietly misleading you.
     ```
 
     `sample_edges(sel, seed, iter)` gives the same mask, because the endpoint behaviour above is a guarantee rather than an accident. Prefer `edge_mask_window` anyway: it says what it means, and it cannot be misread as depending on the seed.
-| `segmented_reduce(values, groups)` | Group a `[V]` map by a label map and reduce, **bitwise-identical regardless of vertex order or partitioning**. |
 
 Together these express reachability or SpMV over a random edge subset (percolation, influence maximization) or a per-event-time subset (temporal reachability) — with no per-element guest code.
 
@@ -431,7 +439,7 @@ Together these express reachability or SpMV over a random edge subset (percolati
 
 | Kernel | Returns |
 | --- | --- |
-| `random_walks(g, seeds, len, n, p, q, seed)` | node2vec-biased walks. |
+| `random_walks(g, seeds, len, n, p, q, seed)` | node2vec-biased walks. A negative edge weight is an error. |
 | `walk_visit_counts(walks, g)` | `[V]` visit histogram. |
 | `sample(prob, seed, iter)` | Reproducible `Bernoulli(prob[v])` mask. Same counter-hash stream as walk seeding, so results are bitwise-identical across runs and threads; a fresh `iter` decorrelates. |
 | `emit_walks(walks)` | Emit ragged walk rows. |
@@ -464,10 +472,37 @@ Together these express reachability or SpMV over a random edge subset (percolati
 
 | Kernel | Returns |
 | --- | --- |
-| `emit(name, handle)` | Emit a result column. |
+| `emit(name, handle)` | Emit a result column. Refused in an algorithm that [returns a record](#returning-one-row-of-text). |
 | `free(h)` | Release a handle. **In a loop, free your intermediates** — the handle cap is a real bound, and a leaky guest hits `0x864` within a few hundred iterations. |
 
 ---
+
+## Returning one row of text
+
+An algorithm that computes one result, not a value per vertex, declares only `string` yields and returns them:
+
+```rhai
+fn uni_manifest() {
+    #{ id: "ai.example.sim", version: "0.1.0", determinism: "pure",
+       algorithms: [
+           #{ name: "checkpoint", args: [], yields: ["packet:string"] },
+           #{ name: "summary", args: ["int"], yields: ["state:string", "trace:string"] },
+       ] }
+}
+fn checkpoint(gc) { "..." }
+fn summary(gc, seed) { #{ state: "...", trace: "..." } }
+```
+
+```cypher
+CALL ai.example.sim.checkpoint({nodeLabels: ['Agent'], edgeTypes: ['TRUSTS']}) YIELD packet
+CREATE (:Checkpoint {body: packet})
+```
+
+- The call yields exactly one row, whatever the projection holds, also when it holds nothing. Called once per input row, it yields one row for each.
+- One yield is returned as a string or as a map with that key; several as a map with exactly the declared keys. Rhai returns a string or an object map, Python a `str` or a `dict`. WASM and Extism guests return the same as JSON, in the bytes `invoke-algorithm` or the `algo_.._invoke` export answers with.
+- A missing key, an undeclared one, a null or a value that is no string fails the call with `0x869`. So does `emit`, `emit_walks` or `emit_pairs` in such an algorithm.
+- The strings count towards the session's memory (`GraphComputeArenaBytes`); more is `0x864`. A Rhai string is also bound by the script's own limits.
+- `string` yields do not mix with `int` or `float` ones, which are per vertex. Such a declaration is refused when the plugin is loaded, as are two yields of one name and a `nodeId` that is not `int`.
 
 ## Worked example: a guest-authored MCTS
 
@@ -544,6 +579,27 @@ Batching is *not* semantically free: rollouts in one batch descend against the s
 | `0x86A` | A declared capability slice the host does not provide. |
 | `0x86C` | Kernel called without the `GraphCompute` grant. |
 | `0x86E` | Invalid argument, unknown kernel name, or out-of-range slot. |
+
+### When your algorithm fails
+
+A failing algorithm reaches the caller as a plugin error,
+`plugin fn error (code=<n>, retryable=<b>): <message>`, the same shape a
+failing procedure has. The code follows one rule in every loader: a code of
+`0x100` or more is yours and is passed through with your message (and retry
+hint, where the loader has one); codes below `0x100` belong to the framework.
+
+| Loader | How you report a code | Anything else |
+| --- | --- | --- |
+| **WASM Component Model** | Return the `fn-error` record from `invoke-algorithm`. | A reserved code or a trap is `0x06`; exhausted fuel or wall-clock time is `0x04`. |
+| **Extism** | Set an error and return the code (`WithReturnCode::new(e, 0x101)`). | A reserved code, a trap or exhausted fuel is `0x06`. Extism carries no retry hint. |
+| **Rhai** | `throw #{ code: 0x101, message: "...", retryable: false }` | Any other thrown value or script error is `0x06`; running out of operations is `0x04`. |
+| **Python** | Raise an exception with an integer `code` attribute (and optionally a boolean `retryable`). | Any other exception is `0x06`. |
+
+A kernel error you do not catch keeps the kernel's code (`0x86E`, `0x868`,
+...). In Rhai it is thrown as the same `#{code, message, retryable}` map and in
+Python it is a `RuntimeError` with `code` and `retryable` attributes, so a guest
+that catches one can read `e.code`. A drained work budget or a passed deadline
+is reported as `GraphComputeIncomplete` (see above), not as a plugin error.
 
 ---
 

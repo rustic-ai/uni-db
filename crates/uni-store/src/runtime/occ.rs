@@ -28,6 +28,11 @@ pub struct WriteSet {
     pub edge_keys: HashSet<Vec<u8>>,
     pub merge_keys: HashSet<Vec<u8>>,
     pub ext_ids: HashSet<String>,
+    /// CRDT values of the vertices left out of [`Self::vertices`] because their
+    /// write merges: it does not merge with a concurrent removal.
+    pub merged: HashSet<(Vid, String)>,
+    /// Properties removed from vertices.
+    pub removed: HashSet<(Vid, String)>,
 }
 
 impl WriteSet {
@@ -47,8 +52,11 @@ impl WriteSet {
     /// is non-commutative topology that no CRDT carve-out can cover.
     pub fn from_l0(l0: &L0Buffer) -> Self {
         let mut vertices: HashSet<Vid> = HashSet::new();
+        let mut merged: HashSet<(Vid, String)> = HashSet::new();
         for (vid, props) in &l0.vertex_properties {
-            if !is_crdt_carveout(l0, vid, props) {
+            if is_crdt_carveout(l0, vid, props) {
+                merged.extend(props.keys().map(|k| (*vid, k.clone())));
+            } else {
                 vertices.insert(*vid);
             }
         }
@@ -71,6 +79,12 @@ impl WriteSet {
             edge_keys: l0.edge_constraint_index.keys().cloned().collect(),
             merge_keys: l0.merge_guard_index.keys().cloned().collect(),
             ext_ids: l0.extid_index.keys().cloned().collect(),
+            merged,
+            removed: l0
+                .vertex_removals
+                .iter()
+                .map(|(vid, key)| (vid, key.to_string()))
+                .collect(),
         }
     }
 
@@ -136,7 +150,36 @@ fn is_crdt_carveout(l0: &L0Buffer, vid: &Vid, props: &uni_common::Properties) ->
         .get(vid)
         .is_some_and(|labels| !labels.is_empty());
     let all_crdt = !props.is_empty() && props.values().all(|v| try_as_crdt(v).is_some());
-    all_crdt && !label_changed
+    // A value written after its removal replaces the state it started from.
+    let removed = props.keys().any(|k| l0.vertex_removals.contains(*vid, k));
+    all_crdt && !label_changed && !removed
+}
+
+/// A property of `tx_l0` whose CRDT value was built on a state that was removed
+/// after the transaction began, as `committed` records it.
+///
+/// Merging it would bring the removed state back. A value the transaction wrote
+/// after a removal of its own does not count: it started from empty.
+pub fn built_on_removed_state(tx_l0: &L0Buffer, committed: &L0Buffer) -> Option<String> {
+    let is_crdt = |props: Option<&uni_common::Properties>, key: &str| -> bool {
+        props
+            .and_then(|p| p.get(key))
+            .is_some_and(|v| try_as_crdt(v).is_some())
+    };
+    let vertex = committed.vertex_removals.iter().find(|(vid, key)| {
+        is_crdt(tx_l0.vertex_properties.get(vid), key)
+            && committed.vertex_removals.version(*vid, key) > Some(tx_l0.base_version)
+            && !tx_l0.vertex_removals.contains(*vid, key)
+    });
+    if let Some((vid, key)) = vertex {
+        return Some(format!("property '{key}' of vertex {vid}"));
+    }
+    let edge = committed.edge_removals.iter().find(|(eid, key)| {
+        is_crdt(tx_l0.edge_properties.get(eid), key)
+            && committed.edge_removals.version(*eid, key) > Some(tx_l0.base_version)
+            && !tx_l0.edge_removals.contains(*eid, key)
+    });
+    edge.map(|(eid, key)| format!("property '{key}' of edge {eid}"))
 }
 
 /// A carved-out CRDT write whose committed value is a different CRDT variant.
@@ -328,7 +371,8 @@ impl CommitRegistry {
             if *seq <= read_seq {
                 continue;
             }
-            if write_set.intersects(committed) {
+            if write_set.intersects(committed) || !write_set.merged.is_disjoint(&committed.removed)
+            {
                 return Some(Conflict::WriteWrite { seq: *seq });
             }
             if let Some(kind) = write_set.conflicting_key_kind(committed) {
@@ -515,6 +559,32 @@ mod tests {
         // not be a conflict candidate — this is what lets concurrent increments
         // both commit.
         assert!(!WriteSet::from_l0(&buf).vertices.contains(&vid(1)));
+    }
+
+    #[test]
+    fn a_merging_write_conflicts_with_a_concurrent_removal() {
+        let removal = |key: &str| {
+            let mut buf = L0Buffer::new(0, None);
+            buf.update_vertex_with_labels(
+                vid(1),
+                [(key.to_string(), uni_common::Value::Null)].into(),
+                &["N".to_string()],
+            );
+            WriteSet::from_l0(&buf)
+        };
+        let mut increment = L0Buffer::new(0, None);
+        increment.insert_vertex_with_labels(vid(1), crdt_props("a", 5), &[]);
+        let increment = WriteSet::from_l0(&increment);
+        assert!(increment.vertices.is_empty(), "carved out");
+        for (key, conflicts) in [("counter", true), ("other", false)] {
+            let mut reg = CommitRegistry::new(16);
+            reg.record(1, removal(key));
+            assert_eq!(
+                reg.check(0, &increment, None).is_some(),
+                conflicts,
+                "removal of {key}"
+            );
+        }
     }
 
     #[test]

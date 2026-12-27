@@ -23,12 +23,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use uni_common::Value;
+use uni_common::options::OptionMap;
 use uni_xervo::runtime::ModelRuntime;
 use uni_xervo::traits::{NlpModel, NlpRequest, NlpResult, NlpTasks, Turn};
 
-use super::{
-    DEFAULT_NLP_ALIAS, DocLocator, NlpExtractError, NlpInput, Sources, invalid, warn_truncated,
-};
+use super::{DEFAULT_NLP_ALIAS, DocLocator, NlpExtractError, NlpInput, Sources, warn_truncated};
 
 /// Which rows a caller asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +55,10 @@ impl AnalyzeKind {
         }
     }
 }
+
+/// The procedures whose options [`AnalyzeOptions::from_value`] reads, named
+/// in its errors.
+const OPTIONS_CONTEXT: &str = "uni.nlp.words / uni.nlp.sentences";
 
 /// Options for [`run_analyze`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,32 +91,21 @@ impl AnalyzeOptions {
 
     /// Parse the Cypher options map. `null` takes the defaults.
     ///
+    /// The map is read through [`OptionMap`], as `uni.nlp.extract`'s is: a
+    /// refused option is an [`NlpExtractError::InvalidArgument`] that the
+    /// query API reports as `UniError::InvalidArgument`.
+    ///
     /// # Errors
     ///
     /// [`NlpExtractError::InvalidArgument`] for a non-map, an unknown key,
     /// or a non-string `alias`.
     pub fn from_value(value: &Value) -> Result<Self, NlpExtractError> {
-        const KEYS: &[&str] = &["alias"];
+        let mut map = OptionMap::from_value(OPTIONS_CONTEXT, value)?;
         let mut opts = Self::default();
-        let map = match value {
-            Value::Null => return Ok(opts),
-            Value::Map(m) => m,
-            _ => return Err(invalid("options must be a map")),
-        };
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        if let Some(key) = keys.into_iter().find(|k| !KEYS.contains(&k.as_str())) {
-            return Err(invalid(format!(
-                "unknown option '{key}' (accepted: {})",
-                KEYS.join(", ")
-            )));
+        if let Some(alias) = map.take::<String>("alias")? {
+            opts.alias = alias;
         }
-        if let Some(v) = map.get("alias").filter(|v| !v.is_null()) {
-            opts.alias = v
-                .as_str()
-                .ok_or_else(|| invalid("option 'alias' must be a string"))?
-                .to_owned();
-        }
+        map.finish()?;
         Ok(opts)
     }
 }

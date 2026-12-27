@@ -83,6 +83,25 @@ pub const OPERATORS: &[Operator] = &[
             in_file: "crates/uni/tests/common/perf/query_limits_test.rs",
         },
     },
+    // ── Added 2026-12-23 (#374) ───────────────────────────────────────────
+    Operator {
+        ty: "DeepStackExec",
+        runtime_name: "DeepStackExec",
+        status: Status::Proven {
+            by: "only_a_deep_union_runs_its_branches_on_a_larger_stack",
+            in_file: "crates/uni/tests/common/cypher_read/deep_statements.rs",
+        },
+    },
+    // The same operator for a statement that needs no larger stack: it carries
+    // the statement's limits and CRDT read mode to the branch's task.
+    Operator {
+        ty: "DeepStackExec",
+        runtime_name: "StatementScopeExec",
+        status: Status::Proven {
+            by: "only_a_deep_union_runs_its_branches_on_a_larger_stack",
+            in_file: "crates/uni/tests/common/cypher_read/deep_statements.rs",
+        },
+    },
     // ── Measured 2026-08-14 ────────────────────────────────────────────────
     // ── Added 2026-10-18 (P9 / A7) ────────────────────────────────────────
     Operator {
@@ -99,6 +118,15 @@ pub const OPERATORS: &[Operator] = &[
         status: Status::Proven {
             by: "edge_source_scan_plan_shape",
             in_file: "crates/uni/tests/common/cypher_read/edge_source_scan_test.rs",
+        },
+    },
+    // ── Added 2026-12-19 (K4 / #360) ──────────────────────────────────────
+    Operator {
+        ty: "SubqueryJoinExec",
+        runtime_name: "SubqueryJoinExec",
+        status: Status::Proven {
+            by: "a_one_hop_exists_runs_the_subquery_join",
+            in_file: "crates/uni/tests/common/bugs/decorrelation_differential.rs",
         },
     },
     Operator {

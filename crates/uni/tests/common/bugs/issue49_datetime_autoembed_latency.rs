@@ -29,8 +29,9 @@ mod tests {
                 provider_id: "local/onnx".into(),
                 model_id: "NomicEmbedTextV15".into(),
                 revision: None,
-                warmup: WarmupPolicy::Lazy,
-                required: false,
+                // As in `issue43_repro`: not within a statement.
+                warmup: WarmupPolicy::Eager,
+                required: true,
                 timeout: None,
                 load_timeout: None,
                 retry: None,

@@ -43,10 +43,11 @@ const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
 /// never collide with a new allocation (proposal §4.2, fail-closed wrap).
 pub const MAX_GENERATION: u16 = GEN_MASK as u16;
 
-/// The largest session epoch before the process must reject new sessions.
+/// The largest session epoch, and the most sessions open at once.
 ///
-/// A 16-bit epoch wraps after 65_536 sessions in one process; on wrap the
-/// session factory fails closed (proposal §4.2).
+/// Epoch 0 is never used, and one returns when its session ends (see
+/// [`EpochLease`](super::EpochLease)). With this many sessions open the
+/// factory refuses another (proposal §4.2).
 pub const MAX_EPOCH: u16 = EPOCH_MASK as u16;
 
 /// The kind of value a [`Handle`] refers to.

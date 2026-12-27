@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use uni_cypher::locy_ast::{CalibrationMethod, LocyProgram, LocyStatement};
+use uni_cypher::locy_ast::{CalibrationMethod, LocyProgram, LocyStatement, OutputType};
 
 use super::errors::LocyCompileError;
 use crate::types::{CompiledInputBinding, CompiledModel, CompilerWarning, WarningCode};
@@ -27,6 +27,12 @@ use crate::types::{CompiledInputBinding, CompiledModel, CompilerWarning, Warning
 /// G1-lite (`UncalibratedLLMLogprobs`) is emitted when a model declares
 /// `CALIBRATION None` (or omits the clause) and its `xervo_alias` starts
 /// with `"generate/"`, `"chat/"`, or `"llm/"`.
+///
+/// Inputs the runtime cannot honour are refused here:
+/// [`LocyCompileError::ModelCalibrationUnsupported`] for `CALIBRATION
+/// dirichlet` (multi-class; a classifier returns one probability per row)
+/// and [`LocyCompileError::ModelOutputTypeUnsupported`] for `OUTPUT LABEL` /
+/// `OUTPUT VECTOR` (the classifier contract returns one number per row).
 pub fn compile_models(
     program: &LocyProgram,
     neural_predicates_preview: bool,
@@ -46,6 +52,24 @@ pub fn compile_models(
                 return Err(LocyCompileError::ModelNameCollision { name: model_name });
             }
 
+            match model_def.output.output_type {
+                OutputType::Prob | OutputType::Score => {}
+                declared @ (OutputType::Label | OutputType::Vector) => {
+                    return Err(LocyCompileError::ModelOutputTypeUnsupported {
+                        model: model_name,
+                        declared: format!("{declared:?}").to_ascii_uppercase(),
+                        output: model_def.output.name.clone(),
+                    });
+                }
+            }
+            if let Some(method @ CalibrationMethod::Dirichlet) = model_def.calibration {
+                return Err(LocyCompileError::ModelCalibrationUnsupported {
+                    model: model_name,
+                    method: method.to_string(),
+                    reason: DIRICHLET_REASON.to_string(),
+                });
+            }
+
             // G1-lite: uncalibrated LLM-alias heuristic.
             let alias_is_llm = is_llm_alias_heuristic(&model_def.xervo_alias);
             let uncalibrated =
@@ -56,7 +80,8 @@ pub fn compile_models(
                     message: format!(
                         "model '{}' uses xervo alias '{}' (looks LLM-backed) without \
                          CALIBRATION; raw LLM logprobs are not calibrated probabilities \
-                         (rollout D-10) — add CALIBRATION platt_scaling or run CALIBRATE",
+                         (rollout D-10) — fit a calibrator with CALIBRATE, register the \
+                         classifier wrapped with it, and declare CALIBRATION <method>",
                         model_name, model_def.xervo_alias
                     ),
                     rule_name: model_name.clone(),
@@ -93,6 +118,10 @@ pub fn compile_models(
 
     Ok((catalog, warnings))
 }
+
+/// Why `dirichlet` is refused wherever a binary calibrator is required.
+pub(crate) const DIRICHLET_REASON: &str =
+    "Dirichlet calibration is multi-class, and a Locy classifier returns one probability per row";
 
 /// Heuristic: a Xervo alias is "LLM-backed" if it starts with `generate/`,
 /// `chat/`, or `llm/`. Documented placeholder until Xervo exposes

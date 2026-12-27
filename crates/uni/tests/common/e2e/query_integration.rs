@@ -140,7 +140,7 @@ async fn test_query_integration() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("knows")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_edge_type_id, Direction::Outgoing, None)
         .await?;
 
@@ -149,14 +149,14 @@ async fn test_query_integration() -> anyhow::Result<()> {
 
     let query_ast = uni_cypher::parse(sql)?;
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(query_ast)?;
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let results = executor
-        .execute(plan, &prop_manager, &std::collections::HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     println!("Results: {:?}", results);

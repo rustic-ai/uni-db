@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! `s =~ p` matches the whole string, as Java's `Pattern.matches` does in
-//! Neo4j: `'abc' =~ 'b'` is false, not a substring hit.
+//! `s =~ p` matches the whole string, as Java's `Pattern.matches`
+//! does: `'abc' =~ 'b'` is false, not a substring hit.
 //!
 //! The operator used to be a partial ("find") match on every evaluator, so
 //! `'abc' =~ 'b'` was true. Full-match semantics are not a `^…$` wrap: with
@@ -539,7 +539,7 @@ async fn regex_scan_honours_the_query_timeout() -> Result<()> {
 }
 
 /// Where Java's own matcher throws on an input, the match fails with an
-/// error naming the exception, as the query does in Neo4j: `\b{g}` reads
+/// error naming the exception, as a Java matcher would: `\b{g}` reads
 /// the character at a hidden position `last`, which the look-ahead left at
 /// the end of the input (`StringIndexOutOfBoundsException` on Java 21 and 25). An input
 /// whose backtrack stack outgrows the matcher's memory budget (about 64 MB;

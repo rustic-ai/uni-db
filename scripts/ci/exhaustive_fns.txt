@@ -1,0 +1,26 @@
+# Functions whose match must classify every variant (RFC 2026-12-19, section
+# 5.1, class K2). check_source_patterns.py's `exhaustive-match` rule requires
+# `#[deny(clippy::wildcard_enum_match_arm)]` directly above each one.
+#
+# Format: <path> <fn name> -- <why it must be exhaustive>
+crates/uni-query/src/query/planner.rs children -- the child map every LogicalPlan walker recurses through
+crates/uni-query/src/query/planner.rs children_mut -- the mutable child map behind map_children
+crates/uni-query/src/query/planner/pushdown.rs role -- which nodes bind a variable and which a filter may cross
+crates/uni-query/src/query/planner/required.rs reads_of_node -- what a node reads from its rows; an unlisted name would be dropped below it
+crates/uni-query/src/query/planner/required.rs narrow -- where unread columns are dropped, and which nodes end a name
+crates/uni-query-functions/src/rewrite/calls.rs in_clause -- reaches the function calls of every clause
+crates/uni-query/src/query/df_graph/apply.rs is_procedure_call -- decides the CALL {} read cache and parameter routing
+crates/uni-cypher/src/visit.rs walk_clause -- the AST walk behind read-only, authorization and write checks
+crates/uni-cypher/src/visit.rs walk_expr -- reaches subquery bodies the read-only check must see
+crates/uni-cypher/src/visit.rs walk_schema_command -- reaches expressions inside DDL
+crates/uni-cypher/src/visit.rs walk_set_item -- reaches SET / ON MATCH / ON CREATE expressions
+crates/uni-cypher/src/visit.rs walk_remove_item -- reaches REMOVE expressions
+crates/uni-cypher/src/visit.rs is_write -- the write classification of a clause
+crates/uni-cypher/src/visit.rs is_read_only -- the read-only classification of a schema command
+bindings/uni-db/src/exceptions.rs uni_error_to_pyerr -- maps every UniError variant to its typed Python exception; a new variant must not fall into a catch-all
+crates/uni-query/src/authz.rs command_verbs -- the authorization verbs of every schema or administrative command
+crates/uni-query/src/authz.rs visit_clause -- the authorization verbs and operations of every clause
+crates/uni-query/src/authz.rs visit_schema_command -- names the label or edge type every command touches, for label-keyed policies
+crates/uni-common/src/arrow_value.rs cell_to_value -- reads every Arrow type or refuses it; an unlisted type would come out as a null or a text
+crates/uni-common/src/arrow_value.rs encode_column -- writes every Arrow type or refuses it; an unlisted type would lose the value
+crates/uni-query-functions/src/row_eval.rs walk -- evaluates every expression a row can answer or refuses it; an unlisted one would be null

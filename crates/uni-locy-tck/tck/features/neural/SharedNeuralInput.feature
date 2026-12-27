@@ -23,7 +23,7 @@ Feature: Phase C F2 — SharedNeuralInput graded warning
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/a')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE MODEL model_b AS
         INPUT (s)
@@ -51,7 +51,7 @@ Feature: Phase C F2 — SharedNeuralInput graded warning
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/a')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       @independent
       CREATE MODEL model_b AS
@@ -82,7 +82,7 @@ Feature: Phase C F2 — SharedNeuralInput graded warning
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/a')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE MODEL model_b AS
         INPUT (s)

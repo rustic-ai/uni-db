@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates crates/uni-query-functions/testdata/java_regex_oracle.tsv: the
 # Java answer for every case in java_regex_cases.tsv, recorded with the JDK
-# the `=~` semantics are pinned to: Java 21, the minimum JVM the current
-# Neo4j release supports.
+# the `=~` semantics are pinned to: Java 21 (Unicode 15.0).
 #
 #   JAVA=/path/to/jdk-21/bin/java [JAVAC=/path/to/any/javac] regenerate.sh
 #

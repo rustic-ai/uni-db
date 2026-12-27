@@ -8,11 +8,10 @@ Condensed syntax reference for the OpenCypher dialect supported by Uni DB.
 
 ### MATCH
 
-<!-- doctest: skip -->
 ```cypher
-MATCH (n:Label {prop: value})-[r:TYPE]->(m:Label)
-WHERE <predicate>
-RETURN <expr>
+MATCH (n:Person {name: 'Alice'})-[r:KNOWS]->(m:Person)
+WHERE m.age > 30
+RETURN m.name, r.since
 ```
 
 Finds subgraphs matching a pattern. Inline property filters `{prop: val}` are equivalent to WHERE.
@@ -70,7 +69,6 @@ RETURN a.name, paper_count
 
 ### WITH RECURSIVE
 
-<!-- doctest: skip -->
 ```cypher
 WITH RECURSIVE reachable AS (
     MATCH (n:Person {name: 'Alice'}) RETURN n
@@ -95,15 +93,18 @@ RETURN count(*) AS total                // Aggregation
 
 ### WHERE
 
-<!-- doctest: skip -->
 ```cypher
-WHERE n.age > 25 AND n.active = true
-WHERE n.name STARTS WITH 'A'           // also: CONTAINS, ENDS WITH
-WHERE n.name =~ '.*lice.*'             // Regex (Rust regex engine)
-WHERE n.name IN ['Alice', 'Bob']
-WHERE n.email IS NOT NULL
-WHERE EXISTS { MATCH (n)-[:KNOWS]->() }
+MATCH (n:Person) WHERE n.age > 25 AND n.active = true RETURN n
+MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n           // also: CONTAINS, ENDS WITH
+MATCH (n:Person) WHERE n.name =~ '.*lice.*' RETURN n             // Regex (Rust regex engine)
+MATCH (n:Person) WHERE n.name IN ['Alice', 'Bob'] RETURN n
+MATCH (n:Person) WHERE n.email IS NOT NULL RETURN n
+MATCH (n:Person) WHERE exists(n.email) RETURN n                  // same test; exists() takes one property only
+MATCH (n) WHERE n IS :Admin|Owner RETURN n                        // label test (one label or a disjunction)
+MATCH (n:Person) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n
 ```
+
+`exists((n)-[:KNOWS]->())` (a pattern inside the function form) is not openCypher 9 and is a parse error; use `EXISTS { ... }` or the bare pattern predicate `WHERE (n)-[:KNOWS]->()`.
 
 ### UNWIND
 
@@ -152,31 +153,52 @@ UNION ALL                               // Keeps duplicates
 MATCH (n:Company) RETURN n.name
 ```
 
+### Subqueries, FOREACH, Row Locks
+
+```cypher
+// CALL { } subquery (body may combine statements with UNION / UNION ALL)
+MATCH (p:Person)
+CALL { WITH p MATCH (p)-[:KNOWS]->(f) RETURN count(f) AS friends }
+RETURN p.name, friends
+
+// COUNT { } / COLLECT { } / EXISTS { } subquery expressions
+MATCH (p:Person)
+RETURN p.name,
+       COUNT { (p)-[:KNOWS]->() } AS degree,
+       COLLECT { MATCH (p)-[:KNOWS]->(f) RETURN f.name } AS friend_names
+
+// FOREACH: body holds update clauses only (CREATE, MERGE, SET, REMOVE, DELETE, nested FOREACH)
+MATCH (p:Person {name: 'Alice'})
+FOREACH (t IN ['a', 'b'] | CREATE (p)-[:TAGGED]->(:Tag {name: t}))
+
+// FOR UPDATE: per-key row locks on the matched nodes, held until commit (needs SSI; no-op otherwise)
+MATCH (c:Counter {id: 'x'}) FOR UPDATE
+SET c.n = c.n + 1
+```
+
 ---
 
 ## 2. Pattern Syntax
 
 ### Node Patterns
 
-<!-- doctest: skip -->
 ```cypher
-(n)                    // Any node, bound to variable n
-(n:Person)             // Node with label
-(n:Person:Employee)    // Multiple labels
-(n {name: 'Alice'})    // Property filter
-()                     // Anonymous node
+MATCH (n) RETURN *                    // Any node, bound to variable n
+MATCH (n:Person) RETURN *             // Node with label
+MATCH (n:Person:Employee) RETURN *    // Multiple labels
+MATCH (n {name: 'Alice'}) RETURN *    // Property filter
+MATCH () RETURN *                     // Anonymous node
 ```
 
 ### Edge Patterns
 
-<!-- doctest: skip -->
 ```cypher
--[r]->                 // Outgoing
-<-[r]-                 // Incoming
--[r]-                  // Undirected
--[r:KNOWS]->           // Typed
--[r:KNOWS|FRIEND_OF]-> -- Multiple types (OR)
--[r:KNOWS {since: 2020}]-> -- With properties
+MATCH (a)-[r]->(b) RETURN r                 // Outgoing
+MATCH (a)<-[r]-(b) RETURN r                 // Incoming
+MATCH (a)-[r]-(b) RETURN r                  // Undirected
+MATCH (a)-[r:KNOWS]->(b) RETURN r           // Typed
+MATCH (a)-[r:KNOWS|FRIEND_OF]->(b) RETURN r // Multiple types (OR)
+MATCH (a)-[r:KNOWS {since: 2020}]->(b) RETURN r // With properties
 ```
 
 ### Variable-Length Paths
@@ -212,6 +234,18 @@ When paths are genuinely needed:
   limit up to 8192 costs the same as `LIMIT 1`.
 - An unbounded `[*]` with no `LIMIT` and a path variable is unbounded work over
   a cyclic graph, and will hit `query_timeout` or `max_query_memory`.
+
+### Quantified Path Patterns
+
+A parenthesized pattern may carry a quantifier `+`, `*`, `{n}` or `{min,max}`:
+
+```cypher
+MATCH (a:Person {name: 'Alice'}) ((x)-[:KNOWS]->(y)){1,3} (b)
+WHERE b.age > 30
+RETURN b.name
+```
+
+A `WHERE` inside the parentheses (`((x)-[:KNOWS]->(y) WHERE y.age > 30){1,3}`) is not supported yet: the parser rejects it with an error rather than ignore the predicate. Filter in the enclosing `WHERE` instead, as above; note that this tests the end node `b` only, not every hop.
 
 ### Path Patterns
 
@@ -256,13 +290,12 @@ RETURN n{.name, .age, city: n.address.city} AS person_data
 
 ### CASE Expression
 
-<!-- doctest: skip -->
 ```cypher
 // Simple form
-CASE n.status WHEN 'active' THEN 'Active' WHEN 'inactive' THEN 'Inactive' ELSE 'Unknown' END
+MATCH (n:Person) RETURN CASE n.status WHEN 'active' THEN 'Active' WHEN 'inactive' THEN 'Inactive' ELSE 'Unknown' END AS label
 
 // Searched form
-CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END
+MATCH (n:Person) RETURN CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END AS label
 ```
 
 ### Quantifiers
@@ -271,9 +304,8 @@ CASE WHEN n.age < 18 THEN 'Minor' WHEN n.age < 65 THEN 'Adult' ELSE 'Senior' END
 
 ### REDUCE
 
-<!-- doctest: skip -->
 ```cypher
-REDUCE(total = 0, x IN n.scores | total + x) AS sum
+MATCH (n) RETURN REDUCE(total = 0, x IN n.scores | total + x) AS sum
 ```
 
 ### Parameters
@@ -367,6 +399,8 @@ Non-aggregated columns in RETURN become implicit GROUP BY keys.
 
 **Constructors:** `date()`, `time()`, `localtime()`, `datetime()`, `localdatetime()`, `duration()`, `btic()`
 
+**Component maps:** a date is one set: `{year, month, day}`, `{year, week, dayOfWeek}`, `{year, quarter, dayOfQuarter}` or `{year, ordinalDay}`; a time is `hour`, `minute`, `second`, then `millisecond`/`microsecond`/`nanosecond`. A smaller component without its larger one (`{year, day}`, `{minute}`), two date sets in one map, or a `localdatetime`/`datetime` time part without a whole day (`{year, hour}`) is an `InvalidArgument` error. A projected `date:`/`time:`/`datetime:` value supplies the omitted components (`date({date: d, day: 28})`).
+
 **Clock functions:** `datetime.transaction()`, `datetime.statement()`, `datetime.realtime()`
 
 **Epoch:** `datetime.fromepoch(seconds)`, `datetime.fromepochmillis(millis)`
@@ -377,11 +411,10 @@ Non-aggregated columns in RETURN become implicit GROUP BY keys.
 
 ### Temporal Validity
 
-<!-- doctest: skip -->
 ```cypher
-WHERE uni.temporal.validAt(e, 'valid_from', 'valid_to', datetime($time))  // half-open interval
-WHERE e VALID_AT datetime('2024-06-15T12:00:00Z')                          // macro shorthand
-WHERE c VALID_AT(datetime($t), 'start_date', 'end_date')                   // custom props
+MATCH (e:Event) WHERE uni.temporal.validAt(e, 'valid_from', 'valid_to', datetime($time)) RETURN e  // half-open interval
+MATCH (e:Event) WHERE e VALID_AT datetime('2024-06-15T12:00:00Z') RETURN e                          // macro shorthand
+MATCH (e:Event) WHERE e VALID_AT(datetime($t), 'start_date', 'end_date') RETURN e                   // custom props
 ```
 
 ### BTIC Temporal Intervals
@@ -423,7 +456,7 @@ MATCH (d:Doc) RETURN d.title, similar_to(d.embedding, 'graph databases') AS scor
 MATCH (d:Doc) RETURN d.title, similar_to([d.embedding, d.content], [$vec, 'term'], {method: 'weighted', weights: [0.7, 0.3]}) AS score
 ```
 
-Options: `method` (`'rrf'`|`'weighted'`), `weights` (list), `k` (RRF constant, default 60), `fts_k` (BM25 saturation, default 1.0).
+Options: `method` (`'mean'` default = equal-weight average, `'weighted'`, `'rrf'` only with one source), `weights` (list, one per source, sum 1.0; requires `method: 'weighted'`), `fts_k` (BM25 saturation > 0, default 1.0; requires a full-text source). Any other key (including `k`) or a key the method does not read is refused with `InvalidArgument`.
 
 ### Bitwise Functions
 
@@ -433,6 +466,7 @@ Options: `method` (`'rrf'`|`'weighted'`), `weights` (list), `k` (RRF constant, d
 
 ## 5. Window Functions
 
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 function(args) OVER ([PARTITION BY expr, ...] [ORDER BY expr [ASC|DESC], ...])
 ```
@@ -486,8 +520,11 @@ CREATE LABEL Person ( name STRING, age INTEGER, email STRING UNIQUE )
 ALTER LABEL Person ADD PROPERTY phone STRING
 ALTER LABEL Person DROP PROPERTY age
 ALTER LABEL Person RENAME PROPERTY name TO full_name
+ALTER LABEL Person SET DESCRIPTION 'A human user'
 DROP LABEL IF EXISTS Person
 ```
+
+Labels, edge types and properties take an optional `DESCRIPTION '...'` (`CREATE LABEL Person (name STRING DESCRIPTION 'Full name') DESCRIPTION 'A human user'`); `ALTER ... SET PROPERTY p DESCRIPTION '...'` / `DROP DESCRIPTION` change it.
 
 A property may carry a constant `DEFAULT` (`CREATE LABEL Item (qty INT DEFAULT 1)`), stored when an insert omits the property; an explicit `NULL` stays NULL and existing rows are not backfilled. `DROP LABEL` / `DROP EDGE TYPE` are refused while data carries them; the error names the count.
 
@@ -502,6 +539,7 @@ DROP EDGE TYPE IF EXISTS KNOWS
 ### Indexes
 
 ```cypher
+CREATE LABEL Document (title STRING, embedding VECTOR(384))   // a vector index needs a VECTOR(N) property
 CREATE INDEX idx_name FOR (p:Person) ON (p.name)
 CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding) OPTIONS { metric: 'cosine' }
 CREATE FULLTEXT INDEX idx_content FOR (a:Article) ON EACH [a.content]
@@ -520,9 +558,11 @@ CREATE CONSTRAINT score_chk ON (p:Person) ASSERT p.score >= 0    // CHECK
 DROP CONSTRAINT constraint_name
 ```
 
-The name and `IF NOT EXISTS` are optional; `ON` takes a node pattern `(v:Label)` or a relationship pattern `()-[v:TYPE]->()`. An assertion that is not `IS UNIQUE`, `IS KEY` or `EXISTS(...)` becomes a CHECK constraint.
+The name and `IF NOT EXISTS` are optional; `ON` takes a node pattern `(v:Label)` or a relationship pattern `()-[v:TYPE]->()`, and the label or edge type must be declared. An assertion that is not `IS UNIQUE`, `IS KEY` or `EXISTS(...)` becomes a CHECK constraint. UNIQUE / KEY name declared properties only.
 
-CHECK is enforced by the bulk loader and the transactional path, which share one evaluator. It handles the shape `prop op literal` with `op` in `= == != <> > < >= <=`; comparisons coerce `Int`/`Float`, so `ASSERT p.score = 5` passes against a stored `5.0`. A missing property passes -- absence is `EXISTS`'s concern. An expression outside that shape is **allowed with a warning**, not enforced.
+Every kind is enforced for edges as for vertices, on every write path (Cypher, COPY FROM, `bulk_insert_edges`, the bulk writer, forks, promote); a violation is `UniError::Constraint` (`UniConstraintError` in Python). `CREATE CONSTRAINT` first checks the existing rows (flushed and unflushed) and refuses, naming a violating row and recording nothing, when one breaks it; a transaction open across the declaration is held to it at commit. `IF NOT EXISTS` makes an existing name or an identical rule a no-op; `DROP CONSTRAINT IF EXISTS name` succeeds when it is missing. Unnamed constraints are named `{target}_{props}_unique`, `_node_key`, `{target}_{prop}_exists` or `_check` (a digest is appended when a different rule holds that name). `UNIQUE` in a `CREATE LABEL`, `CREATE EDGE TYPE` or `ALTER ... ADD PROPERTY` property definition declares the same constraint. Constraint DDL on a forked session is refused.
+
+CHECK is enforced by the bulk loader and the transactional path, which share one evaluator. It handles the shape `prop op literal` with `op` in `= == != <> > < >= <=` and a literal that is a number, `true`/`false` or a quoted string without spaces; comparisons coerce `Int`/`Float`, so `ASSERT p.score = 5` passes against a stored `5.0`. A missing property passes -- absence is `EXISTS`'s concern. Any other expression (`AND`/`OR`, a function call, a property on the right) is refused at declaration.
 
 ### SHOW Commands
 
@@ -531,6 +571,20 @@ CHECK is enforced by the bulk loader and the transactional path, which share one
 ### Admin Commands
 
 `VACUUM` (reclaim space), `CHECKPOINT` (force flush), `BACKUP TO '/path' [WITH {...}]`, `COPY Label TO|FROM '/path' [WITH {format: 'csv'|'parquet', delimiter, header}]`
+
+With an `AuthzPolicy` registered, a statement needs every verb it uses:
+
+| Statement or operation | Verbs |
+| --- | --- |
+| Reads, `SHOW`, `session.watch()` | `read` |
+| Write clauses, bulk writes, `CHECKPOINT`, `session.flush()` | `write` |
+| `CREATE`/`ALTER`/`DROP` of a label, edge type, index or constraint; `uni.schema.create*`/`drop*` | `schema` |
+| `VACUUM`, `uni.admin.*`, creating a fork | `dbms` |
+| `BACKUP`, `COPY ... TO` | `read` + `dbms` |
+| `COPY ... FROM` | `write` + `dbms` |
+| `EXPLAIN`, `.explain()` | those of the statement it plans |
+
+A label rule sees labels named in patterns and in procedure arguments. `MATCH (n)` and `(:Doc)-->(x)` touch every label (`"*"`): a principal restricted to some labels must name them. `uni.schema.labels()` and `SHOW STATISTICS` touch every label too.
 
 ---
 
@@ -550,7 +604,7 @@ Index `type` (here and in `SHOW INDEXES`): `SCALAR`, `VECTOR`, `FULLTEXT`, `INVE
 
 ### Vector Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.vector.query(label, property, query_vector, k [, filter] [, threshold] [, options])
 YIELD node, vid, distance, score, rerank_score
@@ -560,7 +614,7 @@ YIELD node, vid, distance, score, rerank_score
 
 ### Full-Text Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.fts.query(label, property, search_term, k [, filter] [, threshold] [, options])
 YIELD node, vid, score, rerank_score
@@ -570,13 +624,13 @@ BM25-based. `score` is `bm25 / (bm25 + fts_k)` (`options.fts_k`, default 1.0), i
 
 ### Hybrid Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, options])
 YIELD node, score, vector_score, fts_score, vid
 ```
 
-Options: `method` (`'rrf'` default, `'weighted'`, `'relative_score'`/`'rsf'`, `'dbsf'`; an unknown method falls back to RRF), `alpha` (vector vs FTS weight for two-way `weighted`), `weights`, `over_fetch` (default 2.0).
+Options: `method` (`'rrf'` default, `'weighted'`, `'relative_score'`/`'rsf'`, `'dbsf'`; any other value is refused), `rrf_k` (`rrf` only), `alpha` (two-way `weighted` only), `weights` (`[vector, fts]`, or `[vector, fts, sparse]` with a sparse arm; weights-capable methods only; two-way weighted `[w_v, w_f]` = `alpha w_v/(w_v+w_f)`), `over_fetch` (>= 1, default 2.0), `nprobes`/`refine_factor`/`ef_search` (vector arm), `sparse_query` (required with a `sparse` arm), `reranker*` / `maxsim_*`. A key the method or the configured arms do not read, an unknown `properties` key, or a `query_vector` without a `vector` arm is refused with `InvalidArgument`.
 
 ### Snapshots
 
@@ -638,7 +692,7 @@ Output: one `plan` column holding the logical plan dump. For structured output (
 result, prof = session.query_with("MATCH (n:Person)-[:KNOWS]->(m:Person) RETURN n, m").profile()
 ```
 
-`ProfileOutput`: `total_time_ms`, `peak_memory_bytes`, the plan (Python `plan_text`, Rust `explain`), and per-operator stats `operator`, `actual_rows`, `time_ms` (Python `operators`, Rust `runtime_stats`).
+`ProfileOutput`: `total_time_ms`, `peak_memory_bytes`, the plan (Python `plan_text`, Rust `explain`), and per-operator stats `operator`, `actual_rows`, `time_ms` (Python `operators`, Rust `runtime_stats`). `actual_rows` / `time_ms` are optional (`None` = unmeasured, never 0); `time_ms` is the operator's own compute time, excluding its children; a full `ORDER BY` sort's and a hash/cross/nested-loop join's time are `None` (DataFusion 54 misreports them).
 
 ---
 

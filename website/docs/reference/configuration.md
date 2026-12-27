@@ -87,8 +87,9 @@ pub struct UniConfig {
     /// Default query execution timeout (default: 30s)
     pub query_timeout: Duration,
 
-    /// Maximum wall time a transaction commit may take before it is aborted
-    /// with `CommitTimeout` (default: 5s).
+    /// Maximum time a commit waits for the writer's flush lock before failing
+    /// with the retriable `CommitTimeout` (default: 5s). Only that wait is
+    /// bounded; the commit's own work runs to completion.
     pub commit_timeout: Duration,
 
     /// Default maximum memory per query (default: 1GB)
@@ -173,8 +174,22 @@ pub struct UniConfig {
     /// Rows triggering early coalesced fire (default: 10_000).
     pub ec_flush_threshold: usize,
 
-    /// Maximum time `drop_fork` waits for pending async flushes on that fork
-    /// before failing with `PendingFlushTimeout` (default: 10s).
+    /// How property reads treat a stored CRDT that fails to decode or
+    /// validate (default: Strict, a typed error). Lenient quarantines it:
+    /// logged and returned unchanged. Writes always reject an invalid CRDT.
+    pub crdt_decode_mode: CrdtDecodeMode,
+
+    /// Ceilings on one call into a guest plugin (default: none set, so each
+    /// runtime's own default applies). See "Plugin limits".
+    pub plugin_limits: PluginLimits,
+
+    /// Exceptions to `plugin_limits` for the plugins of one runtime
+    /// (default: none).
+    pub plugin_runtime_limits: PluginRuntimeLimits,
+
+    /// Maximum time `drop_fork` waits for the fork's live sessions to be
+    /// released, failing with `ForkInUse`, and for its pending async flushes
+    /// to drain, failing with `PendingFlushTimeout` (default: 10s).
     pub drop_fork_drain_timeout: Duration,
 
     /// Cap on total fork count (Active + Pending + Tombstoned). `None` =
@@ -213,19 +228,19 @@ pub struct UniConfig {
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `cache_size` | bytes | 1 GB | Maximum adjacency cache size |
+| `cache_size` | bytes | 1 GB | Byte budget for cached adjacency CSRs no running query is reading (shared by forks and pinned views; evicted least recently used first), and separately for cached property values. See [Adjacency Cache](../guides/performance-tuning.md#adjacency-cache) |
 | `parallelism` | count | CPU cores | Partitions per query plan (DataFusion `target_partitions`) |
 | `batch_size` | rows | 1,024 | Rows per page a query cursor hands back; does not affect execution |
 | `execution_batch_size` | rows | `None` (8,192) | Rows per batch inside the query engine. Never changes results; smaller values bound per-batch memory |
-| `max_frontier_size` | count | 1,000,000 | Maximum traversal frontier size |
+| `max_frontier_size` | count | 1,000,000 | Vertices a variable-length traversal may hold in one BFS frontier. Past it the search stops and the query carries a warning that its results are incomplete |
 | `auto_flush_threshold` | count | 10,000 | Mutations triggering auto-flush |
 | `auto_flush_interval` | duration | 5s | Time-based flush interval (None to disable) |
 | `auto_flush_min_mutations` | count | 1 | Minimum mutations for time-based flush |
 | `wal_enabled` | bool | true | Enable write-ahead logging |
 | `flush_drain_timeout` | duration | 900s | Max time `flush()` waits for in-flight async flushes to drain. Exceeding it is an **error**, never a silent partial flush |
 | `query_timeout` | duration | 30s | Default query execution timeout. An exact (`Flat`) scan over ~1M vectors runs past this — raise it for brute-force vector work |
-| `commit_timeout` | duration | 5s | Max wall time a commit may take before `CommitTimeout` abort |
-| `max_query_memory` | bytes | 1 GB | Maximum memory per query |
+| `commit_timeout` | duration | 5s | Max wait for the writer's flush lock (another commit in progress) before the retriable `CommitTimeout`; the commit's own work is not time-bounded |
+| `max_query_memory` | bytes | 1 GB | Maximum memory per query. An output whose size an argument sets, such as `range()` or `lpad()`, is charged before it is built; past the limit the query fails with `UniError::MemoryLimitExceeded` |
 | `regex_backtrack_limit` | steps | 10,000,000 | Backtracking steps one `=~` match may take on the backtracking matcher (patterns with look-around, backreferences, atomic groups, possessive quantifiers, `\b`, `\X`, `\b{g}`, `(?c)`, a quantified `\R` or an anchor away from the pattern's ends or under `(?m)`). Past it the query fails with `UniError::RegexBacktrackLimit`. Also settable from Python: `config({"regex_backtrack_limit": 5_000_000})` |
 | `max_transaction_memory` | bytes | 1 GB | Maximum memory per transaction |
 | `max_compaction_rows` | rows | 5,000,000 | OOM guard for in-memory compaction |
@@ -241,7 +256,7 @@ pub struct UniConfig {
 | `tx_id_reservoir_batch` | count | 16 | Per-transaction VID/EID reservoir refill size |
 | `async_flush_enabled` | bool | true | Dispatch commit-path flushes via the async path |
 | `max_pending_flushes` | count | 2 | Max in-flight L0→L1 flushes when async flush is enabled |
-| `drop_fork_drain_timeout` | duration | 10s | Max wait for pending fork flushes in `drop_fork` |
+| `drop_fork_drain_timeout` | duration | 10s | Max wait in `drop_fork` for the fork's live sessions to be released (`ForkInUse`) and its pending flushes to drain (`PendingFlushTimeout`) |
 | `max_forks` | count | None | Cap on total fork count (None = unbounded) |
 | `fork_default_ttl` | duration | None | Default fork TTL (None = no TTL) |
 | `fork_sweeper_interval` | duration | 60s | TTL sweeper poll interval |
@@ -282,7 +297,8 @@ pub struct CompactionConfig {
     /// Enable background compaction (default: true)
     pub enabled: bool,
 
-    /// Max uncompacted flush generations before triggering compaction (default: 8)
+    /// Max uncompacted flush generations before triggering compaction (default: 8).
+    /// The flush that reaches it starts a pass at once.
     pub max_l1_runs: usize,
 
     /// Max L1 size in bytes before compaction (default: 256MB)
@@ -294,12 +310,22 @@ pub struct CompactionConfig {
     /// Background check interval (default: 10s)
     pub check_interval: Duration,
 
-    /// Number of compaction worker threads (default: 1)
+    /// Deprecated. Only 1 is accepted: compaction runs as one background
+    /// task. Any other value fails `build()` with `InvalidArgument` naming
+    /// `compaction.worker_threads`. Will be removed.
+    #[deprecated]
     pub worker_threads: usize,
 
     /// Number of frozen L0-csr overlay segments that must accumulate before
-    /// post-flush compaction is spawned (default: 2)
+    /// post-flush compaction is spawned (default: 2). Each flush that wrote
+    /// anything freezes one segment, so this counts flushes.
     pub frozen_segments_compact_threshold: usize,
+
+    /// How long old table versions are kept before compaction may delete
+    /// them; nothing is reclaimed until a version is older than this
+    /// (default: 7 days). Versions a live fork starts from are kept
+    /// regardless of age.
+    pub version_retention: Duration,
 }
 ```
 
@@ -370,6 +396,10 @@ pub struct FileSandboxConfig {
 
 **Security Note:** File sandbox MUST be enabled in server mode to prevent path traversal attacks (CWE-22).
 
+With no allowed path every local file is refused. A path is checked after its links
+are followed, `COPY` then opens it without following any, and a link to a path that
+does not exist is refused.
+
 ### ObjectStoreConfig
 
 ```rust
@@ -420,8 +450,14 @@ pub struct LocyConfig {
     /// Maximum fixpoint iterations per recursive stratum (default: 1000)
     pub max_iterations: usize,
 
-    /// Overall evaluation timeout (default: 300s)
-    pub timeout: Duration,
+    /// Overall evaluation timeout. None (default) evaluates strata under a
+    /// 300s budget while operators keep the database `query_timeout`
+    pub timeout: Option<Duration>,
+
+    /// When false (default), exceeding `timeout` or `max_iterations` returns
+    /// `UniError::LocyIncomplete`; when true the partial result is returned
+    /// with its `incomplete` diagnostics populated
+    pub allow_partial: bool,
 
     /// Maximum bytes of derived facts to hold in memory per relation (default: 256MB)
     pub max_derived_bytes: usize,
@@ -459,7 +495,6 @@ pub struct LocyConfig {
 
     /// Override top_k_proofs during training. None uses top_k_proofs
     /// for both training and inference (default: None)
-    pub top_k_proofs_training: Option<usize>,
 
     /// When true, BEST BY applies secondary sort for deterministic
     /// tie-breaking (default: true)
@@ -468,6 +503,36 @@ pub struct LocyConfig {
     /// Parameters bound to $name references inside rules and
     /// QUERY/RETURN expressions (default: empty)
     pub params: HashMap<String, Value>,
+
+    /// Probability semiring: AddMultProb (default), MaxMinProb, BddExact or
+    /// TopKProofs { k }. exact_probability promotes AddMultProb to BddExact
+    pub semiring: SemiringKind,
+
+    /// Accept CREATE MODEL statements; false rejects them at compile time
+    /// (default: true)
+    pub neural_predicates_preview: bool,
+
+    /// Model name -> classifier used by neural predicates (default: empty)
+    pub classifier_registry: ClassifierRegistry,
+
+    /// Shared memoization cache for classifier outputs; None creates a
+    /// fresh per-query cache (default: None)
+    pub classifier_cache: Option<Arc<ModelInvocationCache>>,
+
+    /// Maximum entries in the per-query classifier cache (default: 100_000)
+    pub classifier_cache_max: usize,
+
+    /// Store of per-invocation classifier provenance read by EXPLAIN
+    /// (default: None)
+    pub classifier_provenance_store: Option<Arc<NeuralProvenanceStore>>,
+
+    /// Whether QUERY commands are answered goal-directed (magic sets):
+    /// Auto (default), On or Off. Answers are the same in every mode
+    pub goal_directed: GoalDirected,
+
+    /// Which rules' facts the result carries: All (default), Nothing or
+    /// Only(names)
+    pub returned_rules: ReturnedRules,
 }
 ```
 
@@ -477,6 +542,7 @@ pub struct LocyConfig {
 |-----------|------|---------|-------------|
 | `max_iterations` | count | 1,000 | Maximum fixpoint iterations per recursive stratum |
 | `timeout` | duration | unset (300s) | Overall Locy evaluation timeout. When set, it is the whole budget and replaces `query_timeout` for the program's operators, as `query_with(..).timeout(..)` does for Cypher. When unset, strata get 300s while operators keep the database `query_timeout` |
+| `allow_partial` | bool | false | Return a partial result (with `incomplete` diagnostics) instead of `LocyIncomplete` when `timeout` or `max_iterations` is exceeded |
 | `max_derived_bytes` | bytes | 256 MB | Maximum derived facts memory per relation |
 | `max_explain_depth` | count | 100 | Maximum recursion depth for EXPLAIN trees |
 | `max_slg_depth` | count | 1,000 | Deprecated, no effect; will be removed. Setting or reading it warns (a Rust deprecation warning, a Python `DeprecationWarning`) |
@@ -487,9 +553,16 @@ pub struct LocyConfig {
 | `exact_probability` | bool | false | Use BDD-based exact probability for shared-dependency groups |
 | `max_bdd_variables` | count | 1,000 | Maximum BDD variables per aggregation group |
 | `top_k_proofs` | count | 0 (unlimited) | Retain at most k proofs per derived fact (0 = all) |
-| `top_k_proofs_training` | count | None | Override `top_k_proofs` during training |
 | `deterministic_best_by` | bool | true | Deterministic tie-breaking for BEST BY |
 | `params` | map | empty | Named parameters bound to `$name` references |
+| `semiring` | enum | `AddMultProb` | Probability semiring (`AddMultProb`, `MaxMinProb`, `BddExact`, `TopKProofs { k }`) |
+| `neural_predicates_preview` | bool | true | Accept `CREATE MODEL`; false rejects it at compile time |
+| `classifier_registry` | map | empty | Model name to classifier for neural predicates |
+| `classifier_cache` | cache | None | Shared classifier-output cache (None = fresh per query) |
+| `classifier_cache_max` | count | 100,000 | Maximum entries in the per-query classifier cache |
+| `classifier_provenance_store` | store | None | Per-invocation classifier provenance read by EXPLAIN |
+| `goal_directed` | enum | `Auto` | Goal-directed (magic-set) answering of `QUERY` commands: `Auto`, `On`, `Off` |
+| `returned_rules` | enum | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(names)` |
 
 `max_iterations` is also the backstop for a recursive `FOLD` over an aggregate
 that is monotone but unbounded — `COUNT`, `MSUM` and `MCOUNT`, for example, are
@@ -503,16 +576,41 @@ is assembled after the fixpoint, so it does not itself keep the loop iterating.)
 
 Query limits and timeouts are configured via `UniConfig` (or per-query via `QueryBuilder.timeout()` / `QueryBuilder.max_memory()`).
 
-Index tuning is **not** controlled by `UniConfig`. Cypher DDL currently selects index **type** only; for metrics or advanced parameters, use the Rust/Python schema builders (`VectorIndexCfg`, `VectorAlgo`).
+Index tuning is **not** controlled by `UniConfig`. It is set per index: in Cypher through `OPTIONS` on `CREATE VECTOR INDEX`, or through the Rust/Python schema builders (`VectorIndexCfg`, `VectorAlgo`). The indexed property must be declared as `VECTOR(N)`:
+
+```cypher
+CREATE LABEL Doc (title STRING, embedding VECTOR(768))
+
+CREATE VECTOR INDEX doc_embedding FOR (d:Doc) ON (d.embedding)
+OPTIONS {type: 'hnsw_sq', metric: 'cosine', m: 32, ef_construction: 400}
+```
+
+| Option | Values / default |
+|--------|------------------|
+| `type` | `flat`, `ivf_flat`, `ivf_pq` (default), `ivf_sq`, `ivf_rq`, `hnsw` / `hnsw_sq`, `hnsw_flat`, `hnsw_pq`, `muvera`; `sparse` on a `SPARSE_VECTOR(N)` property |
+| `metric` | `cosine` (default), `l2` (`euclidean`), `dot`, `l1` (`manhattan`), `hamming`, `jaccard` |
+| `partitions` | IVF partitions (default 256); optional for the HNSW types |
+| `m`, `ef_construction` | HNSW graph degree and build beam (defaults 16 and 200) |
+| `sub_vectors` | PQ sub-vectors for `ivf_pq` / `hnsw_pq` (default derived from the dimension); an explicit value must divide it |
+| `num_bits` | Bits per PQ sub-vector for `ivf_pq` (default 8), or the quantization bits for `ivf_rq` |
+| `k_sim`, `reps`, `d_proj`, `seed`, `inner` | `muvera` only (defaults 4, 20, 16, a fixed seed, and `ivf_pq`) |
+| `embedding` | Auto-embedding configuration |
 
 ---
 
 ## Environment Variables
 
-Apart from `UNI_ASYNC_FLUSH` and `UNI_FLUSH_STREAM_TIMEOUT`, Uni reads no `UNI_*` variables. Environment variables in use today:
+Environment variables in use today:
 
 | Variable | Used For |
 |----------|----------|
+| `UNI_ASYNC_FLUSH` | Default of `async_flush_enabled` |
+| `UNI_FLUSH_STREAM_TIMEOUT` | Default of `flush_stream_timeout`, in seconds |
+| `UNI_DECORRELATE=0` | Diagnostic: turns off subquery decorrelation |
+| `UNI_EXISTS_JOIN=0` | Diagnostic: plans every `[NOT] EXISTS` per row instead of as a join |
+| `UNI_DUMP_PHYSICAL` | Diagnostic: when set, prints each statement's physical plan to stderr |
+| `UNI_GC_TRACE` | Diagnostic: when set, records recent GraphCompute handle resolutions for error reports |
+| `UNI_FORK_INJECT_FAIL_AFTER`, `UNI_FORK_INJECT_FAIL_DELETE_AFTER` | Test fault injection for fork branch create/delete; leave unset |
 | `RUST_LOG` | Log level filter |
 | `AWS_*` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, `AWS_ALLOW_HTTP`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, …) | Every S3 store's client, below the typed configuration and storage options |
 | `GOOGLE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `SERVICE_ACCOUNT` | Every GCS store's client |
@@ -668,13 +766,28 @@ Managed identity, workload identity and client-secret credentials are configured
 
 `renew_interval` must be below `ttl` for every store, and `clock_skew + renew_interval` below `ttl` for an object store's lease (the open fails otherwise). Local stores use an OS lock, so of the timings only `acquire_grace` affects them. In Python these are `config({"writer_lease": {"acquire_grace": 0.5, ...}})`, in seconds.
 
+### Plugin limits (`UniConfig::plugin_limits`)
+
+What one call into a plugin loaded from Rhai, WebAssembly, Extism or Python may use. Every field is optional and unset by default, which leaves the default of the runtime in force. A field that is set is the default and the ceiling of every load.
+
+| Field | Default by runtime |
+|---|---|
+| `call_timeout` | 30 s |
+| `fuel_per_call` | Rhai 10,000,000 operations; WebAssembly not metered; Python cannot enforce it |
+| `max_memory_bytes` | WebAssembly 1 GiB per instance; Rhai bounds each value; Python cannot enforce it |
+| `max_output_bytes` | 1 GiB |
+| `max_call_depth` | Rhai 64, also the most; no other runtime can enforce it |
+| `max_concurrent_calls` | WebAssembly the number of cores, at least 16; others not limited. A call over it [waits](../plugins/trust-and-capabilities.md#waiting-for-a-place) |
+
+A load fails when it asks for more, or when its runtime cannot enforce a limit that is set, so `max_call_depth` here refuses every WebAssembly and Python plugin unless `UniConfig::plugin_runtime_limits` lifts it for them. That field has one entry for each runtime (`rhai`, `wasm`, `extism`, `python`), with the same limits: each is inherited, lifted (`LimitOverride::Lift`, in Python `None`) or set to another ceiling ([One runtime apart](../plugins/trust-and-capabilities.md#one-runtime-apart)). Zero is refused at build. In Python this is `config({"plugin_limits": {"call_timeout": 5.0}})`, with the time in seconds. See [Quotas](../plugins/trust-and-capabilities.md#quotas).
+
 ### Read cut (`UniConfig::read_cut_refresh`)
 
 Reads see the table versions the latest manifest names (its read cut), not each table's newest version, so a flush becomes visible all at once when its manifest is published. A writable handle moves its cut as it publishes. A read-only handle re-reads `catalog/latest` at the start of a query, at most once per `read_cut_refresh` (by default at every query for a store in a local directory, where it is a file read, and once a second for an object store; zero re-reads it every query), and until then keeps reading the manifest it last saw. In Python: `config({"read_cut_refresh": 0.5})`, in seconds.
 
 ### Cloud Storage with BACKUP/COPY
 
-BACKUP and COPY commands support cloud URLs. A URL with the same scheme as a database on an object store inherits its endpoint, credentials and network settings, but not its bucket, nor its region unless the endpoint is custom (an Azure URL naming another account inherits nothing). Inherited credentials go only to the inherited endpoint: when the destination resolves to another endpoint (one named in its options or its environment), they are dropped and the destination's own are used. Other URLs, and URLs from a local database, are configured from the environment. `BACKUP TO <url> WITH {…}` takes raw object-store options for the destination (string, number or boolean values), applied over the inherited ones. Local paths and `file://` URIs are checked against the file sandbox.
+BACKUP and COPY commands support cloud URLs. A URL with the same scheme as a database on an object store inherits its endpoint, credentials and network settings, but not its bucket, nor its region unless the endpoint is custom (an Azure URL naming another account inherits nothing). Inherited credentials go only to the inherited endpoint: when the destination resolves to another endpoint (one named in its options or its environment), they are dropped and the destination's own are used. Other URLs, and URLs from a local database, are configured from the environment. `BACKUP TO <url> WITH {…}` takes raw object-store options for the destination (string, number or boolean values), applied over the inherited ones; they are checked as storage options are (a key that is neither an `object_store` option of the provider nor a Lance storage option is refused, and `lance.<key>` passes `<key>` to Lance unchecked). A local destination takes no options: `WITH {…}` there is refused. Local paths and `file://` URIs are checked against the file sandbox.
 
 ```cypher
 // Backup to S3
@@ -693,7 +806,7 @@ COPY Person TO 'gs://export-bucket/people.parquet'
 ### Example
 
 ```bash
-export RUST_LOG=uni_db=info,lance=warn
+export RUST_LOG=uni_db=info,uni_store=info,uni_query=info,lance=warn
 ```
 
 ---
@@ -722,7 +835,7 @@ Configuration file support is planned, but the schema is **TBD**. Do not rely on
 
 ### Schema JSON Format
 
-**Important:** The schema JSON format used by `uni` requires internal metadata fields (`created_at`, `state`, `added_in`) for correct deserialization, even though they are often managed automatically by the system. When manually creating a schema file, you must include these fields.
+The metadata fields `created_at` (labels), `state` (labels, edge types, properties) and `added_in` (properties) are optional: a missing `created_at` defaults to the load time, `state` to `"Active"` and `added_in` to `1`. The example shows them for completeness.
 
 ```json
 {
@@ -794,10 +907,9 @@ Configuration file support is planned, but the schema is **TBD**. Do not rely on
       "label": "Paper",
       "property": "embedding",
       "index_type": {
-        "Hnsw": {
+        "HnswSq": {
           "m": 32,
-          "ef_construction": 200,
-          "ef_search": 50
+          "ef_construction": 200
         }
       },
       "metric": "Cosine"
@@ -811,9 +923,9 @@ Configuration file support is planned, but the schema is **TBD**. Do not rely on
     },
     {
       "type": "Scalar",
-      "name": "composite_venue_year",
+      "name": "paper_venue",
       "label": "Paper",
-      "properties": ["venue", "year"],
+      "properties": ["venue"],
       "index_type": "BTree"
     }
   ]
@@ -821,29 +933,33 @@ Configuration file support is planned, but the schema is **TBD**. Do not rely on
 ```
 
 **Note on Case Sensitivity:**
-The JSON schema parser is generally case-sensitive for enum values. Use PascalCase for types (e.g., `Vector`, `Scalar`, `BTree`, `Hnsw`, `Active`) as shown in the example above.
+The JSON schema parser is generally case-sensitive for enum values. Use PascalCase for types (e.g., `Vector`, `Scalar`, `BTree`, `HnswSq`, `Active`) as shown in the example above. The vector `index_type` variants are `Flat`, `IvfFlat`, `IvfPq`, `IvfSq`, `IvfRq`, `HnswFlat`, `HnswSq`, `HnswPq` and `Muvera`; query-time `ef_search` is not part of the stored index definition.
 
 ### Data Types
 
-| Type | JSON Name | Description |
+| Type | JSON `type` value | Description |
 |------|-----------|-------------|
-| Boolean | `Bool` | true/false |
-| 32-bit integer | `Int32` | -2³¹ to 2³¹-1 |
-| 64-bit integer | `Int64` | -2⁶³ to 2⁶³-1 |
-| 32-bit float | `Float32` | IEEE 754 single |
-| 64-bit float | `Float64` | IEEE 754 double |
-| String | `String` | UTF-8 text |
-| Vector | `Vector` | Float32 array (requires `dimensions`) |
-| Timestamp | `Timestamp` | UTC datetime |
-| Date | `Date` | Calendar date |
-| Time | `Time` | Time of day |
-| DateTime | `DateTime` | UTC datetime |
-| Duration | `Duration` | Time interval |
-| JSON | `Json` | Semi-structured data |
-| Point | `Point` | Geographic / Cartesian point |
-| CRDT | `Crdt` | Conflict-free replicated data type |
-| List | `List` | Homogeneous list |
-| Map | `Map` | Key/value map |
+| Boolean | `"Bool"` | true/false |
+| 32-bit integer | `"Int32"` | -2³¹ to 2³¹-1 |
+| 64-bit integer | `"Int64"` | -2⁶³ to 2⁶³-1 |
+| 32-bit float | `"Float32"` | IEEE 754 single |
+| 64-bit float | `"Float64"` | IEEE 754 double |
+| String | `"String"` | UTF-8 text |
+| Bytes | `"Bytes"` | Raw byte buffer |
+| Vector | `{"Vector": {"dimensions": 768}}` | Float32 array |
+| Sparse vector | `{"SparseVector": {"dimensions": 30522}}` | Learned-sparse vector over a term space |
+| Binary vector | `{"BinaryVector": {"dimensions": 64}}` | Packed bits (`dimensions` = number of bytes) |
+| Timestamp | `"Timestamp"` | UTC datetime |
+| Date | `"Date"` | Calendar date |
+| Time | `"Time"` | Time of day |
+| DateTime | `"DateTime"` | UTC datetime |
+| Duration | `"Duration"` | Time interval |
+| Btic | `"Btic"` | Bounded temporal interval |
+| JSON | `"CypherValue"` | Semi-structured data (DDL `JSON`) |
+| Point | `{"Point": "Geographic"}` | Point; also `"Cartesian2D"`, `"Cartesian3D"` |
+| CRDT | `{"Crdt": "GCounter"}` | CRDT; also `GSet`, `ORSet`, `LWWRegister`, `LWWMap`, `Rga`, `VectorClock`, `VCRegister` |
+| List | `{"List": "String"}` | Homogeneous list of the inner type |
+| Map | `{"Map": ["String", "Int64"]}` | Key/value map (key type, value type) |
 
 ---
 

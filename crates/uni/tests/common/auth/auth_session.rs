@@ -102,3 +102,23 @@ async fn unknown_scheme_returns_authentication_failed() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The credential and principal types `session_with_credentials` and
+/// `Session::principal` take and return are reachable from `uni_db` itself, so
+/// an embedder needs no direct `uni-plugin` dependency to authenticate.
+#[tokio::test]
+async fn credentials_and_principal_are_reexported_from_uni_db() -> anyhow::Result<()> {
+    let db = Uni::in_memory().build().await?;
+    register_provider(&db)?;
+
+    let creds: uni_db::Credentials = uni_db::Credentials::Basic {
+        username: "alice".to_owned(),
+        password: "open-sesame".to_owned(),
+    };
+    let session = db.session_with_credentials(creds)?;
+    let principal: &uni_db::Principal = session
+        .principal()
+        .expect("an authenticated session carries its principal");
+    assert_eq!(principal.id, "alice");
+    Ok(())
+}

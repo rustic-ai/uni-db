@@ -17,7 +17,7 @@ async fn setup_schema() -> (SchemaManager, tempfile::TempDir) {
 
 /// Build a QueryPlanner from a SchemaManager.
 fn planner_from(schema_manager: &SchemaManager) -> QueryPlanner {
-    QueryPlanner::new(schema_manager.schema())
+    uni_query::PlannerEnv::detached(schema_manager.schema()).planner()
 }
 
 /// Assert that planning the given Cypher query fails with an error containing `expected_code`.
@@ -48,7 +48,7 @@ async fn test_planner_missing_label() {
         .await
         .unwrap(); // No labels added
     let schema = schema_manager.schema();
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
 
     let sql = "MATCH (n:NonExistent) RETURN n";
     let ast = uni_cypher::parse(sql).unwrap();
@@ -79,7 +79,7 @@ async fn test_planner_missing_edge_type() {
     schema_manager.save().await.unwrap();
 
     let schema = schema_manager.schema();
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
 
     let sql = "MATCH (n:Person)-[:MISSING]->(m) RETURN n";
     let ast = uni_cypher::parse(sql).unwrap();
@@ -100,7 +100,7 @@ async fn test_planner_create_missing_label() {
     let path = dir.path().join("schema.json");
     let schema_manager = SchemaManager::load(&path).await.unwrap();
     let schema = schema_manager.schema();
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
 
     let sql = "CREATE (n:NewThing {id: 1})";
     let ast = uni_cypher::parse(sql).unwrap();
@@ -118,7 +118,7 @@ async fn test_planner_ambiguous_merge() {
     schema_manager.add_label("Person").unwrap();
     schema_manager.save().await.unwrap();
     let schema = schema_manager.schema();
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
 
     // MERGE without label on node
     let sql = "MERGE (n {id: 1})";
@@ -146,7 +146,7 @@ async fn test_planner_vector_search_validation() {
     schema_manager.save().await.unwrap();
 
     let schema = schema_manager.schema();
-    let planner = QueryPlanner::new(schema);
+    let planner = uni_query::PlannerEnv::detached(schema).planner();
 
     // Vector search call with invalid label
     // NOTE: Dotted function names (uni.vector.query) are not yet supported in LALRPOP parser

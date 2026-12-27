@@ -59,7 +59,7 @@ pub async fn build_fork_local_index(
     // for the per-label dataset. Physical path resolution belongs to the
     // `ForkBranching` implementation, which is why only the logical table
     // name appears here.
-    let dataset_name = format!("vertices_{label}");
+    let dataset_name = crate::backend::table_names::vertex_table_name(label);
     let lookup_branch = || -> Result<String> {
         scope.branch_for(&dataset_name).ok_or_else(|| {
             anyhow::anyhow!(

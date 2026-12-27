@@ -29,6 +29,10 @@ use extism_pdk::*;
 /// per-invoke-freshness test observes.
 static mut COUNTER: u64 = 0;
 
+/// Return code for a failed call. Codes `0..=0xFF` are reserved for the
+/// framework; plugin codes start at `0x100`.
+const GUEST_ERROR: i32 = 0x101;
+
 /// Increment `COUNTER` and return its new value.
 fn bump_counter() -> u64 {
     // SAFETY: an extism plugin instance is single-threaded, so there is
@@ -86,7 +90,8 @@ pub fn register(_: ()) -> FnResult<String> {
 #[plugin_fn]
 pub fn invoke_ai_example_stateful_bump(_input: Vec<u8>) -> FnResult<Vec<u8>> {
     let n = bump_counter();
-    let out = encode_scalar_f64(n as f64).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+    let out =
+        encode_scalar_f64(n as f64).map_err(|e| WithReturnCode::new(Error::msg(e), GUEST_ERROR))?;
     Ok(out)
 }
 

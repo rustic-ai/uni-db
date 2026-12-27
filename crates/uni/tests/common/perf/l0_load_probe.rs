@@ -141,7 +141,11 @@ async fn run_variant(variant: &str, n: usize) -> Result<()> {
                 let name: String = o.operator.chars().take(60).collect();
                 format!(
                     "[{}={}r ih{:?} {}ms]",
-                    name, o.actual_rows, o.index_hits, o.time_ms
+                    name,
+                    o.actual_rows
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                    o.index_hits,
+                    o.time_ms.unwrap_or(f64::NAN)
                 )
             })
             .collect();
@@ -173,7 +177,11 @@ async fn run_variant(variant: &str, n: usize) -> Result<()> {
                 let name: String = o.operator.chars().take(40).collect();
                 format!(
                     "[{}={}r ih{:?} {:.2}ms]",
-                    name, o.actual_rows, o.index_hits, o.time_ms
+                    name,
+                    o.actual_rows
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                    o.index_hits,
+                    o.time_ms.unwrap_or(f64::NAN)
                 )
             })
             .collect();
@@ -233,7 +241,11 @@ async fn run_variant(variant: &str, n: usize) -> Result<()> {
                 let name: String = o.operator.chars().take(40).collect();
                 format!(
                     "[{}={}r ih{:?} {}ms]",
-                    name, o.actual_rows, o.index_hits, o.time_ms
+                    name,
+                    o.actual_rows
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                    o.index_hits,
+                    o.time_ms.unwrap_or(f64::NAN)
                 )
             })
             .collect();

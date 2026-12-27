@@ -31,13 +31,17 @@ async fn setup_doc_db() -> Result<(Uni, tempfile::TempDir)> {
     Ok((db, temp_dir))
 }
 
-async fn bulk_load_docs(db: &Uni, defer: bool) -> Result<(u64, Vec<String>)> {
+/// Bulk-load 50 docs. `defer` sets both defer flags; `None` leaves them at
+/// their default (indexes rebuilt at commit).
+async fn bulk_load_docs(db: &Uni, defer: Option<bool>) -> Result<(u64, Vec<String>)> {
     let tx = db.session().tx().await?;
-    let mut bulk = tx
-        .bulk_writer()
-        .defer_vector_indexes(defer)
-        .defer_scalar_indexes(defer)
-        .build()?;
+    let mut builder = tx.bulk_writer();
+    if let Some(defer) = defer {
+        builder = builder
+            .defer_vector_indexes(defer)
+            .defer_scalar_indexes(defer);
+    }
+    let mut bulk = builder.build()?;
     let mut props = Vec::new();
     for i in 0..50 {
         let mut p: HashMap<String, Value> = HashMap::new();
@@ -64,7 +68,7 @@ async fn bulk_load_docs(db: &Uni, defer: bool) -> Result<(u64, Vec<String>)> {
 #[tokio::test]
 async fn bulk_both_defer_false_skips_user_index_build() -> Result<()> {
     let (db, _temp) = setup_doc_db().await?;
-    let (rebuilt, idx_names) = bulk_load_docs(&db, false).await?;
+    let (rebuilt, idx_names) = bulk_load_docs(&db, Some(false)).await?;
     eprintln!("[both-defer-false] indexes_rebuilt={rebuilt} physical_indexes={idx_names:?}");
 
     // FIXED (bulk.rs): user indexes are built at commit regardless of the defer
@@ -79,13 +83,14 @@ async fn bulk_both_defer_false_skips_user_index_build() -> Result<()> {
     Ok(())
 }
 
-/// Control: the DEFAULT config (both defer flags = true) DOES rebuild the
-/// touched label's indexes at commit — proving the flags, not the data, cause
-/// the skip.
+/// Control: the DEFAULT config (neither defer flag set) rebuilds the touched
+/// label's indexes at commit. (`defer_*_indexes(true)` now schedules them on
+/// the background worker instead; it used to be ignored without
+/// `async_indexes`, which this control relied on.)
 #[tokio::test]
 async fn bulk_default_defer_rebuilds_index_control() -> Result<()> {
     let (db, _temp) = setup_doc_db().await?;
-    let (rebuilt, idx_names) = bulk_load_docs(&db, true).await?;
+    let (rebuilt, idx_names) = bulk_load_docs(&db, None).await?;
     eprintln!("[default-defer-true] indexes_rebuilt={rebuilt} physical_indexes={idx_names:?}");
 
     assert!(

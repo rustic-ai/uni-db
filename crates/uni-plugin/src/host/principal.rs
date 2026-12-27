@@ -34,10 +34,9 @@ tokio::task_local! {
     /// calling `plugin.invoke(ctx, ...)`.
     ///
     /// Propagates across `.await` points within the same task tree;
-    /// does NOT propagate across `tokio::spawn`. The synthetic
-    /// procedure body bridge (`block_in_place` + `Handle::block_on`)
-    /// stays on the same task so the principal remains visible to
-    /// any nested `execute_inner_query` calls.
+    /// does NOT propagate across `tokio::spawn`. A declared procedure's
+    /// body runs in the caller's poll, so the principal remains visible
+    /// to any nested `execute_inner_query` calls.
     pub static CURRENT_PRINCIPAL: Arc<Principal>;
 }
 

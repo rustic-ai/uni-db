@@ -14,6 +14,8 @@ Mirrors the Rust integration tests in
 
 from __future__ import annotations
 
+import pytest
+
 import uni_db
 
 
@@ -230,7 +232,6 @@ def test_promote_with_options_reports_new_fields():
     # New M4/M5 counters are accessible.
     assert report.vertices_updated == 0
     assert report.vertices_skipped_no_op == 0
-    assert report.vertices_inserted_unverified == 0
     assert report.vertices_deleted == 0
     assert report.vertices_conflicting == 0
 
@@ -318,3 +319,50 @@ def test_promote_report_has_no_vertices_skipped_no_uid():
     del fork
     report = db.promote_from_fork("p", [uni_db.PromotePattern.label("Person")])
     assert not hasattr(report, "vertices_skipped_no_uid")
+
+
+def test_promote_that_cannot_check_primary_applies_nothing(tmp_path):
+    """A failed lookup stops the promote with a typed error; a retry works."""
+    db = uni_db.Uni.open(str(tmp_path / "db"))
+    session = _seed_person_schema(db)
+    db.schema().label("City").property("name", "string").apply()
+    fork = session.fork("work").build()
+    # A City, so that the fork's flush leaves the index of Person alone.
+    tx = fork.tx()
+    tx.execute("CREATE (:City {name: 'Oslo'})")
+    tx.commit()
+    del tx, fork
+
+    def names():
+        rows = db.session().query("MATCH (n) RETURN n.name AS name")
+        return sorted(row["name"] for row in rows)
+
+    index = next(tmp_path.rglob("uni_id_to_vid/Person/index.lance/_versions"))
+    manifests = {p: p.read_bytes() for p in index.glob("*.manifest")}
+    assert manifests
+    patterns = [uni_db.PromotePattern.label(label) for label in ("City", "Person")]
+    for path in manifests:
+        path.write_bytes(b"not a manifest")
+    try:
+        with pytest.raises(uni_db.UniForkLifecycleError) as raised:
+            db.promote_from_fork("work", patterns)
+    finally:
+        for path, data in manifests.items():
+            path.write_bytes(data)
+    assert raised.value.stage == "promote_lookup"
+    assert raised.value.name == "work"
+    assert names() == ["Alice"]
+
+    report = db.promote_from_fork("work", patterns)
+    assert report.vertices_inserted == 1
+    assert names() == ["Alice", "Oslo"]
+
+
+def test_promote_report_has_no_unverified_counters():
+    """Nothing is promoted unchecked any more, so nothing counts such rows."""
+    db = _make_db()
+    _seed_person_schema(db)
+    fork = db.session().fork("p").build()
+    del fork
+    report = db.promote_from_fork("p", [uni_db.PromotePattern.label("Person")])
+    assert not [name for name in dir(report) if name.endswith("_unverified")]

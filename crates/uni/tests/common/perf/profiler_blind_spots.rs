@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
+use uni_common::core::schema::IndexStatus;
 use uni_db::locy::LocyConfig;
 use uni_db::{Uni, UniConfig, Value};
 
@@ -182,6 +183,124 @@ async fn vlp_property_map_reads_only_the_reachable_region() -> Result<()> {
              vertices (plus the anchor and the {target_matches} matched endpoints) \
              and report them in rows_scanned"
         );
+    }
+    Ok(())
+}
+
+/// A lookup reads only its rows whatever state the property's index is in.
+///
+/// The planner handed `n.uid = 'u0'` to the storage scan only while the
+/// catalog called the index `Online`. From the moment a rebuild, or a build
+/// that failed, took it out of that state, every lookup read the whole label:
+/// `vlp_property_map_reads_only_the_reachable_region` saw it now and then on a
+/// slow machine, as an anchor read of `n` rows. The filter names the column,
+/// not the index, so it holds in every state; a row the index does not cover
+/// is found too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_reads_its_rows_while_the_index_is_rebuilt() -> Result<()> {
+    const N: usize = 200;
+    let db = flushed_graph(N).await?;
+    // Stored by a later flush, so the index as built does not cover it.
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:N {uid: 'later', x: 1000})").await?;
+    tx.commit().await?;
+    db.flush().await?;
+
+    for status in [
+        IndexStatus::Online,
+        IndexStatus::Stale,
+        IndexStatus::Building,
+    ] {
+        db.schema_manager()
+            .update_index_metadata("idx_n_uid", |m| m.status = status.clone())?;
+        for (predicate, matches) in [
+            ("n.uid = 'u0'", 1),
+            ("n.uid = 'later'", 1),
+            ("n.uid = 'nobody'", 0),
+            ("n.uid IN ['u1', 'later', 'nobody']", 2),
+            ("n.uid STARTS WITH 'late'", 1),
+        ] {
+            let q = format!("MATCH (n:N) WHERE {predicate} RETURN count(*) AS c");
+            let (count, rows, _) = profiled(&db, &q).await?;
+            assert_eq!(count, matches, "{status:?}: {predicate}");
+            assert_eq!(rows as i64, matches, "{status:?}: {predicate} read {rows}");
+        }
+    }
+    Ok(())
+}
+
+/// An index out of `Online` hides no row and shows none that is gone.
+///
+/// The filter is handed to storage in every state, where the index as built
+/// answers for the rows it covers. What it says must then be corrected for
+/// rows that a later flush updated or deleted, for rows still in memory, and
+/// after a compaction has moved the rows it points to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_being_rebuilt_neither_hides_nor_revives_a_row() -> Result<()> {
+    let db = flushed_graph(200).await?;
+    let write = |statements: &'static [&'static str]| {
+        let db = &db;
+        async move {
+            let tx = db.session().tx().await?;
+            for statement in statements {
+                tx.execute(statement).await?;
+            }
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    };
+    write(&[
+        "MATCH (n:N {uid: 'u1'}) SET n.uid = 'moved'",
+        "MATCH (n:N {uid: 'u2'}) DETACH DELETE n",
+        "CREATE (:N {uid: 'later', x: 1000})",
+    ])
+    .await?;
+    db.flush().await?;
+    write(&[
+        "MATCH (n:N {uid: 'u3'}) SET n.uid = 'staged'",
+        "MATCH (n:N {uid: 'u4'}) DETACH DELETE n",
+        "CREATE (:N {uid: 'fresh', x: 1001})",
+    ])
+    .await?;
+
+    for compacted in [false, true] {
+        if compacted {
+            db.compaction().compact("N").await?;
+        }
+        for status in [
+            IndexStatus::Online,
+            IndexStatus::Stale,
+            IndexStatus::Building,
+        ] {
+            db.schema_manager()
+                .update_index_metadata("idx_n_uid", |m| m.status = status.clone())?;
+            for (predicate, matches) in [
+                ("n.uid = 'u0'", 1),
+                ("n.uid = 'u1'", 0),
+                ("n.uid = 'moved'", 1),
+                ("n.uid = 'u2'", 0),
+                ("n.uid = 'later'", 1),
+                ("n.uid = 'u3'", 0),
+                ("n.uid = 'staged'", 1),
+                ("n.uid = 'u4'", 0),
+                ("n.uid = 'fresh'", 1),
+                (
+                    "n.uid IN ['u0', 'u1', 'u2', 'u3', 'u4', 'moved', 'staged']",
+                    3,
+                ),
+                ("n.uid STARTS WITH 'u'", 196),
+                ("n.uid >= 'u0'", 196),
+                ("n.uid IS NOT NULL", 200),
+                ("n.uid IS NULL", 0),
+            ] {
+                let q = format!("MATCH (n:N) WHERE {predicate} RETURN count(*) AS c");
+                let (count, ..) = profiled(&db, &q).await?;
+                assert_eq!(
+                    count, matches,
+                    "compacted={compacted} {status:?}: {predicate}"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -385,7 +504,9 @@ fn op_rows(rule: &uni_db::locy::LocyRuleProfile, op: &str) -> (usize, usize) {
         .iter()
         .flat_map(|it| it.operators.iter())
         .filter(|o| o.operator == op)
-        .fold((0, 0), |(rows, n), o| (rows + o.actual_rows, n + 1))
+        .fold((0, 0), |(rows, n), o| {
+            (rows + o.actual_rows.expect("operator rows measured"), n + 1)
+        })
 }
 
 /// IS NOT and the fact dedup appear as operators in the Locy profile tree.
@@ -498,11 +619,15 @@ async fn cypher_profile_reports_planning() -> Result<()> {
             "profile() left QueryMetrics::plan_time at zero"
         );
 
+        // The `m.x >= n.x` comparison reads the outer row beyond identity,
+        // so decorrelation declines it and the body stays per row: this
+        // measures the per-row counting, not the join (which plans once; see
+        // `bugs::decorrelation_differential`).
         let (result, profile) = db
             .session()
             .query_with(
-                "MATCH (n:N) CALL { WITH n MATCH (n)-[:R]->(m:M) RETURN count(m) AS k } \
-                 RETURN sum(k) AS c",
+                "MATCH (n:N) CALL { WITH n MATCH (n)-[:R]->(m:M) WHERE m.x >= n.x \
+                 RETURN count(m) AS k } RETURN sum(k) AS c",
             )
             .profile()
             .await?;

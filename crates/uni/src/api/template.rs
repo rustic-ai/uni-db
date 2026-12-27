@@ -102,7 +102,13 @@ impl SessionTemplateBuilder {
     /// Rules are compiled eagerly so that `create()` only needs a cheap clone.
     pub fn rules(mut self, program: &str) -> Result<Self> {
         let temp_registry = Arc::new(std::sync::RwLock::new(self.rule_registry.clone()));
-        impl_locy::register_rules_on_registry(&temp_registry, program, &self.db.plugin_registry)?;
+        // A template's rules are compiled against the instance registry: the
+        // sessions it creates start with empty registries of their own.
+        let plugins = uni_query::PluginContext {
+            instance: Some(Arc::clone(&self.db.plugin_registry)),
+            ..Default::default()
+        };
+        impl_locy::register_rules_on_registry(&temp_registry, program, &plugins)?;
         self.rule_registry = temp_registry.read().unwrap().clone();
         Ok(self)
     }
@@ -114,12 +120,21 @@ impl SessionTemplateBuilder {
     }
 
     /// Set the default query timeout for sessions created from this template.
+    ///
+    /// It replaces `UniConfig::query_timeout` for every statement those
+    /// sessions run: `query`, `run`, `query_with`, `locy` / `locy_with` (as
+    /// the evaluation timeout when none is set), statements in their
+    /// transactions, prepared queries and Locy programs, and profiles. An
+    /// explicit `.timeout(..)` on a builder wins over it.
     pub fn query_timeout(mut self, duration: Duration) -> Self {
         self.query_timeout = Some(duration);
         self
     }
 
     /// Set the default transaction timeout for sessions created from this template.
+    ///
+    /// It applies to every transaction those sessions begin: `tx()`,
+    /// `scratch()` and `tx_with()` without its own `.timeout(..)`.
     pub fn transaction_timeout(mut self, duration: Duration) -> Self {
         self.transaction_timeout = Some(duration);
         self

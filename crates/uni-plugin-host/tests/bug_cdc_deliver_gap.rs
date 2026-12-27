@@ -111,6 +111,7 @@ fn commit(version: u64) -> Arc<CommitNotification> {
         cdc_active: true,
         mutation_stream: None,
         dropped_before: 0,
+        redacted: false,
     })
 }
 

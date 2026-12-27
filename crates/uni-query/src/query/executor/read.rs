@@ -2,49 +2,28 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::query::WINDOW_FUNCTIONS;
-use crate::query::datetime::{classify_temporal, eval_datetime_function, parse_datetime_utc};
-use crate::query::expr_eval::{
-    eval_binary_op, eval_in_op, eval_scalar_function, eval_vector_similarity,
-};
-use crate::query::planner::{LogicalPlan, QueryPlanner};
+use crate::query::planner::LogicalPlan;
 use crate::types::Value;
 use anyhow::{Result, anyhow};
 
-/// Convert a `Value` to `chrono::DateTime<Utc>`, handling both `Value::Temporal` and `Value::String`.
-fn value_to_datetime_utc(val: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    match val {
-        Value::Temporal(tv) => {
-            use uni_common::TemporalValue;
-            match tv {
-                TemporalValue::DateTime {
-                    nanos_since_epoch, ..
-                }
-                | TemporalValue::LocalDateTime {
-                    nanos_since_epoch, ..
-                } => Some(chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch)),
-                TemporalValue::Date { days_since_epoch } => {
-                    chrono::DateTime::from_timestamp(*days_since_epoch as i64 * 86400, 0)
-                }
-                _ => None,
-            }
-        }
-        Value::String(s) => parse_datetime_utc(s).ok(),
-        _ => None,
-    }
-}
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use metrics;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
+use uni_common::arrow_value::{CellType, cell_to_value};
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{ConstraintTarget, ConstraintType, DataType, SchemaManager};
+use uni_common::core::names::plan_as_written;
+use uni_common::core::schema::{ConstraintTarget, ConstraintType};
+use uni_common::semantics::{order_key, push_key, push_text_key, truth};
 use uni_cypher::ast::{
-    BinaryOp, ConstraintTarget as AstConstraintTarget, Expr, MapProjectionItem, Quantifier,
-    ShowConstraints, UnaryOp,
+    AlterAction, AlterEdgeType, AlterLabel, ConstraintTarget as AstConstraintTarget, Expr,
+    ShowConstraints,
 };
+use uni_query_functions::row_eval::{self, RowEnv};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -52,6 +31,7 @@ use uni_store::storage::arrow_convert;
 
 // DataFusion engine imports
 use crate::query::df_graph::L0Context;
+use crate::query::df_graph::mutation_common::{flattened_value, is_binding};
 use crate::query::df_planner::HybridPhysicalPlanner;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::prelude::SessionContext;
@@ -60,88 +40,47 @@ use parking_lot::RwLock as SyncRwLock;
 use arrow_array::RecordBatch;
 
 use super::core::*;
+use super::evaluate::Scope;
 
-/// Number of system fields on an edge map: `_eid`, `_src`, `_dst`, `_type`, `_type_name`.
-const EDGE_SYSTEM_FIELD_COUNT: usize = 5;
-/// Number of system fields on a vertex map: `_vid`, `_label`, `_uid`.
-const VERTEX_SYSTEM_FIELD_COUNT: usize = 3;
+/// The row a window function's operands are evaluated for.
+struct WindowRow<'a> {
+    executor: &'a Executor,
+    row: &'a HashMap<String, Value>,
+    params: &'a uni_common::Params,
+}
 
-/// Hydrate an entity map (vertex or edge) with properties if not already loaded.
-///
-/// This is the fallback for pushdown hydration - if the entity only has system fields
-/// (indicating pushdown didn't load properties), we load all properties here.
-///
-/// System field counts:
-/// - Edge: 5 fields (_eid, _src, _dst, _type, _type_name)
-/// - Vertex: 3 fields (_vid, _label, _uid)
-async fn hydrate_entity_if_needed(
-    map: &mut HashMap<String, Value>,
-    prop_manager: &PropertyManager,
-    ctx: Option<&QueryContext>,
-) {
-    // Which kind of entity this is, and its id, asked once. Reading `_eid` and
-    // `_vid` as integers meant a map spelling its id `_id`, or carrying the
-    // serde form `"Vid(7)"`, was hydrated as neither — so `n.prop` came back
-    // NULL after a pushdown that emitted only the system fields (#234).
-    let entity = uni_common::value::entity_ref_from_map(map);
-
-    // An ephemeral entity (`uni.create.vNode` / `vEdge`) has no stored row:
-    // whatever it carries is all there is, so there is nothing to hydrate.
-    match entity {
-        Some(uni_common::value::EntityRef::Vertex(vid)) if vid.is_ephemeral() => return,
-        Some(uni_common::value::EntityRef::Edge(eid)) if eid.is_ephemeral() => return,
-        _ => {}
+impl RowEnv for WindowRow<'_> {
+    fn variable(&self, name: &str) -> Result<Cow<'_, Value>> {
+        if let Some(value) = self.row.get(name) {
+            return Ok(Cow::Borrowed(value));
+        }
+        match self.row.get(&format!("{name}._vid")) {
+            Some(Value::Null) => Ok(Cow::Owned(Value::Null)),
+            Some(_) => Ok(Cow::Owned(flattened_value(self.row, name))),
+            None => Err(anyhow!("Variable not found: {name}")),
+        }
     }
 
-    // Check for edge entity
-    if let Some(uni_common::value::EntityRef::Edge(eid)) = entity {
-        let eid_u64 = eid.as_u64();
-        if map.len() <= EDGE_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating edge {} at execution time",
-                eid_u64
-            );
-            if let Ok(Some(props)) = prop_manager
-                .get_all_edge_props_with_ctx(Eid::from(eid_u64), ctx)
-                .await
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: edge {} already has {} properties",
-                eid_u64,
-                map.len() - EDGE_SYSTEM_FIELD_COUNT
-            );
-        }
-        return;
+    fn parameter(&self, name: &str) -> Result<Cow<'_, Value>> {
+        self.params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
     }
 
-    // Check for vertex entity
-    if let Some(uni_common::value::EntityRef::Vertex(vid)) = entity {
-        let vid_u64 = vid.as_u64();
-        if map.len() <= VERTEX_SYSTEM_FIELD_COUNT {
-            tracing::debug!(
-                "Pushdown fallback: hydrating vertex {} at execution time",
-                vid_u64
-            );
-            if let Ok(Some(props)) = prop_manager
-                .get_all_vertex_props_with_ctx(Vid::from(vid_u64), ctx)
-                .await
-            {
-                for (key, value) in props {
-                    map.entry(key).or_insert(value);
-                }
-            }
-        } else {
-            tracing::trace!(
-                "Pushdown success: vertex {} already has {} properties",
-                vid_u64,
-                map.len() - VERTEX_SYSTEM_FIELD_COUNT
-            );
-        }
+    fn column(&self, variable: &str, property: &str) -> Result<Option<Cow<'_, Value>>> {
+        Ok(self
+            .row
+            .get(&format!("{variable}.{property}"))
+            .map(Cow::Borrowed))
+    }
+
+    fn edge_type_name(&self, id: u32) -> Option<String> {
+        self.executor.edge_type_name(id)
+    }
+
+    fn other_function(&self, name: &str, args: &[&Value]) -> Option<Result<Value>> {
+        self.executor.other_function(name, args)
     }
 }
 
@@ -168,73 +107,21 @@ fn promote_vid_placeholder(row: &mut HashMap<String, Value>, var: &str) {
     }
 
     // Replace the VID-string placeholder with the constructed Map
-    row.insert(var.to_string(), Value::Map(map));
+    row.insert(var.to_string(), Value::Map(map).canonical_entity());
 }
 
-/// Merge the helper system columns (`var._vid`, `var._labels`, `var._eid`,
-/// `var._type`) and remaining USER property columns (`var.<prop>`) into the
-/// bare `Map` variable, removing the dotted helper columns from `row`.
+/// Removes the helper columns of `var` (`var._vid`, `var._labels`, ...), which
+/// repeat what its value holds.
 ///
-/// Merging user properties keeps `RETURN var.prop` consistent after a
-/// unit-subquery SET refreshes the dotted columns: without it the (now stale)
-/// bare entity Struct from the outer scan would override the post-SET values.
-/// Internal helpers (`_all_props`, `_src_vid`, …) and `overflow_json` are
-/// dropped silently.
-fn merge_dotted_columns(row: &mut HashMap<String, Value>, var: &str) {
-    // Merge node system fields (_vid, _labels)
-    let vid_key = format!("{}._vid", var);
-    let labels_key = format!("{}._labels", var);
-
-    let vid_val = row.remove(&vid_key);
-    let labels_val = row.remove(&labels_key);
-
-    if let Some(Value::Map(map)) = row.get_mut(var) {
-        if let Some(v) = vid_val {
-            map.insert("_vid".to_string(), v);
-        }
-        if let Some(v) = labels_val {
-            map.insert("_labels".to_string(), v);
-        }
-    }
-
-    // Merge edge system fields (_eid, _type, _src_vid, _dst_vid).
-    // These are emitted as helper columns by the traverse exec.
-    // The structural projection already includes them in the struct,
-    // but we still need to remove the dotted helper columns.
-    let eid_key = format!("{}._eid", var);
-    let type_key = format!("{}._type", var);
-
-    let eid_val = row.remove(&eid_key);
-    let type_val = row.remove(&type_key);
-
-    if (eid_val.is_some() || type_val.is_some())
-        && let Some(Value::Map(map)) = row.get_mut(var)
-    {
-        if let Some(v) = eid_val {
-            map.entry("_eid".to_string()).or_insert(v);
-        }
-        if let Some(v) = type_val {
-            map.entry("_type".to_string()).or_insert(v);
-        }
-    }
-
-    // Drain remaining dotted columns, merging surviving USER properties.
-    let prefix = format!("{}.", var);
-    let dotted_keys: Vec<String> = row
-        .keys()
-        .filter(|k| k.starts_with(&prefix))
-        .cloned()
-        .collect();
-    for key in dotted_keys {
-        let prop_name = key[prefix.len()..].to_string();
-        let val = row.remove(&key);
-        if uni_common::core::schema::is_reserved_property_name(&prop_name) {
-            continue;
-        }
-        if let (Some(val), Some(Value::Map(map))) = (val, row.get_mut(var)) {
-            map.insert(prop_name, val);
-        }
-    }
+/// A property column stays: it is one the statement returns, as in
+/// `RETURN m.a, m`.
+fn drop_helper_columns(row: &mut HashMap<String, Value>, var: &str) {
+    row.retain(|column, _| {
+        column
+            .strip_prefix(var)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_none_or(|field| !uni_common::core::schema::is_reserved_property_name(field))
+    });
 }
 
 /// Print every physical plan to stderr when `UNI_DUMP_PHYSICAL` is set.
@@ -265,30 +152,110 @@ pub fn datafusion_session_config(
     }
 }
 
+/// The first part of `plan` that only the DataFusion engine runs.
+///
+/// The row executor's arms for these nodes are unreachable. `EXPLAIN` runs
+/// nothing, so what it plans is not looked at.
+fn datafusion_only_part(plan: &LogicalPlan) -> Option<&'static str> {
+    match plan {
+        LogicalPlan::Explain { .. } => None,
+        LogicalPlan::Set { .. }
+        | LogicalPlan::Remove { .. }
+        | LogicalPlan::Merge { .. }
+        | LogicalPlan::Create { .. }
+        | LogicalPlan::CreateBatch { .. }
+        | LogicalPlan::Delete { .. }
+        | LogicalPlan::Foreach { .. } => Some("a write clause"),
+        LogicalPlan::ShortestPath { .. } | LogicalPlan::AllShortestPaths { .. } => {
+            Some("a shortest-path pattern")
+        }
+        other => other.children().into_iter().find_map(datafusion_only_part),
+    }
+}
+
+/// Refuses a schema or administrative statement holding a part only the
+/// DataFusion engine runs, before any of it runs.
+///
+/// Such a statement goes to the row executor as a whole:
+/// `CREATE (…) WITH … CALL uni.schema.createLabel(…)` panicked.
+pub(super) fn check_fallback_support(plan: &LogicalPlan) -> Result<()> {
+    match datafusion_only_part(plan) {
+        None => Ok(()),
+        Some(part) => Err(anyhow!(
+            "a statement cannot combine {part} with a schema or administrative procedure; run \
+             them as separate statements"
+        )),
+    }
+}
+
+/// Whether `plan` itself, not one below it, changes the schema or an index
+/// while the state of the store stays as it is.
+///
+/// Renaming or dropping a property replaces the state, as a restore does, and
+/// waits for the changes this announces: it must not be one of them.
+fn changes_schema(plan: &LogicalPlan) -> bool {
+    if let LogicalPlan::AlterLabel(AlterLabel { action, .. })
+    | LogicalPlan::AlterEdgeType(AlterEdgeType { action, .. }) = plan
+    {
+        return !matches!(
+            action,
+            AlterAction::DropProperty(_) | AlterAction::RenameProperty { .. }
+        );
+    }
+    matches!(
+        plan,
+        LogicalPlan::CreateLabel(_)
+            | LogicalPlan::CreateEdgeType(_)
+            | LogicalPlan::DropLabel(_)
+            | LogicalPlan::DropEdgeType(_)
+            | LogicalPlan::CreateConstraint(_)
+            | LogicalPlan::DropConstraint(_)
+            | LogicalPlan::CreateVectorIndex { .. }
+            | LogicalPlan::CreateSparseIndex { .. }
+            | LogicalPlan::CreateInvertedIndex { .. }
+            | LogicalPlan::CreateFullTextIndex { .. }
+            | LogicalPlan::CreateScalarIndex { .. }
+            | LogicalPlan::CreateJsonFtsIndex { .. }
+            | LogicalPlan::DropIndex { .. }
+    )
+}
+
+/// The type error of a value standing where a node or relationship belongs.
+pub(crate) fn not_an_entity(name: &str, expected: &str, val: &Value) -> anyhow::Error {
+    anyhow::Error::from(uni_common::UniError::Type {
+        expected: format!("{expected} bound to '{name}'"),
+        actual: super::write::value_type_name(val).to_owned(),
+    })
+}
+
 impl Executor {
-    /// The VID a value denotes, as an entity or as a raw id.
+    /// The id of the node `val` is, `None` when it is null.
     ///
-    /// This is the write path's lenient reader — `SET`, `DELETE` and the
-    /// importers all accept an id where an entity would do — so it delegates to
-    /// [`uni_common::Value::coerce_vid`] rather than the narrow
-    /// `entity_vid`. It is the only one of the five former hand-rolled
-    /// extractors that reports a failure instead of returning `None`, and that
-    /// is kept: a write that cannot identify its target must not proceed
-    /// silently.
-    pub(crate) fn vid_from_value(val: &Value) -> Result<Vid> {
-        val.coerce_vid()
-            .ok_or_else(|| anyhow!("Invalid Vid format: {:?}", val))
+    /// Only a node the engine produced is one: a map spelling `_vid` and
+    /// `_labels`, an integer or a numeric string is a value of its writer's.
+    /// Reading those as nodes let a statement write to, and learn about, a
+    /// vertex it never matched. `name` is the variable, for the message.
+    ///
+    /// # Errors
+    ///
+    /// Returns a type error for a value that is neither a node nor null.
+    pub(crate) fn bound_node(name: &str, val: &Value) -> Result<Option<Vid>> {
+        match val {
+            Value::Node(node) => Ok(Some(node.vid)),
+            Value::Null => Ok(None),
+            other => Err(not_an_entity(name, "a node", other)),
+        }
     }
 
     /// Find a node value in the row by VID.
     ///
-    /// Scans all values in the row, looking for a node (Map or Node) whose VID
+    /// Scans all values in the row, looking for a node whose VID
     /// matches the target. Returns the full node value if found, or a bare
     /// `Value::Node` carrying just the identity as fallback.
-    fn find_node_by_vid(row: &HashMap<String, Value>, target_vid: Vid) -> Value {
-        for val in row.values() {
-            if let Ok(vid) = Self::vid_from_value(val)
-                && vid == target_vid
+    pub(super) fn find_node_by_vid(scope: Scope<'_>, target_vid: Vid) -> Value {
+        for val in scope.values() {
+            if let Value::Node(node) = val
+                && node.vid == target_vid
             {
                 return val.clone();
             }
@@ -308,7 +275,7 @@ impl Executor {
     pub async fn create_datafusion_planner(
         &self,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Arc<SyncRwLock<SessionContext>>,
         HybridPhysicalPlanner,
@@ -346,8 +313,7 @@ impl Executor {
         };
 
         // Two-mode session construction (hot/cold template path, main)
-        // fused with plugin-framework scalar/optimizer registration
-        // (plugin-fw).
+        // fused with plugin-framework scalar registration (plugin-fw).
         //
         // Hot path: clone the pre-built `df_session_template` — an O(1)
         // Arc bump on the inner `SessionState`. Skips the ~140 µs cost of
@@ -356,13 +322,12 @@ impl Executor {
         // `Uni::build` → `register_cypher_udfs`), so it is ONLY safe to
         // reuse when this query needs no per-query dynamic registration:
         //   - no legacy `CustomFunctionRegistry` scalars,
-        //   - no plugin-registered optimizer rules,
         //   - no host-level plugin scalars (`Uni::load_*_plugin`),
         //   - no session-scoped plugin scalars.
         //
-        // Cold path: construct a fresh, isolated `SessionContext` (folding
-        // in any plugin optimizer rules) and register the dynamic scalar
-        // sets so they do not leak into the shared template.
+        // Cold path: construct a fresh, isolated `SessionContext` and
+        // register the dynamic scalar sets so they do not leak into the
+        // shared template.
         let has_custom_udfs = self
             .custom_function_registry
             .as_ref()
@@ -371,19 +336,10 @@ impl Executor {
             .procedure_registry
             .as_ref()
             .and_then(|pr| pr.plugin_registry());
-        // Optimizer rules come from the host plugin registry (the legacy
-        // `CustomFunctionRegistry` only ever carried scalar fns). When no
-        // host registry is attached, there are no plugin optimizer rules.
-        let optimizer_providers = host_plugin_registry
-            .as_ref()
-            .map(|pr| pr.optimizer_rules())
-            .unwrap_or_default();
         let session_local_registry =
             crate::query::df_udfs_plugin::current_session_plugin_registry();
-        let needs_dynamic_registration = has_custom_udfs
-            || !optimizer_providers.is_empty()
-            || host_plugin_registry.is_some()
-            || session_local_registry.is_some();
+        let needs_dynamic_registration =
+            has_custom_udfs || host_plugin_registry.is_some() || session_local_registry.is_some();
 
         // `max_query_memory` reaches DataFusion here, as a memory pool on the
         // runtime environment. The pool cannot be swapped onto an existing
@@ -410,100 +366,44 @@ impl Executor {
                 .build();
             SessionContext::new_with_state(state)
         } else {
-            // Cold path: build a fresh session, optionally with any
-            // plugin-registered optimizer rules folded in.
-            //
-            // M5h: build a `SessionContext` that includes any
-            // plugin-registered optimizer rules. The rule chain is
-            // snapshotted at session-construction time; reload discipline
-            // is M10's problem.
-            let session = if optimizer_providers.is_empty() {
-                SessionContext::new_with_config_rt(
-                    datafusion_session_config(&self.config),
-                    Arc::clone(&df_runtime),
-                )
-            } else {
-                use datafusion::execution::session_state::SessionStateBuilder;
-                use uni_plugin::traits::operator::OptimizerPhase;
-                let mut builder = SessionStateBuilder::new()
-                    .with_config(datafusion_session_config(&self.config))
-                    .with_default_features()
-                    .with_runtime_env(Arc::clone(&df_runtime));
-                for provider in optimizer_providers.iter() {
-                    match provider.phase() {
-                        OptimizerPhase::Logical => {
-                            builder = builder.with_optimizer_rule(provider.rule());
-                        }
-                        OptimizerPhase::Physical => {
-                            if let Some(rule) = provider.physical_rule() {
-                                builder = builder.with_physical_optimizer_rule(rule);
-                            } else {
-                                tracing::debug!(
-                                    target: "uni.plugin.registry",
-                                    "physical-phase provider returned no physical_rule(); skipping"
-                                );
-                            }
-                        }
-                        OptimizerPhase::Both => {
-                            builder = builder.with_optimizer_rule(provider.rule());
-                            if let Some(rule) = provider.physical_rule() {
-                                builder = builder.with_physical_optimizer_rule(rule);
-                            }
-                        }
-                        _ => {
-                            tracing::debug!(
-                                target: "uni.plugin.registry",
-                                "skipping optimizer rule for unknown phase"
-                            );
-                        }
-                    }
-                }
-                let state = builder.build();
-                SessionContext::new_with_state(state)
-            };
+            // Cold path: build a fresh, isolated session. Plugin optimizer
+            // rules are not installed here: no DataFusion optimizer pass runs
+            // on uni's hand-built physical plans, so the planner applies the
+            // plugin physical rules itself (`HybridPhysicalPlanner::finish_physical`).
+            let session = SessionContext::new_with_config_rt(
+                datafusion_session_config(&self.config),
+                Arc::clone(&df_runtime),
+            );
             crate::query::df_udfs::register_cypher_udfs(&session)?;
-            // Instance-scope, legacy `CustomFunctionRegistry` shadow path
-            // (db.register_function() entries + apoc-core mirrors). Routed
-            // through the plugin-registry adapter (plugin-fw).
-            if let Some(ref registry) = self.custom_function_registry {
-                crate::query::df_udfs_plugin::register_custom_functions_as_plugin_scalars(
-                    &session, registry,
-                )?;
-            }
-            // Instance-scope, **host** plugin registry (M8.6 follow-up):
-            // `Uni::load_python_plugin` / `Uni::load_rhai_plugin` /
-            // `Uni::load_wasm_*` and other host-level plugin-load paths
-            // register into `UniInner.plugin_registry`. The executor
-            // reaches that registry via the procedure-registry's
-            // attached handle (set by `Uni::build` at construction time).
-            // Without this branch, scalars added through
-            // `Uni::load_*_plugin` were invisible to Cypher's UDF
-            // resolution despite being directly invokable via
-            // `db.plugin_registry().scalar_fn(...)`.
-            if let Some(ref host_pr) = host_plugin_registry {
-                crate::query::df_udfs_plugin::register_plugin_scalar_udfs(&session, host_pr)?;
-            }
-            // Session-scope (M8.6): when the call is inside a
-            // `scoped_with_session_plugin_registry` scope (set by a host
-            // crate's per-query execution path), register the session's
-            // local plugin scalars *last* so they shadow instance entries
-            // by name (DataFusion's `register_udf` is last-write-wins).
-            if let Some(ref session_local) = session_local_registry {
-                crate::query::df_udfs_plugin::register_plugin_scalar_udfs(&session, session_local)?;
-            }
+            self.register_statement_functions(
+                &session,
+                host_plugin_registry.as_ref(),
+                session_local_registry.as_ref(),
+            )?;
             session
         };
         let session_ctx = Arc::new(SyncRwLock::new(session));
 
+        // The statement's planning environment, over the schema of the
+        // storage this plan reads and with this execution's parameters bound:
+        // every subquery the physical plan builds plans under it.
+        let planner_env = Arc::new(crate::query::planner::PlannerEnv {
+            schema: effective_storage.schema_manager().schema(),
+            params: crate::query::planner::ParamBinding::bound(params.clone()),
+            ..(*self.planner_env).clone()
+        });
         let mut planner = HybridPhysicalPlanner::with_l0_context(
             session_ctx.clone(),
             effective_storage.clone(),
             l0_context,
             prop_manager_arc.clone(),
-            effective_storage.schema_manager().schema(),
+            planner_env,
             params.clone(),
             HashMap::new(),
         );
+        // A procedure host derives its inner query's executor from this one,
+        // inheriting the database's configuration and functions.
+        planner = planner.with_parent_executor(Some(Arc::new(self.child())));
 
         // Thread this execution's counters into the graph context every physical
         // operator receives. Must come before the other `with_*` calls only in
@@ -529,6 +429,7 @@ impl Executor {
                     .with_deadline_and_cancellation(ctx.deadline, ctx.cancellation_token.clone()),
             };
         }
+        planner = planner.with_statement_limits(&self.config);
         planner = planner.with_algo_registry(self.algo_registry.clone());
         if let Some(ref registry) = self.procedure_registry {
             planner = planner.with_procedure_registry(registry.clone());
@@ -704,34 +605,44 @@ impl Executor {
         execution_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         graph_ctx: Option<&'a Arc<crate::query::df_graph::GraphExecutionContext>>,
     ) -> BoxFuture<'a, Result<Vec<RecordBatch>>> {
-        Box::pin(async move {
-            use futures::StreamExt;
+        // Every poll of the plan decodes stored CRDTs under the database's
+        // mode; see `crdt_read_scope`.
+        let crdt_mode = graph_ctx
+            .map(|ctx| ctx.storage().config.crdt_decode_mode)
+            .unwrap_or_default();
+        Box::pin(super::crdt_read_scope::ReadModeScoped::new(
+            async move {
+                use futures::StreamExt;
 
-            let task_ctx = session_ctx.read().task_ctx();
-            if *DUMP_PHYSICAL_PLAN {
-                eprintln!(
-                    "{}",
-                    datafusion::physical_plan::displayable(execution_plan.as_ref()).indent(true)
-                );
-            }
-            let partition_count = execution_plan.output_partitioning().partition_count();
-            let mut all_batches = Vec::new();
-            for partition in 0..partition_count {
-                let mut stream = execution_plan.execute(partition, task_ctx.clone())?;
-                loop {
-                    // Before awaiting the next batch, so a query already over
-                    // budget does not start more work.
-                    if let Some(ctx) = graph_ctx {
-                        ctx.check_timeout()?;
-                    }
-                    match stream.next().await {
-                        Some(batch) => all_batches.push(batch?),
-                        None => break,
+                let task_ctx = session_ctx.read().task_ctx();
+                if *DUMP_PHYSICAL_PLAN {
+                    eprintln!(
+                        "{}",
+                        datafusion::physical_plan::displayable(execution_plan.as_ref())
+                            .indent(true)
+                    );
+                }
+                let partition_count = execution_plan.output_partitioning().partition_count();
+                let mut all_batches = Vec::new();
+                for partition in 0..partition_count {
+                    let mut stream = execution_plan.execute(partition, task_ctx.clone())?;
+                    loop {
+                        // Before awaiting the next batch, so a query already over
+                        // budget does not start more work.
+                        if let Some(ctx) = graph_ctx {
+                            ctx.check_timeout()?;
+                        }
+                        match stream.next().await {
+                            Some(batch) => all_batches.push(batch?),
+                            None => break,
+                        }
                     }
                 }
-            }
-            Ok(all_batches)
-        })
+                Ok(all_batches)
+            },
+            crdt_mode,
+            graph_ctx.and_then(|ctx| ctx.statement_limits()),
+        ))
     }
 
     /// Drive a physical plan as a stream, yielding each batch as it is produced.
@@ -768,6 +679,7 @@ impl Executor {
             );
         }
         let partition_count = execution_plan.output_partitioning().partition_count();
+        let crdt_mode = graph_ctx.storage().config.crdt_decode_mode;
 
         struct DrainState {
             plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -792,6 +704,7 @@ impl Executor {
             state.next_partition = state.partition_count;
         }
 
+        let limits = graph_ctx.statement_limits();
         let state = DrainState {
             plan: execution_plan,
             task_ctx,
@@ -802,7 +715,7 @@ impl Executor {
             yielded_at: None,
         };
 
-        stream::unfold(state, |mut state| async move {
+        let batches = stream::unfold(state, |mut state| async move {
             // Everything since the previous batch left this loop was the
             // consumer's time. Credit it before any deadline is consulted.
             //
@@ -863,8 +776,10 @@ impl Executor {
                     None => state.current = None,
                 }
             }
-        })
-        .boxed()
+        });
+        // Every poll of the plan decodes stored CRDTs under the database's
+        // mode; see `crdt_read_scope`.
+        super::crdt_read_scope::ReadModeScoped::new(batches, crdt_mode, limits).boxed()
     }
 
     /// Executes a query using the DataFusion-based engine.
@@ -875,7 +790,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<Vec<RecordBatch>> {
         let (batches, _plan) = self
             .execute_datafusion_with_plan(plan, prop_manager, params)
@@ -901,7 +816,7 @@ impl Executor {
         &self,
         plan: &LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Arc<SyncRwLock<SessionContext>>,
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -911,7 +826,7 @@ impl Executor {
             self.create_datafusion_planner(prop_manager, params).await?;
 
         // Build MutationContext when the plan contains write operations
-        if Self::contains_write_operations(plan) {
+        if plan.contains_writes() {
             let writer = self
                 .writer
                 .as_ref()
@@ -947,6 +862,7 @@ impl Executor {
                 params: params.clone(),
                 query_ctx,
                 tx_l0_override: self.transaction_l0_override.clone(),
+                plugins: crate::PluginContext::current(),
             });
             planner = planner.with_mutation_context(mutation_ctx);
             tracing::debug!(
@@ -957,6 +873,35 @@ impl Executor {
 
         let execution_plan = planner.plan(plan)?;
         Ok((session_ctx, execution_plan, planner))
+    }
+
+    /// Build the physical plan for `plan` and drop it: the planning half of
+    /// execution, with every check it makes, and nothing run.
+    ///
+    /// A plan that writes is planned without a mutation context: write
+    /// operators are planned from the logical plan alone, and the check this
+    /// serves (function names and argument types in its expressions) does not
+    /// depend on the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error physical planning raises.
+    pub(crate) async fn plan_physical_only(
+        &self,
+        plan: &LogicalPlan,
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+    ) -> Result<()> {
+        if plan.contains_writes() && self.writer.is_some() {
+            let (_session, _plan, _planner) = self
+                .prepare_datafusion_execution(plan, prop_manager, params)
+                .await?;
+        } else {
+            let (_session, planner, _props) =
+                self.create_datafusion_planner(prop_manager, params).await?;
+            planner.plan(plan)?;
+        }
+        Ok(())
     }
 
     /// Execute a query through DataFusion, yielding batches as they are produced.
@@ -981,7 +926,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: Arc<PropertyManager>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let (session_ctx, execution_plan, planner) = self
             .prepare_datafusion_execution(&plan, &prop_manager, &params)
@@ -1030,7 +975,7 @@ impl Executor {
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(
         Vec<RecordBatch>,
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
@@ -1042,13 +987,7 @@ impl Executor {
         let result =
             Self::collect_batches_checked(&session_ctx, execution_plan, planner.graph_ctx()).await;
 
-        // Harvest warnings from the graph execution context after query completion.
-        let graph_warnings = planner.graph_ctx().take_warnings();
-        if !graph_warnings.is_empty()
-            && let Ok(mut w) = self.warnings.lock()
-        {
-            w.extend(graph_warnings);
-        }
+        self.harvest_warnings(&planner);
 
         // Results outlive this function, and the planner owning the interning
         // scope does not — so any handle still in the batches has to become
@@ -1058,16 +997,46 @@ impl Executor {
         Ok((batches, plan_clone))
     }
 
-    /// Execute a MERGE read sub-plan through the DataFusion engine.
+    /// Hands on the warnings `planner`'s execution recorded.
+    fn harvest_warnings(&self, planner: &HybridPhysicalPlanner) {
+        let graph_warnings = planner.graph_ctx().take_warnings();
+        if !graph_warnings.is_empty()
+            && let Ok(mut w) = self.warnings.lock()
+        {
+            w.extend(graph_warnings);
+        }
+    }
+
+    /// Runs the matching part of a statement whose other clauses this executor
+    /// evaluates row by row.
     ///
-    /// Plans and executes the MERGE pattern match using flat columnar output
-    /// (no structural projections), then groups dotted columns (`a._vid`,
-    /// `a._labels`, etc.) into per-variable Maps for downstream MERGE logic.
+    /// Planned on its own, this part does not know what the clauses above read
+    /// of its elements, so it returns them whole. With the id alone, `RETURN r`
+    /// was null and a subquery that names `n` matched every node.
+    async fn execute_match_part(
+        &self,
+        plan: LogicalPlan,
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+    ) -> Result<Vec<HashMap<String, Value>>> {
+        let elements = crate::query::df_planner::variable_kinds_anywhere(&plan)
+            .into_keys()
+            .filter(|name| !crate::query::scope::is_made_up(name))
+            .collect();
+        self.execute_merge_read_plan(plan, prop_manager, params, elements)
+            .await
+    }
+
+    /// Execute a MERGE read sub-plan, or a match around an administrative
+    /// procedure, through the DataFusion engine.
+    ///
+    /// The caller evaluates its rows one by one, so each of `merge_variables`
+    /// is in them as the whole element, with every property.
     pub(crate) async fn execute_merge_read_plan(
         &self,
         plan: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         merge_variables: Vec<String>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let (session_ctx, planner, _prop_manager_arc) =
@@ -1083,6 +1052,7 @@ impl Executor {
         let all_batches =
             Self::collect_batches_checked(&session_ctx, execution_plan, planner.graph_ctx())
                 .await?;
+        self.harvest_warnings(&planner);
 
         // Convert to flat rows (dotted column names like "a._vid", "b._labels")
         let flat_rows = self.record_batches_to_rows(all_batches)?;
@@ -1111,7 +1081,7 @@ impl Executor {
                                 map.insert(prop_name, val);
                             }
                         }
-                        row.insert(var.clone(), Value::Map(map));
+                        row.insert(var.clone(), Value::Map(map).canonical_entity());
                     }
                 }
                 row
@@ -1123,11 +1093,18 @@ impl Executor {
 
     /// Converts DataFusion RecordBatches to row-based HashMap format.
     ///
-    /// Handles special metadata on fields:
-    /// - `cv_encoded=true`: Parse the string value as JSON to restore original type
-    ///
-    /// Also normalizes path structures to user-facing format (converts _vid to _id).
+    /// A decoded string is returned as it is, never parsed again.
     pub(crate) fn record_batches_to_rows(
+        &self,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Vec<HashMap<String, Value>>> {
+        // A stored CRDT column decodes under the database's mode.
+        uni_crdt::with_read_mode(self.config.crdt_decode_mode, || {
+            self.record_batches_to_rows_scoped(batches)
+        })
+    }
+
+    fn record_batches_to_rows_scoped(
         &self,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<HashMap<String, Value>>> {
@@ -1136,64 +1113,39 @@ impl Executor {
         for batch in batches {
             let num_rows = batch.num_rows();
             let schema = batch.schema();
+            let columns: Vec<_> = schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(field, column)| {
+                    let cell = CellType::engine(field, arrow_convert::CRDT);
+                    (field.name(), column.as_ref(), cell)
+                })
+                .collect();
 
             for row_idx in 0..num_rows {
-                let mut row = HashMap::new();
+                let mut row = HashMap::with_capacity(columns.len());
 
-                for (col_idx, field) in schema.fields().iter().enumerate() {
-                    let column = batch.column(col_idx);
-                    // Recover the Uni DataType so LargeBinary/struct columns decode
-                    // correctly. Raw `Bytes` columns are tagged with `uni_raw_bytes` at
-                    // scan time (scan.rs `property_field`) because `Bytes`, `CypherValue`,
-                    // and `Duration` all map to Arrow `LargeBinary` and are otherwise
-                    // indistinguishable here; without this hint a raw `Bytes` value would
-                    // be run through the CypherValue codec and corrupted (issue #93).
-                    let data_type = if field
-                        .metadata()
-                        .get("uni_raw_bytes")
-                        .is_some_and(|v| v == "true")
-                    {
-                        Some(&uni_common::DataType::Bytes)
-                    } else if uni_common::core::schema::is_datetime_struct(field.data_type()) {
-                        Some(&uni_common::DataType::DateTime)
-                    } else if uni_common::core::schema::is_time_struct(field.data_type()) {
-                        Some(&uni_common::DataType::Time)
-                    } else {
-                        None
-                    };
-                    let mut value =
-                        arrow_convert::arrow_to_value(column.as_ref(), row_idx, data_type)?
-                            .canonical_entity();
-
-                    // Check if this field contains JSON-encoded values (e.g., from UNWIND)
-                    // Parse JSON string to restore the original type
-                    if field
-                        .metadata()
-                        .get("cv_encoded")
-                        .is_some_and(|v| v == "true")
-                        && let Value::String(s) = &value
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
-                    {
-                        value = Value::from(parsed);
-                    }
-
-                    // Normalize path structures to user-facing format
-                    value = Self::normalize_path_if_needed(value);
-
-                    row.insert(field.name().clone(), value);
+                for (name, column, cell) in &columns {
+                    let value = cell_to_value(*column, row_idx, *cell)?;
+                    row.insert((*name).clone(), value);
                 }
 
-                // Merge system fields into bare variable maps.
-                // The projection step emits helper columns like "n._vid" and "n._labels"
-                // alongside the materialized "n" column (a Map of user properties).
-                // Here we merge those system fields into the map and remove the helpers.
+                // The projection step emits helper columns like "n._vid"
+                // alongside the materialized "n" column.
                 //
                 // For search procedures (vector/FTS), the bare variable may be a VID
                 // string placeholder rather than a Map. In that case, promote it to a
                 // Map so we can merge system fields and properties into it.
                 let bare_vars: Vec<String> = row
                     .keys()
-                    .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
+                    .filter(|k| {
+                        is_binding(&row, k)
+                            && matches!(
+                                row.get(*k),
+                                Some(Value::Map(_) | Value::Node(_) | Value::Edge(_))
+                            )
+                    })
                     .cloned()
                     .collect();
 
@@ -1203,7 +1155,7 @@ impl Executor {
                 let vid_placeholder_vars: Vec<String> = row
                     .keys()
                     .filter(|k| {
-                        !k.contains('.')
+                        is_binding(&row, k)
                             && matches!(row.get(*k), Some(Value::String(_)))
                             && row.contains_key(&format!("{}._vid", k))
                     })
@@ -1215,7 +1167,7 @@ impl Executor {
                 }
 
                 for var in &bare_vars {
-                    merge_dotted_columns(&mut row, var);
+                    drop_helper_columns(&mut row, var);
                 }
 
                 rows.push(row);
@@ -1223,114 +1175,6 @@ impl Executor {
         }
 
         Ok(rows)
-    }
-
-    /// Normalize a value if it's a path structure, converting internal format to user-facing format.
-    ///
-    /// This only normalizes path structures (objects with "nodes" and "relationships" arrays).
-    /// Other values are returned unchanged to avoid interfering with query execution.
-    fn normalize_path_if_needed(value: Value) -> Value {
-        match value {
-            Value::Map(map)
-                if map.contains_key("nodes")
-                    && (map.contains_key("relationships") || map.contains_key("edges")) =>
-            {
-                Self::normalize_path_map(map)
-            }
-            other => other,
-        }
-    }
-
-    /// Normalize a path map object.
-    fn normalize_path_map(mut map: HashMap<String, Value>) -> Value {
-        // Normalize nodes array
-        if let Some(Value::List(nodes)) = map.remove("nodes") {
-            let normalized_nodes: Vec<Value> = nodes
-                .into_iter()
-                .map(|n| {
-                    if let Value::Map(node_map) = n {
-                        Self::normalize_path_node_map(node_map)
-                    } else {
-                        n
-                    }
-                })
-                .collect();
-            map.insert("nodes".to_string(), Value::List(normalized_nodes));
-        }
-
-        // Normalize relationships array (may be called "relationships" or "edges")
-        let rels_key = if map.contains_key("relationships") {
-            "relationships"
-        } else {
-            "edges"
-        };
-        if let Some(Value::List(rels)) = map.remove(rels_key) {
-            let normalized_rels: Vec<Value> = rels
-                .into_iter()
-                .map(|r| {
-                    if let Value::Map(rel_map) = r {
-                        Self::normalize_path_edge_map(rel_map)
-                    } else {
-                        r
-                    }
-                })
-                .collect();
-            map.insert("relationships".to_string(), Value::List(normalized_rels));
-        }
-
-        Value::Map(map)
-    }
-
-    /// Convert a Value to its string representation for path normalization.
-    fn value_to_id_string(val: Value) -> String {
-        match val {
-            Value::Int(n) => n.to_string(),
-            Value::Float(n) => n.to_string(),
-            Value::String(s) => s,
-            other => other.to_string(),
-        }
-    }
-
-    /// Move a map entry from `src_key` to `dst_key`, converting the value to a string.
-    /// When `src_key == dst_key`, this simply stringifies the value in place.
-    fn stringify_map_field(map: &mut HashMap<String, Value>, src_key: &str, dst_key: &str) {
-        if let Some(val) = map.remove(src_key) {
-            map.insert(
-                dst_key.to_string(),
-                Value::String(Self::value_to_id_string(val)),
-            );
-        }
-    }
-
-    /// Ensure the "properties" field is a non-null map.
-    fn ensure_properties_map(map: &mut HashMap<String, Value>) {
-        match map.get("properties") {
-            Some(props) if !props.is_null() => {}
-            _ => {
-                map.insert("properties".to_string(), Value::Map(HashMap::new()));
-            }
-        }
-    }
-
-    /// Normalize a node within a path to user-facing format.
-    fn normalize_path_node_map(mut map: HashMap<String, Value>) -> Value {
-        Self::stringify_map_field(&mut map, "_vid", "_id");
-        Self::ensure_properties_map(&mut map);
-        Value::Map(map)
-    }
-
-    /// Normalize an edge within a path to user-facing format.
-    fn normalize_path_edge_map(mut map: HashMap<String, Value>) -> Value {
-        Self::stringify_map_field(&mut map, "_eid", "_id");
-        Self::stringify_map_field(&mut map, "_src", "_src");
-        Self::stringify_map_field(&mut map, "_dst", "_dst");
-
-        if let Some(type_name) = map.remove("_type_name") {
-            map.insert("_type".to_string(), type_name);
-        }
-
-        Self::ensure_properties_map(&mut map);
-        Value::Map(map)
     }
 
     #[instrument(
@@ -1342,16 +1186,20 @@ impl Executor {
         &'a self,
         plan: LogicalPlan,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
     ) -> BoxFuture<'a, Result<Vec<HashMap<String, Value>>>> {
         Box::pin(async move {
             let query_type = Self::get_plan_type(&plan);
+            // A function nothing registers in a row-evaluated position is
+            // refused here, before any of the statement runs.
+            self.check_row_evaluated_functions(&plan)?;
             let ctx = self.get_context().await;
             let start = Instant::now();
 
             // Route DDL/Admin queries to the fallback executor.
             // All other queries (including similar_to) flow through DataFusion.
             let res = if self.is_ddl_or_admin(&plan) {
+                check_fallback_support(&plan)?;
                 self.execute_subplan(plan, prop_manager, params, ctx.as_ref())
                     .await
             } else {
@@ -1392,6 +1240,7 @@ impl Executor {
             LogicalPlan::FusedIndexScan { .. } => "read_fused_index_scan",
             LogicalPlan::FusedIndexScanWrapped { .. } => "read_fused_index_scan_wrapped",
             LogicalPlan::MultiplicityInsensitive { .. } => "read_multiplicity_insensitive",
+            LogicalPlan::DropColumns { .. } => "read_drop_columns",
             LogicalPlan::ExtIdLookup { .. } => "read_extid_lookup",
             LogicalPlan::Traverse { .. } => "read_traverse",
             LogicalPlan::TraverseMainByType { .. } => "read_traverse_main",
@@ -1409,148 +1258,22 @@ impl Executor {
         }
     }
 
-    /// Return all direct child plan references from a `LogicalPlan`.
-    ///
-    /// This centralizes the variant→children mapping so that recursive walkers
-    /// (e.g., `contains_write_operations`) can delegate the
-    /// "recurse into children" logic instead of duplicating the match arms.
-    ///
-    /// Note: `Foreach` returns only its `input`; the `body: Vec<LogicalPlan>`
-    /// is not included because it requires special iteration. Callers that
-    /// need to inspect the body should handle `Foreach` before falling through.
-    ///
-    /// The match is intentionally exhaustive — do NOT add a `_ => vec![]` arm;
-    /// a new `LogicalPlan` variant should fail to compile here until it is
-    /// classified as child-bearing or leaf. This walker previously ended in
-    /// such a wildcard, which silently made `FusedIndexScanWrapped` and the
-    /// five `Locy*` operators look like leaves. That matters because
-    /// `plan_children` drives `is_ddl_or_admin` (which routes a plan to the
-    /// DataFusion engine or the row-fallback executor) and
-    /// `contains_write_operations` (which decides whether a `MutationContext`
-    /// is built) — the same failure mode as issue #131, where a variant missing
-    /// from a plan walker silently degraded an equi-join to a quadratic
-    /// `CrossJoinExec`. The five sibling walkers in `df_planner.rs` carry this
-    /// guarantee already; this one was the exception.
-    fn plan_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-        match plan {
-            // Single-input wrappers
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input }
-            | LogicalPlan::MultiplicityInsensitive { input }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Window { input, .. }
-            | LogicalPlan::Unwind { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Create { input, .. }
-            | LogicalPlan::CreateBatch { input, .. }
-            | LogicalPlan::Set { input, .. }
-            | LogicalPlan::Remove { input, .. }
-            | LogicalPlan::Delete { input, .. }
-            | LogicalPlan::Merge { input, .. }
-            | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::Traverse { input, .. }
-            | LogicalPlan::TraverseMainByType { input, .. }
-            | LogicalPlan::BindZeroLengthPath { input, .. }
-            | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::ShortestPath { input, .. }
-            | LogicalPlan::AllShortestPaths { input, .. }
-            | LogicalPlan::Explain { plan: input, .. } => vec![input.as_ref()],
-
-            // Two-input wrappers
-            LogicalPlan::Apply {
-                input, subquery, ..
-            }
-            | LogicalPlan::SubqueryCall { input, subquery } => {
-                vec![input.as_ref(), subquery.as_ref()]
-            }
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                vec![left.as_ref(), right.as_ref()]
-            }
-            LogicalPlan::RecursiveCTE {
-                initial, recursive, ..
-            } => vec![initial.as_ref(), recursive.as_ref()],
-            LogicalPlan::QuantifiedPattern {
-                input,
-                pattern_plan,
-                ..
-            } => vec![input.as_ref(), pattern_plan.as_ref()],
-
-            // Observability wrapper around a fusion-eligible operator
-            // (`VectorKnn`, or a `ProcedureCall` to
-            // `uni.search` / `uni.vector.query` / `uni.fts.query` /
-            // `uni.sparse.query`). Runtime behaviour is identical to the
-            // unwrapped node, so `inner` is a genuine child: treating it as a
-            // leaf hid the wrapped operator from every consumer of this walker.
-            LogicalPlan::FusedIndexScanWrapped { inner, .. } => vec![inner.as_ref()],
-
-            // Locy post-fixpoint operators. Reachable only as a
-            // `LocyClausePlan.body` beneath `LocyProgram`, never from a root
-            // plan — so these arms are inert today and exist to keep the match
-            // honest rather than to change any current answer.
-            LogicalPlan::LocyFold { input, .. }
-            | LogicalPlan::LocyBestBy { input, .. }
-            | LogicalPlan::LocyPriority { input, .. }
-            | LogicalPlan::LocyProject { input, .. }
-            | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. } => vec![input.as_ref()],
-
-            // ── Leaves ───────────────────────────────────────────────────
-            //
-            // `LocyProgram` belongs here deliberately. Its clause bodies hang
-            // off `strata → rules → clauses → body`, not a direct field, so
-            // yielding them would *change* what callers see rather than harden
-            // it: `contains_write_operations` and `is_ddl_or_admin` would begin
-            // descending into Locy rule bodies, and `is_ddl_or_admin` is the
-            // sole gate routing a plan to the row-fallback executor, whose Locy
-            // arms are `unreachable!()`. Do not "complete" this arm.
-            LogicalPlan::Scan { .. }
-            | LogicalPlan::ScanAll { .. }
-            | LogicalPlan::ScanMainByLabels { .. }
-            | LogicalPlan::ExtIdLookup { .. }
-            | LogicalPlan::FusedIndexScan { .. }
-            | LogicalPlan::VectorKnn { .. }
-            | LogicalPlan::ProcedureCall { .. }
-            | LogicalPlan::LocyProgram { .. }
-            | LogicalPlan::LocyDerivedScan { .. }
-            | LogicalPlan::Empty
-            | LogicalPlan::OuterRow { .. }
-            | LogicalPlan::CreateVectorIndex { .. }
-            | LogicalPlan::CreateSparseIndex { .. }
-            | LogicalPlan::CreateInvertedIndex { .. }
-            | LogicalPlan::CreateFullTextIndex { .. }
-            | LogicalPlan::CreateScalarIndex { .. }
-            | LogicalPlan::CreateJsonFtsIndex { .. }
-            | LogicalPlan::DropIndex { .. }
-            | LogicalPlan::ShowIndexes { .. }
-            | LogicalPlan::Backup { .. }
-            | LogicalPlan::CopyTo { .. }
-            | LogicalPlan::CopyFrom { .. }
-            | LogicalPlan::ShowDatabase
-            | LogicalPlan::ShowConfig
-            | LogicalPlan::ShowStatistics
-            | LogicalPlan::Vacuum
-            | LogicalPlan::Checkpoint
-            | LogicalPlan::CreateLabel(_)
-            | LogicalPlan::CreateEdgeType(_)
-            | LogicalPlan::AlterLabel(_)
-            | LogicalPlan::AlterEdgeType(_)
-            | LogicalPlan::DropLabel(_)
-            | LogicalPlan::DropEdgeType(_)
-            | LogicalPlan::CreateConstraint(_)
-            | LogicalPlan::DropConstraint(_)
-            | LogicalPlan::ShowConstraints(_) => vec![],
-        }
-    }
-
     /// Check if a plan is a DDL or admin operation that should skip DataFusion.
     ///
     /// These operations don't produce data streams and aren't supported by the
     /// DataFusion planner. Recurses through wrapper nodes (`Project`, `Sort`,
     /// `Limit`, etc.) to detect DDL/admin operations nested inside read
     /// wrappers (e.g. `CALL procedure(...) YIELD x RETURN x`).
+    ///
+    /// `plan` is a whole statement: whether a plugin's procedure at its start
+    /// may stay on the row executor depends on what follows it.
     pub(crate) fn is_ddl_or_admin(&self, plan: &LogicalPlan) -> bool {
+        self.needs_row_executor(plan, datafusion_only_part(plan).is_some())
+    }
+
+    /// [`Self::is_ddl_or_admin`] for a part of a statement, of which
+    /// `datafusion_only` says that another part runs on DataFusion only.
+    fn needs_row_executor(&self, plan: &LogicalPlan, datafusion_only: bool) -> bool {
         match plan {
             // DDL / schema operations
             LogicalPlan::CreateLabel(_)
@@ -1585,34 +1308,43 @@ impl Executor {
             | LogicalPlan::Explain { .. } => true,
 
             // Procedure calls: DF-eligible procedures go through DataFusion,
-            // everything else (DDL, admin, unknown) stays on fallback.
+            // everything else (DDL, admin, unknown) stays on fallback. A
+            // plugin's procedure or algorithm runs on either engine, and goes
+            // where the rest of the statement must: `CALL p.a() YIELD x
+            // CREATE (…)` was refused as an administrative procedure.
             LogicalPlan::ProcedureCall { procedure_name, .. } => {
                 !self.is_df_eligible_procedure(procedure_name)
+                    && !(datafusion_only && self.is_df_dispatchable_procedure(procedure_name))
             }
 
             // A procedure called with an input row (`MATCH … CALL p(…) YIELD …`).
-            // The fallback executor reads the rows around it without entity
-            // semantics — `RETURN a` gave the VID, `labels(a)` and an edge's
-            // properties NULL — and ran the call once over an empty input, so
-            // any procedure the DataFusion operator can dispatch runs there.
+            // The fallback executor evaluates the clauses around it row by row
+            // and ran the call once over an empty input, so any procedure the
+            // DataFusion operator can dispatch runs there.
             // Only the procedures the fallback alone implements stay here.
             LogicalPlan::Apply {
                 input, subquery, ..
             } => {
-                self.is_ddl_or_admin(input)
+                self.needs_row_executor(input, datafusion_only)
                     || match subquery.as_ref() {
                         LogicalPlan::ProcedureCall { procedure_name, .. } => {
                             !self.is_df_eligible_procedure(procedure_name)
                                 && !self.is_df_dispatchable_procedure(procedure_name)
                         }
-                        other => self.is_ddl_or_admin(other),
+                        other => self.needs_row_executor(other, datafusion_only),
                     }
             }
 
-            // Recurse through children using plan_children
-            _ => Self::plan_children(plan)
-                .iter()
-                .any(|child| self.is_ddl_or_admin(child)),
+            // Intentional stop: Locy runs on the DataFusion engine, and the
+            // fallback executor's Locy arms are `unreachable!()`. A procedure
+            // call in a rule body must not route the whole program there.
+            LogicalPlan::LocyProgram { .. } => false,
+
+            // Every other node is DDL or admin when a child is.
+            other => other
+                .children()
+                .into_iter()
+                .any(|child| self.needs_row_executor(child, datafusion_only)),
         }
     }
 
@@ -1701,27 +1433,6 @@ impl Executor {
         })
     }
 
-    /// Check if a plan contains write/mutation operations anywhere in the tree.
-    ///
-    /// Write operations (`CREATE`, `MERGE`, `DELETE`, `SET`, `REMOVE`, `FOREACH`)
-    /// are used to determine when a MutationContext needs to be built for DataFusion.
-    /// This recurses through read-only wrapper nodes to detect writes nested inside
-    /// projections (e.g. `CREATE (n:Person) RETURN n` produces `Project { Create { ... } }`).
-    fn contains_write_operations(plan: &LogicalPlan) -> bool {
-        match plan {
-            LogicalPlan::Create { .. }
-            | LogicalPlan::CreateBatch { .. }
-            | LogicalPlan::Merge { .. }
-            | LogicalPlan::Delete { .. }
-            | LogicalPlan::Set { .. }
-            | LogicalPlan::Remove { .. }
-            | LogicalPlan::Foreach { .. } => true,
-            _ => Self::plan_children(plan)
-                .iter()
-                .any(|child| Self::contains_write_operations(child)),
-        }
-    }
-
     /// Executes a query as a stream of result batches.
     ///
     /// Routes DDL/Admin through the fallback executor and everything else
@@ -1740,7 +1451,7 @@ impl Executor {
         self,
         plan: LogicalPlan,
         prop_manager: Arc<PropertyManager>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> BoxStream<'static, Result<Vec<HashMap<String, Value>>>> {
         let this = self;
         let this_for_ctx = this.clone();
@@ -1754,7 +1465,17 @@ impl Executor {
                 let prop_manager = prop_manager.clone();
                 let params = params.clone();
 
+                // A function nothing registers in a row-evaluated position is
+                // refused before any of the statement runs. Checked when the
+                // stream is first polled, inside the caller's session scope.
+                if let Err(e) = this.check_row_evaluated_functions(&plan) {
+                    return stream::once(async move { Err(e) }).boxed();
+                }
+
                 if this.is_ddl_or_admin(&plan) {
+                    if let Err(e) = check_fallback_support(&plan) {
+                        return stream::once(async move { Err(e) }).boxed();
+                    }
                     let fut = async move {
                         this.execute_subplan(plan, &prop_manager, &params, ctx.as_ref())
                             .await
@@ -1777,1194 +1498,45 @@ impl Executor {
             .boxed()
     }
 
-    pub(crate) fn evaluate_expr<'a>(
-        &'a self,
-        expr: &'a Expr,
-        row: &'a HashMap<String, Value>,
-        prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
-        ctx: Option<&'a QueryContext>,
-    ) -> BoxFuture<'a, Result<Value>> {
-        let this = self;
-        Box::pin(async move {
-            // First check if the expression itself is already pre-computed in the row
-            let repr = expr.to_string_repr();
-            if let Some(val) = row.get(&repr) {
-                return Ok(val.clone());
-            }
-
-            match expr {
-                Expr::PatternComprehension { .. } => {
-                    // Handled by DataFusion path via PatternComprehensionExecExpr
-                    Err(anyhow::anyhow!(
-                        "Pattern comprehensions are handled by DataFusion executor"
-                    ))
-                }
-                Expr::CollectSubquery(query) => {
-                    // The twin of `CountSubquery` below: plan the body with the
-                    // current row's variables in scope so a correlated
-                    // reference resolves, run it, and gather the single column
-                    // it returns.
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-                    let plan = planner
-                        .plan_with_scope(*query.clone(), vars_in_scope)
-                        .map_err(|e| anyhow!("COLLECT subquery planning failed: {e}"))?;
-
-                    let mut sub_params = params.clone();
-                    sub_params.extend(row.clone());
-                    let results = this
-                        .execute(plan, prop_manager, &sub_params)
-                        .await
-                        .map_err(|e| anyhow!("COLLECT subquery execution failed: {e}"))?;
-
-                    let mut collected = Vec::with_capacity(results.len());
-                    for mut result_row in results {
-                        // openCypher requires the body to return exactly one
-                        // column; anything else is a query error rather than an
-                        // arbitrary pick.
-                        if result_row.len() != 1 {
-                            return Err(anyhow!(
-                                "COLLECT {{ … }} must return exactly one column, got {}",
-                                result_row.len()
-                            ));
-                        }
-                        let (_, value) = result_row.drain().next().expect("one column");
-                        collected.push(value);
-                    }
-                    Ok(Value::List(collected))
-                }
-                Expr::Variable(name) => {
-                    if let Some(val) = row.get(name) {
-                        Ok(val.clone())
-                    } else if let Some(vid_val) = row.get(&format!("{}._vid", name)) {
-                        // Fallback: scan results may have system columns like "d._vid"
-                        // without a materialized "d" Map. Return the VID so Property
-                        // evaluation can fetch properties from storage.
-                        Ok(vid_val.clone())
-                    } else {
-                        Ok(params.get(name).cloned().unwrap_or(Value::Null))
-                    }
-                }
-                // A parameter the caller did not supply is an error, never a
-                // NULL: a write would store or overwrite with that NULL.
-                Expr::Parameter(name) => params.get(name).cloned().ok_or_else(|| {
-                    anyhow!(uni_common::UniError::parameter_missing_message([name]))
-                }),
-                Expr::Property(var_expr, prop_name) => {
-                    // Fast path: if the base is a Variable, try flat-key lookup first.
-                    // DataFusion scan results use flat keys like "d.embedding" rather than
-                    // nested maps, so "d.embedding" won't be found via Variable("d") -> Property.
-                    if let Expr::Variable(var_name) = var_expr.as_ref() {
-                        let flat_key = format!("{}.{}", var_name, prop_name);
-                        if let Some(val) = row.get(flat_key.as_str()) {
-                            return Ok(val.clone());
-                        }
-                    }
-
-                    let base_val = this
-                        .evaluate_expr(var_expr, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle system properties _vid and _id directly
-                    if (prop_name == "_vid" || prop_name == "_id")
-                        && let Ok(vid) = Self::vid_from_value(&base_val)
-                    {
-                        return Ok(Value::Int(vid.as_u64() as i64));
-                    }
-
-                    // Handle Value::Node - access properties directly or via prop manager
-                    if let Value::Node(node) = &base_val {
-                        // Handle system properties
-                        if prop_name == "_vid" || prop_name == "_id" {
-                            return Ok(Value::Int(node.vid.as_u64() as i64));
-                        }
-                        if prop_name == "_labels" {
-                            return Ok(Value::List(
-                                node.labels
-                                    .iter()
-                                    .map(|l| Value::String(l.clone()))
-                                    .collect(),
-                            ));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = node.properties.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to storage lookup
-                        if let Ok(val) = prop_manager
-                            .get_vertex_prop_with_ctx(node.vid, prop_name, ctx)
-                            .await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Handle Value::Edge - access properties directly or via prop manager
-                    if let Value::Edge(edge) = &base_val {
-                        // Handle system properties
-                        if prop_name == "_eid" || prop_name == "_id" {
-                            return Ok(Value::Int(edge.eid.as_u64() as i64));
-                        }
-                        if prop_name == "_type" {
-                            return Ok(Value::String(edge.edge_type.clone()));
-                        }
-                        if prop_name == "_src" {
-                            return Ok(Value::Int(edge.src.as_u64() as i64));
-                        }
-                        if prop_name == "_dst" {
-                            return Ok(Value::Int(edge.dst.as_u64() as i64));
-                        }
-                        // Check in-memory properties first
-                        if let Some(val) = edge.properties.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to storage lookup
-                        if let Ok(val) = prop_manager.get_edge_prop(edge.eid, prop_name, ctx).await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // If base_val is an object (node/edge), check its properties first
-                    // This handles properties from CREATE/MERGE that may not be persisted yet
-                    if let Value::Map(map) = &base_val {
-                        // First check top-level (for system properties like _id, _label, etc.)
-                        if let Some(val) = map.get(prop_name.as_str()) {
-                            return Ok(val.clone());
-                        }
-                        // Then the entity's property container (`_all_props`, or a
-                        // serialised entity's `properties`)
-                        if let Some(props) = uni_common::value::entity_property_container(map)
-                            && let Some(val) = props.get(prop_name.as_str())
-                        {
-                            return Ok(val.clone());
-                        }
-                        // Fallback to a storage lookup, whichever encoding carries
-                        // the identity. `_id` used to be read only as a *string*,
-                        // so a map spelling its id `_id` as an integer resolved to
-                        // neither vertex nor edge and the whole property access
-                        // returned NULL — a wrong answer with no error (#234).
-                        match uni_common::value::entity_ref_from_map(map) {
-                            Some(uni_common::value::EntityRef::Vertex(vid)) => {
-                                if let Ok(val) = prop_manager
-                                    .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                                    .await
-                                {
-                                    return Ok(val);
-                                }
-                            }
-                            Some(uni_common::value::EntityRef::Edge(eid)) => {
-                                if let Ok(val) =
-                                    prop_manager.get_edge_prop(eid, prop_name, ctx).await
-                                {
-                                    return Ok(val);
-                                }
-                            }
-                            None => {}
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // If base_val is just a VID, fetch from property manager
-                    if let Ok(vid) = Self::vid_from_value(&base_val) {
-                        return prop_manager
-                            .get_vertex_prop_with_ctx(vid, prop_name, ctx)
-                            .await;
-                    }
-
-                    if base_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Check if base_val is a temporal value and prop_name is a temporal accessor
-                    {
-                        use crate::query::datetime::{
-                            eval_duration_accessor, eval_temporal_accessor, is_duration_accessor,
-                            is_duration_string, is_temporal_accessor, is_temporal_string,
-                        };
-
-                        // Handle Value::Temporal directly (no string parsing needed)
-                        if let Value::Temporal(tv) = &base_val {
-                            if matches!(tv, uni_common::TemporalValue::Duration { .. }) {
-                                if is_duration_accessor(prop_name) {
-                                    // Convert to string for the existing accessor logic
-                                    return eval_duration_accessor(
-                                        &base_val.to_string(),
-                                        prop_name,
-                                    );
-                                }
-                            } else if is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(&base_val.to_string(), prop_name);
-                            }
-                        }
-
-                        // Handle Value::String temporal (backward compat)
-                        if let Value::String(s) = &base_val {
-                            if is_temporal_string(s) && is_temporal_accessor(prop_name) {
-                                return eval_temporal_accessor(s, prop_name);
-                            }
-                            if is_duration_string(s) && is_duration_accessor(prop_name) {
-                                return eval_duration_accessor(s, prop_name);
-                            }
-                        }
-                    }
-
-                    Err(anyhow!(
-                        "Cannot access property '{}' on {:?}",
-                        prop_name,
-                        base_val
-                    ))
-                }
-                Expr::ArrayIndex {
-                    array: arr_expr,
-                    index: idx_expr,
-                } => {
-                    let arr_val = this
-                        .evaluate_expr(arr_expr, row, prop_manager, params, ctx)
-                        .await?;
-                    let idx_val = this
-                        .evaluate_expr(idx_expr, row, prop_manager, params, ctx)
-                        .await?;
-
-                    if let Value::List(arr) = &arr_val {
-                        // Handle signed indices (allow negative)
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 {
-                                // Negative index: -1 = last element, -2 = second to last, etc.
-                                let positive_idx = arr.len() as i64 + i;
-                                if positive_idx < 0 {
-                                    return Ok(Value::Null); // Out of bounds
-                                }
-                                positive_idx as usize
-                            } else {
-                                i as usize
-                            };
-                            if idx < arr.len() {
-                                return Ok(arr[idx].clone());
-                            }
-                            return Ok(Value::Null);
-                        } else if idx_val.is_null() {
-                            return Ok(Value::Null);
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // A declared `VECTOR` reads back as `Value::Vector`; it
-                    // indexes like the list of floats it was written as.
-                    if let Value::Vector(vec) = &arr_val {
-                        if let Some(i) = idx_val.as_i64() {
-                            let idx = if i < 0 { vec.len() as i64 + i } else { i };
-                            return Ok(usize::try_from(idx)
-                                .ok()
-                                .and_then(|i| vec.get(i))
-                                .map_or(Value::Null, |f| Value::Float(f64::from(*f))));
-                        } else if idx_val.is_null() {
-                            return Ok(Value::Null);
-                        }
-                        return Err(anyhow::anyhow!(
-                            "TypeError: InvalidArgumentType - list index must be an integer, got: {:?}",
-                            idx_val
-                        ));
-                    }
-                    if let Value::Map(map) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            return Ok(map.get(key).cloned().unwrap_or(Value::Null));
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: InvalidArgumentValue - Map index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Node: n['name'] returns property
-                    if let Value::Node(node) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            // Check in-memory properties first
-                            if let Some(val) = node.properties.get(key) {
-                                return Ok(val.clone());
-                            }
-                            // Fallback to property manager
-                            if let Ok(val) = prop_manager
-                                .get_vertex_prop_with_ctx(node.vid, key, ctx)
-                                .await
-                            {
-                                return Ok(val);
-                            }
-                            return Ok(Value::Null);
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Node index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on Edge: e['property'] returns property
-                    if let Value::Edge(edge) = &arr_val {
-                        if let Some(key) = idx_val.as_str() {
-                            // Check in-memory properties first
-                            if let Some(val) = edge.properties.get(key) {
-                                return Ok(val.clone());
-                            }
-                            // Fallback to property manager
-                            if let Ok(val) = prop_manager.get_edge_prop(edge.eid, key, ctx).await {
-                                return Ok(val);
-                            }
-                            return Ok(Value::Null);
-                        } else if !idx_val.is_null() {
-                            return Err(anyhow::anyhow!(
-                                "TypeError: Edge index must be a string, got: {:?}",
-                                idx_val
-                            ));
-                        }
-                    }
-                    // Handle bracket access on VID (integer): n['name'] where n is a VID
-                    if let Ok(vid) = Self::vid_from_value(&arr_val)
-                        && let Some(key) = idx_val.as_str()
-                    {
-                        if let Ok(val) = prop_manager.get_vertex_prop_with_ctx(vid, key, ctx).await
-                        {
-                            return Ok(val);
-                        }
-                        return Ok(Value::Null);
-                    }
-                    if arr_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    Err(anyhow!(
-                        "TypeError: InvalidArgumentType - cannot index into {:?}",
-                        arr_val
-                    ))
-                }
-                Expr::ArraySlice { array, start, end } => {
-                    let mut arr_val = this
-                        .evaluate_expr(array, row, prop_manager, params, ctx)
-                        .await?;
-                    // A `VECTOR` slices like its list of floats, into a list.
-                    if let Value::Vector(vec) = &arr_val {
-                        arr_val =
-                            Value::List(vec.iter().map(|f| Value::Float(f64::from(*f))).collect());
-                    }
-
-                    if let Value::List(arr) = &arr_val {
-                        let len = arr.len();
-
-                        // Evaluate start index (default to 0), null → null result
-                        let start_idx = if let Some(s) = start {
-                            let v = this
-                                .evaluate_expr(s, row, prop_manager, params, ctx)
-                                .await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(0);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            0
-                        };
-
-                        // Evaluate end index (default to length), null → null result
-                        let end_idx = if let Some(e) = end {
-                            let v = this
-                                .evaluate_expr(e, row, prop_manager, params, ctx)
-                                .await?;
-                            if v.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            let raw = v.as_i64().unwrap_or(len as i64);
-                            if raw < 0 {
-                                (len as i64 + raw).max(0) as usize
-                            } else {
-                                (raw as usize).min(len)
-                            }
-                        } else {
-                            len
-                        };
-
-                        // Return sliced array
-                        if start_idx >= end_idx {
-                            return Ok(Value::List(vec![]));
-                        }
-                        let end_idx = end_idx.min(len);
-                        return Ok(Value::List(arr[start_idx..end_idx].to_vec()));
-                    }
-
-                    if arr_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    Err(anyhow!("Cannot slice {:?}", arr_val))
-                }
-                Expr::Literal(lit) => Ok(lit.to_value()),
-                Expr::List(items) => {
-                    let mut vals = Vec::new();
-                    for item in items {
-                        vals.push(
-                            this.evaluate_expr(item, row, prop_manager, params, ctx)
-                                .await?,
-                        );
-                    }
-                    Ok(Value::List(vals))
-                }
-                Expr::Map(items) => {
-                    let mut map = HashMap::new();
-                    for (key, value_expr) in items {
-                        let val = this
-                            .evaluate_expr(value_expr, row, prop_manager, params, ctx)
-                            .await?;
-                        map.insert(key.clone(), val);
-                    }
-                    Ok(Value::Map(map))
-                }
-                Expr::Exists { query, .. } => {
-                    // Plan and execute subquery; failures return false (pattern doesn't match)
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-
-                    match planner.plan_with_scope(*query.clone(), vars_in_scope) {
-                        Ok(plan) => {
-                            let mut sub_params = params.clone();
-                            sub_params.extend(row.clone());
-
-                            match this.execute(plan, prop_manager, &sub_params).await {
-                                Ok(results) => Ok(Value::Bool(!results.is_empty())),
-                                Err(e) => {
-                                    log::debug!("EXISTS subquery execution failed: {}", e);
-                                    Ok(Value::Bool(false))
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("EXISTS subquery planning failed: {}", e);
-                            Ok(Value::Bool(false))
-                        }
-                    }
-                }
-                Expr::CountSubquery(query) => {
-                    // Similar to Exists but returns count
-                    let planner = QueryPlanner::new(this.storage.schema_manager().schema());
-
-                    let vars_in_scope: Vec<String> = row.keys().cloned().collect();
-
-                    match planner.plan_with_scope(*query.clone(), vars_in_scope) {
-                        Ok(plan) => {
-                            let mut sub_params = params.clone();
-                            sub_params.extend(row.clone());
-
-                            match this.execute(plan, prop_manager, &sub_params).await {
-                                Ok(results) => Ok(Value::from(results.len() as i64)),
-                                Err(e) => Err(anyhow!("Subquery execution failed: {}", e)),
-                            }
-                        }
-                        Err(e) => Err(anyhow!("Subquery planning failed: {}", e)),
-                    }
-                }
-                Expr::Quantifier {
-                    quantifier,
-                    variable,
-                    list,
-                    predicate,
-                } => {
-                    // Quantifier expression evaluation (ALL/ANY/SINGLE/NONE)
-                    //
-                    // This is the primary execution path for quantifiers because DataFusion
-                    // does not support lambda functions yet. Queries with quantifiers attempt
-                    // DataFusion translation first, fail (see df_expr.rs:289), then fall back
-                    // to this fallback executor path.
-                    //
-                    // This is intentional design - we get correct semantics with row-by-row
-                    // evaluation until DataFusion adds lambda support.
-                    //
-                    // See: https://github.com/apache/datafusion/issues/14205
-
-                    // Evaluate the list expression
-                    let list_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match list_val {
-                        Value::List(arr) => arr,
-                        _ => return Err(anyhow!("Quantifier expects a list, got: {:?}", list_val)),
-                    };
-
-                    // Evaluate predicate for each item
-                    let mut satisfied_count = 0;
-                    for item in &items {
-                        // Create new row with bound variable
-                        let mut item_row = row.clone();
-                        item_row.insert(variable.clone(), item.clone());
-
-                        // Evaluate predicate with bound variable
-                        let pred_result = this
-                            .evaluate_expr(predicate, &item_row, prop_manager, params, ctx)
-                            .await?;
-
-                        // Check if predicate is satisfied
-                        if let Value::Bool(true) = pred_result {
-                            satisfied_count += 1;
-                        }
-                    }
-
-                    // Return based on quantifier type
-                    let result = match quantifier {
-                        Quantifier::All => satisfied_count == items.len(),
-                        Quantifier::Any => satisfied_count > 0,
-                        Quantifier::Single => satisfied_count == 1,
-                        Quantifier::None => satisfied_count == 0,
-                    };
-
-                    Ok(Value::Bool(result))
-                }
-                Expr::ListComprehension {
-                    variable,
-                    list,
-                    where_clause,
-                    map_expr,
-                } => {
-                    // List comprehension evaluation: [x IN list WHERE pred | expr]
-                    //
-                    // Similar to quantifiers, this requires lambda-like evaluation
-                    // which DataFusion doesn't support yet. This is the primary execution path.
-
-                    // Evaluate the list expression
-                    let list_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Handle null propagation
-                    if list_val.is_null() {
-                        return Ok(Value::Null);
-                    }
-
-                    // Convert to array
-                    let items = match list_val {
-                        Value::List(arr) => arr,
-                        _ => {
-                            return Err(anyhow!(
-                                "List comprehension expects a list, got: {:?}",
-                                list_val
-                            ));
-                        }
-                    };
-
-                    // Collect mapped values
-                    let mut results = Vec::new();
-                    for item in &items {
-                        // Create new row with bound variable
-                        let mut item_row = row.clone();
-                        item_row.insert(variable.clone(), item.clone());
-
-                        // Apply WHERE filter if present
-                        if let Some(predicate) = where_clause {
-                            let pred_result = this
-                                .evaluate_expr(predicate, &item_row, prop_manager, params, ctx)
-                                .await?;
-
-                            // Skip items that don't match the filter
-                            if !matches!(pred_result, Value::Bool(true)) {
-                                continue;
-                            }
-                        }
-
-                        // Apply map expression
-                        let mapped_val = this
-                            .evaluate_expr(map_expr, &item_row, prop_manager, params, ctx)
-                            .await?;
-                        results.push(mapped_val);
-                    }
-
-                    Ok(Value::List(results))
-                }
-                Expr::BinaryOp { left, op, right } => {
-                    // Short-circuit evaluation for AND/OR
-                    match op {
-                        BinaryOp::And => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            // Short-circuit: if left is false, don't evaluate right
-                            if let Some(false) = l_val.as_bool() {
-                                return Ok(Value::Bool(false));
-                            }
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                        BinaryOp::Or => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            // Short-circuit: if left is true, don't evaluate right
-                            if let Some(true) = l_val.as_bool() {
-                                return Ok(Value::Bool(true));
-                            }
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                        BinaryOp::Regex => {
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            // `=~` under this query's backtrack limit, deadline
-                            // and cancellation.
-                            let deadline = ctx.and_then(|c| c.deadline);
-                            let token = ctx.and_then(|c| c.cancellation_token.clone());
-                            let interrupt: uni_query_functions::expr_eval::RegexInterrupt =
-                                Arc::new(move || {
-                                    crate::query::df_graph::common::check_deadline(
-                                        token.as_ref(),
-                                        deadline,
-                                    )
-                                    .err()
-                                    .map(|e| e.to_string())
-                                });
-                            let runtime =
-                                Arc::new(uni_query_functions::expr_eval::RegexRuntime::new(
-                                    this.config.regex_backtrack_limit,
-                                    Some(interrupt),
-                                ));
-                            uni_query_functions::expr_eval::REGEX_RUNTIME
-                                .sync_scope(runtime, || eval_binary_op(&l_val, op, &r_val))
-                        }
-                        _ => {
-                            // For all other operators, evaluate both sides
-                            let l_val = this
-                                .evaluate_expr(left, row, prop_manager, params, ctx)
-                                .await?;
-                            let r_val = this
-                                .evaluate_expr(right, row, prop_manager, params, ctx)
-                                .await?;
-                            eval_binary_op(&l_val, op, &r_val)
-                        }
-                    }
-                }
-                Expr::In { expr, list } => {
-                    let l_val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    let r_val = this
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-                    eval_in_op(&l_val, &r_val)
-                }
-                Expr::UnaryOp { op, expr } => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    match op {
-                        UnaryOp::Not => {
-                            // Three-valued logic: NOT null = null
-                            match val.as_bool() {
-                                Some(b) => Ok(Value::Bool(!b)),
-                                None if val.is_null() => Ok(Value::Null),
-                                None => Err(anyhow!(
-                                    "InvalidArgumentType: NOT requires a boolean argument"
-                                )),
-                            }
-                        }
-                        UnaryOp::Neg => {
-                            // `-null` is null, like every other arithmetic
-                            // operator on a null operand.
-                            if val.is_null() {
-                                Ok(Value::Null)
-                            } else if let Some(i) = val.as_i64() {
-                                i.checked_neg().map(Value::Int).ok_or_else(|| {
-                                    anyhow!("ArithmeticError: integer overflow negating {i}")
-                                })
-                            } else if let Some(f) = val.as_f64() {
-                                Ok(Value::Float(-f))
-                            } else {
-                                Err(anyhow!("Cannot negate non-numeric value: {:?}", val))
-                            }
-                        }
-                    }
-                }
-                Expr::IsNull(expr) => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    Ok(Value::Bool(val.is_null()))
-                }
-                Expr::IsNotNull(expr) => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    Ok(Value::Bool(!val.is_null()))
-                }
-                Expr::IsUnique(_) => {
-                    // IS UNIQUE is only valid in constraint definitions, not in query expressions
-                    Err(anyhow!(
-                        "IS UNIQUE can only be used in constraint definitions"
-                    ))
-                }
-                Expr::Case {
-                    expr,
-                    when_then,
-                    else_expr,
-                } => {
-                    if let Some(base_expr) = expr {
-                        let base_val = this
-                            .evaluate_expr(base_expr, row, prop_manager, params, ctx)
-                            .await?;
-                        for (w, t) in when_then {
-                            let w_val = this
-                                .evaluate_expr(w, row, prop_manager, params, ctx)
-                                .await?;
-                            if base_val == w_val {
-                                return this.evaluate_expr(t, row, prop_manager, params, ctx).await;
-                            }
-                        }
-                    } else {
-                        for (w, t) in when_then {
-                            let w_val = this
-                                .evaluate_expr(w, row, prop_manager, params, ctx)
-                                .await?;
-                            if w_val.as_bool() == Some(true) {
-                                return this.evaluate_expr(t, row, prop_manager, params, ctx).await;
-                            }
-                        }
-                    }
-                    if let Some(e) = else_expr {
-                        return this.evaluate_expr(e, row, prop_manager, params, ctx).await;
-                    }
-                    Ok(Value::Null)
-                }
-                Expr::Wildcard => Ok(Value::Null),
-                Expr::FunctionCall { name, args, .. } => {
-                    // `id`, `elementId`, `labels` and `properties` are
-                    // `eval_scalar_function`'s, through the generic path below,
-                    // so every row evaluator answers them alike. `type()`
-                    // stays here: an edge carried by its type id is named
-                    // through the schema.
-                    // Special case: type() returns the relationship type name
-                    if name.eq_ignore_ascii_case("TYPE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("type() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        // Through the accessor. Reading `_type` out of a map
-                        // by hand meant a native `Value::Edge` — every edge the
-                        // write path now binds — fell straight through to
-                        // `Null`, silently.
-                        match val.edge_type_ref() {
-                            Some(uni_common::value::EdgeTypeRef::Name(name)) => {
-                                return Ok(Value::String(name));
-                            }
-                            Some(uni_common::value::EdgeTypeRef::Id(type_id)) => {
-                                if let Some(name) = this
-                                    .storage
-                                    .schema_manager()
-                                    .edge_type_name_by_id_unified(type_id)
-                                {
-                                    return Ok(Value::String(name));
-                                }
-                            }
-                            None => {}
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: startNode() returns the start node of a relationship
-                    if name.eq_ignore_ascii_case("STARTNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("startNode() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        // A nested `_startNode` is a whole node the plan
-                        // already resolved; prefer it over re-deriving one.
-                        if let Value::Map(map) = &val
-                            && let Some(start_node) = map.get("_startNode")
-                        {
-                            return Ok(start_node.clone());
-                        }
-                        if let Some((Some(src), _)) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(row, src));
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: endNode() returns the end node of a relationship
-                    if name.eq_ignore_ascii_case("ENDNODE") {
-                        if args.len() != 1 {
-                            return Err(anyhow!("endNode() requires exactly 1 argument"));
-                        }
-                        let val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        if let Value::Map(map) = &val
-                            && let Some(end_node) = map.get("_endNode")
-                        {
-                            return Ok(end_node.clone());
-                        }
-                        if let Some((_, Some(dst))) = val.edge_endpoints() {
-                            return Ok(Self::find_node_by_vid(row, dst));
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: hasLabel() checks if a node has a specific label
-                    // Used for WHERE n:Label predicates
-                    if name.eq_ignore_ascii_case("HASLABEL") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("hasLabel() requires exactly 2 arguments"));
-                        }
-                        let node_val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let label_val = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?;
-
-                        let label_to_check = label_val.as_str().ok_or_else(|| {
-                            anyhow!("Second argument to hasLabel must be a string")
-                        })?;
-
-                        // Both arms this replaced matched `Value::Map` and read
-                        // `_labels` by hand — the first even claimed to "handle
-                        // proper Value::Node", which it did not: a natively
-                        // encoded node fell to the catch-all and answered
-                        // `false`.
-                        let has_label = node_val
-                            .entity_labels()
-                            .is_some_and(|labels| labels.iter().any(|l| l == label_to_check));
-                        return Ok(Value::Bool(has_label));
-                    }
-
-                    // Quantifier functions (ANY/ALL/NONE/SINGLE) as function calls are not supported.
-                    // These should be parsed as Expr::Quantifier instead.
-                    if matches!(
-                        name.to_uppercase().as_str(),
-                        "ANY" | "ALL" | "NONE" | "SINGLE"
-                    ) {
-                        return Err(anyhow!(
-                            "{}() with list comprehensions is not yet supported. Use MATCH with WHERE instead.",
-                            name.to_lowercase()
-                        ));
-                    }
-
-                    // Special case: COALESCE needs short-circuit evaluation
-                    if name.eq_ignore_ascii_case("COALESCE") {
-                        for arg in args {
-                            let val = this
-                                .evaluate_expr(arg, row, prop_manager, params, ctx)
-                                .await?;
-                            if !val.is_null() {
-                                return Ok(val);
-                            }
-                        }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: vector_similarity has dedicated implementation
-                    if name.eq_ignore_ascii_case("vector_similarity") {
-                        if args.len() != 2 {
-                            return Err(anyhow!("vector_similarity takes 2 arguments"));
-                        }
-                        let v1 = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let v2 = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?;
-                        return eval_vector_similarity(&v1, &v2);
-                    }
-
-                    // Special case: uni.validAt handles node fetching
-                    if name.eq_ignore_ascii_case("uni.temporal.validAt")
-                        || name.eq_ignore_ascii_case("uni.validAt")
-                        || name.eq_ignore_ascii_case("validAt")
-                    {
-                        if args.len() != 4 {
-                            return Err(anyhow!("validAt requires 4 arguments"));
-                        }
-                        let node_val = this
-                            .evaluate_expr(&args[0], row, prop_manager, params, ctx)
-                            .await?;
-                        let start_prop = this
-                            .evaluate_expr(&args[1], row, prop_manager, params, ctx)
-                            .await?
-                            .as_str()
-                            .ok_or(anyhow!("start_prop must be string"))?
-                            .to_string();
-                        let end_prop = this
-                            .evaluate_expr(&args[2], row, prop_manager, params, ctx)
-                            .await?
-                            .as_str()
-                            .ok_or(anyhow!("end_prop must be string"))?
-                            .to_string();
-                        let time_val = this
-                            .evaluate_expr(&args[3], row, prop_manager, params, ctx)
-                            .await?;
-
-                        let query_time = value_to_datetime_utc(&time_val).ok_or_else(|| {
-                            anyhow!("time argument must be a datetime value or string")
-                        })?;
-
-                        // Fetch temporal property values - supports both vertices and edges
-                        let valid_from_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, &start_prop, ctx)
-                                    .await
-                                    .ok()
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                prop_manager.get_edge_prop(eid, &start_prop, ctx).await.ok()
-                            } else if let Value::Map(map) = &node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
-                                map.get(&start_prop).cloned()
-                            } else {
-                                return Ok(Value::Bool(false));
-                            };
-
-                        let valid_from = match valid_from_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => dt,
-                                None if v.is_null() => return Ok(Value::Bool(false)),
-                                None => {
-                                    return Err(anyhow!(
-                                        "Property {} must be a datetime value or string",
-                                        start_prop
-                                    ));
-                                }
-                            },
-                            None => return Ok(Value::Bool(false)),
-                        };
-
-                        let valid_to_val: Option<Value> =
-                            if let Ok(vid) = Self::vid_from_value(&node_val) {
-                                // Vertex case - VID string format
-                                prop_manager
-                                    .get_vertex_prop_with_ctx(vid, &end_prop, ctx)
-                                    .await
-                                    .ok()
-                            } else if let Some(eid) = node_val.entity_eid() {
-                                // Edge case. This used to be reachable only through the
-                                // `Value::Map` arm below, so a native `Value::Edge`
-                                // matched nothing and fell to the `false` return —
-                                // `validAt` silently filtered out every row whose
-                                // relationship happened to be materialised natively
-                                // rather than as a map (#234).
-                                prop_manager.get_edge_prop(eid, &end_prop, ctx).await.ok()
-                            } else if let Value::Map(map) = &node_val {
-                                // Inline object - property embedded directly. Entity
-                                // maps are handled above, by the vid/eid accessors.
-                                map.get(&end_prop).cloned()
-                            } else {
-                                return Ok(Value::Bool(false));
-                            };
-
-                        let valid_to = match valid_to_val {
-                            Some(ref v) => match value_to_datetime_utc(v) {
-                                Some(dt) => Some(dt),
-                                None if v.is_null() => None,
-                                None => {
-                                    return Err(anyhow!(
-                                        "Property {} must be a datetime value or null",
-                                        end_prop
-                                    ));
-                                }
-                            },
-                            None => None,
-                        };
-
-                        let is_valid = valid_from <= query_time
-                            && valid_to.map(|vt| query_time < vt).unwrap_or(true);
-                        return Ok(Value::Bool(is_valid));
-                    }
-
-                    // For all other functions, evaluate arguments then call helper
-                    let mut evaluated_args = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let mut val = this
-                            .evaluate_expr(arg, row, prop_manager, params, ctx)
-                            .await?;
-
-                        // Eagerly hydrate edge/vertex maps if pushdown hydration didn't load properties.
-                        // Functions like validAt() need access to properties like valid_from/valid_to.
-                        if let Value::Map(ref mut map) = val {
-                            hydrate_entity_if_needed(map, prop_manager, ctx).await;
-                        }
-
-                        evaluated_args.push(val);
-                    }
-                    eval_scalar_function(
-                        name,
-                        &evaluated_args,
-                        self.custom_function_registry.as_deref(),
-                    )
-                }
-                Expr::Reduce {
-                    accumulator,
-                    init,
-                    variable,
-                    list,
-                    expr,
-                } => {
-                    let mut acc = self
-                        .evaluate_expr(init, row, prop_manager, params, ctx)
-                        .await?;
-                    let list_val = self
-                        .evaluate_expr(list, row, prop_manager, params, ctx)
-                        .await?;
-
-                    if let Value::List(items) = list_val {
-                        for item in items {
-                            // Create a temporary scope/row with accumulator and variable
-                            // For simplicity in fallback executor, we can construct a new row map
-                            // merging current row + new variables.
-                            let mut scope = row.clone();
-                            scope.insert(accumulator.clone(), acc.clone());
-                            scope.insert(variable.clone(), item);
-
-                            acc = self
-                                .evaluate_expr(expr, &scope, prop_manager, params, ctx)
-                                .await?;
-                        }
-                    } else {
-                        return Err(anyhow!("REDUCE list argument must evaluate to a list"));
-                    }
-                    Ok(acc)
-                }
-                Expr::ValidAt { .. } => {
-                    // VALID_AT should have been transformed to a function call in the planner
-                    Err(anyhow!(
-                        "VALID_AT expression should have been transformed to function call in planner"
-                    ))
-                }
-
-                Expr::LabelCheck { expr, labels } => {
-                    let val = this
-                        .evaluate_expr(expr, row, prop_manager, params, ctx)
-                        .await?;
-                    // Both encodings, through the accessors. This matched on
-                    // `Value::Map` alone, so `WHERE n:Person` against a natively
-                    // encoded node fell to the catch-all and answered `false` —
-                    // a predicate that silently excludes every row.
-                    if matches!(val, Value::Null) {
-                        return Ok(Value::Null);
-                    }
-                    if let Some(node_labels) = val.entity_labels() {
-                        let has_all = labels
-                            .iter()
-                            .all(|want| node_labels.iter().any(|have| have == want));
-                        return Ok(Value::Bool(has_all));
-                    }
-                    if let Some(edge_type) = val.edge_type_ref() {
-                        // An edge has exactly one type, so more than one label
-                        // can never all match.
-                        if labels.len() != 1 {
-                            return Ok(Value::Bool(false));
-                        }
-                        let name = match edge_type {
-                            uni_common::value::EdgeTypeRef::Name(n) => Some(n),
-                            uni_common::value::EdgeTypeRef::Id(id) => this
-                                .storage
-                                .schema_manager()
-                                .edge_type_name_by_id_unified(id),
-                        };
-                        return Ok(Value::Bool(name.as_deref() == Some(labels[0].as_str())));
-                    }
-                    Ok(Value::Bool(false))
-                }
-
-                Expr::MapProjection { base, items } => {
-                    let base_value = this
-                        .evaluate_expr(base, row, prop_manager, params, ctx)
-                        .await?;
-
-                    // Extract properties from the base object
-                    let properties = match &base_value {
-                        Value::Map(map) => map,
-                        _ => {
-                            return Err(anyhow!(
-                                "Map projection requires object, got {:?}",
-                                base_value
-                            ));
-                        }
-                    };
-
-                    let mut result_map = HashMap::new();
-
-                    for item in items {
-                        match item {
-                            MapProjectionItem::Property(prop) => {
-                                if let Some(value) = properties.get(prop.as_str()) {
-                                    result_map.insert(prop.clone(), value.clone());
-                                }
-                            }
-                            MapProjectionItem::AllProperties => {
-                                // Include all properties except the engine's reserved fields
-                                for (key, value) in properties.iter() {
-                                    if !uni_common::core::schema::is_reserved_property_name(key) {
-                                        result_map.insert(key.clone(), value.clone());
-                                    }
-                                }
-                            }
-                            MapProjectionItem::LiteralEntry(key, expr) => {
-                                let value = this
-                                    .evaluate_expr(expr, row, prop_manager, params, ctx)
-                                    .await?;
-                                result_map.insert(key.clone(), value);
-                            }
-                            MapProjectionItem::Variable(var_name) => {
-                                // Variable selector: include the value of the variable in the result
-                                // e.g., person{.name, friend} includes the value of 'friend' variable
-                                if let Some(value) = row.get(var_name.as_str()) {
-                                    result_map.insert(var_name.clone(), value.clone());
-                                }
-                            }
-                        }
-                    }
-
-                    Ok(Value::Map(result_map))
-                }
-            }
-        })
-    }
-
     pub(crate) fn execute_subplan<'a>(
         &'a self,
         plan: LogicalPlan,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> BoxFuture<'a, Result<Vec<HashMap<String, Value>>>> {
         Box::pin(async move {
             if let Some(ctx) = ctx {
                 ctx.check_timeout()?;
             }
+            // Index DDL records its definition in the catalog, and a forked
+            // session's catalog is a merged view of primary's that is never
+            // saved: saving it wrote the fork's view over primary's catalog
+            // file (#366 K1). Fork-local indexes are built with
+            // `Session::build_fork_local_index`.
+            if self.storage.fork_scope().is_some()
+                && matches!(
+                    plan,
+                    LogicalPlan::CreateVectorIndex { .. }
+                        | LogicalPlan::CreateSparseIndex { .. }
+                        | LogicalPlan::CreateFullTextIndex { .. }
+                        | LogicalPlan::CreateInvertedIndex { .. }
+                        | LogicalPlan::CreateScalarIndex { .. }
+                        | LogicalPlan::CreateJsonFtsIndex { .. }
+                        | LogicalPlan::DropIndex { .. }
+                )
+            {
+                return Err(anyhow!(
+                    "index DDL is not supported on a forked session; declare the index on \
+                     primary (live forks are widened), or build a fork-local index with \
+                     Session::build_fork_local_index"
+                ));
+            }
+            let _change = if changes_schema(&plan) {
+                Some(self.begin_schema_change().await?)
+            } else {
+                None
+            };
             match plan {
                 LogicalPlan::Union { left, right, all } => {
                     self.execute_union(left, right, all, prop_manager, params, ctx)
@@ -3025,33 +1597,7 @@ impl Executor {
                         return Ok(vec![]);
                     }
 
-                    // Check for expression indexes - create generated columns
-                    let mut modified_properties = Vec::new();
-
-                    for prop in &config.properties {
-                        // Heuristic: if contains '(' and ')', it's an expression
-                        if prop.contains('(') && prop.contains(')') {
-                            let gen_col = SchemaManager::generated_column_name(prop);
-
-                            // Add generated property to schema
-                            let sm = self.storage.schema_manager_arc();
-                            if let Err(e) = sm.add_generated_property(
-                                &config.label,
-                                &gen_col,
-                                DataType::String, // Default type for expressions
-                                prop.clone(),
-                            ) {
-                                log::warn!("Failed to add generated property (might exist): {}", e);
-                            }
-
-                            modified_properties.push(gen_col);
-                        } else {
-                            // Simple property - use as-is
-                            modified_properties.push(prop.clone());
-                        }
-                    }
-
-                    config.properties = modified_properties;
+                    self.declare_generated_columns(&mut config).await?;
 
                     let idx_mgr = self.storage.index_manager();
                     idx_mgr.create_scalar_index(config).await?;
@@ -3163,143 +1709,48 @@ impl Executor {
                 | LogicalPlan::ScanAll { .. }
                 | LogicalPlan::ScanMainByLabels { .. }
                 | LogicalPlan::Traverse { .. }
-                | LogicalPlan::TraverseMainByType { .. } => {
-                    let batches = self.execute_datafusion(plan, prop_manager, params).await?;
-                    self.record_batches_to_rows(batches)
+                | LogicalPlan::TraverseMainByType { .. }
+                | LogicalPlan::QuantifiedPattern { .. }
+                | LogicalPlan::BindPath { .. }
+                | LogicalPlan::BindZeroLengthPath { .. }
+                | LogicalPlan::VectorKnn { .. } => {
+                    self.execute_match_part(plan, prop_manager, params).await
+                }
+                // The filter of an `OPTIONAL MATCH` keeps one row for each that
+                // entered the clause. Which that was is known where the clause
+                // is matched, not from the rows it yields.
+                LogicalPlan::Filter {
+                    ref optional_variables,
+                    ..
+                } if !optional_variables.is_empty() => {
+                    self.execute_match_part(plan, prop_manager, params).await
                 }
                 LogicalPlan::Filter {
                     input,
                     predicate,
-                    optional_variables,
+                    optional_variables: _,
                 } => {
                     let input_matches = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
 
                     tracing::debug!(
-                        "Filter: Evaluating predicate {:?} on {} input rows, optional_vars={:?}",
+                        "Filter: Evaluating predicate {:?} on {} input rows",
                         predicate,
-                        input_matches.len(),
-                        optional_variables
+                        input_matches.len()
                     );
 
-                    // For OPTIONAL MATCH with WHERE: we need LEFT OUTER JOIN semantics.
-                    // Group rows by non-optional variables, apply filter, and ensure
-                    // at least one row per group (with NULLs if filter removes all).
-                    if !optional_variables.is_empty() {
-                        // Helper to check if a key belongs to an optional variable.
-                        // Keys can be "var" or "var.field" (e.g., "m" or "m._vid").
-                        let is_optional_key = |k: &str| -> bool {
-                            optional_variables.contains(k)
-                                || optional_variables
-                                    .iter()
-                                    .any(|var| k.starts_with(&format!("{}.", var)))
-                        };
-
-                        // Helper to check if a key is internal (should not affect grouping)
-                        let is_internal_key =
-                            |k: &str| -> bool { k.starts_with("__") || k.starts_with("_") };
-
-                        // Compute the key (non-optional, non-internal variables) for grouping
-                        let non_optional_vars: Vec<String> = input_matches
-                            .first()
-                            .map(|row| {
-                                row.keys()
-                                    .filter(|k| !is_optional_key(k) && !is_internal_key(k))
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        // Group rows by their non-optional variable values
-                        let mut groups: std::collections::HashMap<
-                            Vec<u8>,
-                            Vec<HashMap<String, Value>>,
-                        > = std::collections::HashMap::new();
-
-                        for row in &input_matches {
-                            // Create a key from non-optional variable values
-                            let key: Vec<u8> = non_optional_vars
-                                .iter()
-                                .map(|var| {
-                                    row.get(var).map(|v| format!("{v:?}")).unwrap_or_default()
-                                })
-                                .collect::<Vec<_>>()
-                                .join("|")
-                                .into_bytes();
-
-                            groups.entry(key).or_default().push(row.clone());
-                        }
-
-                        let mut filtered = Vec::new();
-                        for (_key, group_rows) in groups {
-                            let mut group_passed = Vec::new();
-
-                            for row in &group_rows {
-                                // If optional variables are already NULL, preserve the row
-                                let has_null_optional = optional_variables.iter().any(|var| {
-                                    // Check both "var" and "var._vid" style keys
-                                    let direct_null =
-                                        matches!(row.get(var), Some(Value::Null) | None);
-                                    let prefixed_null = row
-                                        .keys()
-                                        .filter(|k| k.starts_with(&format!("{}.", var)))
-                                        .any(|k| matches!(row.get(k), Some(Value::Null)));
-                                    direct_null || prefixed_null
-                                });
-
-                                if has_null_optional {
-                                    group_passed.push(row.clone());
-                                    continue;
-                                }
-
-                                let res = self
-                                    .evaluate_expr(&predicate, row, prop_manager, params, ctx)
-                                    .await?;
-
-                                if res.as_bool().unwrap_or(false) {
-                                    group_passed.push(row.clone());
-                                }
-                            }
-
-                            if group_passed.is_empty() {
-                                // No rows passed - emit one row with NULLs for optional variables
-                                // Use the first row's non-optional values as a template
-                                if let Some(template) = group_rows.first() {
-                                    let mut null_row = HashMap::new();
-                                    for (k, v) in template {
-                                        if is_optional_key(k) {
-                                            null_row.insert(k.clone(), Value::Null);
-                                        } else {
-                                            null_row.insert(k.clone(), v.clone());
-                                        }
-                                    }
-                                    filtered.push(null_row);
-                                }
-                            } else {
-                                filtered.extend(group_passed);
-                            }
-                        }
-
-                        tracing::debug!(
-                            "Filter (OPTIONAL): {} input rows -> {} output rows",
-                            input_matches.len(),
-                            filtered.len()
-                        );
-
-                        return Ok(filtered);
-                    }
-
-                    // Standard filter for non-OPTIONAL MATCH
                     let mut filtered = Vec::new();
                     for row in input_matches.iter() {
                         let res = self
                             .evaluate_expr(&predicate, row, prop_manager, params, ctx)
                             .await?;
 
-                        let passes = res.as_bool().unwrap_or(false);
+                        let passes = truth(&res).map_err(|e| {
+                            anyhow!("TypeError: expected a boolean, got {}", e.found())
+                        })?;
 
-                        if passes {
+                        if passes == Some(true) {
                             filtered.push(row.clone());
                         }
                     }
@@ -3315,6 +1766,7 @@ impl Executor {
                 LogicalPlan::ProcedureCall {
                     procedure_name,
                     arguments,
+                    judged,
                     yield_items,
                 } => {
                     let yield_names: Vec<String> =
@@ -3322,7 +1774,7 @@ impl Executor {
                     let results = self
                         .execute_procedure(
                             &procedure_name,
-                            &arguments,
+                            (&arguments, &judged),
                             &yield_names,
                             prop_manager,
                             params,
@@ -3354,9 +1806,6 @@ impl Executor {
                         Ok(aliased_results)
                     }
                 }
-                LogicalPlan::VectorKnn { .. } => {
-                    unreachable!("VectorKnn is handled by DataFusion engine")
-                }
                 LogicalPlan::Sort { input, order_by } => {
                     let rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
@@ -3368,8 +1817,11 @@ impl Executor {
                     let rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
-                    let skip = skip.unwrap_or(0);
-                    let take = fetch.unwrap_or(usize::MAX);
+                    let skip = crate::query::planner::resolve_count(skip.as_ref(), "SKIP", params)?
+                        .unwrap_or(0);
+                    let take =
+                        crate::query::planner::resolve_count(fetch.as_ref(), "LIMIT", params)?
+                            .unwrap_or(usize::MAX);
                     Ok(rows.into_iter().skip(skip).take(take).collect())
                 }
                 LogicalPlan::Aggregate {
@@ -3400,8 +1852,11 @@ impl Executor {
                     self.execute_project(matches, &projections, prop_manager, params, ctx)
                         .await
                 }
-                // A planning hint only; the rows are the input's.
-                LogicalPlan::MultiplicityInsensitive { input } => {
+                // A planning hint only; the rows are the input's. So are those of
+                // `DropColumns`, which this path, with a row per map, gains
+                // nothing from.
+                LogicalPlan::MultiplicityInsensitive { input }
+                | LogicalPlan::DropColumns { input, .. } => {
                     self.execute_subplan(*input, prop_manager, params, ctx)
                         .await
                 }
@@ -3412,8 +1867,7 @@ impl Executor {
                     let mut seen = std::collections::HashSet::new();
                     let mut result = Vec::new();
                     for row in rows {
-                        let key = Self::canonical_row_key(&row);
-                        if seen.insert(key) {
+                        if seen.insert(Self::row_key(&row)) {
                             result.push(row);
                         }
                     }
@@ -3430,33 +1884,29 @@ impl Executor {
                     self.execute_unwind(input_rows, &expr, &variable, prop_manager, params, ctx)
                         .await
                 }
-                LogicalPlan::Apply {
-                    input,
-                    subquery,
-                    input_filter,
+                LogicalPlan::Apply { input, subquery } => {
+                    let input_rows = self
+                        .execute_subplan(*input, prop_manager, params, ctx)
+                        .await?;
+                    self.execute_apply(input_rows, &subquery, prop_manager, params, ctx)
+                        .await
+                }
+                LogicalPlan::SubqueryCall {
+                    input, subquery, ..
                 } => {
                     let input_rows = self
                         .execute_subplan(*input, prop_manager, params, ctx)
                         .await?;
-                    self.execute_apply(
-                        input_rows,
-                        &subquery,
-                        input_filter.as_ref(),
-                        prop_manager,
-                        params,
-                        ctx,
-                    )
-                    .await
-                }
-                LogicalPlan::SubqueryCall { input, subquery } => {
-                    let input_rows = self
-                        .execute_subplan(*input, prop_manager, params, ctx)
-                        .await?;
                     // Execute subquery for each input row (correlated)
-                    // No input_filter for CALL { }
-                    self.execute_apply(input_rows, &subquery, None, prop_manager, params, ctx)
+                    self.execute_apply(input_rows, &subquery, prop_manager, params, ctx)
                         .await
                 }
+                // Created only inside physical planning (the decorrelation
+                // pre-pass of `HybridPhysicalPlanner::plan`), so no plan this
+                // executor routes can hold one.
+                LogicalPlan::SubqueryJoin { .. } => Err(anyhow!(
+                    "internal error: a decorrelated subquery reached the fallback executor"
+                )),
                 LogicalPlan::RecursiveCTE {
                     cte_name,
                     initial,
@@ -3491,7 +1941,10 @@ impl Executor {
                     options,
                 } => self.execute_backup(&destination, &options).await,
                 LogicalPlan::Explain { plan } => {
-                    let plan_str = format!("{:#?}", plan);
+                    // EXPLAIN refuses what running the statement would refuse
+                    // at planning.
+                    self.check_plan(&plan, prop_manager, params).await?;
+                    let plan_str = plan_as_written(&plan)?;
                     let mut row = HashMap::new();
                     row.insert("plan".to_string(), Value::String(plan_str));
                     Ok(vec![row])
@@ -3520,15 +1973,6 @@ impl Executor {
                     self.execute_subplan(project, prop_manager, params, ctx)
                         .await
                 }
-                LogicalPlan::BindZeroLengthPath { .. } => {
-                    unreachable!("BindZeroLengthPath is handled by DataFusion engine")
-                }
-                LogicalPlan::BindPath { .. } => {
-                    unreachable!("BindPath is handled by DataFusion engine")
-                }
-                LogicalPlan::QuantifiedPattern { .. } => {
-                    unreachable!("QuantifiedPattern is handled by DataFusion engine")
-                }
                 LogicalPlan::LocyProgram { .. }
                 | LogicalPlan::LocyFold { .. }
                 | LogicalPlan::LocyBestBy { .. }
@@ -3543,6 +1987,100 @@ impl Executor {
         })
     }
 
+    /// Execute a FOREACH body, once, for the current item bound in `scope`.
+    ///
+    /// The body is a pipeline of update clauses. Most keep one row, but a
+    /// MERGE that matches several nodes yields one row per match, and the
+    /// clauses after it run once per row, as they would after a top-level
+    /// MERGE. Variables the body binds (a MERGE or CREATE pattern variable)
+    /// end with the body: they are not carried into the next item, where a
+    /// stale binding would make the next MERGE see its variable as already
+    /// bound. Updates to the variables `scope` already held (a SET on an
+    /// imported node) are carried, so a later item observes an earlier
+    /// item's writes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first failure of any body clause.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn execute_foreach_body(
+        &self,
+        body: &[LogicalPlan],
+        scope: &mut HashMap<String, Value>,
+        writer: &uni_store::runtime::writer::Writer,
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+        ctx: Option<&QueryContext>,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    ) -> Result<()> {
+        let mut rows = vec![scope.clone()];
+        for plan in body {
+            let mut next = Vec::with_capacity(rows.len());
+            for mut row in rows {
+                match plan {
+                    LogicalPlan::Merge {
+                        pattern,
+                        on_match,
+                        on_create,
+                        ..
+                    } => {
+                        next.extend(
+                            self.execute_merge(
+                                vec![row],
+                                pattern,
+                                on_match.as_ref(),
+                                on_create.as_ref(),
+                                prop_manager,
+                                params,
+                                ctx,
+                                tx_l0,
+                            )
+                            .await?,
+                        );
+                    }
+                    other => {
+                        self.execute_foreach_body_plan(
+                            other.clone(),
+                            &mut row,
+                            writer,
+                            prop_manager,
+                            params,
+                            ctx,
+                            tx_l0,
+                        )
+                        .await?;
+                        next.push(row);
+                    }
+                }
+            }
+            // The next clause, and the next item, read what this one wrote:
+            // a write updates the entity binding, while `n.p` is read from
+            // the flat column first.
+            for row in &mut next {
+                let entities: Vec<String> = row
+                    .iter()
+                    .filter(|(name, value)| {
+                        crate::query::df_graph::mutation_common::entity_id(value).is_some()
+                            && is_binding(row, name)
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for var in &entities {
+                    crate::query::df_graph::mutation_common::sync_flat_properties(row, var);
+                }
+            }
+            rows = next;
+        }
+        if let Some(last) = rows.into_iter().next() {
+            for (name, value) in scope.iter_mut() {
+                if let Some(updated) = last.get(name) {
+                    value.clone_from(updated);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a single plan from a FOREACH body with the given scope.
     ///
     /// Used by the DataFusion ForeachExec operator to delegate body clause
@@ -3554,7 +2092,7 @@ impl Executor {
         scope: &mut HashMap<String, Value>,
         writer: &uni_store::runtime::writer::Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
@@ -3625,40 +2163,33 @@ impl Executor {
             }
             LogicalPlan::Merge {
                 pattern,
-                on_match: _,
+                on_match,
                 on_create,
                 ..
             } => {
-                // Fold ON CREATE SET so a NOT-NULL property set only by
-                // ON CREATE SET passes create-time validation (RC4); the
-                // post-create SET below settles the final values.
-                let seed_props = self
-                    .on_create_seed_props(on_create.as_ref(), scope, prop_manager, params, ctx)
-                    .await?;
-                self.execute_create_pattern(
-                    &pattern,
-                    scope,
-                    writer,
-                    prop_manager,
-                    params,
-                    ctx,
-                    tx_l0,
-                    Some(&seed_props),
-                )
-                .await?;
-                if let Some(on_create_clause) = on_create {
-                    self.execute_set_items_locked(
-                        &on_create_clause.items,
-                        scope,
-                        writer,
+                // The real MERGE executor, as a top-level MERGE runs: it
+                // matches against L0 (so an earlier iteration's create is
+                // found), applies ON MATCH / ON CREATE, and binds the pattern
+                // variables. This arm used to create unconditionally and drop
+                // `on_match`, so `FOREACH (x IN [1,1] | MERGE (:N {k:x}))`
+                // created two nodes. `execute_merge` uses the executor's own
+                // writer, which is the one the FOREACH operator hands in.
+                let rows = self
+                    .execute_merge(
+                        vec![std::mem::take(scope)],
+                        &pattern,
+                        on_match.as_ref(),
+                        on_create.as_ref(),
                         prop_manager,
                         params,
                         ctx,
                         tx_l0,
-                        &crate::query::df_graph::mutation_common::Prefetch::default(),
                     )
                     .await?;
-                }
+                // A MERGE that matched several nodes yields one row per
+                // match; `execute_foreach_body` runs the rest of the body once
+                // per row. A single plan run on its own keeps the first.
+                *scope = rows.into_iter().next().unwrap_or_default();
             }
             LogicalPlan::Foreach {
                 variable,
@@ -3682,18 +2213,16 @@ impl Executor {
                 let mut nested_scope = scope.clone();
                 for item in items {
                     nested_scope.insert(variable.clone(), item);
-                    for nested_plan in &body {
-                        Box::pin(self.execute_foreach_body_plan(
-                            nested_plan.clone(),
-                            &mut nested_scope,
-                            writer,
-                            prop_manager,
-                            params,
-                            ctx,
-                            tx_l0,
-                        ))
-                        .await?;
-                    }
+                    Box::pin(self.execute_foreach_body(
+                        &body,
+                        &mut nested_scope,
+                        writer,
+                        prop_manager,
+                        params,
+                        ctx,
+                        tx_l0,
+                    ))
+                    .await?;
                 }
             }
             _ => {
@@ -3705,150 +2234,27 @@ impl Executor {
         Ok(())
     }
 
-    fn canonical_row_key(row: &HashMap<String, Value>) -> String {
-        let mut pairs: Vec<_> = row.iter().collect();
-        pairs.sort_by_key(|(k, _)| *k);
-
-        pairs
-            .into_iter()
-            .map(|(k, v)| format!("{k}={}", Self::canonical_value_key(v)))
-            .collect::<Vec<_>>()
-            .join("|")
+    /// The key two rows share exactly when they are one row to `DISTINCT`:
+    /// each column by its equivalence, in the order of the names.
+    fn row_key(row: &HashMap<String, Value>) -> Vec<u8> {
+        let mut columns: Vec<_> = row.iter().collect();
+        columns.sort_unstable_by_key(|(name, _)| *name);
+        let mut key = Vec::with_capacity(columns.len() * 16);
+        for (name, value) in columns {
+            push_text_key(name, &mut key);
+            push_key(value, &mut key);
+        }
+        key
     }
 
-    fn canonical_value_key(v: &Value) -> String {
-        match v {
-            Value::Null => "null".to_string(),
-            Value::Bool(b) => format!("b:{b}"),
-            Value::Int(i) => format!("n:{i}"),
-            Value::Float(f) => {
-                if f.is_nan() {
-                    "nan".to_string()
-                } else if f.is_infinite() {
-                    if f.is_sign_positive() {
-                        "inf:+".to_string()
-                    } else {
-                        "inf:-".to_string()
-                    }
-                } else if let Some(i) = uni_common::f64_to_exact_i64(*f) {
-                    // Exact: the bound `f <= i64::MAX as f64` admitted `2^63`,
-                    // which the cast saturated into `i64::MAX`'s key.
-                    format!("n:{i}")
-                } else {
-                    format!("f:{f}")
-                }
-            }
-            Value::String(s) => {
-                if let Some(k) = Self::temporal_string_key(s) {
-                    format!("temporal:{k}")
-                } else {
-                    format!("s:{s}")
-                }
-            }
-            Value::Bytes(b) => format!("bytes:{:?}", b),
-            Value::List(items) => format!(
-                "list:[{}]",
-                items
-                    .iter()
-                    .map(Self::canonical_value_key)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Value::Map(map) => {
-                let mut pairs: Vec<_> = map.iter().collect();
-                pairs.sort_by_key(|(k, _)| *k);
-                format!(
-                    "map:{{{}}}",
-                    pairs
-                        .into_iter()
-                        .map(|(k, v)| format!("{k}:{}", Self::canonical_value_key(v)))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
-            Value::Node(n) => {
-                let mut labels = n.labels.clone();
-                labels.sort();
-                format!(
-                    "node:{}:{}:{}",
-                    n.vid.as_u64(),
-                    labels.join(":"),
-                    Self::canonical_value_key(&Value::Map(n.properties.clone()))
-                )
-            }
-            Value::Edge(e) => format!(
-                "edge:{}:{}:{}:{}:{}",
-                e.eid.as_u64(),
-                e.edge_type,
-                e.src.as_u64(),
-                e.dst.as_u64(),
-                Self::canonical_value_key(&Value::Map(e.properties.clone()))
-            ),
-            Value::Path(p) => format!(
-                "path:nodes=[{}];edges=[{}]",
-                p.nodes
-                    .iter()
-                    .map(|n| Self::canonical_value_key(&Value::Node(n.clone())))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                p.edges
-                    .iter()
-                    .map(|e| Self::canonical_value_key(&Value::Edge(e.clone())))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Value::Vector(vs) => format!("vec:{:?}", vs),
-            Value::Temporal(t) => format!("temporal:{}", Self::canonical_temporal_key(t)),
-            _ => format!("{v:?}"),
+    /// The key two tuples of values share exactly when each pair is equivalent,
+    /// which puts them in one group.
+    fn tuple_key(values: &[Value]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(values.len() * 16);
+        for value in values {
+            push_key(value, &mut key);
         }
-    }
-
-    fn canonical_temporal_key(t: &uni_common::TemporalValue) -> String {
-        match t {
-            uni_common::TemporalValue::Date { days_since_epoch } => {
-                format!("date:{days_since_epoch}")
-            }
-            uni_common::TemporalValue::LocalTime {
-                nanos_since_midnight,
-            } => format!("localtime:{nanos_since_midnight}"),
-            uni_common::TemporalValue::Time {
-                nanos_since_midnight,
-                offset_seconds,
-            } => {
-                let utc_nanos = *nanos_since_midnight - (*offset_seconds as i64 * 1_000_000_000);
-                format!("time:{utc_nanos}")
-            }
-            uni_common::TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                format!("localdatetime:{nanos_since_epoch}")
-            }
-            uni_common::TemporalValue::DateTime {
-                nanos_since_epoch, ..
-            } => format!("datetime:{nanos_since_epoch}"),
-            uni_common::TemporalValue::Duration {
-                months,
-                days,
-                nanos,
-            } => format!("duration:{months}:{days}:{nanos}"),
-            uni_common::TemporalValue::Btic { lo, hi, meta } => {
-                format!("btic:{lo}:{hi}:{meta}")
-            }
-        }
-    }
-
-    fn temporal_string_key(s: &str) -> Option<String> {
-        let fn_name = match classify_temporal(s)? {
-            uni_common::TemporalType::Date => "DATE",
-            uni_common::TemporalType::LocalTime => "LOCALTIME",
-            uni_common::TemporalType::Time => "TIME",
-            uni_common::TemporalType::LocalDateTime => "LOCALDATETIME",
-            uni_common::TemporalType::DateTime => "DATETIME",
-            uni_common::TemporalType::Duration => "DURATION",
-            uni_common::TemporalType::Btic => return None, // BTIC uses dedicated parsing
-        };
-        match eval_datetime_function(fn_name, &[Value::String(s.to_string())]).ok()? {
-            Value::Temporal(tv) => Some(Self::canonical_temporal_key(&tv)),
-            _ => None,
-        }
+        key
     }
 
     /// Execute aggregate operation: GROUP BY + aggregate functions.
@@ -3861,7 +2267,7 @@ impl Executor {
         group_by: &[Expr],
         aggregates: &[Expr],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before aggregation
@@ -3869,7 +2275,7 @@ impl Executor {
             ctx.check_timeout()?;
         }
 
-        let mut groups: HashMap<String, (Vec<Value>, Vec<Accumulator>)> = HashMap::new();
+        let mut groups: HashMap<Vec<u8>, (Vec<Value>, Vec<Accumulator>)> = HashMap::new();
 
         // Cypher semantics: aggregation without grouping keys returns one row even
         // on empty input (e.g. `RETURN count(*)`, `RETURN avg(x)`).
@@ -3893,19 +2299,8 @@ impl Executor {
             let key_vals = self
                 .evaluate_group_keys(group_by, &row, prop_manager, params, ctx)
                 .await?;
-            // Build a canonical key so grouping follows Cypher value semantics
-            // (e.g. temporal equality by instant, numeric normalization where applicable).
-            let key_str = format!(
-                "[{}]",
-                key_vals
-                    .iter()
-                    .map(Self::canonical_value_key)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-
             let entry = groups
-                .entry(key_str)
+                .entry(Self::tuple_key(&key_vals))
                 .or_insert_with(|| (key_vals, Self::create_accumulators(aggregates)));
 
             self.update_accumulators(&mut entry.1, aggregates, &row, prop_manager, params, ctx)
@@ -3925,7 +2320,7 @@ impl Executor {
         mut rows: Vec<HashMap<String, Value>>,
         window_exprs: &[Expr],
         _prop_manager: &PropertyManager,
-        _params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before window computation
@@ -3944,8 +2339,8 @@ impl Executor {
             let Expr::FunctionCall {
                 name,
                 args,
+                distinct,
                 window_spec: Some(window_spec),
-                ..
             } = window_expr
             else {
                 return Err(anyhow!(
@@ -3966,7 +2361,7 @@ impl Executor {
             }
 
             // Build partition groups based on PARTITION BY clause
-            let mut partition_map: HashMap<Vec<Value>, Vec<usize>> = HashMap::new();
+            let mut partition_map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
 
             for (row_idx, row) in rows.iter().enumerate() {
                 // Evaluate partition key
@@ -3977,39 +2372,55 @@ impl Executor {
                     window_spec
                         .partition_by
                         .iter()
-                        .map(|expr| self.evaluate_simple_expr(expr, row))
+                        .map(|expr| self.window_operand(expr, row, params))
                         .collect::<Result<Vec<_>>>()?
                 };
 
                 partition_map
-                    .entry(partition_key)
+                    .entry(Self::tuple_key(&partition_key))
                     .or_default()
                     .push(row_idx);
             }
+
+            // What each row is ordered by; rows with the same keys are peers.
+            let order_keys = rows
+                .iter()
+                .map(|row| {
+                    window_spec
+                        .order_by
+                        .iter()
+                        .map(|item| Ok(order_key(&self.window_operand(&item.expr, row, params)?)))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
 
             // Process each partition
             for row_indices in partition_map.values_mut() {
                 // Sort rows within partition by ORDER BY clause
                 if !window_spec.order_by.is_empty() {
                     row_indices.sort_by(|&a, &b| {
-                        for sort_item in &window_spec.order_by {
-                            let val_a = self.evaluate_simple_expr(&sort_item.expr, &rows[a]);
-                            let val_b = self.evaluate_simple_expr(&sort_item.expr, &rows[b]);
-
-                            if let (Ok(va), Ok(vb)) = (val_a, val_b) {
-                                let cmp = Executor::compare_values(&va, &vb);
-                                let cmp = if sort_item.ascending {
-                                    cmp
-                                } else {
-                                    cmp.reverse()
-                                };
-                                if cmp != std::cmp::Ordering::Equal {
-                                    return cmp;
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal
+                        Self::compare_sort_keys(
+                            &order_keys[a],
+                            &order_keys[b],
+                            &window_spec.order_by,
+                        )
                     });
+                }
+
+                if matches!(name_upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
+                    let folded = self.fold_window(
+                        Accumulator::new(name, *distinct),
+                        args.first(),
+                        row_indices,
+                        &order_keys,
+                        &rows,
+                        params,
+                    )?;
+                    let column = window_expr.column_name();
+                    for (&row_idx, value) in row_indices.iter().zip(folded) {
+                        rows[row_idx].insert(column.clone(), value);
+                    }
+                    continue;
                 }
 
                 // Compute window function values for this partition
@@ -4022,25 +2433,14 @@ impl Executor {
                                 1i64
                             } else {
                                 let prev_row_idx = row_indices[position - 1];
-                                let same_as_prev = self.rows_have_same_sort_keys(
-                                    &window_spec.order_by,
-                                    &rows,
-                                    row_idx,
-                                    prev_row_idx,
-                                );
 
-                                if same_as_prev {
+                                if order_keys[row_idx] == order_keys[prev_row_idx] {
                                     // Walk backwards to find where this group started
                                     let mut group_start = position - 1;
                                     while group_start > 0 {
                                         let curr_idx = row_indices[group_start];
                                         let prev_idx = row_indices[group_start - 1];
-                                        if !self.rows_have_same_sort_keys(
-                                            &window_spec.order_by,
-                                            &rows,
-                                            curr_idx,
-                                            prev_idx,
-                                        ) {
+                                        if order_keys[curr_idx] != order_keys[prev_idx] {
                                             break;
                                         }
                                         group_start -= 1;
@@ -4058,12 +2458,7 @@ impl Executor {
                             for i in 0..position {
                                 let curr_idx = row_indices[i + 1];
                                 let prev_idx = row_indices[i];
-                                if !self.rows_have_same_sort_keys(
-                                    &window_spec.order_by,
-                                    &rows,
-                                    curr_idx,
-                                    prev_idx,
-                                ) {
+                                if order_keys[curr_idx] != order_keys[prev_idx] {
                                     dense_rank += 1;
                                 }
                             }
@@ -4071,22 +2466,24 @@ impl Executor {
                         }
                         "LAG" => {
                             let (value_expr, offset, default_value) =
-                                self.extract_lag_lead_params("LAG", args, &rows[row_idx])?;
+                                self.extract_lag_lead_params("LAG", args, &rows[row_idx], params)?;
 
                             if position >= offset {
                                 let target_idx = row_indices[position - offset];
-                                self.evaluate_simple_expr(value_expr, &rows[target_idx])?
+                                self.window_operand(value_expr, &rows[target_idx], params)?
                             } else {
                                 default_value
                             }
                         }
                         "LEAD" => {
                             let (value_expr, offset, default_value) =
-                                self.extract_lag_lead_params("LEAD", args, &rows[row_idx])?;
+                                self.extract_lag_lead_params("LEAD", args, &rows[row_idx], params)?;
 
-                            if position + offset < row_indices.len() {
-                                let target_idx = row_indices[position + offset];
-                                self.evaluate_simple_expr(value_expr, &rows[target_idx])?
+                            if let Some(&target_idx) = position
+                                .checked_add(offset)
+                                .and_then(|at| row_indices.get(at))
+                            {
+                                self.window_operand(value_expr, &rows[target_idx], params)?
                             } else {
                                 default_value
                             }
@@ -4097,7 +2494,7 @@ impl Executor {
                                 anyhow!("NTILE requires 1 argument: NTILE(num_buckets)")
                             })?;
                             let num_buckets_val =
-                                self.evaluate_simple_expr(num_buckets_expr, &rows[row_idx])?;
+                                self.window_operand(num_buckets_expr, &rows[row_idx], params)?;
                             let num_buckets = num_buckets_val.as_i64().ok_or_else(|| {
                                 anyhow!(
                                     "NTILE argument must be an integer, got: {:?}",
@@ -4145,7 +2542,7 @@ impl Executor {
                                 Value::Null
                             } else {
                                 let first_idx = row_indices[0];
-                                self.evaluate_simple_expr(value_expr, &rows[first_idx])?
+                                self.window_operand(value_expr, &rows[first_idx], params)?
                             }
                         }
                         "LAST_VALUE" => {
@@ -4159,7 +2556,7 @@ impl Executor {
                                 Value::Null
                             } else {
                                 let last_idx = row_indices[row_indices.len() - 1];
-                                self.evaluate_simple_expr(value_expr, &rows[last_idx])?
+                                self.window_operand(value_expr, &rows[last_idx], params)?
                             }
                         }
                         "NTH_VALUE" => {
@@ -4173,7 +2570,7 @@ impl Executor {
                             let value_expr = &args[0];
                             let n_expr = &args[1];
 
-                            let n_val = self.evaluate_simple_expr(n_expr, &rows[row_idx])?;
+                            let n_val = self.window_operand(n_expr, &rows[row_idx], params)?;
                             let n = n_val.as_i64().ok_or_else(|| {
                                 anyhow!(
                                     "NTH_VALUE second argument must be an integer, got: {:?}",
@@ -4191,7 +2588,7 @@ impl Executor {
                             let nth_index = (n - 1) as usize; // Convert 1-based to 0-based
                             if nth_index < row_indices.len() {
                                 let nth_idx = row_indices[nth_index];
-                                self.evaluate_simple_expr(value_expr, &rows[nth_idx])?
+                                self.window_operand(value_expr, &rows[nth_idx], params)?
                             } else {
                                 Value::Null
                             }
@@ -4200,8 +2597,7 @@ impl Executor {
                     };
 
                     // Add window function result to row
-                    // Use the window expression's string representation as the column name
-                    let col_name = window_expr.to_string_repr();
+                    let col_name = window_expr.column_name();
                     rows[row_idx].insert(col_name, window_value);
                 }
             }
@@ -4210,47 +2606,49 @@ impl Executor {
         Ok(rows)
     }
 
-    /// Helper to evaluate simple expressions for window function sorting/partitioning.
+    /// What an aggregate over a window answers for each row of a partition.
     ///
-    /// Uses `&self` for consistency with other evaluation methods, though it only
-    /// recurses for property access.
-    fn evaluate_simple_expr(&self, expr: &Expr, row: &HashMap<String, Value>) -> Result<Value> {
-        match expr {
-            Expr::Variable(name) => row
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow!("Variable not found: {}", name)),
-            Expr::Property(base, prop) => {
-                let base_val = self.evaluate_simple_expr(base, row)?;
-                if let Value::Map(map) = base_val {
-                    map.get(prop)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("Property not found: {}", prop))
-                } else {
-                    Err(anyhow!("Cannot access property on non-object"))
-                }
+    /// `partition` holds the indices of its rows in window order. A row's
+    /// frame ends with its last peer, a row with the same `order_keys`; without
+    /// an `ORDER BY` every row is a peer, and the frame is the partition.
+    fn fold_window(
+        &self,
+        mut running: Accumulator,
+        arg: Option<&Expr>,
+        partition: &[usize],
+        order_keys: &[Vec<Vec<u8>>],
+        rows: &[HashMap<String, Value>],
+        params: &uni_common::Params,
+    ) -> Result<Vec<Value>> {
+        let arg = arg.filter(|arg| !matches!(arg, Expr::Wildcard));
+        let mut folded = Vec::with_capacity(partition.len());
+        for peers in partition.chunk_by(|&a, &b| order_keys[a] == order_keys[b]) {
+            for &row in peers {
+                let value = match arg {
+                    Some(arg) => self.window_operand(arg, &rows[row], params)?,
+                    None => Value::Null,
+                };
+                running.update(&value, arg.is_none())?;
             }
-            Expr::Literal(lit) => Ok(lit.to_value()),
-            _ => Err(anyhow!(
-                "Unsupported expression in window function: {:?}",
-                expr
-            )),
+            let value = running.finish();
+            folded.extend(peers.iter().map(|_| value.clone()));
         }
+        Ok(folded)
     }
 
-    /// Check if two rows have matching sort keys for ranking functions.
-    fn rows_have_same_sort_keys(
+    /// The value of an operand of a window function for `row`.
+    fn window_operand(
         &self,
-        order_by: &[uni_cypher::ast::SortItem],
-        rows: &[HashMap<String, Value>],
-        idx_a: usize,
-        idx_b: usize,
-    ) -> bool {
-        order_by.iter().all(|sort_item| {
-            let val_a = self.evaluate_simple_expr(&sort_item.expr, &rows[idx_a]);
-            let val_b = self.evaluate_simple_expr(&sort_item.expr, &rows[idx_b]);
-            matches!((val_a, val_b), (Ok(a), Ok(b)) if a == b)
-        })
+        expr: &Expr,
+        row: &HashMap<String, Value>,
+        params: &uni_common::Params,
+    ) -> Result<Value> {
+        let row = WindowRow {
+            executor: self,
+            row,
+            params,
+        };
+        row_eval::eval(expr, &row).map(Cow::into_owned)
     }
 
     /// Extract offset and default value for LAG/LEAD window functions.
@@ -4259,6 +2657,7 @@ impl Executor {
         func_name: &str,
         args: &'a [Expr],
         row: &HashMap<String, Value>,
+        params: &uni_common::Params,
     ) -> Result<(&'a Expr, usize, Value)> {
         let value_expr = args.first().ok_or_else(|| {
             anyhow!(
@@ -4269,20 +2668,21 @@ impl Executor {
         })?;
 
         let offset = if let Some(offset_expr) = args.get(1) {
-            let offset_val = self.evaluate_simple_expr(offset_expr, row)?;
-            offset_val.as_i64().ok_or_else(|| {
-                anyhow!(
-                    "{} offset must be an integer, got: {:?}",
-                    func_name,
-                    offset_val
-                )
-            })? as usize
+            let offset_val = self.window_operand(offset_expr, row, params)?;
+            offset_val
+                .as_i64()
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{func_name} offset must be a non-negative integer, got: {offset_val:?}"
+                    )
+                })?
         } else {
             1
         };
 
         let default_value = if let Some(default_expr) = args.get(2) {
-            self.evaluate_simple_expr(default_expr, row)?
+            self.window_operand(default_expr, row, params)?
         } else {
             Value::Null
         };
@@ -4296,7 +2696,7 @@ impl Executor {
         group_by: &[Expr],
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<Value>> {
         let mut key_vals = Vec::new();
@@ -4316,7 +2716,7 @@ impl Executor {
         aggregates: &[Expr],
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<()> {
         for (i, agg_expr) in aggregates.iter().enumerate() {
@@ -4349,18 +2749,10 @@ impl Executor {
         initial: LogicalPlan,
         recursive: LogicalPlan,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use std::collections::HashSet;
-
-        // Helper to create a stable key for cycle detection.
-        // Uses sorted keys to ensure consistent ordering.
-        pub(crate) fn row_key(row: &HashMap<String, Value>) -> String {
-            let mut pairs: Vec<_> = row.iter().collect();
-            pairs.sort_by(|a, b| a.0.cmp(b.0));
-            format!("{pairs:?}")
-        }
 
         // 1. Execute Anchor
         let mut working_table = self
@@ -4369,7 +2761,7 @@ impl Executor {
         let mut result_table = working_table.clone();
 
         // Track seen rows for cycle detection
-        let mut seen: HashSet<String> = working_table.iter().map(row_key).collect();
+        let mut seen: HashSet<Vec<u8>> = working_table.iter().map(Self::row_key).collect();
 
         // 2. Loop
         // Safety: Max iterations to prevent infinite loop
@@ -4414,8 +2806,7 @@ impl Executor {
             let new_rows: Vec<_> = next_result
                 .into_iter()
                 .filter(|row| {
-                    let key = row_key(row);
-                    seen.insert(key) // Returns false if already present
+                    seen.insert(Self::row_key(row)) // Returns false if already present
                 })
                 .collect();
 
@@ -4466,7 +2857,7 @@ impl Executor {
         rows: Vec<HashMap<String, Value>>,
         order_by: &[uni_cypher::ast::SortItem],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // CWE-400: Check timeout before potentially expensive sort
@@ -4486,17 +2877,16 @@ impl Executor {
             let mut keys = Vec::new();
             for item in order_by {
                 let val = row
-                    .get(&item.expr.to_string_repr())
+                    .get(&item.expr.column_name())
                     .cloned()
                     .unwrap_or(Value::Null);
                 let val = if val.is_null() {
                     self.evaluate_expr(&item.expr, &row, prop_manager, params, ctx)
-                        .await
-                        .unwrap_or(Value::Null)
+                        .await?
                 } else {
                     val
                 };
-                keys.push(val);
+                keys.push(order_key(&val));
             }
             rows_with_keys.push((row, keys));
         }
@@ -4534,24 +2924,22 @@ impl Executor {
     ) -> HashMap<String, Value> {
         let mut res_row = HashMap::new();
         for (i, expr) in group_by.iter().enumerate() {
-            res_row.insert(expr.to_string_repr(), key_vals[i].clone());
+            res_row.insert(expr.column_name(), key_vals[i].clone());
         }
         for (i, expr) in aggregates.iter().enumerate() {
-            // Use aggregate_column_name to ensure consistency with planner
-            let col_name = crate::query::planner::aggregate_column_name(expr);
-            res_row.insert(col_name, accs[i].finish());
+            res_row.insert(expr.column_name(), accs[i].finish());
         }
         res_row
     }
 
-    /// Compare and return ordering for sort operation.
-    pub(crate) fn compare_sort_keys(
-        a_keys: &[Value],
-        b_keys: &[Value],
+    /// Orders two rows by the keys of the values they are sorted by.
+    fn compare_sort_keys(
+        a_keys: &[Vec<u8>],
+        b_keys: &[Vec<u8>],
         order_by: &[uni_cypher::ast::SortItem],
     ) -> std::cmp::Ordering {
         for (i, item) in order_by.iter().enumerate() {
-            let order = Self::compare_values(&a_keys[i], &b_keys[i]);
+            let order = a_keys[i].cmp(&b_keys[i]);
             if order != std::cmp::Ordering::Equal {
                 return if item.ascending {
                     order
@@ -4571,7 +2959,9 @@ impl Executor {
         destination: &str,
         options: &HashMap<String, Value>,
     ) -> Result<Vec<HashMap<String, Value>>> {
-        // `WITH {…}`: object-store options for the destination.
+        // `WITH {…}`: object-store options for the destination, checked by
+        // `StoreLocation::resolve` like any storage option (a key neither
+        // object_store nor Lance reads is refused there).
         let mut extra = std::collections::BTreeMap::new();
         for (key, value) in options {
             let value = match value {
@@ -4586,6 +2976,17 @@ impl Executor {
                 }
             };
             extra.insert(key.clone(), value);
+        }
+        // A local destination reads no storage option; one given is refused
+        // before anything runs, not dropped.
+        if !uni_store::cloud::is_cloud_url(destination)
+            && let Some(key) = extra.keys().next()
+        {
+            return Err(anyhow!(
+                "BACKUP option '{key}': a local destination takes no options \
+                 (WITH {{..}} holds object-store options for an s3://, gs:// or \
+                 az:// destination); remove the WITH clause"
+            ));
         }
         // Flush L0, so the copy's snapshot holds every commit made so far.
         if let Some(writer_arc) = &self.writer {
@@ -4648,7 +3049,7 @@ impl Executor {
         input_rows: Vec<HashMap<String, Value>>,
         projections: &[(Expr, Option<String>)],
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut results = Vec::new();
@@ -4658,7 +3059,7 @@ impl Executor {
                 let val = self
                     .evaluate_expr(expr, &m, prop_manager, params, ctx)
                     .await?;
-                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
                 row.insert(name, val);
             }
             results.push(row);
@@ -4673,7 +3074,7 @@ impl Executor {
         expr: &Expr,
         variable: &str,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut results = Vec::new();
@@ -4697,34 +3098,18 @@ impl Executor {
         &self,
         input_rows: Vec<HashMap<String, Value>>,
         subquery: &LogicalPlan,
-        input_filter: Option<&Expr>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
-        let mut filtered_rows = input_rows;
-
-        if let Some(filter) = input_filter {
-            let mut filtered = Vec::new();
-            for row in filtered_rows {
-                let res = self
-                    .evaluate_expr(filter, &row, prop_manager, params, ctx)
-                    .await?;
-                if res.as_bool().unwrap_or(false) {
-                    filtered.push(row);
-                }
-            }
-            filtered_rows = filtered;
-        }
-
         // No input rows, no output rows: the subquery runs once per input row.
         // A standalone CALL is planned as the procedure itself, not an Apply.
-        if filtered_rows.is_empty() {
+        if input_rows.is_empty() {
             return Ok(Vec::new());
         }
 
         let mut results = Vec::new();
-        for row in filtered_rows {
+        for row in input_rows {
             let mut sub_params = params.clone();
             sub_params.extend(row.clone());
 
@@ -4888,7 +3273,7 @@ impl Executor {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let left_rows = self
@@ -4916,7 +3301,7 @@ impl Executor {
         right: Box<LogicalPlan>,
         all: bool,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let mut left_rows = self
@@ -4929,13 +3314,8 @@ impl Executor {
         left_rows.append(&mut right_rows);
 
         if !all {
-            // Sorting keys fixes map order, but `format!("{:?}")` still renders
-            // each `Value` via `Debug`, and a `Value::Map`-valued cell nests a
-            // `HashMap` whose `Debug` order is instance-dependent — so equal
-            // rows could survive UNION dedup. `canonical_row_key` encodes both
-            // keys and values structurally and deterministically.
             let mut seen = HashSet::new();
-            left_rows.retain(|row| seen.insert(Self::canonical_row_key(row)));
+            left_rows.retain(|row| seen.insert(Self::row_key(row)));
         }
         Ok(left_rows)
     }
@@ -5141,26 +3521,23 @@ mod plan_children_tests {
     use crate::query::planner::FusionKind;
     use parking_lot::RwLock;
 
-    /// `FusedIndexScanWrapped` carries a real child plan.
-    ///
-    /// Before the wildcard was removed this returned `vec![]`, so every
-    /// consumer of `plan_children` — `is_ddl_or_admin` (engine routing) and
-    /// `contains_write_operations` (`MutationContext` construction) — saw a
-    /// fusion-wrapped operator as a leaf and never inspected what it wrapped.
+    /// `FusedIndexScanWrapped` carries a real child plan, so engine routing
+    /// (`is_ddl_or_admin`) and `MutationContext` construction
+    /// (`LogicalPlan::contains_writes`) inspect what it wraps.
     #[test]
-    fn plan_children_descends_into_fused_index_scan_wrapped() {
+    fn children_descend_into_fused_index_scan_wrapped() {
         let plan = LogicalPlan::FusedIndexScanWrapped {
             inner: Box::new(LogicalPlan::Empty),
             kind: FusionKind::BtreeUnion,
         };
-        let children = Executor::plan_children(&plan);
+        let children = plan.children();
         assert_eq!(children.len(), 1, "the wrapped operator must be a child");
         assert!(matches!(children[0], LogicalPlan::Empty));
     }
 
-    /// The five Locy post-fixpoint operators likewise carry an `input`.
+    /// The Locy post-fixpoint operators likewise carry an `input`.
     #[test]
-    fn plan_children_descends_into_locy_operators() {
+    fn children_descend_into_locy_operators() {
         let plan = LogicalPlan::LocyFold {
             input: Box::new(LogicalPlan::Empty),
             key_columns: vec![],
@@ -5168,35 +3545,81 @@ mod plan_children_tests {
             strict_probability_domain: false,
             probability_epsilon: 0.0,
         };
-        let children = Executor::plan_children(&plan);
+        let children = plan.children();
         assert_eq!(children.len(), 1);
         assert!(matches!(children[0], LogicalPlan::Empty));
     }
 
-    /// Inverse guard: a Locy *scan* is a leaf and must stay one.
-    ///
-    /// `LocyProgram` is the load-bearing case of this rule — its clause bodies
-    /// hang off `strata → rules → clauses → body` rather than a direct field,
-    /// so yielding them would make `is_ddl_or_admin` recurse into Locy rule
-    /// bodies, and that predicate is the sole gate sending a plan to the
-    /// row-fallback executor, whose Locy arms are `unreachable!()`. A wrong
-    /// `true` there is a panic, not a wrong answer.
-    ///
-    /// It is not constructed here: it carries sixteen fields including three
-    /// `Arc`-wrapped registries, and building one would test the constructor
-    /// rather than the walker. `LocyDerivedScan` shares the arm and the
-    /// property, and the arm's comment carries the reasoning for both.
+    /// A Locy *scan* is a leaf.
     #[test]
-    fn plan_children_treats_a_locy_scan_as_a_leaf() {
+    fn children_treat_a_locy_scan_as_a_leaf() {
         let plan = LogicalPlan::LocyDerivedScan {
             scan_index: 0,
             rule_name: "r".to_string(),
             data: Arc::new(RwLock::new(Vec::new())),
             schema: Arc::new(arrow_schema::Schema::empty()),
         };
-        assert!(
-            Executor::plan_children(&plan).is_empty(),
-            "Locy scans must remain leaves — see the arm's comment"
-        );
+        assert!(plan.children().is_empty());
+    }
+
+    /// A FOREACH body is a child, after the input.
+    #[test]
+    fn children_include_the_foreach_body() {
+        let plan = LogicalPlan::Foreach {
+            input: Box::new(LogicalPlan::Empty),
+            variable: "x".to_string(),
+            list: Expr::List(vec![]),
+            body: vec![LogicalPlan::Set {
+                input: Box::new(LogicalPlan::Empty),
+                items: vec![],
+            }],
+        };
+        let children = plan.children();
+        assert_eq!(children.len(), 2);
+        assert!(matches!(children[1], LogicalPlan::Set { .. }));
+    }
+
+    /// A write below a UNION or a traversal is a write (RFC 2026-12-19, K2):
+    /// the `CALL {}` read cache's own walker stopped at both, so it served a
+    /// writing subquery from the cache.
+    #[test]
+    fn contains_writes_reaches_below_union_and_traverse() {
+        let create = || LogicalPlan::Create {
+            input: Box::new(LogicalPlan::Empty),
+            pattern: uni_cypher::ast::Pattern { paths: vec![] },
+        };
+        let union = LogicalPlan::Union {
+            left: Box::new(LogicalPlan::Empty),
+            right: Box::new(LogicalPlan::Project {
+                input: Box::new(create()),
+                projections: vec![],
+            }),
+            all: true,
+        };
+        assert!(union.contains_writes());
+        let traverse = LogicalPlan::Traverse {
+            input: Box::new(create()),
+            edge_type_ids: vec![],
+            direction: uni_cypher::ast::Direction::Outgoing,
+            source_variable: "a".to_string(),
+            target_variable: "b".to_string(),
+            target_label_id: 0,
+            step_variable: None,
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            target_filter: None,
+            path_variable: None,
+            edge_properties: Default::default(),
+            is_variable_length: false,
+            optional_pattern_vars: Default::default(),
+            scope_match_variables: Default::default(),
+            edge_filter_expr: None,
+            path_mode: crate::query::df_graph::nfa::PathMode::Trail,
+            qpp_steps: None,
+            qpp_inner_source: None,
+        };
+        assert!(traverse.contains_writes());
+        assert!(!LogicalPlan::Empty.contains_writes());
     }
 }

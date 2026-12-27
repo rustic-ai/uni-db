@@ -37,14 +37,14 @@ class Person(UniNode):
     # Optional property with default
     age: int | None = None
 
-    # Indexed property
+    # Indexed property with an enforced UNIQUE constraint
     email: str = Field(index="btree", unique=True)
 
     # Fulltext searchable
     bio: str | None = Field(default=None, index="fulltext")
 
-    # Vector for embeddings
-    embedding: Vector[768] = Field(metric="cosine")
+    # Vector for embeddings (optional, so a Person can be created without one)
+    embedding: Vector[768] | None = Field(default=None, metric="cosine")
 
     # Relationships (covered below)
     friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
@@ -72,6 +72,9 @@ class FriendshipEdge(UniEdge):
 Declare relationships using `Relationship()`:
 
 ```python
+class Company(UniNode):
+    name: str
+
 class Person(UniNode):
     # Outgoing: Person -[:FOLLOWS]-> Person
     following: list["Person"] = Relationship("FOLLOWS", direction="outgoing")
@@ -85,6 +88,27 @@ class Person(UniNode):
     # Single optional relationship
     employer: "Company | None" = Relationship("WORKS_AT")
 ```
+
+Relationships load lazily on first access. `eager=True` loads one with every query or
+`session.get()` that returns the model (one level), which is how an `AsyncUniSession`, where
+lazy access raises, reads relationships without calling `eager_load()`. With
+`edge_model=`, a relationship returns `(node, edge)` pairs:
+
+```python
+class Member(UniNode):
+    __label__ = "Person"
+    name: str
+    # Loaded with every query / get that returns a Member
+    employer: "Company | None" = Relationship("WORKS_AT", eager=True)
+    # (friend, FriendshipEdge) pairs: the edge's since / strength come along
+    friendships: list[tuple["Member", FriendshipEdge]] = Relationship(
+        "FRIEND_OF", direction="both", edge_model=FriendshipEdge
+    )
+```
+
+Deleting a node always removes its relationships. The relationship target model must be
+registered with the session; loading a relationship to an unregistered model raises
+`NotRegisteredError`.
 
 ## Setting Up a Session
 
@@ -103,9 +127,15 @@ session = UniSession(db)
 # Register all models
 session.register(Person, Company, FriendshipEdge)
 
-# Create schema in database (labels, properties, indexes)
+# Create schema in database (labels, properties, indexes, constraints)
 session.sync_schema()
 ```
+
+`sync_schema()` applies every registered model in one atomic schema change, including
+models whose label already exists: a new field, index or `unique=True` on an existing model
+is added. Re-running it on unchanged models changes nothing. If anything cannot be applied
+(for example a field type that conflicts with the stored one, or `unique=True` over rows
+that already share a value) it raises `SchemaError` and applies nothing.
 
 ## CRUD Operations
 
@@ -212,9 +242,9 @@ sorted_people = (
 )
 
 # Descending order
-newest_first = (
+oldest_first = (
     session.query(Person)
-    .order_by(Person.created_at, descending=True)
+    .order_by(Person.age, descending=True)
     .all()
 )
 
@@ -244,12 +274,19 @@ updated_count = (
     .filter(Person.age.is_null())
     .update(age=0)
 )
+
+# order_by / skip / limit choose which matches are written: this deletes one node
+session.query(Person).order_by(Person.age).limit(1).delete()
 ```
+
+`delete()` and `update()` refuse a builder with a search or a `traverse()` (`QueryError`):
+run the query with `all()` and act on the returned instances instead.
 
 ### Vector, Sparse & Hybrid Search
 
 The query builder wraps uni's retrieval procedures, so you stay in typed, model-bound code instead
-of hand-writing Cypher.
+of hand-writing Cypher. These examples use the `Document` model defined under
+[Working with Vectors](#working-with-vectors).
 
 ```python
 # Dense vector search
@@ -274,7 +311,8 @@ hits = (
         vector=("embedding", query_vec),       # (property, precomputed vec); bare "embedding" auto-embeds
         fts=("content", "quarterly revenue"),   # (property, full-text query text)
         sparse=("splade", sparse_vec),          # (property, sparse query)
-        method="rrf",                           # or "weighted" with weights=[v, f, s] / alpha=
+        method="rrf",                           # default (None) = engine default 'rrf'; or "weighted",
+                                                # "relative_score"/"rsf", "dbsf" with weights=[v, f, s]
         k=10,
     )
     .all()
@@ -307,7 +345,11 @@ for doc in hits:
     least one of `vector` / `fts` / `sparse`; a single shared query text (from `fts`'s text or the
     `query_text=` kwarg) drives both full-text matching and dense auto-embed. See
     [Hybrid Search](../features/hybrid-search.md) for fusion methods (RRF vs weighted) and score
-    transparency.
+    transparency. `method` defaults to `None`, which leaves the choice to the engine (`'rrf'`).
+    `weights` and `alpha` need a method that reads them (`weights`: `'weighted'`,
+    `'relative_score'`/`'rsf'`, `'dbsf'`; `alpha`: two-way `'weighted'`), and `rrf_k` needs
+    `'rrf'`; otherwise `hybrid_search()` raises `QueryError`. `weights` has 3 entries
+    `[vector, fts, sparse]` with a sparse arm and 2 `[vector, fts]` without one.
 
 ## Creating Edges
 
@@ -318,9 +360,12 @@ session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020, "strength": 0.9})
 # Create edge with edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.8)
 session.create_edge(alice, "FRIEND_OF", charlie, friendship)
-
-session.commit()
 ```
+
+`session.create_edge` commits at once, in a transaction of its own; it does not wait for
+`session.commit()`. Both endpoints must already be saved (have a `vid`). To create several
+edges, or nodes and edges, atomically, use `tx.create_edge` inside a
+[transaction](#transactions).
 
 ## Raw Cypher
 

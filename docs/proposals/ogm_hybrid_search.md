@@ -392,7 +392,7 @@ DBs + OGMs; LanceDB + document ODMs + retriever frameworks). It grounds the thre
 
 | System | In-DB fusion | Modalities | Typed model-bound surface |
 |---|---|---|---|
-| Neo4j + neomodel | ✗ (2-way, only in the `graphrag` py pkg; not RRF) | 2 | ✓ vector `(node, score)`; no hybrid |
+| Server graph DB + neomodel | ✗ (2-way, only in the `graphrag` py pkg; not RRF) | 2 | ✓ vector `(node, score)`; no hybrid |
 | SurrealDB | ✓ `search::rrf()`, N-list | N (manual arms) | ✗ raw SurrealQL only |
 | ArangoDB / TigerGraph | ✗ (RRF only in LangChain/GraphRAG app layer) | manual | ✗ |
 | Memgraph | ✗ hand-written | 2 | ✗ raw `CALL` |

@@ -617,3 +617,75 @@ async fn edge_to_vertex_tombstoned_in_flush_window_rejected() -> Result<()> {
     );
     Ok(())
 }
+
+// ── Bug #4 for edges — a non-transactional edge write races L0 rotation ──────
+
+/// An edge written or deleted without a transaction lands in the live buffer,
+/// or in the one a flush is about to store: never in one already flushed.
+///
+/// The write is paused between resolving the buffer and writing to it while a
+/// flush runs. It holds `flush_lock` there, so the flush waits; without the
+/// lock the flush finished and the write went to a buffer nothing reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nontx_edge_write_racing_a_flush_is_not_lost() -> Result<()> {
+    for deleting in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let schema = Arc::new(
+            SchemaManager::load_from_store(store, &ObjectStorePath::from("schema.json")).await?,
+        );
+        schema.add_label("N")?;
+        let rel = schema.add_edge_type("R", vec!["N".into()], vec!["N".into()])?;
+        schema.save().await?;
+        let path = dir.path().to_str().expect("utf-8 path");
+        let storage = Arc::new(StorageManager::new(path, schema.clone()).await?);
+        let config = UniConfig::default();
+        let writer =
+            Arc::new(Writer::new_with_config(storage, schema, 1, config, None, None, None).await?);
+        let mut vids = Vec::new();
+        for _ in 0..2 {
+            let vid = writer.next_vid().await?;
+            writer
+                .insert_vertex_with_labels(vid, HashMap::new(), &["N".to_string()], None)
+                .await?;
+            vids.push(vid);
+        }
+        let (a, b) = (vids[0], vids[1]);
+        let eid = writer.next_eid(rel).await?;
+        let name = || Some("R".to_string());
+        if deleting {
+            writer
+                .insert_edge(a, b, rel, eid, HashMap::new(), name(), None)
+                .await?;
+        }
+
+        fail::cfg("nontx::edge-before-write", "1*sleep(1500)").unwrap();
+        let writing = tokio::spawn({
+            let writer = Arc::clone(&writer);
+            async move {
+                if deleting {
+                    writer.delete_edge(eid, a, b, rel, None).await
+                } else {
+                    writer
+                        .insert_edge(a, b, rel, eid, HashMap::new(), name(), None)
+                        .await
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.flush_to_l1(None).await?;
+        writing.await??;
+        fail::remove("nontx::edge-before-write");
+        // Whatever buffer the write is in now, a flush stores it.
+        writer.flush_to_l1(None).await?;
+
+        let stored = uni_store::storage::main_edge::MainEdgeDataset::find_props_by_eid(
+            writer.storage.backend(),
+            eid,
+            None,
+        )
+        .await?;
+        assert_eq!(stored.is_some(), !deleting, "deleting: {deleting}");
+    }
+    Ok(())
+}

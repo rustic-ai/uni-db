@@ -37,8 +37,9 @@ fn nomic_catalog() -> Vec<ModelAliasSpec> {
         provider_id: "local/onnx".to_string(),
         model_id: "NomicEmbedTextV15".to_string(),
         revision: None,
-        warmup: WarmupPolicy::Lazy,
-        required: false,
+        // As in `issue43_repro`: not within a statement.
+        warmup: WarmupPolicy::Eager,
+        required: true,
         timeout: None,
         load_timeout: None,
         retry: None,

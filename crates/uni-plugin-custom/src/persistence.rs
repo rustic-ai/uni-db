@@ -1,27 +1,16 @@
 // Rust guideline compliant
 //! Persistence backends for declared-plugin records.
 //!
-//! M9 stores declarations in a [`DeclaredPluginStore`](super::DeclaredPluginStore)
-//! in memory, but the user-visible promise of `apoc.custom`-style
-//! `uni.plugin.declareFunction` is that declarations *survive restart*.
+//! A declaration made through `uni.plugin.declare*` survives a restart. The
+//! [`DeclaredPluginStore`](super::DeclaredPluginStore) holds it in memory; a
+//! [`Persistence`] backend keeps it:
 //!
-//! Proposal §9.7 anchors the persistence schema in a Cypher-visible
-//! system label `_DeclaredPlugin`. That label requires write-enabled
-//! [`uni_plugin::traits::procedure::ProcedureHost`] execution, which
-//! does not exist yet (the host's `execute_inner_query` is read-only
-//! and does not bind parameters). Rather than block M9 on that
-//! infrastructure, this module ships a [`Persistence`] trait with two
-//! concrete implementations:
+//! - [`NullPersistence`] keeps nothing.
+//! - [`JsonFilePersistence`] keeps the [`DeclaredPlugin`] records in a JSON
+//!   file under the database's directory.
 //!
-//! - [`NullPersistence`] — drops declarations on the floor; used in
-//!   tests that exercise only the in-memory store.
-//! - [`JsonFilePersistence`] — round-trips the [`DeclaredPlugin`]
-//!   serde shape through a JSON sidecar file under the instance's
-//!   data directory.
-//!
-//! The schema matches proposal §9.7 field-for-field, so the eventual
-//! cutover to `_DeclaredPlugin` (when write-enabled host execution
-//! lands) is a drop-in `impl Persistence for SystemLabelPersistence`.
+//! The host's backend adds a `_DeclaredPlugin` graph record of each
+//! declaration.
 
 use std::io;
 use std::path::PathBuf;
@@ -80,6 +69,15 @@ pub trait Persistence: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`PersistenceError`] on I/O or deserialization failure.
     fn load_all(&self) -> Result<Vec<DeclaredPlugin>, PersistenceError>;
+
+    /// Whether a declaration also has a graph record, which the declaring
+    /// transaction writes with its own rows.
+    fn has_graph_records(&self) -> bool {
+        false
+    }
+
+    /// Writes a graph record outside the declaring transaction, best effort.
+    fn publish(&self, _record: &uni_plugin::host::SystemRecord) {}
 }
 
 /// In-memory persistence that drops every record on the floor.
@@ -125,9 +123,6 @@ impl Persistence for NullPersistence {
 ///   }
 /// ]
 /// ```
-///
-/// The cutover to `_DeclaredPlugin` system-label persistence (proposal
-/// §9.7) leaves this struct unchanged — the wire schema is identical.
 #[derive(Debug)]
 pub struct JsonFilePersistence {
     /// Atomic JSON IO (temp + fsync + rename + parent-dir fsync), shared with

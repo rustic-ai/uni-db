@@ -16,7 +16,7 @@ primary and fork data.
 
 ## Status
 
-Forks are **shipped and GA** in both Rust and Python. The full surface is available: writable and nestable forks; lifecycle controls (TTL, budget, Lance tags, parent→child cancellation, pin/refresh on forked sessions); and diff + promotion for write-audit-publish workflows. The Python bindings (`Session.fork`/`fork_schema`, `Uni.list_forks`/`drop_fork`/`drop_fork_cascade`/`tag_fork`/`diff_fork_primary`/`promote_from_fork`/`promote_from_fork_with_options`) mirror the Rust API.
+Forks are **shipped and GA** in both Rust and Python. The full surface is available: writable and nestable forks; lifecycle controls (TTL, budget, Lance tags, parent→child cancellation, pin/refresh on forked sessions); and diff + promotion for write-audit-publish workflows. The Python bindings (`Session.fork`/`fork_schema`, `Uni.list_forks`/`check_forks`/`drop_fork`/`drop_fork_cascade`/`tag_fork`/`diff_fork_primary`/`promote_from_fork`/`promote_from_fork_with_options`) mirror the Rust API.
 
 Fork-local indexes and index fusion are **shipped** in Rust and Python sync/async sessions (see [Fork-local indexes](#fork-local-indexes)). Forks are **not compacted**: long-lived heavy-write forks should be `drop_fork`-and-recreate (or promoted) to bound fragment accumulation (see [Operational signals](#operational-signals)).
 
@@ -72,6 +72,7 @@ assert_eq!(
 |---|---|
 | `Uni::list_forks()` | All Active forks. |
 | `Uni::fork_info(name)` | Metadata for a single fork. |
+| `Uni::check_forks(name)` | Check that one fork, or with `None` every fork, finds the files it inherited. Opens no fork and changes nothing. See [Moving and copying a store](#moving-and-copying-a-store). |
 | `Uni::drop_fork(name)` | Full 2PC drop. Errors with `ForkHasChildren` while nested children exist, and with `ForkTagged` while the fork has tags (nothing is tombstoned; untag first). Waits up to `UniConfig::drop_fork_drain_timeout` (default `10s`) for released sessions to drain before failing with `ForkInUse`. |
 | `Uni::drop_fork_cascade(name)` | Drop the fork and every descendant; pre-validates the subtree for live sessions / open transactions and tags, and surfaces `ForkSubtreeInUse` or `ForkTagged` on any blocker before tombstoning anything. |
 | `Uni::diff_fork_primary(name)` | Structural diff `diff(primary, fork)` returning a `ForkDiff` of added, deleted and changed vertices and edges. Rows pair by content UID; an edited row pairs into `changed` by `(label, ext_id)` or by the id the fork inherited. See [Diff](#diff). |
@@ -117,11 +118,13 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 | `ForkHasChildren` | `name`, `children` | `UniForkHasChildrenError` | `drop_fork` while nested children exist — drop them first or use `drop_fork_cascade`. |
 | `ForkSubtreeInUse` | `blockers` | `UniForkSubtreeInUseError` | `drop_fork_cascade` blocked by live sessions / open transactions in the subtree. No branch is deleted. |
 | `ForkTagged` | `name`, `tags` | `UniForkTaggedError` | `drop_fork` (or `drop_fork_cascade`, naming the first tagged fork of the subtree) on a fork that has tags. Nothing is tombstoned; `untag_fork` each tag, then drop. |
+| `ForkDamaged` | `name`, `state`, `tables`, `missing` | `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them. `state` says why: files were lost (`damaged`), or the store was `moved` or `copied`. See [Moving and copying a store](#moving-and-copying-a-store). |
 | `ForkBudgetExceeded` | `current`, `max` | `UniForkBudgetExceededError` | Fork creation would exceed `UniConfig::max_forks`. |
-| `PendingFlushTimeout` | `name` | (timeout `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
+| `PendingFlushTimeout` | `name` | (base `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
 | `ForkCorruptRegistry` | `message` | `UniForkCorruptRegistryError` | The on-disk fork registry failed to parse or validate. |
 | `ForkLifecycle` | `name`, `stage`, `source` | `UniForkLifecycleError` | A create, open, drop, schema-overlay, tag, untag or list-tags step failed at the named `stage` (for example `create_branch`, `tombstoned_open`, `delete_branch`, `overlay_persist`, `tag`). `tag_fork` also raises it (stage `tag`) for a fork that has branched no datasets, which has nothing to tag. |
 | `RestoreBlockedByForks` | `forks` | `UniRestoreBlockedByForksError` | `restore_snapshot` while any fork exists; drop them first. |
+| `PropertyChangeBlocked` | `entity`, `property`, `change`, `blockers` | `UniPropertyChangeBlockedError` | `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` while any fork exists (`blockers` names them, and whatever else is in the way): a fork keeps the property names it was created with. Drop the forks first. |
 | `ReadOnly` | `operation` | `UniReadOnlyError` | Fork create, drop, tag or promote on a read-only handle, a flush of a read-only handle's fork, or a write on a pinned forked session. |
 
 `ForkInflightTx` fires when `drop_fork` is called while at least one `Transaction` is alive on the fork — commit or roll back first, then retry. `forked.tx()` is fully writable; there is no read-only-fork restriction.
@@ -148,7 +151,7 @@ tx.commit().await?;
 // primary sees only its own rows.
 ```
 
-**Read resolution.** A leaf-fork read chains through Lance `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently — the depth cost is one extra commit lookup per level. The Phase 3 perf-sanity test asserts depth-5 latency within 5× depth-1 latency on the same query. All query types resolve through a nested fork — plain `MATCH`, filtered scans, vector ANN, and full-text search alike. (Branch scans use sequential predicate filtering rather than scalar-index pushdown, which is negligible for fork-sized datasets; an earlier limitation that errored on vector/FTS and filtered reads over a fork-of-a-fork was fixed in 2.3.0.)
+**Read resolution.** A leaf-fork read chains through Lance `base_paths` from the leaf's branch up through every ancestor branch to main. Lance handles this transparently — the depth cost is one extra commit lookup per level. Read latency through a depth-5 fork chain stays within a small constant factor of a depth-1 fork on the same query. All query types resolve through a nested fork — plain `MATCH`, filtered scans, vector ANN, and full-text search alike. (Branch scans use sequential predicate filtering rather than scalar-index pushdown, which is negligible for fork-sized datasets; vector/FTS and filtered reads over a fork-of-a-fork are supported.)
 
 **Snapshot isolation at every level.** Writes on an ancestor *after* a descendant was created stay invisible to the descendant. Writes on a descendant never leak up. Sibling forks under the same parent are mutually isolated.
 
@@ -220,19 +223,12 @@ All inserts run inside a single primary transaction that commits at the end — 
     inherited and skipped edges to it. Vertices written from this release on
     match correctly; ones flushed earlier keep the old entry until rewritten.
 
-Three counters report work that completed but could **not be verified against
-primary**, because a lookup against primary failed rather than returning an
-answer. They are not errors — the promote still committed — but a nonzero value
-means the neighbouring counters understate the truth:
-
-| Counter | What could not be confirmed |
-|---|---|
-| `vertices_inserted_unverified` | Whether these vertices already existed on primary. They may be duplicates, and `vertices_skipped_uid_conflict` undercounts. |
-| `edges_inserted_unverified` | Whether these edges already existed on primary. They may be duplicates, and `edges_skipped_duplicate` undercounts. |
-| `vertices_deletes_unverified` | Whether rows marked for delete-promotion are still on primary. The delete was **not** issued and the rows remain. |
-
-Re-running the promote after the transient failure clears is safe: the dedup
-pass runs again and skips whatever did land.
+A promote inserts, updates, skips or deletes each row according to what primary
+already holds. When a lookup of that fails, the promote stops: it returns
+`UniError::ForkLifecycle` with stage `promote_lookup` (Python
+`UniForkLifecycleError`, `err.stage == "promote_lookup"`), whose source is the
+failure, and primary is left exactly as it was. Run the same promote again once
+the cause is gone.
 
 ### Promote options
 
@@ -269,9 +265,8 @@ let report = db
 | `vertices_deleted` | Primary vertices removed by delete-promotion. |
 | `vertices_skipped_no_ext_id_for_delete` | Removed fork-point rows without an `ext_id`; reported, not deleted. |
 | `vertices_conflicting` | Vertices edited on both sides since the fork point, resolved per `on_conflict`. |
-| `vertices_inserted_unverified`, `edges_inserted_unverified`, `vertices_deletes_unverified` | See the table above. |
 | `edges_inserted` | Edges inserted on primary. |
-| `edges_skipped_duplicate` | Fork edges skipped because primary already has an edge of that type between the endpoints. |
+| `edges_skipped_duplicate` | Fork edges skipped because primary already has an identical edge: same type, same endpoints and same properties. |
 | `edges_skipped_no_endpoint` | Fork edges skipped because an endpoint is not on primary. |
 | `edges_skipped` | Edges touching a promoted vertex that no edge pattern in the call promoted. |
 | `per_pattern_inserted` | Rows inserted per pattern, by position. |
@@ -331,7 +326,6 @@ The same surface is available via `uni_db` in Python, sync and async.
 
 ### Non-goals
 
-- Multi-edge promotion (parallel edges of the same type between the same endpoints with different property bags) — requires an edge-content UID; deferred.
 - Schema migration during promote — a label / edge type the fork *declared* (`fork_schema()`) must be registered on primary before promote, or the call errors with `LabelNotFound` / `EdgeTypeNotFound`. Labels and edge types declared on neither side (schemaless) need no registration: diff covers them and promote inserts them schemalessly, as a `CREATE` on primary would.
 
 ## Cheaper alternatives for throwaway rollouts
@@ -353,7 +347,7 @@ Reach for a real fork only when the result must survive — to diff, promote, ta
 
 | | Snapshot | Fork |
 |---|---|---|
-| Identity | Snapshot id (content) | Name (user-chosen) |
+| Identity | Generated UUID; optional name | Name (user-chosen) |
 | Mutable | No | Yes |
 | Survives restart | Yes | Yes |
 | Used for | Time-travel reads | What-if scenarios, audit, sandbox |
@@ -368,25 +362,63 @@ At fork creation, every dataset that exists on disk gets branched: the main labe
 On disk:
 
 - `catalog/fork_registry.json` — the registry of all forks.
-- `catalog/fork_schemas/{fork_id}.json` — per-fork schema overlay written by `fork_schema()` (empty under the default `strict_schema: false` mode, where datasets are materialized on-the-fly without a schema entry).
+- `catalog/fork_schemas/{fork_id}.json` — per-fork schema overlay: the labels and edge types declared by `fork_schema()`, plus the names of the schemaless edge types the fork has written (recorded after each fork commit and after the fork's WAL replay, so a reopened fork keeps identifying them by name).
 - `catalog/fork_tombstones/{fork_id}.json` — durable drop intent, removed on completion.
 - `catalog/forks/{fork_id}/id_allocator.json` — per-fork VID/EID allocator, bootstrapped from primary's HWM at fork creation.
 - `wal_forks/{fork_id}/` — per-fork WAL stream. Replayed in `at_fork`; primary's recovery never reads it.
 
+## Moving and copying a store
+
+A fork does not copy the tables it is made from. It reads their files at the path the store had when the fork was made, so a fork depends on that path:
+
+- **Keep the path** of a store that has forks. If it must change, leave a symbolic link at the old path, or [promote](#promote) what you need and drop the forks before the move.
+- **A bind mount at another path counts as a move.** Mount the store in a container at the path it has outside.
+- **Copy a store with [`BACKUP`](../guides/cypher-querying.md#backup)**, which makes a store of its own, without the forks. After a copy made with a file tool, the forks of the copy still read the files of the original, and break when those are cleaned up. Opening such a fork logs a warning.
+- **Lost files cannot be rebuilt.** The primary graph and the other tables of the fork still read, so save from the fork what you can.
+
+`Uni::check_forks` compares the recorded path with the store's and looks for every file a fork reads:
+
+```rust
+for fork in db.check_forks(None).await? {
+    println!("{}: {}", fork.name, fork.state);
+}
+```
+
+```python
+for fork in db.check_forks():
+    print(fork.name, fork.state, [t.table for t in fork.tables if t.state != "sound"])
+```
+
+```bash
+uni fork check --path ./storage    # exits with 0 only if every fork is sound
+```
+
+| State | Meaning | What to do |
+|---|---|---|
+| `Sound` | Every file is there. | Nothing. |
+| `AtRisk` | Every file is there, but the fork was made under another spelling of the store's path and nothing keeps its files from being cleaned up. | Promote what you need and make the fork again. |
+| `Copied` | The files are those of another store: this one is a copy. | Drop the fork here, or keep the original as it is. |
+| `Moved` | The recorded path does not exist. | Move the store back, or leave a symbolic link at the old path. |
+| `Damaged` | Files are missing from the store. | Save the tables that still read, then drop the fork. |
+
+A fork has the worst state of its tables, in the order above. Each table also names one missing file, and the indexes without files. A missing index loses no rows, and only searches that use it fail: open the fork once from a writable handle, which corrects the indexes of a nested fork made by a release before 5.0.0, or build the index again.
+
+A damaged fork opens where it can. A read that needs a missing file, or the open if the `vertices` table lacks one, fails with `ForkDamaged` and never answers without the rows.
+
 ## Concurrency and isolation
 
-- **Fork creation does not block primary** (spec §10). Reads and writes on primary continue at full throughput while a fork is being created.
+- **Fork creation does not block primary.** Reads and writes on primary continue at full throughput while a fork is being created.
 - **Different forks proceed in parallel.** Same-name open-or-create serializes via a per-name async mutex.
 - **Same-name fork sessions share a writer.** Two `session.fork("x")` calls on the same name resolve to the same `UniInner` (cached as `Weak<UniInner>` so the cache never extends a session's lifetime). A commit on session A is immediately visible to session B's reads — no flush required.
 - **Multiple sessions can hold the same fork.** A holder count is tracked and `drop_fork` refuses with `ForkInUse` while sessions are alive, or with `ForkInflightTx` when an open transaction has yet to commit or roll back.
-- **Lance compaction honors branch references.** Primary GC will not reclaim fragments that a live fork still references.
+- **Compaction keeps what forks read.** The version of each primary table that a fork starts from is pinned until the fork is dropped, by whichever path the store is opened. Pins are internal: `list_fork_tags` does not show them and they do not block a drop. They keep old files of primary on disk, so drop forks you no longer need. Creating a fork and compaction may run at the same time; compaction then leaves the cleanup of old versions to its next run.
+- **Forks can be dropped in parallel**, from one database handle.
 
-:::caution Forks isolate **data**, not **code**
-A fork isolates graph data and schema. Database-level plugin registrations are
-shared with forks; session-level registrations are scoped to that session and
-shadow instance entries. A fork is not a code-execution or privilege sandbox:
-loader permissions and capabilities still govern plugin execution.
-:::
+!!! warning "Forks isolate data, not code"
+    A fork isolates graph data and schema. Database-level plugin registrations are
+    shared with forks; session-level registrations are scoped to that session and
+    shadow instance entries. A fork is not a code-execution or privilege sandbox:
+    loader permissions and capabilities still govern plugin execution.
 
 ## Fork-local indexes
 
@@ -426,7 +458,7 @@ fork.build_fork_local_index("Person", "email", ForkLocalIndexKind::ScalarBtree).
 | `fork_index_builder_interval` | `30s` | Background builder poll interval. |
 | `disable_fork_index_builder` | `false` | Skip spawning the builder (e.g. in tests). |
 
-**Seeing fusion in a plan.** When a fork-local index is used, `explain()` shows a `FusedIndexScan` node whose `FusionKind` is one of `BtreeUnion`, `SortedKWayMerge`, `VidUidForkFirst`, `AnnRerank`, `Bm25Rrf`, or `SparseDot`. A `uni.search` call whose properties map has a `sparse` key is labelled `SparseRrf`, independent of fork-local indexes. The lossy kinds (`Vector`, `FullText`, `Sparse`) are additionally wrapped as `FusedIndexScanWrapped`, purely for observability — runtime behaviour is identical.
+**Seeing fusion in a plan.** When a fork-local index is used, `explain()` shows it in one of two node forms. A label scan with an equality filter on a `VidUid` or `ScalarBtree` column, or a sort on a `Sorted` column, becomes a `FusedIndexScan` node whose `FusionKind` is `VidUidForkFirst`, `BtreeUnion` or `SortedKWayMerge`. The lossy kinds (`Vector`, `FullText`, `Sparse`) appear only as a `FusedIndexScanWrapped` node around the original vector, full-text or sparse call, with kind `AnnRerank`, `Bm25Rrf` or `SparseDot`; the wrap is purely for observability, and runtime behaviour is identical. A `uni.search` call whose properties map has a `sparse` key is labelled `SparseRrf`, independent of fork-local indexes.
 
 ## Lifecycle admin
 
@@ -460,7 +492,7 @@ db.untag_fork("audit-fork", "2026-q1-close").await?;  // idempotent
 db.drop_fork("audit-fork").await?;
 ```
 
-Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written by earlier releases as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names.
+Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written by earlier releases as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names. A tag name has ASCII letters, digits, `.`, `-` and `_`; 64 bytes always fit, and more where the names of the labels leave room.
 
 **Cancellation.** Forked sessions inherit a child cancellation token from their parent. Cancelling a parent cascades to every descendant; cancelling a child does not affect the parent. Each level is independent of its siblings:
 
@@ -488,6 +520,8 @@ Recovery runs in `Uni::open` before any session is exposed.
 
 - **Pending fork** (create crashed before completion) → rolled back. Branches force-deleted via the missing-branch-tolerant `lance_branch::delete_branch` wrapper.
 - **Tombstoned fork** (drop crashed mid-2PC) → completed. Branches deleted, registry entry removed, tombstone + overlay files cleaned. If a branch cannot be deleted — a tag added to it while the fork was Tombstoned blocks the delete — the fork stays Tombstoned, with a warning naming the blocking tags, and the next open retries once they are removed.
+
+- **Forks of releases before 7.0.0** → pinned. Those releases kept the files of a fork only as long as the store was opened by the path it had when the fork was made. The first writable open pins every existing fork, once, and logs a fork whose starting version is already gone. If a fork cannot be pinned, the open goes on, and compaction leaves old versions of that table on disk, with a warning, while the fork might need them.
 
 Recovery is idempotent — running it twice is a no-op the second time.
 

@@ -1,13 +1,6 @@
 #![allow(dead_code, unused_imports, clippy::all)]
-//! M5b — verify the planner consults the plugin registry's
-//! `IndexKindProvider` chain.
-//!
-//! This test verifies the registry-canonical pattern at the registry
-//! level: a custom `IndexKindProvider` is registered for a synthetic
-//! kind and the registry returns it via `index_kind()`. Full planner
-//! dispatch through a non-built-in `IndexKindProvider` (i.e., building
-//! an `IndexProbeExec` against the provider) is tracked as an M5b
-//! follow-up.
+//! `IndexKindProvider` registrations are refused by the registrar, because
+//! no DDL path ever built or probed an index through one.
 //
 // Rust guideline compliant
 
@@ -32,21 +25,23 @@ impl IndexKindProvider for StubProvider {
     }
 }
 
+/// Index kinds are refused at registration: no DDL path builds or probes an
+/// index through an `IndexKindProvider`, so a registered kind would never be
+/// consulted. Nothing reaches the registry.
 #[test]
-fn index_kind_provider_reachable_via_registry() {
+fn index_kind_registration_is_refused() {
     let registry = Arc::new(PluginRegistry::default());
     let plugin_id = PluginId::new("test_idx");
     let caps = CapabilitySet::from_iter_of([Capability::Index]);
     let mut r = PluginRegistrar::new(plugin_id, &caps, &registry);
-    r.index_kind(IndexKind::new("test_stub"), Arc::new(StubProvider))
-        .unwrap();
-    r.commit_to_registry().unwrap();
-
-    let provider = registry.index_kind(&IndexKind::new("test_stub"));
+    let err = r
+        .index_kind(IndexKind::new("test_stub"), Arc::new(StubProvider))
+        .expect_err("index kinds are refused at registration");
     assert!(
-        provider.is_some(),
-        "registry must return registered provider"
+        matches!(err, uni_plugin::PluginError::SurfaceUnsupported { .. }),
+        "got {err:?}"
     );
-    let kinds = registry.iter_index_kinds();
-    assert!(kinds.iter().any(|(k, _)| k == &IndexKind::new("test_stub")));
+    r.commit_to_registry().unwrap();
+    assert!(registry.index_kind(&IndexKind::new("test_stub")).is_none());
+    assert!(registry.iter_index_kinds().is_empty());
 }

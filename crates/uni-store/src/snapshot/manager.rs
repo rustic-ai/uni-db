@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::storage::property_change::PropertyChangeIntent;
 use crate::store_utils::{
     DEFAULT_TIMEOUT, get_with_timeout, is_not_found, list_with_timeout, put_opts_with_timeout,
     put_with_timeout,
@@ -64,6 +65,9 @@ pub struct RestoreIntent {
     #[serde(default)]
     pub rebuild_indexes_for: Vec<String>,
 }
+
+/// The file, in the catalog, of a [`PropertyChangeIntent`].
+pub(crate) const PROPERTY_CHANGE_INTENT_FILE: &str = "property_change_intent.json";
 
 /// Reads and writes snapshot manifests + the `latest` pointer.
 ///
@@ -355,6 +359,8 @@ impl SnapshotManager {
         // Every manifest this binary writes records its writer features, also
         // one cloned from a manifest an older binary wrote: an open that finds
         // a latest manifest without them knows an older binary flushed last.
+        // What an older binary registered in the UID index stays there, so a
+        // manifest that covers such rows never gains that one feature.
         //
         // It also records the end of the ID allocator's reserved ranges, never
         // lower than what the manifest already carries.
@@ -366,6 +372,18 @@ impl SnapshotManager {
         let cut = self
             .recording_cut()
             .map(|cut| cut.stamp(&manifest.snapshot_id));
+        // A reader asks for a table by its name, never by that of its file.
+        if let Some(file) = cut
+            .as_ref()
+            .unwrap_or(&manifest.tables)
+            .keys()
+            .find(|table| crate::backend::table_names::is_cut(table))
+        {
+            anyhow::bail!(
+                "snapshot {} would name the file '{file}' instead of its table",
+                manifest.snapshot_id
+            );
+        }
         let json = if manifest.writer_features.as_slice()
             == uni_common::core::schema::WRITER_FEATURES
             && !needs_marks
@@ -378,6 +396,11 @@ impl SnapshotManager {
                 stamped.tables = tables.clone();
             }
             stamped.writer_features = uni_common::core::schema::current_writer_features();
+            if !uni_common::core::schema::content_uids_leave_out_nulls(&manifest.writer_features) {
+                stamped.writer_features.retain(|f| {
+                    f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
+                });
+            }
             if let Some((v, e)) = marks {
                 stamped.next_vid = Some(stamped.next_vid.unwrap_or(0).max(v));
                 stamped.next_eid = Some(stamped.next_eid.unwrap_or(0).max(e));
@@ -411,15 +434,33 @@ impl SnapshotManager {
             .await
         {
             Ok(m) => Ok(m),
-            Err(e) if self.fork_id.is_some() => {
+            Err(e) if self.fork_id.is_some() && is_not_found(&e) => {
                 // A fork INHERITS the primary's snapshots: a pin / time-travel
                 // can reference a primary-created manifest (e.g. `create_snapshot`
                 // writes to the global namespace). Fall back to it. Fork *writes*
                 // stay fork-scoped, so this read fallback does not weaken C1.
                 let primary_path =
                     ObjectStorePath::from(format!("catalog/manifests/{snapshot_id}.json"));
-                self.load_snapshot_at(&primary_path).await.map_err(|_| e)
+                self.load_snapshot_at(&primary_path).await
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::load_snapshot`], with `None` for a snapshot that does not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// When the manifest exists and cannot be read or parsed, or whether it
+    /// exists cannot be determined.
+    pub async fn load_snapshot_if_present(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotManifest>> {
+        match self.load_snapshot(snapshot_id).await {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -433,6 +474,11 @@ impl SnapshotManager {
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<String>> {
+        // Test seam: the listing fails. No-op unless built with
+        // `--features failpoints`.
+        fail::fail_point!("snapshot::list-manifests", |_| Err(anyhow::anyhow!(
+            "injected manifest listing failure"
+        )));
         let prefix = ObjectStorePath::from(format!("{}/manifests", self.catalog_prefix()));
         let metas = list_with_timeout(&self.store, Some(&prefix), DEFAULT_TIMEOUT).await?;
         let mut ids = Vec::new();
@@ -800,6 +846,54 @@ impl SnapshotManager {
         }
     }
 
+    fn property_change_intent_path(&self) -> ObjectStorePath {
+        ObjectStorePath::from(format!(
+            "{}/{PROPERTY_CHANGE_INTENT_FILE}",
+            self.catalog_prefix()
+        ))
+    }
+
+    /// Record that a property is being renamed or dropped, before any table
+    /// changes; see [`crate::storage::property_change`].
+    ///
+    /// # Errors
+    ///
+    /// When the object store write fails.
+    pub async fn save_property_change_intent(&self, intent: &PropertyChangeIntent) -> Result<()> {
+        let json = serde_json::to_string_pretty(intent)?;
+        put_with_timeout(
+            &self.store,
+            &self.property_change_intent_path(),
+            Bytes::from(json),
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The rename or drop of a property that a crash interrupted, if any.
+    ///
+    /// # Errors
+    ///
+    /// When the object store read fails for a reason other than absence, or
+    /// the record does not parse.
+    pub async fn load_property_change_intent(&self) -> Result<Option<PropertyChangeIntent>> {
+        self.load_json(&self.property_change_intent_path()).await
+    }
+
+    /// Remove that record once the catalog has the change, or the change never
+    /// happened.
+    ///
+    /// # Errors
+    ///
+    /// When the object store delete fails for a reason other than absence.
+    pub async fn clear_property_change_intent(&self) -> Result<()> {
+        match self.store.delete(&self.property_change_intent_path()).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn load_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &ObjectStorePath,
@@ -926,6 +1020,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&held[..], b"s3");
+    }
+
+    /// Whatever put the name of a file among the tables, no manifest has it.
+    #[tokio::test]
+    async fn a_manifest_that_would_name_a_file_is_not_written() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manager = SnapshotManager::new(store);
+        let table = format!("deltas_{}_fwd", "u".repeat(300));
+        let file = crate::backend::table_names::StoredNames::default().table(&table);
+        let mut manifest: SnapshotManifest = serde_json::from_value(serde_json::json!({
+            "snapshot_id": "s1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "schema_version": 1,
+            "version_high_water_mark": 0,
+            "wal_high_water_mark": 0,
+            "vertices": {},
+            "edges": {},
+        }))
+        .unwrap();
+        manifest.tables.insert(file.clone(), 1);
+        let refused = manager.save_snapshot(&manifest).await.unwrap_err();
+        assert!(refused.to_string().contains(&file), "{refused}");
+        assert!(manager.load_snapshot("s1").await.is_err());
+
+        manifest.tables = std::collections::BTreeMap::from([(table, 1)]);
+        manager.save_snapshot(&manifest).await.unwrap();
+        assert_eq!(
+            manager.load_snapshot("s1").await.unwrap().tables,
+            manifest.tables
+        );
     }
 
     /// The `latest` pointer is compare-and-swapped: a manager whose view of it

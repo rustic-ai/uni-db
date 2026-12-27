@@ -29,7 +29,7 @@ use datafusion::scalar::ScalarValue;
 /// operations between values of potentially different types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TypeCompat {
-    /// Same Arrow type, native comparison works.
+    /// Same Arrow type, and native comparison answers what Cypher does.
     Same,
     /// Both numeric, widen to this common type before comparing.
     NumericWidening(DataType),
@@ -57,8 +57,10 @@ pub(crate) enum TypeCompat {
 pub(crate) fn type_compat(left: &DataType, right: &DataType) -> TypeCompat {
     use TypeCompat::*;
 
-    // Rule 1: Same type → Same
-    if left == right {
+    // Rule 1: Same type → Same, when its cells are the values. Two encoded
+    // values, lists, maps or durations that differ in their cells may be equal,
+    // and two that hold a null are not.
+    if left == right && !needs_value_comparison(left) {
         return Same;
     }
 
@@ -102,15 +104,33 @@ pub(crate) fn type_compat(left: &DataType, right: &DataType) -> TypeCompat {
         return Dynamic;
     }
 
-    // Rule 9: Both non-temporal structs → Dynamic
-    // (Reviewer fix 2.4: require BOTH sides are structs)
-    if let (DataType::Struct(_), DataType::Struct(_)) = (left, right) {
-        // Both are structs, neither is DateTime nor Time (checked above)
+    // Rule 9: Both of one nested kind, or both durations → Dynamic
+    let nested_kind = |t: &DataType| match t {
+        // Neither is a DateTime nor a Time (checked above).
+        DataType::Struct(_) => Some(0),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => Some(1),
+        DataType::Interval(_) => Some(2),
+        _ => None,
+    };
+    if nested_kind(left).is_some() && nested_kind(left) == nested_kind(right) {
         return Dynamic;
     }
 
     // Rule 10: Everything else (including one struct + one non-struct) → Incomparable
     Incomparable
+}
+
+/// Whether two cells of type `t` must be compared as the values they hold.
+fn needs_value_comparison(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::LargeBinary
+            | DataType::Struct(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(..)
+            | DataType::Interval(_)
+    )
 }
 
 /// Returns true if the DataType represents a numeric type in Cypher.
@@ -132,7 +152,10 @@ pub(crate) fn is_numeric_type(dt: &DataType) -> bool {
 
 /// Returns true if the DataType represents a string type in Cypher.
 pub(crate) fn is_string_type(dt: &DataType) -> bool {
-    matches!(dt, DataType::Utf8 | DataType::LargeUtf8)
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -252,9 +275,7 @@ pub(crate) fn build_cypher_plus(
 
     // 4. Both string: Concatenate
     if is_string_type(left_type) && is_string_type(right_type) {
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left, right,
-        ]));
+        return Ok(crate::sized::concat(vec![left, right]));
     }
 
     // 5. String + a value Arrow's string cast does not render as `toString`
@@ -286,17 +307,13 @@ pub(crate) fn build_cypher_plus(
     // 6. String + anything: toString(right) and concat
     if is_string_type(left_type) {
         let right_str = to_string_expr(right, right_type)?;
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left, right_str,
-        ]));
+        return Ok(crate::sized::concat(vec![left, right_str]));
     }
 
     // 7. Anything + String: toString(left) and concat
     if is_string_type(right_type) {
         let left_str = to_string_expr(left, left_type)?;
-        return Ok(datafusion::functions::string::expr_fn::concat(vec![
-            left_str, right,
-        ]));
+        return Ok(crate::sized::concat(vec![left_str, right]));
     }
 
     // 8. List operations
@@ -415,10 +432,17 @@ pub(crate) fn rewrite_simple_case_to_generic(
 /// Priority rules (design spec):
 /// 1. All same (excluding Null) → that type
 /// 2. All numeric → widest
-/// 3. Any string → Utf8
+/// 3. Strings, possibly with CypherValues → Utf8
 /// 4. All DateTime struct → DateTime struct type
 /// 5. All Time struct → Time struct type
-/// 6. Fallback → Utf8
+/// 6. Any LargeBinary → LargeBinary
+/// 7. All graph entities → LargeBinary
+/// 8. Fallback → LargeBinary
+///
+/// A Cypher `CASE` (and `coalesce`, which lowers to one) returns the chosen
+/// branch's value as it is: no branch is converted to another's type. The
+/// CypherValue encoding is the one Arrow type that holds every Cypher value,
+/// so it is the common type of any mix no narrower rule covers.
 pub(crate) fn find_common_result_type(
     types: &[DataType],
     _schema: &datafusion::common::DFSchema,
@@ -452,8 +476,17 @@ pub(crate) fn find_common_result_type(
         return widest;
     }
 
-    // Rule 3: Any string → Utf8
-    if non_null_types.iter().any(|t| is_string_type(t)) {
+    // Rule 3: Strings → Utf8.
+    //
+    // Only strings: a string mixed with any other type is not a string, and a
+    // CypherValue may hold any type (decoding it to a string made
+    // `UNWIND [1, 'b'] AS x RETURN CASE x WHEN 1 THEN x ELSE 'c' END` return
+    // `'1'`). Casting
+    // the other branch to Utf8 stringified it (`CASE … THEN true ELSE 'x' END`
+    // returned `'true'`) or failed outright: a CRDT (`Binary` MessagePack) cast
+    // to Utf8 is "Encountered non UTF-8 data", and a map struct has no Utf8
+    // cast. Such mixes take the CypherValue fallback below.
+    if non_null_types.iter().all(|t| is_string_type(t)) {
         return DataType::Utf8;
     }
 
@@ -504,8 +537,16 @@ pub(crate) fn find_common_result_type(
         return DataType::LargeBinary;
     }
 
-    // Rule 8: Fallback → Utf8
-    DataType::Utf8
+    // Rule 8: Fallback → LargeBinary (CypherValue).
+    //
+    // Any other mix — a CRDT, a map, a list, a boolean or a temporal value
+    // beside a value of another type — has no Arrow type in common but the
+    // CypherValue encoding, and `coerce_branch_to` converts each branch to it
+    // through a UDF that reads the value as it is (a CRDT through
+    // `uni_crdt::decode_stored`). The old Utf8 fallback cast them instead,
+    // which stringified some (`[1]` → `'[1]'`, a null CRDT beside `0` →
+    // `'0'`) and failed on the rest.
+    DataType::LargeBinary
 }
 
 /// Is this Arrow type a graph entity struct — a node or a relationship?
@@ -531,40 +572,15 @@ pub fn is_entity_struct(t: &DataType) -> bool {
 ///
 /// Uses a UDF-based conversion when Arrow cannot perform the cast natively
 /// (e.g., `List<T>` / `LargeList<T>` → `LargeBinary`). Falls back to a
-/// standard Arrow cast for all other type pairs.
-fn coerce_branch_to(
-    expr: DfExpr,
-    from_type: &DataType,
-    target_type: &DataType,
-    schema: &datafusion::common::DFSchema,
-) -> DfExpr {
+/// standard Arrow cast for all other type pairs. The reverse, a `LargeBinary`
+/// branch to a concrete type, does not occur: a mix with a CypherValue is one.
+fn coerce_branch_to(expr: DfExpr, from_type: &DataType, target_type: &DataType) -> DfExpr {
     if matches!(target_type, DataType::LargeBinary) && !matches!(from_type, DataType::LargeBinary) {
         if matches!(from_type, DataType::List(_) | DataType::LargeList(_)) {
             return super::df_expr::list_to_large_binary_expr(expr);
         }
         // Scalar types (Int64, Float64, Utf8, Boolean, etc.) → CypherValue
         return super::df_expr::scalar_to_large_binary_expr(expr);
-    }
-
-    // The symmetric direction, which was missing. `find_common_result_type`
-    // applies "any string → Utf8" (Rule 3) before "any LargeBinary →
-    // LargeBinary" (Rule 6), so branches of `[LargeBinary, Utf8]` — which is
-    // what `coalesce(n.name, 'x')` and `CASE … THEN n.name ELSE 'z' END` are
-    // once the entity came through `collect()` + `UNWIND` — resolve to `Utf8`
-    // and then fell through to the Arrow cast below. Casting msgpack-tagged
-    // CypherValue bytes to `Utf8` is exactly the "Encountered non UTF-8 data"
-    // error users saw; decoding them is what the native-bound query effectively
-    // does, so this makes the two encodings agree.
-    //
-    // The up direction above converts through UDFs for the same reason: Arrow
-    // cannot do it natively. Neither can it do this one.
-    if matches!(from_type, DataType::LargeBinary)
-        && !matches!(target_type, DataType::LargeBinary)
-        && super::df_expr::is_decodable_cypher_value(&expr, schema)
-        && let Some(decoded) =
-            super::df_expr::large_binary_to_scalar_expr(expr.clone(), target_type)
-    {
-        return decoded;
     }
 
     super::df_expr::cast_expr(expr, target_type.clone())
@@ -602,7 +618,7 @@ pub(crate) fn coerce_case_results(
             .get_type(schema)
             .map_err(|e| anyhow!("Failed to get THEN type for cast: {}", e))?;
         if then_type != common_type {
-            **then_expr = coerce_branch_to((**then_expr).clone(), &then_type, &common_type, schema);
+            **then_expr = coerce_branch_to((**then_expr).clone(), &then_type, &common_type);
         }
     }
 
@@ -612,7 +628,7 @@ pub(crate) fn coerce_case_results(
             .get_type(schema)
             .map_err(|e| anyhow!("Failed to get ELSE type for cast: {}", e))?;
         if else_type != common_type {
-            **else_expr = coerce_branch_to((**else_expr).clone(), &else_type, &common_type, schema);
+            **else_expr = coerce_branch_to((**else_expr).clone(), &else_type, &common_type);
         }
     }
 
@@ -918,12 +934,70 @@ mod tests {
         assert_eq!(common, DataType::Float64);
     }
 
+    /// Strings unify to Utf8; beside a CypherValue, which may hold any type,
+    /// they stay CypherValues.
     #[test]
-    fn test_find_common_result_type_any_string() {
-        let types = vec![DataType::Int64, DataType::Utf8, DataType::Float64];
+    fn test_find_common_result_type_strings() {
         let schema = datafusion::common::DFSchema::empty();
-        let common = find_common_result_type(&types, &schema);
-        assert_eq!(common, DataType::Utf8);
+        assert_eq!(
+            find_common_result_type(
+                &[DataType::Utf8, DataType::LargeUtf8, DataType::Null],
+                &schema
+            ),
+            DataType::Utf8
+        );
+        assert_eq!(
+            find_common_result_type(&[DataType::LargeBinary, DataType::Utf8], &schema),
+            DataType::LargeBinary
+        );
+    }
+
+    /// A string beside a value of another type is not a string: the mix keeps
+    /// each value as it is, in the CypherValue encoding.
+    ///
+    /// Utf8 here made `CASE … THEN 1 ELSE 'x' END` return `'1'`, and failed on
+    /// a CRDT (`Binary`), whose MessagePack bytes are not UTF-8.
+    #[test]
+    fn test_find_common_result_type_string_beside_another_type() {
+        let schema = datafusion::common::DFSchema::empty();
+        for types in [
+            vec![DataType::Int64, DataType::Utf8, DataType::Float64],
+            vec![DataType::Boolean, DataType::Utf8],
+            vec![DataType::Binary, DataType::Utf8],
+        ] {
+            assert_eq!(
+                find_common_result_type(&types, &schema),
+                DataType::LargeBinary,
+                "{types:?}"
+            );
+        }
+    }
+
+    /// A CRDT (`Binary`) beside any other type unifies to CypherValue, never
+    /// to Utf8, and two CRDTs stay `Binary`.
+    #[test]
+    fn test_find_common_result_type_crdt() {
+        let schema = datafusion::common::DFSchema::empty();
+        for other in [
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Boolean,
+            DataType::LargeBinary,
+            DataType::new_list(DataType::Int64, true),
+        ] {
+            assert_eq!(
+                find_common_result_type(&[DataType::Binary, other.clone()], &schema),
+                DataType::LargeBinary,
+                "Binary beside {other:?}"
+            );
+        }
+        assert_eq!(
+            find_common_result_type(
+                &[DataType::Binary, DataType::Null, DataType::Binary],
+                &schema
+            ),
+            DataType::Binary
+        );
     }
 
     /// Two node structs of differing shape unify to CypherValue, not Utf8.
@@ -976,18 +1050,27 @@ mod tests {
         assert_eq!(common, node);
     }
 
-    /// A non-entity struct is not an entity: it has no identity field, so it
-    /// keeps the old fallback rather than being encoded as an entity.
+    /// A non-entity struct is not an entity: it has no identity field. Two
+    /// map structs of differing shape take the fallback, the CypherValue
+    /// encoding (a struct has no Utf8 cast, so the old Utf8 fallback failed
+    /// at planning).
     #[test]
     fn test_find_common_result_type_plain_structs_are_not_entities() {
         use datafusion::arrow::datatypes::Field;
         let a = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
         let b = DataType::Struct(vec![Field::new("b", DataType::Int64, true)].into());
+        assert!(
+            !is_entity_struct(&a) && !is_entity_struct(&b),
+            "only structs carrying `_vid`/`_eid` are entities"
+        );
         let schema = datafusion::common::DFSchema::empty();
         assert_eq!(
-            find_common_result_type(&[a, b], &schema),
-            DataType::Utf8,
-            "only structs carrying `_vid`/`_eid` are entities"
+            find_common_result_type(&[a.clone(), b], &schema),
+            DataType::LargeBinary
+        );
+        assert_eq!(
+            find_common_result_type(&[a, DataType::Int64], &schema),
+            DataType::LargeBinary
         );
     }
 
@@ -1016,5 +1099,37 @@ mod tests {
 
         // Both non-temporal structs → Dynamic
         assert_eq!(type_compat(&struct1, &struct2), TypeCompat::Dynamic);
+    }
+
+    /// Two columns of one type compare natively only when their cells are the
+    /// values: encoded `1` and `1.0` are equal, and `[null] = [null]` is null.
+    #[test]
+    fn one_type_is_not_enough_to_compare_natively() {
+        use datafusion::arrow::datatypes::{Field, IntervalUnit, TimeUnit};
+        use uni_common::core::schema::{datetime_struct_fields, time_struct_fields};
+        let map = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
+        for t in [
+            DataType::LargeBinary,
+            DataType::new_list(DataType::Int64, true),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            map,
+        ] {
+            assert_eq!(type_compat(&t, &t), TypeCompat::Dynamic, "{t}");
+        }
+        let datetime = DataType::Struct(datetime_struct_fields());
+        assert_eq!(
+            type_compat(&datetime, &datetime),
+            TypeCompat::DateTimeStruct
+        );
+        let time = DataType::Struct(time_struct_fields());
+        assert_eq!(type_compat(&time, &time), TypeCompat::TimeStruct);
+        for t in [
+            DataType::Boolean,
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Time64(TimeUnit::Nanosecond),
+        ] {
+            assert_eq!(type_compat(&t, &t), TypeCompat::Same, "{t}");
+        }
     }
 }

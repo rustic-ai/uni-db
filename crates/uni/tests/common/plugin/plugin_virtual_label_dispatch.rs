@@ -430,12 +430,7 @@ async fn set_label_add_virtual_label_errors() -> anyhow::Result<()> {
 }
 
 /// DELETE of a matched virtual-label vertex must error. The host has
-/// no write-back path to the originating catalog. The runtime gate
-/// added in M5b.2 fires when the MATCH layer successfully hands the
-/// row + labels to `execute_delete_vertex`; on the projection paths
-/// where the MATCH layer itself fails first, an unrelated planner
-/// error is observed — both are acceptable outcomes because the
-/// catalog is never written.
+/// no write-back path to the originating catalog.
 #[tokio::test]
 async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
     let (db, catalog) = fresh_db_with_catalog().await;
@@ -447,12 +442,9 @@ async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
         .err()
         .expect("DELETE on virtual vertex must error");
     let msg = format!("{err}");
-    // Either the runtime gate fires with the virtual/read-only message,
-    // or the planner's DELETE projection path errors before reaching it.
-    // The single non-acceptable outcome is silent success.
     assert!(
-        msg.contains("virtual") || msg.contains("_vid") || msg.contains("read-only"),
-        "DELETE error must surface a virtual-label or projection failure; got: {msg}"
+        msg.contains("virtual") && msg.contains("read-only"),
+        "DELETE error must mention virtual/read-only; got: {msg}"
     );
     // The catalog table must NOT have been mutated — there's no write
     // path through `CatalogTable::scan`, so we assert no rows leaked
@@ -467,6 +459,113 @@ async fn delete_virtual_vertex_errors() -> anyhow::Result<()> {
         "catalog rowcount unchanged after failed DELETE"
     );
     let _ = catalog;
+    Ok(())
+}
+
+/// Every clause that writes to a matched catalog vertex errors, whatever it
+/// writes. Accepted, the write is kept under an id no read looks up.
+#[tokio::test]
+async fn every_write_to_a_virtual_vertex_errors() -> anyhow::Result<()> {
+    let (db, _catalog) = fresh_db_with_catalog().await;
+    for write in [
+        "DELETE n",
+        "DETACH DELETE n",
+        "SET n.foo = 'x'",
+        "SET n = {foo: 'x'}",
+        "SET n += {foo: 'x'}",
+        "SET n:Other",
+        "REMOVE n.foo",
+        "REMOVE n:External",
+        "FOREACH (i IN [1] | SET n.foo = 'x')",
+        "FOREACH (i IN [1] | DELETE n)",
+    ] {
+        let tx = db.session().tx().await?;
+        let got = tx.execute(&format!("MATCH (n:External) {write}")).await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
+    Ok(())
+}
+
+/// No clause creates a relationship to a catalog vertex, in either direction
+/// and wherever the clause is. Accepted, it is one no read finds.
+#[tokio::test]
+async fn every_relationship_to_a_virtual_vertex_errors() -> anyhow::Result<()> {
+    let (db, _catalog) = fresh_db_with_catalog().await;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Native {id: 1})-[:R]->(:Native {id: 2})")
+        .await?;
+    tx.commit().await?;
+    for write in [
+        "CREATE (a)-[:R]->(n)",
+        "CREATE (a)<-[:R]-(n)",
+        "CREATE (n)-[:R]->(n)",
+        "CREATE (n)-[:R]->(:Native {id: 3})",
+        "CREATE p = (:Native {id: 3})-[:R]->(n)",
+        "MERGE (a)-[:R]->(n)",
+        "MERGE (a)<-[:R]-(n)",
+        "MERGE (a)-[r:R]->(n) ON CREATE SET r.w = 1",
+        "MERGE (a)-[r:R]->(n) ON MATCH SET r.w = 1",
+        "MERGE (n)-[:R]->(:Native {id: 1})",
+        "MERGE (:Native {id: 1})-[:R]->(n)",
+        "MERGE (a)-[:Unseen]->(n)",
+        "FOREACH (i IN [1] | CREATE (a)-[:R]->(n))",
+        "FOREACH (i IN [1] | MERGE (a)-[:R]->(n))",
+        "FOREACH (i IN [1] | FOREACH (j IN [1] | CREATE (a)-[:R]->(n)))",
+        "CALL { WITH a, n CREATE (a)-[:R]->(n) }",
+        "CALL { WITH a, n MERGE (a)-[:R]->(n) }",
+    ] {
+        let tx = db.session().tx().await?;
+        let got = tx
+            .execute(&format!("MATCH (a:Native {{id: 1}}), (n:External) {write}"))
+            .await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
+    Ok(())
+}
+
+/// A catalog's label and edge type are refused before any read names them.
+#[tokio::test]
+async fn a_catalog_name_is_refused_before_it_is_read() -> anyhow::Result<()> {
+    for write in [
+        "CREATE (:External {foo: 'x'})",
+        "MERGE (:External {foo: 'x'})",
+        "MATCH (a:Native) SET a:External",
+        "MATCH (a:Native) CREATE (a)-[:VirtualRel]->(a)",
+        "MATCH (a:Native) MERGE (a)-[:VirtualRel]->(a)",
+        "FOREACH (i IN [1] | CREATE (:External {foo: 'x'}))",
+        "FOREACH (i IN [1] | MERGE (:External {foo: 'x'}))",
+        "MATCH (a:Native) FOREACH (i IN [1] | CREATE (a)-[:VirtualRel]->(a))",
+        "CALL { CREATE (:External {foo: 'x'}) }",
+    ] {
+        let (db, _catalog) = fresh_db_with_catalog().await;
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:Native {id: 1})").await?;
+        tx.commit().await?;
+        let tx = db.session().tx().await?;
+        let got = tx.execute(write).await;
+        let Err(err) = got else {
+            anyhow::bail!("{write}: accepted");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("virtual") && msg.contains("read-only"),
+            "{write}: {msg}"
+        );
+    }
     Ok(())
 }
 

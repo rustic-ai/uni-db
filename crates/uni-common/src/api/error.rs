@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::core::names::{NameKind, did_you_mean, may_show};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -41,10 +42,11 @@ pub enum UniError {
     ///
     /// Once any statement returns an error, the transaction is poisoned: it has
     /// possibly half-applied rows in its private buffer, so it is no longer
-    /// committable (Neo4j-style rollback-only semantics). All further statements
+    /// committable (rollback-only semantics). All further statements
     /// and `commit()` are rejected with this error; only `rollback()` (or drop)
     /// succeeds, discarding the partial writes. Start a fresh transaction to
-    /// retry.
+    /// retry. If a restore or the change of a property replaced the state of the
+    /// store meanwhile, that error ([`Self::StoreRestored`]) comes instead.
     #[error(
         "Transaction is rollback-only: a previous statement failed; the transaction can no longer be committed and must be rolled back"
     )]
@@ -82,12 +84,20 @@ pub enum UniError {
     WriterFenced { reason: String },
 
     /// Label not found in schema
-    #[error("Label '{label}' not found in schema")]
-    LabelNotFound { label: String },
+    #[error("Label '{label}' not found in schema{}", did_you_mean(.similar.as_deref()))]
+    LabelNotFound {
+        label: String,
+        /// The declared label it differs from only in case.
+        similar: Option<String>,
+    },
 
     /// Edge type not found in schema
-    #[error("Edge type '{edge_type}' not found in schema")]
-    EdgeTypeNotFound { edge_type: String },
+    #[error("Edge type '{edge_type}' not found in schema{}", did_you_mean(.similar.as_deref()))]
+    EdgeTypeNotFound {
+        edge_type: String,
+        /// The known edge type it differs from only in case.
+        similar: Option<String>,
+    },
 
     /// Property not found on node/edge
     #[error("Property '{property}' not found on {entity_type} with label '{label}'")]
@@ -103,9 +113,9 @@ pub enum UniError {
 
     /// Snapshot not found.
     ///
-    /// The display carries a tag and the JSON-encoded id, so the typed error
-    /// survives the executor's string boundary (see
-    /// [`UniError::snapshot_not_found_from_message`]).
+    /// The display carries a tag and the JSON-encoded id (stable text; the
+    /// typed error itself crosses the executor as an error source, see
+    /// [`UniError::recover`]).
     #[error(
         "{SNAPSHOT_NOT_FOUND_TAG}{}: Snapshot '{snapshot_id}' not found",
         serde_json::to_string(snapshot_id).unwrap_or_default()
@@ -134,7 +144,7 @@ pub enum UniError {
     /// run on a backtracking matcher, which can take exponential
     /// time on some inputs. It stops after `limit` steps
     /// (`UniConfig::regex_backtrack_limit`) instead of running away; Java has
-    /// no such limit, so the query fails where Neo4j would keep searching.
+    /// no such limit, so the query fails where a Java matcher would keep searching.
     #[error(
         "Regex backtrack limit of {limit} steps exceeded by pattern '{pattern}'; \
          simplify the pattern or raise UniConfig::regex_backtrack_limit"
@@ -152,6 +162,25 @@ pub enum UniError {
     /// returns `Ok` with the partial result instead of this error.
     #[error("Locy evaluation incomplete: {detail}")]
     LocyIncomplete { detail: Box<LocyIncomplete> },
+
+    /// A Locy model a rule invokes declares `CALIBRATION <method>` (not
+    /// `none`), and the classifier registered under its name carries no
+    /// calibrator of that method (or for `conformal(alpha)`, not that alpha),
+    /// or none is registered. Raised before any rule is evaluated: the
+    /// declaration promises calibrated probabilities, and a bare classifier
+    /// would ship raw ones.
+    #[error(
+        "{}",
+        model_calibration_not_registered_message(model, declared, registered)
+    )]
+    ModelCalibrationNotRegistered {
+        /// The `CREATE MODEL` name.
+        model: String,
+        /// The declared method, as written (`platt_scaling`, `conformal(0.1)`).
+        declared: String,
+        /// What the registry holds under the name instead.
+        registered: String,
+    },
 
     /// A GraphCompute invocation stopped before producing a complete result
     /// because it exceeded its wall-clock deadline, its convergence-iteration
@@ -260,6 +289,33 @@ pub enum UniError {
     #[error("Hook rejected: {message}")]
     HookRejected { message: String },
 
+    /// A plugin install, reload or removal was refused.
+    ///
+    /// `reason` says which check refused it (stable across releases, see
+    /// [`PluginRefusal::as_str`]); `message` says why and what to do instead.
+    /// Nothing of a refused install or reload is registered, and a refused
+    /// reload or removal leaves the installed plugin as it was.
+    #[error("plugin '{plugin}' refused ({reason}): {message}")]
+    PluginRefused {
+        plugin: String,
+        reason: PluginRefusal,
+        message: String,
+    },
+
+    /// A call into a guest plugin went over one of its limits and was stopped.
+    ///
+    /// The limits come from `UniConfig::plugin_limits`, the load call and the
+    /// plugin's manifest, whichever is lowest; `message` gives the value in
+    /// force. The statement fails, and one that writes leaves its transaction
+    /// rollback-only. Running the same call again fails the same way, except
+    /// for [`PluginLimit::ConcurrentCalls`].
+    #[error("plugin '{plugin}' exceeded its {limit} limit: {message}")]
+    PluginLimitExceeded {
+        plugin: String,
+        limit: PluginLimit,
+        message: String,
+    },
+
     /// A synchronous trigger returned `TriggerOutcome::Reject` (or `Err`)
     /// during a `BeforeMutation` / `BeforeCommit` phase, aborting commit.
     #[error("Trigger '{trigger}' rejected commit: {reason}")]
@@ -351,6 +407,23 @@ pub enum UniError {
         reason: String,
     },
 
+    /// An insert, append or flush of a bulk load failed (or was dropped) after
+    /// it had taken rows, so the load can no longer be committed whole.
+    ///
+    /// The call that failed returned the cause; every later call on the load
+    /// except `abort` returns this, `commit` and `finish` included. Nothing of
+    /// the load is stored: its staged rows were discarded. Start a new load.
+    #[error(
+        "Bulk load '{load_id}' failed and cannot be committed ({reason}); nothing of it was \
+         stored -- start a new load"
+    )]
+    BulkLoadFailed {
+        /// The refused load's id.
+        load_id: String,
+        /// The failure that ended the load.
+        reason: String,
+    },
+
     /// A bulk load would write rows that a synchronous `BeforeMutation` /
     /// `BeforeCommit` trigger subscribes to.
     ///
@@ -430,6 +503,24 @@ pub enum UniError {
     #[error("Fork '{name}' has tags {tags:?}; untag it with untag_fork before dropping")]
     ForkTagged { name: String, tags: Vec<String> },
 
+    /// Opening or reading a fork failed because files it needs are not where
+    /// it looks for them.
+    ///
+    /// `state` says why: [`Damaged`](crate::ForkState::Damaged) (files are
+    /// gone), [`Moved`](crate::ForkState::Moved) (the store was moved) or
+    /// [`Copied`](crate::ForkState::Copied) (this store is a copy and its
+    /// original lost files). `tables` are the tables concerned and `missing`
+    /// the files with rows that are missing; `Damaged` with none means that
+    /// only an index is missing. The primary graph and the fork's other tables
+    /// still read. `Uni::check_forks` reports every table.
+    #[error("{}", fork_damaged_text(.name, .state, .tables, .missing))]
+    ForkDamaged {
+        name: String,
+        state: crate::ForkState,
+        tables: Vec<String>,
+        missing: usize,
+    },
+
     /// `drop_fork_cascade` refused because at least one fork in the
     /// subtree has live sessions or in-flight transactions. No branch
     /// has been deleted yet — the cascade is atomic at the validation
@@ -448,10 +539,12 @@ pub enum UniError {
     ///
     /// `stage` names the step (`registry_pending`, `create_branch`,
     /// `registry_active`, `tombstone`, `delete_branch`, `registry_clear`,
-    /// `backend_unsupported`, `recovery`, `restore_race`) so recovery and
-    /// humans can triage without parsing prose. `restore_race` means a
-    /// snapshot restore ran while the fork was being created; the create was
-    /// rolled back and can be retried.
+    /// `backend_unsupported`, `recovery`, `restore_race`, `promote_lookup`,
+    /// `check`) so recovery and humans can triage without parsing prose.
+    /// `promote_lookup` means a promote could not find out what primary already holds and
+    /// applied nothing. `restore_race` means a snapshot restore, or a rename
+    /// or drop of a property, ran while the fork was being created; the create
+    /// was rolled back and can be retried.
     #[error("Fork '{name}' lifecycle failed at stage '{stage}': {source}")]
     ForkLifecycle {
         name: String,
@@ -464,8 +557,7 @@ pub enum UniError {
     ///
     /// Raised for reads and writes alike, before any row is written, so a
     /// missing `$x` can no longer be stored as `NULL`. `names` lists the
-    /// parameters by name, without the `$`. openCypher's `ParameterMissing`;
-    /// Neo4j's `Neo.ClientError.Statement.ParameterMissing`.
+    /// parameters by name, without the `$`. openCypher's `ParameterMissing`.
     #[error("{PARAMETER_MISSING_TAG}{}", names.join(", "))]
     ParameterMissing { names: Vec<String> },
 
@@ -503,11 +595,12 @@ pub enum UniError {
     /// edge is written (CREATE, MERGE, bulk insert, COPY FROM, fork promote)
     /// and when a `REMOVE` of a label would leave an existing edge violating
     /// its declaration. `endpoint` is `"source"` or `"target"`; `labels` are
-    /// the endpoint's labels, `allowed` the declared ones.
+    /// the endpoint's labels, `allowed` the declared ones, both without those
+    /// the caller may not read. Made by [`UniError::edge_endpoint`].
     #[error(
         "{EDGE_ENDPOINT_TAG}{edge_type}|{endpoint}|{}|{}: edge type '{edge_type}' requires \
-         its {endpoint} to carry one of [{}], but it carries [{}]",
-        labels.join(","), allowed.join(","), allowed.join(", "), labels.join(", ")
+         its {endpoint} to carry {}, but it carries [{}]",
+        labels.join(","), allowed.join(","), one_of(allowed), labels.join(", ")
     )]
     EdgeEndpointViolation {
         edge_type: String,
@@ -552,6 +645,46 @@ pub enum UniError {
         serde_json::to_string(forks).unwrap_or_default(), forks.join(", ")
     )]
     RestoreBlockedByForks { forks: Vec<String> },
+
+    /// `restore_snapshot` refused because of what runs beside it: an open
+    /// transaction, a bulk load that is publishing, or an earlier flush that
+    /// failed. Nothing was restored; `reason` says what to end first.
+    #[error("{RESTORE_BLOCKED_TAG}restore_snapshot refused: {reason}")]
+    RestoreBlocked { reason: String },
+
+    /// A snapshot was restored, or a property renamed or dropped, since the
+    /// statement, transaction or bulk load began.
+    ///
+    /// Either replaces the state it was reading, or writing to, so it ends
+    /// with this error rather than mix two states. Nothing of it was applied.
+    /// Begin it again, on the state that is served now, if it still applies
+    /// there.
+    #[error(
+        "{STORE_RESTORED_TAG}a snapshot was restored, or a property renamed or dropped, since \
+         this statement, transaction or bulk load began, and the state it began in is gone; \
+         nothing of it was applied, begin it again"
+    )]
+    StoreRestored,
+
+    /// `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused because of what
+    /// uses the property, or the new name.
+    ///
+    /// Raised before the catalog or storage changes. `entity` is the label or
+    /// edge type, `change` is `"rename"` or `"drop"`, and `blockers` names
+    /// everything in the way: indexes, constraints and generated columns on
+    /// the property, forks, another label that declares the property for the
+    /// same nodes, rows that hold the new name already. Drop or change those,
+    /// then retry.
+    #[error(
+        "{PROPERTY_CHANGE_BLOCKED_TAG}cannot {change} property '{property}' of '{entity}': {}",
+        blockers.join("; ")
+    )]
+    PropertyChangeBlocked {
+        entity: String,
+        property: String,
+        change: &'static str,
+        blockers: Vec<String>,
+    },
 
     /// A property declaration refused because values the entity already holds
     /// cannot be stored in the declared type.
@@ -604,45 +737,86 @@ pub struct DeclaredTypeConflict {
     pub example_value: String,
 }
 
-/// Display prefix of [`UniError::DeclaredTypeConflict`] (see
-/// [`UniError::declared_type_conflict_from_message`]).
+// Display prefixes of variants and of refusals raised below the API. They
+// are stable text for people and logs; nothing parses them back: the typed
+// error crosses every boundary as an error source ([`UniError::recover`]).
+
+/// Display prefix of a refused option ([`crate::options::OptionError`]).
+/// Stable: the text after it is `<context>: <detail>`.
+pub const INVALID_OPTION_TAG: &str = "InvalidOption: ";
+
+/// Display prefix of [`UniError::DeclaredTypeConflict`].
 pub const DECLARED_TYPE_CONFLICT_TAG: &str = "DeclaredTypeConflict: ";
 
-/// Display prefix of [`UniError::RestoreBlockedByForks`] (see
-/// [`UniError::restore_blocked_by_forks_from_message`]).
+/// Display prefix of [`UniError::RestoreBlockedByForks`].
 pub const RESTORE_BLOCKED_BY_FORKS_TAG: &str = "RestoreBlockedByForks: ";
 
-/// Display prefix of [`UniError::SnapshotNotFound`] (see
-/// [`UniError::snapshot_not_found_from_message`]).
+/// Display prefix of [`UniError::RestoreBlocked`].
+pub const RESTORE_BLOCKED_TAG: &str = "RestoreBlocked: ";
+
+/// Display prefix of [`UniError::StoreRestored`].
+pub const STORE_RESTORED_TAG: &str = "StoreRestored: ";
+
+/// Display prefix of [`UniError::PropertyChangeBlocked`].
+pub const PROPERTY_CHANGE_BLOCKED_TAG: &str = "PropertyChangeBlocked: ";
+
+/// Display prefix of [`UniError::SnapshotNotFound`].
 pub const SNAPSHOT_NOT_FOUND_TAG: &str = "SnapshotNotFound: ";
 
-/// Display prefix of [`UniError::WriteStalled`], so the typed error survives
-/// the string boundary between the executor and the API layer (see
-/// [`UniError::write_stalled_from_message`]).
+/// Display prefix of [`UniError::WriteStalled`].
 pub const WRITE_STALLED_TAG: &str = "WriteStalled: ";
 
-/// Display prefix of [`UniError::EdgeEndpointViolation`] (see
-/// [`UniError::edge_endpoint_from_message`]).
+/// The declared labels of an endpoint in a message.
+fn one_of(allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        "a label that is not shown".to_owned()
+    } else {
+        format!("one of [{}]", allowed.join(", "))
+    }
+}
+
+/// Display prefix of [`UniError::EdgeEndpointViolation`].
 pub const EDGE_ENDPOINT_TAG: &str = "EdgeEndpointViolation: ";
 
-/// Display prefix of [`UniError::EdgeIdentityChange`] (see
-/// [`UniError::edge_identity_from_message`]).
+/// Prefix of [`UniError::Constraint`]'s display text.
+pub const CONSTRAINT_VIOLATION_TAG: &str = "Constraint violation: ";
+
+/// Display prefix of [`UniError::EdgeIdentityChange`].
 pub const EDGE_IDENTITY_TAG: &str = "EdgeIdentityChange: ";
 
-/// Display prefix of [`UniError::ParameterMissing`], also used verbatim by the
-/// query layers so the typed error survives their string boundary (see
-/// [`UniError::parameter_missing_from_message`]).
+/// Display prefix of [`UniError::ParameterMissing`] (openCypher's
+/// `ParameterMissing` code and message).
 pub const PARAMETER_MISSING_TAG: &str =
     "ParameterMissing: MissingParameter - Expected parameter(s): ";
 
-/// Tag carried in the message of an [`UniError::UncommittedWritesInTransaction`]
-/// refusal raised below the API layer.
+/// Display prefix of [`UniError::UncommittedWritesInTransaction`] text.
 pub const UNCOMMITTED_WRITES_TAG: &str = "UncommittedWritesInTransaction:";
 
-/// Tag carried in the reason of a reserved-property-name rejection, so the
-/// typed error survives the string boundary between the executor and the API
-/// layer (see [`UniError::reserved_property_from_message`]).
+/// Tag at the start of the reason of a reserved-property-name rejection
+/// ([`UniError::reserved_property_name`]).
 pub const RESERVED_PROPERTY_TAG: &str = "ReservedPropertyName";
+
+/// Tag at the start of the message of a refused write to a plugin-storage
+/// label ([`UniError::plugin_storage_write`]).
+pub const PLUGIN_STORAGE_READ_ONLY_TAG: &str = "PluginStorageReadOnly";
+
+/// The message of [`UniError::ModelCalibrationNotRegistered`]: what was
+/// declared, what is registered, and how to fit and register a calibrator.
+#[must_use]
+pub fn model_calibration_not_registered_message(
+    model: &str,
+    declared: &str,
+    registered: &str,
+) -> String {
+    format!(
+        "model '{model}' declares CALIBRATION {declared}, but the registry holds {registered} \
+         under '{model}'. Fit a calibrator with `CALIBRATE {model} ON MATCH ... TARGET ... \
+         METHOD {declared}` (in a program that does not declare the method), then register the \
+         classifier wrapped with the result's calibrator (Rust: CalibratedClassifier::new; \
+         Python: register_classifier('{model}', fn, calibrator=...)); or remove the \
+         CALIBRATION clause to use raw outputs"
+    )
+}
 
 /// `Display` for [`UniError::Type`]: see that variant for the two shapes.
 fn type_error_display(expected: &str, actual: &str) -> String {
@@ -654,6 +828,30 @@ fn type_error_display(expected: &str, actual: &str) -> String {
 }
 
 impl UniError {
+    /// [`Self::EdgeEndpointViolation`], without the labels the caller may not
+    /// be shown ([`crate::core::names::scope`]).
+    #[must_use]
+    pub fn edge_endpoint(
+        edge_type: &str,
+        endpoint: &str,
+        labels: &[String],
+        allowed: &[String],
+    ) -> Self {
+        let shown = |labels: &[String]| {
+            labels
+                .iter()
+                .filter(|label| may_show(NameKind::Label, label))
+                .cloned()
+                .collect()
+        };
+        Self::EdgeEndpointViolation {
+            edge_type: edge_type.to_owned(),
+            endpoint: endpoint.to_owned(),
+            labels: shown(labels),
+            allowed: shown(allowed),
+        }
+    }
+
     /// The rejection of a write whose property is named after a storage column.
     #[must_use]
     pub fn reserved_property_name(name: &str) -> Self {
@@ -666,250 +864,21 @@ impl UniError {
         }
     }
 
-    /// Recovers a [`Self::reserved_property_name`] rejection from its display
-    /// text, wherever it sits in `msg` (upstream layers may prefix it).
-    #[must_use]
-    pub fn reserved_property_from_message(msg: &str) -> Option<Self> {
-        const PREFIX: &str = "Invalid identifier '";
-        let tail = &msg[msg.find(PREFIX)? + PREFIX.len()..];
-        let (name, rest) = tail.split_once("': ")?;
-        rest.starts_with(RESERVED_PROPERTY_TAG)
-            .then(|| Self::reserved_property_name(name))
-    }
-
-    /// The message the query layers raise for missing parameters.
+    /// The refusal of a write to `label`, which plugin label storage serves.
     ///
-    /// Parsed back into [`Self::ParameterMissing`] by
-    /// [`Self::parameter_missing_from_message`].
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let msg = UniError::parameter_missing_message(["x", "y"]);
-    /// assert!(matches!(
-    ///     UniError::parameter_missing_from_message(&msg),
-    ///     Some(UniError::ParameterMissing { names }) if names == ["x", "y"]
-    /// ));
-    /// ```
+    /// Reads of such a label come from the plugin, so a row written to
+    /// native storage could never be read back once flushed.
     #[must_use]
-    pub fn parameter_missing_message<I, S>(names: I) -> String
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let names: Vec<String> = names.into_iter().map(|n| n.as_ref().to_string()).collect();
-        format!("{PARAMETER_MISSING_TAG}{}", names.join(", "))
-    }
-
-    /// Recovers [`Self::ParameterMissing`] from a message produced by
-    /// [`Self::parameter_missing_message`], wherever it sits in `msg` (upstream
-    /// layers may prefix it, or append context after a `:`).
-    #[must_use]
-    pub fn parameter_missing_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(PARAMETER_MISSING_TAG)? + PARAMETER_MISSING_TAG.len()..];
-        let names: Vec<String> = tail
-            .split(", ")
-            .map_while(|part| {
-                let name: String = part
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                (!name.is_empty()).then_some(name)
-            })
-            .collect();
-        (!names.is_empty()).then_some(Self::ParameterMissing { names })
-    }
-
-    /// The tagged message an operation below the API layer raises when it
-    /// refuses to run over uncommitted transaction writes.
-    #[must_use]
-    pub fn uncommitted_writes_message(operation: &str, reason: &str) -> String {
-        format!("{UNCOMMITTED_WRITES_TAG}{operation}|{reason}")
-    }
-
-    /// Recovers [`Self::UncommittedWritesInTransaction`] from a message built by
-    /// [`Self::uncommitted_writes_message`], wherever it sits in `msg`.
-    #[must_use]
-    pub fn uncommitted_writes_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(UNCOMMITTED_WRITES_TAG)? + UNCOMMITTED_WRITES_TAG.len()..];
-        let (operation, reason) = tail.split_once('|')?;
-        Some(Self::UncommittedWritesInTransaction {
-            operation: operation.to_string(),
-            reason: reason.to_string(),
-        })
-    }
-
-    /// Recovers [`Self::WriteStalled`] from its display text, wherever it sits
-    /// in `msg` (upstream layers may prefix it).
-    #[must_use]
-    pub fn write_stalled_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(WRITE_STALLED_TAG)? + WRITE_STALLED_TAG.len()..];
-        let tail = tail.strip_prefix("l1_runs=")?;
-        let (runs, tail) = tail.split_once(' ')?;
-        let tail = tail.strip_prefix("hard_limit=")?;
-        let (hard, _) = tail.split_once(':')?;
-        Some(Self::WriteStalled {
-            l1_runs: runs.parse().ok()?,
-            hard_limit: hard.parse().ok()?,
-        })
-    }
-
-    /// Recovers [`Self::SnapshotNotFound`] from its display text, wherever it
-    /// sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::SnapshotNotFound { snapshot_id: "it's: 1".into() };
-    /// let back = UniError::snapshot_not_found_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::SnapshotNotFound { snapshot_id }) if snapshot_id == "it's: 1"
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn snapshot_not_found_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(SNAPSHOT_NOT_FOUND_TAG)? + SNAPSHOT_NOT_FOUND_TAG.len()..];
-        // The id is a JSON string: it may hold `'` or `: `.
-        let snapshot_id: String = serde_json::Deserializer::from_str(tail)
-            .into_iter::<String>()
-            .next()?
-            .ok()?;
-        Some(Self::SnapshotNotFound { snapshot_id })
-    }
-
-    /// Recovers [`Self::EdgeEndpointViolation`] from its display text,
-    /// wherever it sits in `msg`.
-    #[must_use]
-    pub fn edge_endpoint_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(EDGE_ENDPOINT_TAG)? + EDGE_ENDPOINT_TAG.len()..];
-        let (head, _) = tail.split_once(": ")?;
-        let mut parts = head.split('|');
-        let edge_type = parts.next()?.to_string();
-        let endpoint = parts.next()?.to_string();
-        let split = |s: &str| -> Vec<String> {
-            s.split(',')
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        let labels = split(parts.next()?);
-        let allowed = split(parts.next()?);
-        Some(Self::EdgeEndpointViolation {
-            edge_type,
-            endpoint,
-            labels,
-            allowed,
-        })
-    }
-
-    /// Recovers [`Self::EdgeIdentityChange`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::EdgeIdentityChange {
-    ///     eid: 7,
-    ///     stored: "(1)-[:R]->(2)".into(),
-    ///     requested: "(3)-[:R]->(2)".into(),
-    /// };
-    /// let back = UniError::edge_identity_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(back, Some(UniError::EdgeIdentityChange { eid: 7, .. })));
-    /// ```
-    #[must_use]
-    pub fn edge_identity_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(EDGE_IDENTITY_TAG)? + EDGE_IDENTITY_TAG.len()..];
-        let (head, _) = tail.split_once(": ")?;
-        let mut parts = head.splitn(3, '|');
-        let eid = parts.next()?.parse().ok()?;
-        let stored = parts.next()?.to_string();
-        let requested = parts.next()?.to_string();
-        Some(Self::EdgeIdentityChange {
-            eid,
-            stored,
-            requested,
-        })
-    }
-
-    /// Recovers [`Self::RestoreBlockedByForks`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::UniError;
-    ///
-    /// let err = UniError::RestoreBlockedByForks {
-    ///     forks: vec!["a, b: c".into(), "d".into()],
-    /// };
-    /// let back = UniError::restore_blocked_by_forks_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::RestoreBlockedByForks { forks }) if forks == ["a, b: c", "d"]
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn restore_blocked_by_forks_from_message(msg: &str) -> Option<Self> {
-        let tail =
-            &msg[msg.find(RESTORE_BLOCKED_BY_FORKS_TAG)? + RESTORE_BLOCKED_BY_FORKS_TAG.len()..];
-        // The names are a JSON array: a fork name may hold `,` or `: `.
-        let forks: Vec<String> = serde_json::Deserializer::from_str(tail)
-            .into_iter::<Vec<String>>()
-            .next()?
-            .ok()?;
-        (!forks.is_empty()).then_some(Self::RestoreBlockedByForks { forks })
-    }
-
-    /// Recovers [`Self::DeclaredTypeConflict`] from its display text,
-    /// wherever it sits in `msg`.
-    ///
-    /// # Examples
-    /// ```
-    /// use uni_common::{DeclaredTypeConflict, UniError};
-    ///
-    /// let detail = DeclaredTypeConflict {
-    ///     entity: "L".into(),
-    ///     property: "p".into(),
-    ///     declared: "Int64".into(),
-    ///     count: 2,
-    ///     example_id: "vid 7".into(),
-    ///     example_value: "\"x: y\"".into(),
-    /// };
-    /// let err = UniError::DeclaredTypeConflict { detail: Box::new(detail.clone()) };
-    /// let back = UniError::declared_type_conflict_from_message(&format!("ctx: {err}"));
-    /// assert!(matches!(
-    ///     back,
-    ///     Some(UniError::DeclaredTypeConflict { detail: ref d }) if **d == detail
-    /// ));
-    /// ```
-    #[must_use]
-    pub fn declared_type_conflict_from_message(msg: &str) -> Option<Self> {
-        let tail = &msg[msg.find(DECLARED_TYPE_CONFLICT_TAG)? + DECLARED_TYPE_CONFLICT_TAG.len()..];
-        // The fields are a JSON array: a value may hold `: ` or `|`.
-        let (entity, property, declared, count, example_id, example_value): (
-            String,
-            String,
-            String,
-            usize,
-            String,
-            String,
-        ) = serde_json::Deserializer::from_str(tail)
-            .into_iter()
-            .next()?
-            .ok()?;
-        Some(Self::DeclaredTypeConflict {
-            detail: Box::new(DeclaredTypeConflict {
-                entity,
-                property,
-                declared,
-                count,
-                example_id,
-                example_value,
-            }),
-        })
+    pub fn plugin_storage_write(label: &str) -> Self {
+        Self::InvalidArgument {
+            arg: "label".to_string(),
+            message: format!(
+                "{PLUGIN_STORAGE_READ_ONLY_TAG}: label '{label}' is served by plugin label \
+                 storage, which is read-only: reads of '{label}' come from the plugin, so a row \
+                 written here could never be read back. Write through the plugin's own store \
+                 instead"
+            ),
+        }
     }
 
     /// Returns `true` when retrying the failed operation from scratch may succeed.
@@ -927,7 +896,8 @@ impl UniError {
     /// likewise *not* retriable — re-running the same slow operation would just
     /// time out again; only `CommitTimeout` (lock contention at the commit point)
     /// and `LockTimeout` (a contended `FOR UPDATE` row lock / deadlock) signal
-    /// retriable contention.
+    /// retriable contention. `StoreRestored` is retriable because a fresh
+    /// transaction begins in the state that is served now.
     ///
     /// # Examples
     /// ```
@@ -945,6 +915,7 @@ impl UniError {
                 | UniError::TransactionConflict { .. }
                 | UniError::CommitTimeout { .. }
                 | UniError::LockTimeout { .. }
+                | UniError::StoreRestored
         )
     }
 }
@@ -980,6 +951,119 @@ impl LocyIncompleteReason {
 }
 
 impl std::fmt::Display for LocyIncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which check refused a plugin install, reload or removal.
+///
+/// Carried by [`UniError::PluginRefused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PluginRefusal {
+    /// A plugin with this id is already installed; reload it instead.
+    AlreadyInstalled,
+    /// No plugin with this id is installed.
+    NotInstalled,
+    /// The manifest's `abi` range matches no ABI major the host supports.
+    AbiUnsupported,
+    /// The manifest declares a scope this entry point cannot install.
+    ScopeUnsupported,
+    /// A non-optional `depends_on` entry is not installed, or its version
+    /// does not satisfy the requirement.
+    DependencyMissing,
+    /// Another installed plugin depends on this one.
+    InUse,
+    /// The plugin's `init()` returned an error.
+    InitFailed,
+    /// A registration targets a surface the engine never consults.
+    SurfaceUnsupported,
+    /// The manifest's `side_effects`, `determinism` or `provides` does not
+    /// match the plugin's registrations.
+    ManifestMismatch,
+    /// A plugin loaded through a guest loader cannot be reloaded with a
+    /// native plugin object.
+    GuestReload,
+    /// A trigger the plugin registers has a `predicate_source` that does not
+    /// compile (a syntax error, a reference outside the event row, a call to a
+    /// function nothing registers).
+    TriggerPredicate,
+    /// The plugin's manifest asks for more than the host allows of a limit
+    /// (`UniConfig::plugin_limits`, or the limits of the load).
+    LimitAboveHost,
+}
+
+impl PluginRefusal {
+    /// A stable machine-readable tag (`"already_installed"`, `"in_use"`, ...)
+    /// for non-Rust callers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyInstalled => "already_installed",
+            Self::NotInstalled => "not_installed",
+            Self::AbiUnsupported => "abi_unsupported",
+            Self::ScopeUnsupported => "scope_unsupported",
+            Self::DependencyMissing => "dependency_missing",
+            Self::InUse => "in_use",
+            Self::InitFailed => "init_failed",
+            Self::SurfaceUnsupported => "surface_unsupported",
+            Self::ManifestMismatch => "manifest_mismatch",
+            Self::GuestReload => "guest_reload",
+            Self::TriggerPredicate => "trigger_predicate",
+            Self::LimitAboveHost => "limit_above_host",
+        }
+    }
+}
+
+impl std::fmt::Display for PluginRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which limit of a guest plugin a call exceeded.
+///
+/// Carried by [`UniError::PluginLimitExceeded`]. Each is set by the field of
+/// `UniConfig::plugin_limits` that [`Self::as_str`] names, except
+/// [`Self::ResultRows`], which only a `MaxResultRows` grant sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PluginLimit {
+    /// Wall-clock time of one call.
+    CallTimeout,
+    /// Script operations, or WebAssembly fuel, of one call.
+    Fuel,
+    /// Memory of one instance, or of one script value.
+    Memory,
+    /// Bytes one call returned.
+    OutputBytes,
+    /// Script functions active at once.
+    CallDepth,
+    /// Calls of the plugin running at once.
+    ConcurrentCalls,
+    /// Rows one procedure call returned.
+    ResultRows,
+}
+
+impl PluginLimit {
+    /// The option that sets the limit (`"call_timeout"`, `"fuel_per_call"`,
+    /// ...), stable for non-Rust callers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CallTimeout => "call_timeout",
+            Self::Fuel => "fuel_per_call",
+            Self::Memory => "max_memory_bytes",
+            Self::OutputBytes => "max_output_bytes",
+            Self::CallDepth => "max_call_depth",
+            Self::ConcurrentCalls => "max_concurrent_calls",
+            Self::ResultRows => "max_result_rows",
+        }
+    }
+}
+
+impl std::fmt::Display for PluginLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1231,6 +1315,475 @@ impl GraphComputeIncomplete {
     }
 }
 
+/// What [`UniError::ForkDamaged`] says.
+fn fork_damaged_text(
+    name: &str,
+    state: &crate::ForkState,
+    tables: &[String],
+    missing: &usize,
+) -> String {
+    use crate::ForkState;
+
+    let cause = match state {
+        ForkState::Moved => "the directory it was made in does not exist. The store was moved or \
+                             renamed: move it back, or leave a symbolic link at its old path"
+            .to_string(),
+        _ if *missing == 0 => {
+            "an index has no files where the fork looks for them. No row is lost: open the fork \
+             once from a writable handle, which corrects an index recorded at the wrong place, \
+             or build the index again"
+                .to_string()
+        }
+        ForkState::Copied => format!(
+            "this store is a copy whose forks read the files of the original, and {missing} of \
+             them are missing there"
+        ),
+        ForkState::Damaged | ForkState::AtRisk | ForkState::Sound => format!(
+            "{missing} of its files are missing and cannot be restored. The primary graph and \
+             the fork's other tables can still be read"
+        ),
+    };
+    format!(
+        "Fork '{name}' is {state} (tables {}): {cause}",
+        tables.join(", ")
+    )
+}
+
+/// A typed engine error found in an error's source chain.
+enum TypedRef<'a> {
+    Uni(&'a UniError),
+    Option(&'a crate::options::OptionError),
+    TemporalRange(&'a crate::datetime::TemporalRangeError),
+}
+
+/// The first typed engine error among `layers`, outermost first.
+///
+/// `Query` and `Internal` are skipped: they are the generic buckets the
+/// text path produces too, so one deeper in the chain is more specific, and
+/// with none the caller's text classification keeps its old result.
+fn find_typed<'a>(
+    layers: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
+) -> Option<TypedRef<'a>> {
+    for layer in layers {
+        if let Some(uni) = layer.downcast_ref::<UniError>() {
+            if !matches!(uni, UniError::Query { .. } | UniError::Internal(_)) {
+                return Some(TypedRef::Uni(uni));
+            }
+        } else if let Some(opt) = layer.downcast_ref::<crate::options::OptionError>() {
+            return Some(TypedRef::Option(opt));
+        } else if let Some(range) = layer.downcast_ref::<crate::datetime::TemporalRangeError>() {
+            return Some(TypedRef::TemporalRange(range));
+        }
+    }
+    None
+}
+
+impl TypedRef<'_> {
+    fn to_owned_error(&self) -> UniError {
+        match self {
+            Self::Uni(e) => e.duplicate(),
+            Self::Option(e) => UniError::InvalidArgument {
+                arg: e.context().to_owned(),
+                message: e.detail().to_owned(),
+            },
+            Self::TemporalRange(e) => (*e).clone().into(),
+        }
+    }
+}
+
+/// An error that holds a message only: what a duplicated source becomes.
+#[derive(Debug)]
+struct SourceText(String);
+
+impl std::fmt::Display for SourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceText {}
+
+impl UniError {
+    /// The typed engine error behind `err`: `err` itself or the first error
+    /// in its source chain that is a [`UniError`] (other than the generic
+    /// `Query` and `Internal`) or an
+    /// [`OptionError`](crate::options::OptionError) or
+    /// [`TemporalRangeError`](crate::datetime::TemporalRangeError) (as
+    /// `InvalidArgument`).
+    ///
+    /// Layers that add context keep the error they wrap as its source (see
+    /// [`crate::CarriedError`]), so the variant survives them; the API calls
+    /// this before it falls back to classifying the error's text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::UniError;
+    ///
+    /// let inner = UniError::Constraint { message: "x".into() };
+    /// let err = anyhow::Error::new(inner).context("CREATE failed");
+    /// let as_std: &(dyn std::error::Error + 'static) = err.as_ref();
+    /// assert!(matches!(
+    ///     UniError::recover(as_std),
+    ///     Some(UniError::Constraint { message }) if message == "x"
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn recover(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        find_typed(std::iter::successors(Some(err), |e| e.source())).map(|t| t.to_owned_error())
+    }
+
+    /// [`Self::recover`] for an `anyhow::Error`, walking its context layers
+    /// and their sources.
+    #[must_use]
+    pub fn recover_anyhow(err: &anyhow::Error) -> Option<Self> {
+        find_typed(err.chain()).map(|t| t.to_owned_error())
+    }
+
+    /// Whether [`Self::recover`] would find a typed error behind `err`.
+    #[must_use]
+    pub fn is_recoverable(err: &(dyn std::error::Error + 'static)) -> bool {
+        find_typed(std::iter::successors(Some(err), |e| e.source())).is_some()
+    }
+
+    /// An owned copy of this error, for one found by reference in a source
+    /// chain ([`Self::recover`]).
+    ///
+    /// Every field is kept, except that a wrapped source (`Io`, `Internal`,
+    /// `Storage`, `ForkLifecycle`) is kept as its text, since those sources
+    /// cannot be cloned. Exhaustive on purpose: a new variant must decide
+    /// here how it is copied.
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        let text = |e: &dyn std::error::Error| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(SourceText(e.to_string()))
+        };
+        match self {
+            Self::NotFound { path } => Self::NotFound { path: path.clone() },
+            Self::Schema { message } => Self::Schema {
+                message: message.clone(),
+            },
+            Self::Parse {
+                message,
+                position,
+                line,
+                column,
+                context,
+            } => Self::Parse {
+                message: message.clone(),
+                position: *position,
+                line: *line,
+                column: *column,
+                context: context.clone(),
+            },
+            Self::Query { message, query } => Self::Query {
+                message: message.clone(),
+                query: query.clone(),
+            },
+            Self::Transaction { message } => Self::Transaction {
+                message: message.clone(),
+            },
+            Self::TransactionConflict { message } => Self::TransactionConflict {
+                message: message.clone(),
+            },
+            Self::TransactionAlreadyCompleted => Self::TransactionAlreadyCompleted,
+            Self::TransactionRollbackOnly => Self::TransactionRollbackOnly,
+            Self::ReadOnly { operation } => Self::ReadOnly {
+                operation: operation.clone(),
+            },
+            Self::StoreLocked { store, holder } => Self::StoreLocked {
+                store: store.clone(),
+                holder: holder.clone(),
+            },
+            Self::StaleWal {
+                store,
+                wal,
+                segments,
+            } => Self::StaleWal {
+                store: store.clone(),
+                wal: wal.clone(),
+                segments: *segments,
+            },
+            Self::WriterFenced { reason } => Self::WriterFenced {
+                reason: reason.clone(),
+            },
+            Self::LabelNotFound { label, similar } => Self::LabelNotFound {
+                label: label.clone(),
+                similar: similar.clone(),
+            },
+            Self::EdgeTypeNotFound { edge_type, similar } => Self::EdgeTypeNotFound {
+                edge_type: edge_type.clone(),
+                similar: similar.clone(),
+            },
+            Self::PropertyNotFound {
+                property,
+                entity_type,
+                label,
+            } => Self::PropertyNotFound {
+                property: property.clone(),
+                entity_type: entity_type.clone(),
+                label: label.clone(),
+            },
+            Self::IndexNotFound { index } => Self::IndexNotFound {
+                index: index.clone(),
+            },
+            Self::SnapshotNotFound { snapshot_id } => Self::SnapshotNotFound {
+                snapshot_id: snapshot_id.clone(),
+            },
+            Self::MemoryLimitExceeded {
+                limit_bytes,
+                message,
+            } => Self::MemoryLimitExceeded {
+                limit_bytes: *limit_bytes,
+                message: message.clone(),
+            },
+            Self::DatabaseLocked => Self::DatabaseLocked,
+            Self::Timeout { timeout_ms } => Self::Timeout {
+                timeout_ms: *timeout_ms,
+            },
+            Self::RegexBacktrackLimit { pattern, limit } => Self::RegexBacktrackLimit {
+                pattern: pattern.clone(),
+                limit: *limit,
+            },
+            Self::LocyIncomplete { detail } => Self::LocyIncomplete {
+                detail: detail.clone(),
+            },
+            Self::ModelCalibrationNotRegistered {
+                model,
+                declared,
+                registered,
+            } => Self::ModelCalibrationNotRegistered {
+                model: model.clone(),
+                declared: declared.clone(),
+                registered: registered.clone(),
+            },
+            Self::GraphComputeIncomplete { detail } => Self::GraphComputeIncomplete {
+                detail: detail.clone(),
+            },
+            Self::Type { expected, actual } => Self::Type {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
+            Self::Constraint { message } => Self::Constraint {
+                message: message.clone(),
+            },
+            Self::SerializationConflict { message } => Self::SerializationConflict {
+                message: message.clone(),
+            },
+            Self::ConstraintConflict { message } => Self::ConstraintConflict {
+                message: message.clone(),
+            },
+            Self::Storage { message, source } => Self::Storage {
+                message: message.clone(),
+                source: source.as_deref().map(|s| text(s)),
+            },
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Internal(e) => Self::Internal(anyhow::anyhow!("{e:#}")),
+            Self::InvalidIdentifier { name, reason } => Self::InvalidIdentifier {
+                name: name.clone(),
+                reason: reason.clone(),
+            },
+            Self::LabelAlreadyExists { label } => Self::LabelAlreadyExists {
+                label: label.clone(),
+            },
+            Self::EdgeTypeAlreadyExists { edge_type } => Self::EdgeTypeAlreadyExists {
+                edge_type: edge_type.clone(),
+            },
+            Self::PermissionDenied { action } => Self::PermissionDenied {
+                action: action.clone(),
+            },
+            Self::InvalidArgument { arg, message } => Self::InvalidArgument {
+                arg: arg.clone(),
+                message: message.clone(),
+            },
+            Self::WriteContextAlreadyActive { session_id, hint } => {
+                Self::WriteContextAlreadyActive {
+                    session_id: session_id.clone(),
+                    hint,
+                }
+            }
+            Self::CommitTimeout { tx_id, hint } => Self::CommitTimeout {
+                tx_id: tx_id.clone(),
+                hint,
+            },
+            Self::LockTimeout { timeout_ms } => Self::LockTimeout {
+                timeout_ms: *timeout_ms,
+            },
+            Self::TransactionExpired { tx_id, hint } => Self::TransactionExpired {
+                tx_id: tx_id.clone(),
+                hint,
+            },
+            Self::Cancelled => Self::Cancelled,
+            Self::StaleDerivedFacts { version_gap } => Self::StaleDerivedFacts {
+                version_gap: *version_gap,
+            },
+            Self::RuleConflict { rule_name } => Self::RuleConflict {
+                rule_name: rule_name.clone(),
+            },
+            Self::HookRejected { message } => Self::HookRejected {
+                message: message.clone(),
+            },
+            Self::PluginRefused {
+                plugin,
+                reason,
+                message,
+            } => Self::PluginRefused {
+                plugin: plugin.clone(),
+                reason: *reason,
+                message: message.clone(),
+            },
+            Self::PluginLimitExceeded {
+                plugin,
+                limit,
+                message,
+            } => Self::PluginLimitExceeded {
+                plugin: plugin.clone(),
+                limit: *limit,
+                message: message.clone(),
+            },
+            Self::TriggerRejected { trigger, reason } => Self::TriggerRejected {
+                trigger: trigger.clone(),
+                reason: reason.clone(),
+            },
+            Self::AuthenticationFailed { reason } => Self::AuthenticationFailed {
+                reason: reason.clone(),
+            },
+            Self::AuthorizationDenied { reason } => Self::AuthorizationDenied {
+                reason: reason.clone(),
+            },
+            Self::EphemeralWriteAttempt { kind, id } => {
+                Self::EphemeralWriteAttempt { kind, id: *id }
+            }
+            Self::BulkCommitIncomplete { load_id, message } => Self::BulkCommitIncomplete {
+                load_id: load_id.clone(),
+                message: message.clone(),
+            },
+            Self::BulkCommitOutcomeUnknown { load_id, message } => Self::BulkCommitOutcomeUnknown {
+                load_id: load_id.clone(),
+                message: message.clone(),
+            },
+            Self::BulkLoadUnsupported { reason } => Self::BulkLoadUnsupported {
+                reason: reason.clone(),
+            },
+            Self::BulkLoadFailed { load_id, reason } => Self::BulkLoadFailed {
+                load_id: load_id.clone(),
+                reason: reason.clone(),
+            },
+            Self::BulkLoadBlockedByTrigger { trigger, target } => Self::BulkLoadBlockedByTrigger {
+                trigger: trigger.clone(),
+                target: target.clone(),
+            },
+            Self::ForkNotFound { name } => Self::ForkNotFound { name: name.clone() },
+            Self::ForkAlreadyExists { name } => Self::ForkAlreadyExists { name: name.clone() },
+            Self::ForkNameInvalid { reason } => Self::ForkNameInvalid {
+                reason: reason.clone(),
+            },
+            Self::ForkWritesNotYetSupported => Self::ForkWritesNotYetSupported,
+            Self::ForkInUse { name, holder_count } => Self::ForkInUse {
+                name: name.clone(),
+                holder_count: *holder_count,
+            },
+            Self::ForkInflightTx { name } => Self::ForkInflightTx { name: name.clone() },
+            Self::PendingFlushTimeout { name } => Self::PendingFlushTimeout { name: name.clone() },
+            Self::ForkCorruptRegistry { message } => Self::ForkCorruptRegistry {
+                message: message.clone(),
+            },
+            Self::ForkHasChildren { name, children } => Self::ForkHasChildren {
+                name: name.clone(),
+                children: children.clone(),
+            },
+            Self::ForkTagged { name, tags } => Self::ForkTagged {
+                name: name.clone(),
+                tags: tags.clone(),
+            },
+            Self::ForkDamaged {
+                name,
+                state,
+                tables,
+                missing,
+            } => Self::ForkDamaged {
+                name: name.clone(),
+                state: *state,
+                tables: tables.clone(),
+                missing: *missing,
+            },
+            Self::ForkSubtreeInUse { blockers } => Self::ForkSubtreeInUse {
+                blockers: blockers.clone(),
+            },
+            Self::ForkBudgetExceeded { current, max } => Self::ForkBudgetExceeded {
+                current: *current,
+                max: *max,
+            },
+            Self::ForkLifecycle {
+                name,
+                stage,
+                source,
+            } => Self::ForkLifecycle {
+                name: name.clone(),
+                stage,
+                source: text(&**source),
+            },
+            Self::ParameterMissing { names } => Self::ParameterMissing {
+                names: names.clone(),
+            },
+            Self::UncommittedWritesInTransaction { operation, reason } => {
+                Self::UncommittedWritesInTransaction {
+                    operation: operation.clone(),
+                    reason: reason.clone(),
+                }
+            }
+            Self::WriteStalled {
+                l1_runs,
+                hard_limit,
+            } => Self::WriteStalled {
+                l1_runs: *l1_runs,
+                hard_limit: *hard_limit,
+            },
+            Self::EdgeEndpointViolation {
+                edge_type,
+                endpoint,
+                labels,
+                allowed,
+            } => Self::EdgeEndpointViolation {
+                edge_type: edge_type.clone(),
+                endpoint: endpoint.clone(),
+                labels: labels.clone(),
+                allowed: allowed.clone(),
+            },
+            Self::EdgeIdentityChange {
+                eid,
+                stored,
+                requested,
+            } => Self::EdgeIdentityChange {
+                eid: *eid,
+                stored: stored.clone(),
+                requested: requested.clone(),
+            },
+            Self::RestoreBlockedByForks { forks } => Self::RestoreBlockedByForks {
+                forks: forks.clone(),
+            },
+            Self::RestoreBlocked { reason } => Self::RestoreBlocked {
+                reason: reason.clone(),
+            },
+            Self::StoreRestored => Self::StoreRestored,
+            Self::PropertyChangeBlocked {
+                entity,
+                property,
+                change,
+                blockers,
+            } => Self::PropertyChangeBlocked {
+                entity: entity.clone(),
+                property: property.clone(),
+                change,
+                blockers: blockers.clone(),
+            },
+            Self::DeclaredTypeConflict { detail } => Self::DeclaredTypeConflict {
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,34 +1806,67 @@ mod tests {
         );
     }
 
+    /// A typed error behind context layers comes back with every field.
     #[test]
-    fn write_stalled_round_trips_through_its_message() {
+    fn write_stalled_is_recovered_through_context() {
         let e = UniError::WriteStalled {
             l1_runs: 32,
             hard_limit: 32,
         };
-        let msg = format!("Query error: CREATE failed: {e}");
-        assert!(msg.contains("uni.admin.compact()"));
+        assert!(e.to_string().contains("uni.admin.compact()"));
+        let wrapped = anyhow::Error::new(e).context("CREATE failed");
         assert!(matches!(
-            UniError::write_stalled_from_message(&msg),
+            UniError::recover_anyhow(&wrapped),
             Some(UniError::WriteStalled {
                 l1_runs: 32,
                 hard_limit: 32
             })
         ));
-        assert!(UniError::write_stalled_from_message("unrelated").is_none());
+        assert!(UniError::recover_anyhow(&anyhow::anyhow!("unrelated")).is_none());
     }
 
     #[test]
-    fn edge_endpoint_violation_round_trips_through_its_message() {
+    fn a_blocked_property_change_names_what_is_in_the_way() {
+        let e = UniError::PropertyChangeBlocked {
+            entity: "Doc".into(),
+            property: "a".into(),
+            change: "rename",
+            blockers: vec!["index 'doc_a'".into(), "fork 'f'".into()],
+        };
+        assert_eq!(
+            e.to_string(),
+            "PropertyChangeBlocked: cannot rename property 'a' of 'Doc': index 'doc_a'; fork 'f'"
+        );
+        assert!(!e.is_retriable());
+        let wrapped = anyhow::Error::new(e).context("ALTER LABEL failed");
+        let Some(UniError::PropertyChangeBlocked {
+            entity,
+            property,
+            change,
+            blockers,
+        }) = UniError::recover_anyhow(&wrapped)
+        else {
+            panic!("not recovered: {wrapped:?}");
+        };
+        assert_eq!(
+            (entity.as_str(), property.as_str(), change),
+            ("Doc", "a", "rename")
+        );
+        assert_eq!(blockers, ["index 'doc_a'", "fork 'f'"]);
+    }
+
+    #[test]
+    fn edge_endpoint_violation_is_recovered_through_a_carrier() {
         let e = UniError::EdgeEndpointViolation {
             edge_type: "R".into(),
             endpoint: "target".into(),
             labels: vec!["A".into(), "C".into()],
             allowed: vec!["B".into()],
         };
-        let msg = format!("Execution error: CREATE failed: {e}");
-        match UniError::edge_endpoint_from_message(&msg) {
+        let crate::Carried::Typed(carried) = crate::carry(format!("CREATE failed: {e}"), e) else {
+            panic!("a typed error is carried");
+        };
+        match UniError::recover(&carried) {
             Some(UniError::EdgeEndpointViolation {
                 edge_type,
                 endpoint,
@@ -1294,16 +1880,46 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let unlabeled = UniError::EdgeEndpointViolation {
-            edge_type: "R".into(),
-            endpoint: "source".into(),
-            labels: vec![],
-            allowed: vec!["A".into()],
+    }
+
+    #[test]
+    fn edge_endpoint_violation_names_only_what_the_caller_may_read() {
+        use crate::core::names::{MayShow, sync_scope};
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let error = |allowed: &[&str]| {
+            let may_show = MayShow::only(|_, name| name != "Secret");
+            sync_scope(may_show, || {
+                let labels = names(&["Plain", "Secret"]);
+                UniError::edge_endpoint("R", "target", &labels, &names(allowed)).to_string()
+            })
         };
-        match UniError::edge_endpoint_from_message(&unlabeled.to_string()) {
-            Some(UniError::EdgeEndpointViolation { labels, .. }) => assert!(labels.is_empty()),
-            other => panic!("{other:?}"),
-        }
+        let some = error(&["Doc", "Secret"]);
+        assert!(
+            some.contains("one of [Doc], but it carries [Plain]"),
+            "{some}"
+        );
+        let none = error(&["Secret"]);
+        assert!(none.contains("a label that is not shown"), "{none}");
+        assert!(!some.contains("Secret") && !none.contains("Secret"));
+    }
+
+    /// `Query` and `Internal` are generic: one deeper in the chain wins, and
+    /// with none the caller classifies the text.
+    #[test]
+    fn generic_variants_are_not_recovered() {
+        let q = UniError::Query {
+            message: "q".into(),
+            query: None,
+        };
+        assert!(UniError::recover(&q).is_none());
+        let inner = UniError::Constraint {
+            message: "c".into(),
+        };
+        let internal = UniError::Internal(anyhow::Error::new(inner));
+        assert!(matches!(
+            UniError::recover(&internal),
+            Some(UniError::Constraint { message }) if message == "c"
+        ));
     }
 
     #[test]
@@ -1363,6 +1979,8 @@ mod tests {
             // A contended FOR UPDATE row lock / deadlock clears when the holder
             // releases; a fresh transaction can retry and win it.
             UniError::LockTimeout { timeout_ms: 10_000 },
+            // The restored state is there for a fresh transaction.
+            UniError::StoreRestored,
         ];
         for e in &retriable {
             assert!(e.is_retriable(), "{e:?} should be retriable");

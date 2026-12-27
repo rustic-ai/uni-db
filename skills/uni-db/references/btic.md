@@ -19,53 +19,48 @@ Construct BTIC values in Cypher with `btic('literal')`:
 
 ### Single Expressions (one granularity)
 
-<!-- doctest: skip -->
 ```cypher
-btic('1985')                     // year
-btic('1985-03')                  // month
-btic('1985-03-15')               // day
-btic('1985-03-15T14')            // hour
-btic('1985-03-15T14:30')         // minute
-btic('1985-03-15T14:30:00')      // second
-btic('1985-03-15T14:30:00.123')  // millisecond
+RETURN btic('1985')                     // year
+RETURN btic('1985-03')                  // month
+RETURN btic('1985-03-15')               // day
+RETURN btic('1985-03-15T14')            // hour
+RETURN btic('1985-03-15T14:30')         // minute
+RETURN btic('1985-03-15T14:30:00')      // second
+RETURN btic('1985-03-15T14:30:00.123')  // millisecond
 ```
 
 ### Range Intervals (solidus `/`)
 
-<!-- doctest: skip -->
 ```cypher
-btic('1985-03/2024-06')    // bounded range (mixed granularities OK)
-btic('2020-03/')            // right-unbounded (ongoing)
-btic('/2024-06')            // left-unbounded (from beginning of time)
-btic('/')                   // fully unbounded (all time)
+RETURN btic('1985-03/2024-06')    // bounded range (mixed granularities OK)
+RETURN btic('2020-03/')            // right-unbounded (ongoing)
+RETURN btic('/2024-06')            // left-unbounded (from beginning of time)
+RETURN btic('/')                   // fully unbounded (all time)
 ```
 
 ### Certainty Prefixes
 
-<!-- doctest: skip -->
 ```cypher
-btic('~1985')               // approximate: true value ±1 unit of granularity
-btic('?1985-03')             // uncertain: true value may differ significantly
-btic('??1985')               // unknown: stored value is best guess
-btic('~1985/?2024-06')       // independent certainty per bound
+RETURN btic('~1985')               // approximate: true value ±1 unit of granularity
+RETURN btic('?1985-03')             // uncertain: true value may differ significantly
+RETURN btic('??1985')               // unknown: stored value is best guess
+RETURN btic('~1985/?2024-06')       // independent certainty per bound
 ```
 
 ### BCE Dates
 
-<!-- doctest: skip -->
 ```cypher
-btic('500 BCE')              // 500 BCE (astronomical year -499)
-btic('~500BCE/44BCE')        // approximate range in antiquity
+RETURN btic('500 BCE')              // 500 BCE (astronomical year -499)
+RETURN btic('~500BCE/44BCE')        // approximate range in antiquity
 ```
 
 ### Timezone Handling
 
 Timezones are normalized to UTC milliseconds:
 
-<!-- doctest: skip -->
 ```cypher
-btic('1985-03-15T14:30:00Z')       // UTC
-btic('1985-03-15T14:30:00+05:30')  // offset, stored as UTC
+RETURN btic('1985-03-15T14:30:00Z')       // UTC
+RETURN btic('1985-03-15T14:30:00+05:30')  // offset, stored as UTC
 ```
 
 ---
@@ -118,7 +113,7 @@ Each bound has an independent certainty level:
 | `btic_lo(b)` | `Btic -> DateTime \| Null` | Lower bound as UTC datetime. Null if unbounded. |
 | `btic_hi(b)` | `Btic -> DateTime \| Null` | Upper bound as UTC datetime. Null if unbounded. |
 | `btic_duration(b)` | `Btic -> Int \| Null` | Duration in milliseconds. Null if unbounded. |
-| `btic_granularity(b)` | `Btic -> String` | Coarsest granularity of both bounds. |
+| `btic_granularity(b)` | `Btic -> String` | Lower bound's granularity (same as `btic_lo_granularity`). |
 | `btic_lo_granularity(b)` | `Btic -> String` | Lower bound granularity name. |
 | `btic_hi_granularity(b)` | `Btic -> String` | Upper bound granularity name. |
 | `btic_certainty(b)` | `Btic -> String` | Least certain level of both bounds. |
@@ -165,18 +160,32 @@ All predicates: `(Btic, Btic) -> Bool | Null`. Returns Null if either argument i
 | `btic_span(a, b)` | `(Btic, Btic) -> Btic` | Bounding interval: `[min(a.lo, b.lo), max(a.hi, b.hi))`. Always valid. |
 | `btic_gap(a, b)` | `(Btic, Btic) -> Btic \| Null` | Gap between disjoint intervals. Null if overlapping or adjacent. |
 
+### Aggregates
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `btic_min(b)` | `Btic -> Btic` | Earliest interval in the BTIC total order. |
+| `btic_max(b)` | `Btic -> Btic` | Latest interval in the BTIC total order. |
+| `btic_span_agg(b)` | `Btic -> Btic` | Bounding interval over all values in the group. |
+| `btic_count_at(b, p)` | `(Btic, Int) -> Int` | Number of intervals in the group containing point `p` (epoch milliseconds), half-open. |
+
+```cypher
+MATCH (e:Event)
+RETURN btic_span_agg(e.when) AS coverage,
+       btic_count_at(e.when, 489024000000) AS active_mid_1985
+```
+
 ### Comparison Operators
 
 BTIC values support standard comparison operators using packed byte ordering:
 
-<!-- doctest: skip -->
 ```cypher
-WHERE n.period < btic('2000')     // periods before 2000
-WHERE n.period > btic('1985')     // periods after 1985
-WHERE n.period = btic('1990')     // exact match
-WHERE n.period <> btic('1990')    // not equal
-WHERE n.period <= btic('2000')    // less than or equal
-WHERE n.period >= btic('1985')    // greater than or equal
+MATCH (n:Event) WHERE n.period < btic('2000') RETURN n     // periods before 2000
+MATCH (n:Event) WHERE n.period > btic('1985') RETURN n     // periods after 1985
+MATCH (n:Event) WHERE n.period = btic('1990') RETURN n     // exact match
+MATCH (n:Event) WHERE n.period <> btic('1990') RETURN n    // not equal
+MATCH (n:Event) WHERE n.period <= btic('2000') RETURN n    // less than or equal
+MATCH (n:Event) WHERE n.period >= btic('1985') RETURN n    // greater than or equal
 ```
 
 ---
@@ -213,7 +222,9 @@ a.contains(b)       # bool
 a.before(b)         # bool
 a.after(b)          # bool
 a.meets(b)          # bool
+a.adjacent(b)       # bool: meets in either direction
 a.disjoint(b)       # bool
+a.contains_point(ms)  # bool: lo <= ms < hi (epoch milliseconds)
 
 # Set operations (methods)
 a.intersection(b)   # Btic | None
@@ -283,7 +294,7 @@ use uni_common::TemporalValue;
 // Create BTIC value from raw fields
 let ww2 = Value::Temporal(TemporalValue::Btic {
     lo: -978_307_200_000,  // 1939-01-01T00:00:00Z
-    hi: -757_382_400_000,  // 1945-12-31T00:00:00Z (approx)
+    hi: -757_382_400_000,  // 1946-01-01T00:00:00Z (exclusive: covers through 1945)
     meta: 0x7700_0000_0000_0000, // year/year, definite/definite
 });
 
@@ -313,7 +324,7 @@ RETURN e.name
 
 // Events overlapping a query window
 MATCH (e:Event)
-WHERE btic_overlaps(e.when, btic('2024-Q1'))
+WHERE btic_overlaps(e.when, btic('2024-01/2024-03'))   // Q1 2024; quarter literals are not parseable
 RETURN e.name, btic_lo(e.when) AS start
 
 // Events before a cutoff

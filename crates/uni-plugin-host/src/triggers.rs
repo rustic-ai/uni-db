@@ -26,7 +26,7 @@
 //!   `cypher_expr_to_df` → DataFusion `PhysicalExpr`, and evaluated
 //!   against the per-row event batch in `filter_for`. Predicates may
 //!   reference the event-row columns (`event_kind`, `vid_or_eid`,
-//!   `label`, `property`, `old_value`, `new_value`) as well as
+//!   `label`, `changed_properties`, `old_value`, `new_value`) as well as
 //!   per-entity properties: `n.foo` reads the new (post-mutation)
 //!   property value, `old.foo` reads the pre-image. Referenced
 //!   property keys are tracked in `RouteEntry::properties_referenced`
@@ -51,8 +51,8 @@
 //!   ([`MutationEvents::from_l0`]) fall back to emitting `NODE_UPDATE`
 //!   / `EDGE_UPDATE` for every non-tombstoned write.
 //! - `old_value` is populated from the L0-chain probe for vertices
-//!   and edges visible there, and from the L1 probe (which now
-//!   projects every property column on the candidate label) for
+//!   and edges visible there, and from the L1 probe (the newest stored
+//!   version, read as a query reads it) for
 //!   vertices that were drained out of L0 by a previous flush. Edge
 //!   pre-images are each edge's committed state (L0 chain over L1), read
 //!   in one batched lookup by
@@ -63,6 +63,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
 use crate::shutdown::ShutdownHandle;
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{BooleanArray, Int64Array, LargeBinaryArray, RecordBatch, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::PhysicalExpr;
@@ -77,6 +78,7 @@ use uni_plugin::traits::trigger::{
     FireMode, MutationBatch, TriggerContext, TriggerEventMask, TriggerOutcome, TriggerPhase,
     TriggerPlugin, TriggerSubscription,
 };
+use uni_query::CustomFunctionRegistry;
 use uni_store::runtime::L0Manager;
 use uni_store::runtime::l0::L0Buffer;
 
@@ -90,12 +92,21 @@ const PHASE_COUNT: usize = 4;
 ///
 /// Also used by the CDC delivery path (M11 FU-4) so subscribers
 /// receive events in the same shape triggers do.
+///
+/// There is one row per entity and label. `old_value` and `new_value` are the
+/// entity's properties before and after the transaction, as CypherValue maps;
+/// `changed_properties` names those that differ, sorted. It is null where the
+/// state before is unknown: in a deferral that an earlier release stored.
 pub fn event_row_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("event_kind", DataType::UInt8, false),
         Field::new("vid_or_eid", DataType::Int64, false),
         Field::new("label", DataType::Utf8, false),
-        Field::new("property", DataType::Utf8, false),
+        Field::new(
+            "changed_properties",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
         Field::new("old_value", DataType::LargeBinary, true),
         Field::new("new_value", DataType::LargeBinary, true),
         // Per-row property bags carrying a CypherValue-encoded
@@ -131,7 +142,11 @@ pub fn event_row_schema() -> SchemaRef {
 /// columns not present in the event-row schema (event-row columns or
 /// `n.<prop>` / `old.<prop>` property references), or fails type
 /// coercion.
-fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<String>), String> {
+fn compile_predicate(
+    source: &str,
+    plugins: &PluginRegistry,
+    custom: &CustomFunctionRegistry,
+) -> Result<(Arc<dyn PhysicalExpr>, HashSet<String>), String> {
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::LogicalPlanBuilder;
     use datafusion::optimizer::AnalyzerRule;
@@ -158,6 +173,14 @@ fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<Str
     // invoke them at evaluation time.
     uni_query::query::df_udfs::register_cypher_udfs(&ctx)
         .map_err(|e| format!("udf-register: {e}"))?;
+    // The database's functions, registered in the order a query's planner
+    // registers them (`db.functions()` custom functions, then plugin scalars,
+    // which shadow a custom function of the same name), so a predicate may
+    // call any function a query may.
+    uni_query::query::df_udfs_plugin::register_custom_functions_as_plugin_scalars(&ctx, custom)
+        .map_err(|e| format!("udf-register: {e}"))?;
+    uni_query::query::df_udfs_plugin::register_plugin_scalar_udfs(&ctx, plugins)
+        .map_err(|e| format!("udf-register: {e}"))?;
     let state = ctx.state();
     let config = state.config_options().clone();
     let props = state.execution_props();
@@ -167,8 +190,7 @@ fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<Str
     // below decides whether `LargeBinary > Int64` needs to be rewritten
     // to `_cypher_gt`. Without this, `apply_type_coercion` sees Null and
     // routes through the bogus cast-to-Int64 path.
-    let df_expr_resolved = resolve_dummy_udfs(df_expr_raw, &state)
-        .map_err(|e| format!("resolve-udfs (pre-coerce): {e}"))?;
+    let df_expr_resolved = resolve_functions(df_expr_raw, &state)?;
 
     // Apply Cypher-aware type coercion: rewrites `LargeBinary <op>
     // <native>` (e.g. `index(properties_new, "balance") > 100`) into
@@ -196,49 +218,48 @@ fn compile_predicate(source: &str) -> Result<(Arc<dyn PhysicalExpr>, HashSet<Str
         _ => df_expr,
     };
 
-    // Resolve placeholder `DummyUdf` scalar-function nodes (produced by
-    // `cypher_expr_to_df` / `apply_type_coercion`) into the real UDF
-    // impls registered on the SessionContext. Mirrors
-    // `QueryExecutor::resolve_udfs` (`df_planner.rs:5168`) — without
-    // this pass, `index` and `_cypher_gt` evaluation fails at runtime
-    // with "UDF '<name>' is not registered".
-    let resolved_expr =
-        resolve_dummy_udfs(coerced_expr, &state).map_err(|e| format!("resolve-udfs: {e}"))?;
+    // The coercion pass puts placeholders of its own in.
+    let resolved_expr = resolve_functions(coerced_expr, &state)?;
 
     let physical = create_physical_expr(&resolved_expr, &df_schema, props)
         .map_err(|e| format!("physical-expr: {e}"))?;
     Ok((physical, props_referenced))
 }
 
-/// Walk `expr` and replace every `ScalarFunction` whose name matches a
-/// UDF registered on `state.scalar_functions()` with the registered
-/// implementation. The Cypher translator (`cypher_expr_to_df`) emits
-/// placeholder `DummyUdf` wrappers carrying only the name; the real
-/// `IndexUdf` / `_cypher_gt` / ... impls live on the SessionContext.
-fn resolve_dummy_udfs(
+/// Compile a trigger's `predicate_source` against `plugins` and the
+/// `db.functions()` registry `custom`, as the commit path will, and report
+/// why it does not compile.
+///
+/// Hosts call this where a trigger is declared or registered, so a predicate
+/// that would fail (a syntax error, a reference outside the event row, a call
+/// to a function nothing registers) is refused there instead of at every
+/// later commit or, for an unknown function, at evaluation.
+///
+/// # Errors
+///
+/// Returns the reason the predicate does not compile; an unknown function is
+/// reported as `SyntaxError: UnknownFunction - Unknown function '<name>' ...`.
+pub fn check_predicate(
+    source: &str,
+    plugins: &PluginRegistry,
+    custom: &CustomFunctionRegistry,
+) -> Result<(), String> {
+    compile_predicate(source, plugins, custom).map(|_| ())
+}
+
+/// `expr` with the functions registered on `state`: see
+/// [`resolve_placeholders`](uni_query::query::df_expr::resolve_placeholders).
+fn resolve_functions(
     expr: datafusion::logical_expr::Expr,
     state: &datafusion::execution::SessionState,
 ) -> Result<datafusion::logical_expr::Expr, String> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
-    use datafusion::logical_expr::Expr as DfExpr;
-
-    let result = expr
-        .transform_up(|node| {
-            if let DfExpr::ScalarFunction(ref func) = node {
-                let udf_name = func.func.name();
-                if let Some(registered_udf) = state.scalar_functions().get(udf_name) {
-                    return Ok(Transformed::yes(DfExpr::ScalarFunction(
-                        datafusion::logical_expr::expr::ScalarFunction {
-                            func: registered_udf.clone(),
-                            args: func.args.clone(),
-                        },
-                    )));
-                }
-            }
-            Ok(Transformed::no(node))
-        })
-        .map_err(|e| format!("udf-resolve walk: {e}"))?;
-    Ok(result.data)
+    uni_query::query::df_expr::resolve_placeholders(expr, state.scalar_functions()).map_err(|e| {
+        match e.downcast_ref::<UniError>() {
+            // The message alone: the caller says where the predicate is from.
+            Some(UniError::Parse { message, .. }) => message.clone(),
+            _ => format!("resolve-udfs: {e}"),
+        }
+    })
 }
 
 /// Walk a parsed Cypher expression and rewrite property references on
@@ -400,6 +421,29 @@ impl RouteEntry {
         }
         true
     }
+
+    /// True when this route's subscription selects a `kind` event under
+    /// `label_or_type` that changed the properties `changed`.
+    ///
+    /// A route with a property list takes an update only when one of the
+    /// listed properties changed. The list says nothing about creates, deletes
+    /// and relabels, nor about an update whose changes are unknown (`None`):
+    /// it lets them through.
+    fn selects(
+        &self,
+        kind: TriggerEventMask,
+        label_or_type: &str,
+        changed: Option<&[String]>,
+    ) -> bool {
+        let updates = TriggerEventMask::NODE_UPDATE.union(TriggerEventMask::EDGE_UPDATE);
+        self.matches(kind, label_or_type)
+            && match (&self.property_filter, changed) {
+                (Some(listed), Some(changed)) if updates.contains(kind) => {
+                    listed.iter().any(|p| changed.contains(p))
+                }
+                _ => true,
+            }
+    }
 }
 
 /// Label or edge-type selectors as the bare names event rows carry.
@@ -437,6 +481,16 @@ fn kind_is_edge(kind: TriggerEventMask) -> bool {
     (kind.0 & mask.0) != 0
 }
 
+/// A trigger left out of a router built by
+/// [`TriggerRouter::for_recovered_commits`], and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTrigger {
+    /// The trigger's name.
+    pub trigger: String,
+    /// Why it could not be routed (its predicate's compile error).
+    pub reason: String,
+}
+
 /// Per-commit trigger dispatcher.
 pub struct TriggerRouter {
     by_phase: [Vec<RouteEntry>; PHASE_COUNT],
@@ -469,16 +523,37 @@ impl TriggerRouter {
     ///
     /// Returns [`UniError::TriggerRejected`] (with a descriptive
     /// `reason`) if any subscription's `predicate_source` fails to
-    /// parse, references unknown columns, or fails type coercion. The
-    /// error surfaces at commit time, not at registration — this is a
-    /// deliberate trade-off to keep `uni-plugin` free of a `uni-cypher`
-    /// dependency.
+    /// parse, references unknown columns, calls a function nothing registers,
+    /// or fails type coercion. `uni-plugin` has no `uni-cypher` dependency, so
+    /// a raw `PluginRegistrar` commit does not compile predicates; the host's
+    /// install paths and `declareTrigger` do, through [`check_predicate`], and
+    /// this compile at commit catches what changed since (a removed function).
     pub fn from_registry(reg: &PluginRegistry) -> Result<Self, UniError> {
         // No wired queues: deferrals warn-and-drop and EventualConsistency
         // buffers into an unwired `EcQueue` (a no-op on flush). Matches the
-        // legacy read-only / test fallback for the deferral queue.
+        // legacy read-only / test fallback for the deferral queue. No custom
+        // functions: a predicate calling one does not compile here.
         Self::from_registry_with_queue(
             reg,
+            &CustomFunctionRegistry::new(),
+            None,
+            EcQueue::new(None, Duration::from_secs(1), 10_000),
+        )
+    }
+
+    /// [`Self::from_registry`], compiling predicates against the database's
+    /// `db.functions()` registry `custom` as well as `reg`'s plugin scalars.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::from_registry`].
+    pub fn from_registry_with_functions(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+    ) -> Result<Self, UniError> {
+        Self::from_registry_with_queue(
+            reg,
+            custom,
             None,
             EcQueue::new(None, Duration::from_secs(1), 10_000),
         )
@@ -486,15 +561,54 @@ impl TriggerRouter {
 
     /// Variant that wires in a per-`Uni` deferral queue so
     /// `TriggerOutcome::Defer` enqueues for re-firing instead of
-    /// being warned and dropped.
+    /// being warned and dropped, and compiles predicates against the
+    /// database's `db.functions()` registry `custom` as well as `reg`'s
+    /// plugin scalars.
     ///
     /// # Errors
     ///
     /// Same as [`Self::from_registry`].
     pub fn from_registry_with_queue(
         reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
         defer_queue: Option<Arc<DeferralQueue>>,
         ec_queue: Arc<EcQueue>,
+    ) -> Result<Self, UniError> {
+        Self::build(reg, custom, defer_queue, ec_queue, None)
+    }
+
+    /// The router for commits already durable (WAL recovery at open): a
+    /// trigger whose predicate does not compile is left out of it, and named
+    /// with the reason in the returned list, instead of failing the whole
+    /// router.
+    ///
+    /// A live commit is refused when a trigger's predicate does not compile
+    /// ([`Self::from_registry_with_queue`]); a recovered commit cannot be:
+    /// it is durable already. Failing the router dropped every trigger's
+    /// fire for every recovered commit because of one predicate (one calling
+    /// a custom function registered only after the open, say). Now only that
+    /// trigger misses them, and the caller records which one and why.
+    ///
+    /// # Errors
+    ///
+    /// None today; the signature matches the other constructors.
+    pub fn for_recovered_commits(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+        defer_queue: Option<Arc<DeferralQueue>>,
+        ec_queue: Arc<EcQueue>,
+    ) -> Result<(Self, Vec<SkippedTrigger>), UniError> {
+        let mut skipped = Vec::new();
+        let router = Self::build(reg, custom, defer_queue, ec_queue, Some(&mut skipped))?;
+        Ok((router, skipped))
+    }
+
+    fn build(
+        reg: &PluginRegistry,
+        custom: &CustomFunctionRegistry,
+        defer_queue: Option<Arc<DeferralQueue>>,
+        ec_queue: Arc<EcQueue>,
+        mut skipped: Option<&mut Vec<SkippedTrigger>>,
     ) -> Result<Self, UniError> {
         let triggers = reg.triggers();
         let mut by_phase: [Vec<RouteEntry>; PHASE_COUNT] =
@@ -515,19 +629,32 @@ impl TriggerRouter {
             };
             let (compiled_predicate, properties_referenced) = match sub.predicate_source.as_deref()
             {
+                Some(src) if skipped.is_some() => match compile_predicate(src, reg, custom) {
+                    Ok((expr, refs)) => (Some(expr), refs),
+                    Err(e) => {
+                        if let Some(list) = skipped.as_deref_mut() {
+                            list.push(SkippedTrigger {
+                                trigger: name.clone(),
+                                reason: format!("WHEN predicate `{src}` does not compile: {e}"),
+                            });
+                        }
+                        continue;
+                    }
+                },
                 Some(src) => {
-                    let (expr, refs) =
-                        compile_predicate(src).map_err(|e| UniError::TriggerRejected {
+                    let (expr, refs) = compile_predicate(src, reg, custom).map_err(|e| {
+                        UniError::TriggerRejected {
                             trigger: name.clone(),
                             reason: format!(
                                 "predicate_source compile failed: {e}. \
                                  Supported references: event-row columns \
-                                 (event_kind, vid_or_eid, label, property, \
+                                 (event_kind, vid_or_eid, label, changed_properties, \
                                  old_value, new_value) and entity property \
                                  references `n.<prop>` (post-mutation) / \
                                  `old.<prop>` (pre-image)."
                             ),
-                        })?;
+                        }
+                    })?;
                     (Some(expr), refs)
                 }
                 None => (None, HashSet::new()),
@@ -609,12 +736,7 @@ impl TriggerRouter {
             TriggerEventMask::NODE_UPDATE,
             TriggerEventMask::NODE_DELETE,
         ];
-        let unlabelled = [String::new()];
-        let labels = if labels.is_empty() {
-            &unlabelled[..]
-        } else {
-            labels
-        };
+        let labels = row_labels(labels);
         self.by_phase.iter().flatten().any(|route| {
             kinds
                 .iter()
@@ -634,6 +756,22 @@ impl TriggerRouter {
             .flatten()
             .flat_map(|entry| entry.properties_referenced.iter().cloned())
             .collect()
+    }
+
+    /// True if some trigger's subscription, in any phase, selects a `kind`
+    /// event under `label_or_type` that changed the properties `changed`.
+    ///
+    /// Selection only: a predicate needs the row to be evaluated on.
+    fn selects(
+        &self,
+        kind: TriggerEventMask,
+        label_or_type: &str,
+        changed: Option<&[String]>,
+    ) -> bool {
+        self.by_phase
+            .iter()
+            .flatten()
+            .any(|route| route.selects(kind, label_or_type, changed))
     }
 
     /// The name of a synchronous `BeforeMutation` / `BeforeCommit` trigger
@@ -674,6 +812,22 @@ impl TriggerRouter {
             .iter()
             .flat_map(|&phase| &self.by_phase[phase_index(phase)])
             .any(|entry| entry.matches(kind, label_or_type))
+    }
+
+    /// True if some after-phase trigger would receive a create row of a vertex
+    /// with `labels`; see [`Self::wants_after_event`].
+    #[must_use]
+    pub fn wants_created_vertex(&self, labels: &[String]) -> bool {
+        row_labels(labels)
+            .iter()
+            .any(|label| self.wants_after_event(TriggerEventMask::NODE_CREATE, label))
+    }
+
+    /// True if some after-phase trigger would receive the create row of an
+    /// edge of type `edge_type`; see [`Self::wants_after_event`].
+    #[must_use]
+    pub fn wants_created_edge(&self, edge_type: &str) -> bool {
+        self.wants_after_event(TriggerEventMask::EDGE_CREATE, edge_type)
     }
 
     /// True if some trigger is registered in an after phase
@@ -890,7 +1044,7 @@ impl TriggerRouter {
                                     if let Some(h) = host.as_ref() {
                                         c = c.with_host(Arc::clone(h));
                                     }
-                                    plugin.fire(c, &mb_inner)
+                                    uni_plugin::host::allow_blocking(|| plugin.fire(c, &mb_inner))
                                 }));
                             handle_fire_outcome(result, &name, "async trigger", |until| {
                                 enqueue_deferral(
@@ -1027,6 +1181,9 @@ fn subscription_name(sub: &TriggerSubscription) -> String {
 /// across the commit boundary and filtered per-route on dispatch.
 pub struct MutationEvents {
     rows: Vec<MutationRow>,
+    /// The clock of the commit: `datetime()` has this one value in every
+    /// predicate, for every event and in every phase.
+    at: chrono::DateTime<chrono::Utc>,
 }
 
 /// A vertex for [`MutationEvents::creates`].
@@ -1036,9 +1193,8 @@ pub struct CreatedVertex {
     pub vid: uni_common::Vid,
     /// Its labels; one event row is emitted per label.
     pub labels: Vec<String>,
-    /// Its properties, when they were read (only needed when some trigger
-    /// predicate references a property).
-    pub properties: Option<Properties>,
+    /// Its properties.
+    pub properties: Properties,
 }
 
 /// An edge for [`MutationEvents::creates`].
@@ -1048,21 +1204,24 @@ pub struct CreatedEdge {
     pub eid: uni_common::Eid,
     /// Its edge type name.
     pub edge_type: String,
-    /// Its properties, when they were read; see [`CreatedVertex::properties`].
-    pub properties: Option<Properties>,
+    /// Its properties.
+    pub properties: Properties,
 }
 
+#[derive(Clone)]
 struct MutationRow {
     event_kind: TriggerEventMask,
     vid_or_eid: i64,
     /// For NODE_* events: the affected label (one row per label).
     /// For EDGE_* events: the edge type.
     label_or_type: String,
-    /// Pre-image properties when known (probe was supplied and the
-    /// vertex/edge existed before this tx); `None` otherwise. The
-    /// `BeforeCommit` dispatch path serializes this into the
-    /// `old_value` Arrow column.
-    old_value: Option<Vec<u8>>,
+    /// The encoded properties before the transaction, for the `old_value`
+    /// column. `None` for a create, for a label change, and when no probe
+    /// was supplied.
+    old_value: Option<Arc<[u8]>>,
+    /// The encoded properties the transaction leaves, for the `new_value`
+    /// column. `None` for a delete and for a label change.
+    new_value: Option<Arc<[u8]>>,
     /// Post-mutation property map filtered to the predicate-referenced
     /// keys; serialized into the `properties_new` LargeBinary column.
     /// `None` when no trigger references any property.
@@ -1072,6 +1231,74 @@ struct MutationRow {
     /// `None` when no trigger references any property or the entity
     /// did not pre-exist.
     old_properties: Option<Properties>,
+    /// The properties whose value differs between the two states, sorted.
+    /// `None` when no probe was supplied, so the state before is unknown.
+    changed: Option<Arc<[String]>>,
+}
+
+/// The properties that differ between the rows `old` and `new`, sorted.
+///
+/// A null and an absent property are the same. Every write stores the whole
+/// row, so `new` also holds the properties the statement did not touch: the
+/// values are compared, not the keys, and setting a property to the value it
+/// has is no change.
+fn changed_properties(old: Option<&Properties>, new: Option<&Properties>) -> Arc<[String]> {
+    fn value<'a>(props: Option<&'a Properties>, key: &str) -> &'a Value {
+        props.and_then(|p| p.get(key)).unwrap_or(&Value::Null)
+    }
+    let mut names: Vec<String> = old
+        .into_iter()
+        .chain(new)
+        .flat_map(|props| props.keys())
+        .filter(|key| !same_value(value(old, key), value(new, key)))
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.into()
+}
+
+/// The labels a vertex has event rows under: its own, or the empty one.
+fn row_labels(labels: &[String]) -> &[String] {
+    static UNLABELLED: [String; 1] = [String::new()];
+    if labels.is_empty() {
+        &UNLABELLED
+    } else {
+        labels
+    }
+}
+
+/// True when `a` and `b` are the same property value.
+///
+/// Two states of a CRDT are compared as states: what one writes as a list or a
+/// map need not come back in the same order, and a state a statement gave as
+/// JSON text is a map once stored.
+fn same_value(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let state = |v: &Value| {
+        let json = match v {
+            Value::Map(_) => serde_json::Value::from(v.clone()),
+            Value::String(text) => serde_json::from_str(text).ok()?,
+            _ => return None,
+        };
+        uni_crdt::decode(&json)
+            .ok()
+            .map(uni_crdt::Validated::into_inner)
+    };
+    // Two texts are two strings, whatever they spell.
+    let a_state_is_stored = matches!(a, Value::Map(_)) || matches!(b, Value::Map(_));
+    a_state_is_stored && state(a).is_some_and(|a| state(b).is_some_and(|b| a == b))
+}
+
+/// `props` without its nulls: a removed property is absent from a pre-image.
+fn without_nulls(props: &Properties) -> Properties {
+    props
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Snapshot of the committed graph state used to (a) distinguish
@@ -1152,7 +1379,7 @@ impl PreExistingProbe {
                     continue;
                 }
                 if let Some(props) = buf.vertex_properties.get(vid) {
-                    vertices.insert(*vid, props.clone());
+                    vertices.insert(*vid, without_nulls(props));
                 }
             }
             for eid in &candidate_eids {
@@ -1164,15 +1391,15 @@ impl PreExistingProbe {
                     continue;
                 }
                 if buf.edge_endpoints.contains_key(eid) {
-                    let props = buf.edge_properties.get(eid).cloned().unwrap_or_default();
-                    edges.insert(*eid, props);
+                    let props = buf.edge_properties.get(eid).map(without_nulls);
+                    edges.insert(*eid, props.unwrap_or_default());
                 }
             }
         };
 
         // Probe newest → oldest so the first definitive state per entity wins:
         // `current` is the newest buffer, then the pending-flush buffers from
-        // newest to oldest (`get_pending_flush` returns them oldest-first). This
+        // newest to oldest. This
         // ordering is what makes the `dead_*` short-circuit correct — a newer
         // tombstone is seen before an older buffer's stale CREATE props — and it
         // also records the newest (not oldest) pre-image props for a vertex
@@ -1182,7 +1409,7 @@ impl PreExistingProbe {
             let g = current.read();
             probe_buffer(&g);
         }
-        for pending in l0_manager.get_pending_flush().iter().rev() {
+        for pending in l0_manager.get_pending_flush().newest_first() {
             let g = pending.read();
             probe_buffer(&g);
         }
@@ -1195,14 +1422,17 @@ impl PreExistingProbe {
         }
     }
 
-    /// Snapshot the (vid, label) pairs that should be probed against
-    /// L1 storage — VIDs in `tx_l0` not already marked pre-existing
-    /// by the L0 chain. Sync — must run under the `tx_l0` read lock.
-    /// Returned vector is sized by chunked-IN-list quota, ready to
+    /// Snapshot the vertices that should be probed against L1 storage, each
+    /// with its first label in the transaction — VIDs in `tx_l0` not already
+    /// marked pre-existing by the L0 chain. Sync — must run under the `tx_l0`
+    /// read lock. Returned vector is sized by chunked-IN-list quota, ready to
     /// hand to [`Self::extend_with_l1`] outside the lock.
     #[must_use]
-    pub fn pending_l1_candidates(&self, tx_l0: &L0Buffer) -> Vec<(uni_common::Vid, String)> {
-        let mut out: Vec<(uni_common::Vid, String)> = Vec::new();
+    pub fn pending_l1_candidates(
+        &self,
+        tx_l0: &L0Buffer,
+    ) -> Vec<(uni_common::Vid, Option<String>)> {
+        let mut out: Vec<(uni_common::Vid, Option<String>)> = Vec::new();
         for vid in tx_l0
             .vertex_properties
             .keys()
@@ -1221,25 +1451,7 @@ impl PreExistingProbe {
                 .get(vid)
                 .and_then(|labels| labels.first())
                 .cloned();
-            match label {
-                Some(label) => out.push((*vid, label)),
-                None => {
-                    // #233 Tier 1, PARTIAL. Skipping the candidate means the
-                    // L1 probe never runs for this vid, so a vertex that DOES
-                    // pre-exist in L1 is reported as NODE_CREATE with no
-                    // pre-image instead of NODE_UPDATE. Resolving it needs a
-                    // label source this layer does not have: the per-label L1
-                    // table cannot be scanned without a label, and the main
-                    // vertices table's `labels` column lives behind
-                    // `uni-store`'s writer. Made visible rather than left
-                    // silent; the fix needs a label lookup threaded in.
-                    warn!(
-                        vid = ?vid,
-                        "no label for a pending vertex; skipping its L1 pre-existence probe, \
-                         so it may be reported as CREATE rather than UPDATE",
-                    );
-                }
-            }
+            out.push((*vid, label));
         }
         out
     }
@@ -1249,180 +1461,72 @@ impl PreExistingProbe {
     /// [`Self::pending_l1_candidates`]). Async — runs outside the
     /// tx_l0 read lock.
     ///
-    /// Groups candidates by label, chunks each group into 1024-VID
-    /// batches, and issues one `scan_vertex_table` per chunk with a
-    /// `_vid IN (…)` filter — bounded I/O proportional to the
-    /// commit's mutation count, not the graph size. For every
-    /// returned VID, every non-vid column is converted via
-    /// [`uni_store::storage::arrow_convert::arrow_to_value`] and
-    /// stashed as the pre-image `Properties` map; this populates the
-    /// `old_value` column on `NODE_UPDATE` / `NODE_DELETE` events
-    /// emitted by [`MutationEvents::from_l0_with_probe`] for vertices
-    /// that were only visible after the last L0 flush.
+    /// Reads each label's candidates in 1024-VID batches through
+    /// [`PropertyManager::get_batch_vertex_props_for_label`], one `_vid IN (..)`
+    /// scan each: bounded I/O proportional to the commit's mutation count, not
+    /// the graph size. What it returns is what a read of the vertex returned
+    /// before this transaction: the newest stored version, a deleted vertex
+    /// left out, and each property decoded as its declared type.
+    ///
+    /// A vertex its label's table does not hold as live is read from the main
+    /// table, which has every stored vertex: it has no label, an undeclared
+    /// one, or one that this transaction gave it. In the last case the table
+    /// may even hold it as deleted, from when it lost that label before.
+    ///
+    /// The state read becomes the
+    /// `old_value` of the `NODE_UPDATE` / `NODE_DELETE` rows that
+    /// [`MutationEvents::from_l0_with_probe`] emits.
+    ///
+    /// [`PropertyManager::get_batch_vertex_props_for_label`]: uni_store::runtime::property_manager::PropertyManager::get_batch_vertex_props_for_label
     ///
     /// # Errors
     ///
-    /// Per-chunk scan errors are logged and ignored — the L0 probe
-    /// already captured the high-fidelity subset, so a failed L1
-    /// probe degrades to "L1 vertices are misclassified as CREATE"
-    /// rather than failing the commit.
+    /// When a candidate's stored row cannot be looked up, read or decoded.
+    /// Going on without it reported an update as `NODE_CREATE`, so an
+    /// update trigger did not fire, a create trigger did, and CDC recorded
+    /// a create. The probe runs before the commit point, so the caller can
+    /// still refuse the commit.
     pub async fn extend_with_l1(
         &mut self,
-        candidates: Vec<(uni_common::Vid, String)>,
-        storage: &uni_store::storage::manager::StorageManager,
-    ) {
-        use arrow_array::Array;
-        use std::collections::HashMap as StdHashMap;
-        use uni_store::storage::arrow_convert::arrow_to_value;
+        candidates: Vec<(uni_common::Vid, Option<String>)>,
+        properties: &uni_store::runtime::property_manager::PropertyManager,
+    ) -> Result<(), UniError> {
         const CHUNK_SIZE: usize = 1024;
-        const OVERFLOW_COLUMN: &str = "overflow_json";
 
-        let mut by_label: StdHashMap<String, Vec<uni_common::Vid>> = StdHashMap::new();
+        let mut by_label: BTreeMap<String, Vec<uni_common::Vid>> = BTreeMap::new();
+        let mut vids = Vec::with_capacity(candidates.len());
         for (vid, label) in candidates {
-            by_label.entry(label).or_default().push(vid);
-        }
-
-        for (label, vids) in by_label {
-            // Discover the table's full column set once per label so
-            // we can request every property (not just `_vid`).
-            let table_name = uni_store::backend::table_names::vertex_table_name(&label);
-            let column_names: Vec<String> =
-                match storage.backend().get_table_schema(&table_name).await {
-                    Ok(Some(schema)) => schema.fields().iter().map(|f| f.name().clone()).collect(),
-                    Ok(None) => {
-                        // Table absent: nothing to probe.
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(label = %label, error = %e, "L1 pre-image probe: \
-                          schema lookup failed; vids fall back to CREATE");
-                        continue;
-                    }
-                };
-            // Always include `_vid`; the column-filter inside
-            // `scan_vertex_table` is permissive about missing columns,
-            // so passing every name from the schema is safe.
-            let col_refs: Vec<&str> = column_names.iter().map(|s| s.as_str()).collect();
-
-            for chunk in vids.chunks(CHUNK_SIZE) {
-                let filter = uni_store::backend::types::FilterExpr::one_of(
-                    "_vid",
-                    chunk
-                        .iter()
-                        .map(|v| uni_store::backend::types::Scalar::UInt(v.as_u64())),
-                );
-                let batch = match storage
-                    .scan_vertex_table(&label, &col_refs, Some(&filter))
-                    .await
-                {
-                    Ok(Some(b)) => b,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(label = %label, error = %e, "L1 pre-image probe failed; \
-                              affected vids fall back to NODE_CREATE classification");
-                        continue;
-                    }
-                };
-                let Some(vid_col) = batch
-                    .column_by_name("_vid")
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
-                else {
-                    warn!(label = %label, "L1 probe returned batch without _vid column");
-                    continue;
-                };
-                // Cache (column_index, column_name) pairs for the
-                // per-row property assembly. The pre-image is the vertex's
-                // user property set, the same map the L0-chain probe
-                // captures: declared columns plus `ext_id`, with the
-                // undeclared properties unpacked from `overflow_json`.
-                // Every other storage column (`_vid`, `_uid`, `_deleted`,
-                // `_version`, `_labels`, `_created_at`, `_updated_at`) is a
-                // reserved name and skipped, and the blob is never surfaced
-                // as a property of its own.
-                let schema = batch.schema();
-                let property_cols: Vec<(usize, String)> = schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, f)| {
-                        let name = f.name();
-                        if uni_common::core::schema::is_reserved_property_name(name)
-                            || name == OVERFLOW_COLUMN
-                        {
-                            None
-                        } else {
-                            Some((idx, name.clone()))
-                        }
-                    })
-                    .collect();
-                let overflow_col = batch
-                    .column_by_name(OVERFLOW_COLUMN)
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
-
-                for row in 0..vid_col.len() {
-                    if vid_col.is_null(row) {
-                        continue;
-                    }
-                    let raw = vid_col.value(row);
-                    let vid = uni_common::Vid::from(raw);
-                    let mut props = Properties::new();
-                    for (col_idx, col_name) in &property_cols {
-                        let col = batch.column(*col_idx);
-                        // The field carries the `uni_raw_bytes` marker that
-                        // says whether this LargeBinary is a CypherValue or
-                        // opaque bytes; passing `None` would discard it.
-                        let hint = uni_store::storage::arrow_convert::type_hint_for_field(
-                            batch.schema().field(*col_idx),
-                        );
-                        // Documented exception (#233 class): `extend_with_l1`
-                        // returns `()` and its contract is to degrade rather
-                        // than fail the commit, so a decode failure has no
-                        // channel here. Logged and the property omitted — the
-                        // pre-image is already best-effort by design.
-                        let value = match arrow_to_value(col.as_ref(), row, hint) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::error!(
-                                    error = %e,
-                                    column = %col_name,
-                                    "trigger pre-image: column failed to decode"
-                                );
-                                continue;
-                            }
-                        };
-                        if !matches!(value, uni_common::Value::Null) {
-                            props.insert(col_name.clone(), value);
-                        }
-                    }
-                    if let Some(blob) = overflow_col.filter(|c| !c.is_null(row)) {
-                        // Same degrade-not-fail contract as a column decode
-                        // failure above. A declared column wins a shared key,
-                        // as on the read path.
-                        match uni_common::cypher_value_codec::decode(blob.value(row)) {
-                            Ok(uni_common::Value::Map(overflow)) => {
-                                for (k, v) in overflow {
-                                    if !v.is_null() {
-                                        props.entry(k).or_insert(v);
-                                    }
-                                }
-                            }
-                            Ok(uni_common::Value::Null) => {}
-                            Ok(other) => tracing::error!(
-                                value = ?other,
-                                "trigger pre-image: overflow_json decoded to a non-map value"
-                            ),
-                            Err(e) => tracing::error!(
-                                error = %e,
-                                "trigger pre-image: overflow_json failed to decode"
-                            ),
-                        }
-                    }
-                    // First insert wins: L0-chain entries always come
-                    // first and may already hold richer pre-image data.
-                    self.vertices.entry(vid).or_insert(props);
-                }
+            vids.push(vid);
+            if let Some(label) = label {
+                by_label.entry(label).or_default().push(vid);
             }
         }
+        let mut found = Vec::new();
+        for (label, vids) in by_label {
+            for chunk in vids.chunks(CHUNK_SIZE) {
+                let stored = properties
+                    .get_batch_vertex_props_for_label(chunk, &label, None)
+                    .await
+                    .map_err(UniError::Internal)?;
+                found.extend(stored);
+            }
+        }
+        let labelled: HashSet<uni_common::Vid> = found.iter().map(|(vid, _)| *vid).collect();
+        vids.retain(|vid| !labelled.contains(vid));
+        for chunk in vids.chunks(CHUNK_SIZE) {
+            let stored = properties
+                .get_batch_vertex_props_from_main_table(chunk)
+                .await
+                .map_err(UniError::Internal)?;
+            found.extend(stored);
+        }
+        for (vid, props) in found {
+            // What the L0 chain holds is newer than what is stored.
+            self.vertices
+                .entry(vid)
+                .or_insert_with(|| without_nulls(&props));
+        }
+        Ok(())
     }
 
     /// Snapshot the edges of `tx_l0` whose committed state has to be read:
@@ -1496,8 +1600,8 @@ impl PreExistingProbe {
     ///
     /// # Errors
     ///
-    /// A failed read is logged and the L0-chain pre-images are kept — the
-    /// same degrade-not-fail contract as [`Self::extend_with_l1`].
+    /// When the edges' committed state cannot be read, for the reason
+    /// [`Self::extend_with_l1`] fails.
     ///
     /// [`PropertyManager::get_batch_edge_props`]: uni_store::runtime::property_manager::PropertyManager::get_batch_edge_props
     pub async fn extend_edges_with_committed_state(
@@ -1506,10 +1610,10 @@ impl PreExistingProbe {
         l0_manager: &L0Manager,
         properties: &uni_store::runtime::property_manager::PropertyManager,
         schema: &uni_common::core::schema::Schema,
-    ) {
+    ) -> Result<(), UniError> {
         const ALL_PROPS: &str = "_all_props";
         if candidates.is_empty() {
-            return;
+            return Ok(());
         }
         // A partial type hint would scan too few delta tables and miss the
         // unhinted edges, so the hint is used only when every EID has one.
@@ -1541,25 +1645,17 @@ impl PreExistingProbe {
             None,
             l0_manager.get_pending_flush(),
         );
-        match properties
+        let found = properties
             .get_batch_edge_props(&eids, &wanted, hint.as_deref(), Some(&ctx))
             .await
-        {
-            Ok(found) => {
-                for (key, mut props) in found {
-                    // The reader keys edges by `Vid::from(eid)`.
-                    let eid = uni_common::Eid::from(key.as_u64());
-                    props.retain(|_, v| !v.is_null());
-                    self.edges.insert(eid, props);
-                }
-            }
-            Err(e) => warn!(
-                error = %e,
-                edges = eids.len(),
-                "edge pre-image read failed; edges not in L0 are reported as \
-                 EDGE_CREATE with no pre-image"
-            ),
+            .map_err(UniError::Internal)?;
+        for (key, mut props) in found {
+            // The reader keys edges by `Vid::from(eid)`.
+            let eid = uni_common::Eid::from(key.as_u64());
+            props.retain(|_, v| !v.is_null());
+            self.edges.insert(eid, props);
         }
+        Ok(())
     }
 
     /// True if `vid` was visible in committed state before this tx.
@@ -1572,14 +1668,6 @@ impl PreExistingProbe {
     #[must_use]
     pub fn edge_pre_existed(&self, eid: uni_common::Eid) -> bool {
         self.edges.contains_key(&eid)
-    }
-
-    fn edge_old_bytes(&self, eid: uni_common::Eid) -> Option<Vec<u8>> {
-        self.edges.get(&eid).and_then(serialize_properties)
-    }
-
-    fn vertex_old_bytes(&self, vid: uni_common::Vid) -> Option<Vec<u8>> {
-        self.vertices.get(&vid).and_then(serialize_properties)
     }
 
     /// Borrow the captured pre-image properties for `vid`, when the
@@ -1600,24 +1688,12 @@ impl PreExistingProbe {
     }
 }
 
-/// Serialize a `Properties` map into a stable byte representation for
-/// the trigger event row's `old_value` column. Uses JSON for now —
-/// matches the codec other plugin surfaces use for `CypherValue`
-/// payloads and keeps the bytes inspectable in trigger plugins
-/// without pulling a bespoke decoder.
-fn serialize_properties(props: &Properties) -> Option<Vec<u8>> {
-    // #233 Tier 1: `unwrap_or_default()` produced EMPTY bytes on a
-    // serialization failure. `old_value` is an `Option<Vec<u8>>` whose `None`
-    // means "no pre-image"; empty bytes instead mean "the pre-image was an
-    // empty property map", so a trigger comparing old against new saw a
-    // spurious change. `None` is the honest answer for "could not serialize".
-    match serde_json::to_vec(props) {
-        Ok(bytes) => Some(bytes),
-        Err(e) => {
-            warn!(error = %e, "trigger pre-image serialization failed; emitting no old_value");
-            None
-        }
-    }
+/// The properties of an element, as `old_value` and `new_value` hold them.
+///
+/// A map in the encoding of [`uni_common::cypher_value_codec`], which holds
+/// every property exactly.
+fn serialize_properties(props: Properties) -> Arc<[u8]> {
+    cypher_value_codec::encode(&Value::Map(props)).into()
 }
 
 impl MutationEvents {
@@ -1627,7 +1703,7 @@ impl MutationEvents {
     /// [`Self::from_l0_with_probe`] with `probe = None`.
     #[must_use]
     pub fn from_l0(l0: &L0Buffer) -> Self {
-        Self::from_l0_with_probe(l0, None, &HashSet::new(), &|_| None)
+        Self::from_l0_with_probe(l0, None, &HashSet::new(), None, &|_| None)
     }
 
     /// Drain the tx-private L0 buffer into a typed event log.
@@ -1643,14 +1719,38 @@ impl MutationEvents {
     /// trigger fires exactly once per (vid, matching-label) pair.
     /// Vertices with no labels emit a single row with an empty label
     /// so unfiltered triggers still observe them.
+    ///
+    /// Rows come in a fixed order: vertex writes, vertex deletes, label
+    /// changes, edge writes, edge deletes, each by id.
+    ///
+    /// With `only_for`, only the rows that router's triggers select are built:
+    /// a write no trigger watches costs no copy, comparison or encoding of its
+    /// properties. CDC, which delivers every row, passes `None`.
     #[must_use]
     pub fn from_l0_with_probe(
         l0: &L0Buffer,
         probe: Option<&PreExistingProbe>,
         properties_referenced: &HashSet<String>,
+        only_for: Option<&TriggerRouter>,
         resolve_edge_type: &dyn Fn(u32) -> Option<String>,
     ) -> Self {
-        let mut rows: Vec<MutationRow> = Vec::with_capacity(l0.mutation_count);
+        /// `entries` in the order of their ids.
+        fn by_id<'a, K: Ord + Copy, V>(
+            entries: impl Iterator<Item = (&'a K, &'a V)>,
+        ) -> Vec<(&'a K, &'a V)> {
+            let mut entries: Vec<_> = entries.collect();
+            entries.sort_unstable_by_key(|(id, _)| **id);
+            entries
+        }
+        let wanted = |kind: TriggerEventMask, label_or_type: &str, changed: Option<&[String]>| {
+            only_for.is_none_or(|router| router.selects(kind, label_or_type, changed))
+        };
+        let wants_edges = only_for.is_none_or(TriggerRouter::wants_edge_events);
+        /// The labels `vid` has event rows under.
+        fn labels_of<'a>(l0: &'a L0Buffer, vid: &uni_common::Vid) -> &'a [String] {
+            row_labels(l0.vertex_labels.get(vid).map_or(&[][..], Vec::as_slice))
+        }
+        let mut rows: Vec<MutationRow> = Vec::new();
         let track_props = !properties_referenced.is_empty();
 
         // Extract the subset of `props` whose keys appear in
@@ -1677,81 +1777,72 @@ impl MutationEvents {
         // Vertex writes — CREATE if the probe says the vid didn't
         // pre-exist, UPDATE otherwise. Legacy callers with no probe
         // get UPDATE for every write.
-        for (vid, props) in &l0.vertex_properties {
-            if l0.vertex_tombstones.contains(vid) {
+        let kind_of = |existed: bool| match (probe, existed) {
+            (Some(_), false) => TriggerEventMask::NODE_CREATE,
+            _ => TriggerEventMask::NODE_UPDATE,
+        };
+        let writes = l0.vertex_properties.iter().filter(|&(vid, _)| {
+            let kind = kind_of(probe.is_some_and(|p| p.vertex_pre_existed(*vid)));
+            !l0.vertex_tombstones.contains(vid)
+                && labels_of(l0, vid)
+                    .iter()
+                    .any(|label| wanted(kind, label, None))
+        });
+        for (vid, _) in by_id(writes) {
+            let stored = probe.and_then(|p| p.vertex_properties(*vid));
+            let kind = kind_of(stored.is_some());
+            let new = l0.vertex_row_over(*vid, stored);
+            let changed = probe.map(|_| changed_properties(stored, Some(&new)));
+            let labels: Vec<&String> = labels_of(l0, vid)
+                .iter()
+                .filter(|label| wanted(kind, label, changed.as_deref()))
+                .collect();
+            if labels.is_empty() {
                 continue;
             }
-            let id = vid_to_i64(*vid);
-            let labels = l0.vertex_labels.get(vid);
-            let (kind, old, old_props_map) = match probe {
-                Some(p) if p.vertex_pre_existed(*vid) => (
-                    TriggerEventMask::NODE_UPDATE,
-                    p.vertex_old_bytes(*vid),
-                    p.vertex_properties(*vid).and_then(filtered),
-                ),
-                Some(_) => (TriggerEventMask::NODE_CREATE, None, None),
-                None => (TriggerEventMask::NODE_UPDATE, None, None),
+            let row = MutationRow {
+                event_kind: kind,
+                vid_or_eid: vid_to_i64(*vid),
+                label_or_type: String::new(),
+                old_value: stored.cloned().map(serialize_properties),
+                new_properties: filtered(&new),
+                old_properties: stored.and_then(filtered),
+                new_value: Some(serialize_properties(new)),
+                changed,
             };
-            let new_props_map = filtered(props);
-            match labels {
-                Some(ls) if !ls.is_empty() => {
-                    for l in ls {
-                        rows.push(MutationRow {
-                            event_kind: kind,
-                            vid_or_eid: id,
-                            label_or_type: l.clone(),
-                            old_value: old.clone(),
-                            new_properties: new_props_map.clone(),
-                            old_properties: old_props_map.clone(),
-                        });
-                    }
-                }
-                _ => {
-                    rows.push(MutationRow {
-                        event_kind: kind,
-                        vid_or_eid: id,
-                        label_or_type: String::new(),
-                        old_value: old,
-                        new_properties: new_props_map,
-                        old_properties: old_props_map,
-                    });
-                }
-            }
+            rows.extend(labels.into_iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
 
-        // Vertex deletes. `old_value` is the pre-tx property image when
-        // the probe captured it (the row is about to disappear).
-        for vid in &l0.vertex_tombstones {
-            let id = vid_to_i64(*vid);
-            let labels = l0.vertex_labels.get(vid);
-            let old = probe.and_then(|p| p.vertex_old_bytes(*vid));
-            let old_props_map = probe
-                .and_then(|p| p.vertex_properties(*vid))
-                .and_then(filtered);
-            match labels {
-                Some(ls) if !ls.is_empty() => {
-                    for l in ls {
-                        rows.push(MutationRow {
-                            event_kind: TriggerEventMask::NODE_DELETE,
-                            vid_or_eid: id,
-                            label_or_type: l.clone(),
-                            old_value: old.clone(),
-                            new_properties: None,
-                            old_properties: old_props_map.clone(),
-                        });
-                    }
-                }
-                _ => {
-                    rows.push(MutationRow {
-                        event_kind: TriggerEventMask::NODE_DELETE,
-                        vid_or_eid: id,
-                        label_or_type: String::new(),
-                        old_value: old,
-                        new_properties: None,
-                        old_properties: old_props_map,
-                    });
-                }
+        // Vertex deletes: the pre-image alone, the row is about to disappear.
+        let mut deleted: Vec<_> = l0.vertex_tombstones.iter().collect();
+        deleted.sort_unstable();
+        for vid in deleted {
+            let kind = TriggerEventMask::NODE_DELETE;
+            let labels: Vec<&String> = labels_of(l0, vid)
+                .iter()
+                .filter(|label| wanted(kind, label, None))
+                .collect();
+            if labels.is_empty() {
+                continue;
             }
+            let stored = probe.and_then(|p| p.vertex_properties(*vid));
+            let row = MutationRow {
+                event_kind: kind,
+                vid_or_eid: vid_to_i64(*vid),
+                label_or_type: String::new(),
+                old_value: stored.cloned().map(serialize_properties),
+                new_value: None,
+                new_properties: None,
+                old_properties: stored.and_then(filtered),
+                changed: probe.map(|_| changed_properties(stored, None)),
+            };
+            rows.extend(labels.into_iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
 
         // Label changes (`SET n:L` / `REMOVE n:L`): one LABEL_ADDED or
@@ -1787,13 +1878,19 @@ impl MutationEvents {
                         .map(|l| (TriggerEventMask::LABEL_REMOVED, l)),
                 );
             for (kind, label) in changes {
+                if !wanted(kind, label, None) {
+                    continue;
+                }
                 rows.push(MutationRow {
                     event_kind: kind,
                     vid_or_eid: id,
                     label_or_type: label.clone(),
                     old_value: None,
+                    new_value: None,
                     new_properties: None,
                     old_properties: None,
+                    // What else changed is in the vertex's update row.
+                    changed: Some(Vec::new().into()),
                 });
             }
         }
@@ -1801,7 +1898,7 @@ impl MutationEvents {
         // Edge writes — CREATE if not pre-existing, else UPDATE.
         // `old_value` carries the pre-image edge properties for UPDATE
         // and is `None` for CREATE.
-        for (eid, (_, _, type_id)) in &l0.edge_endpoints {
+        for (eid, (_, _, type_id)) in by_id(l0.edge_endpoints.iter().filter(|_| wants_edges)) {
             if l0.tombstones.contains_key(eid) {
                 continue;
             }
@@ -1826,29 +1923,34 @@ impl MutationEvents {
             let Some(etype) = etype else {
                 continue;
             };
-            let (kind, old, old_props_map) = match probe {
-                Some(p) if p.edge_pre_existed(*eid) => (
-                    TriggerEventMask::EDGE_UPDATE,
-                    p.edge_old_bytes(*eid),
-                    p.edge_properties(*eid).and_then(filtered),
-                ),
-                Some(_) => (TriggerEventMask::EDGE_CREATE, None, None),
-                None => (TriggerEventMask::EDGE_UPDATE, None, None),
+            let stored = probe.and_then(|p| p.edge_properties(*eid));
+            let kind = match (probe, stored) {
+                (Some(_), None) => TriggerEventMask::EDGE_CREATE,
+                _ => TriggerEventMask::EDGE_UPDATE,
             };
-            let new_props_map = l0.edge_properties.get(eid).and_then(filtered);
+            if !wanted(kind, &etype, None) {
+                continue;
+            }
+            let new = l0.edge_row_over(*eid, stored);
+            let changed = probe.map(|_| changed_properties(stored, Some(&new)));
+            if !wanted(kind, &etype, changed.as_deref()) {
+                continue;
+            }
             rows.push(MutationRow {
                 event_kind: kind,
                 vid_or_eid: eid_to_i64(*eid),
                 label_or_type: etype,
-                old_value: old,
-                new_properties: new_props_map,
-                old_properties: old_props_map,
+                old_value: stored.cloned().map(serialize_properties),
+                new_properties: filtered(&new),
+                old_properties: stored.and_then(filtered),
+                new_value: Some(serialize_properties(new)),
+                changed,
             });
         }
 
         // Edge deletes. `old_value` is the pre-tx property image when
         // the probe captured it.
-        for (eid, ts) in &l0.tombstones {
+        for (eid, ts) in by_id(l0.tombstones.iter().filter(|_| wants_edges)) {
             // Same recovery as the write loop above: a delete records the type
             // id but often not the name, and a `type:<id>` placeholder never
             // matches a trigger's declared edge type, so `ON -[:R]` delete
@@ -1866,21 +1968,26 @@ impl MutationEvents {
                     );
                     format!("type:{}", ts.edge_type)
                 });
-            let old = probe.and_then(|p| p.edge_old_bytes(*eid));
-            let old_props_map = probe
-                .and_then(|p| p.edge_properties(*eid))
-                .and_then(filtered);
+            if !wanted(TriggerEventMask::EDGE_DELETE, &etype, None) {
+                continue;
+            }
+            let stored = probe.and_then(|p| p.edge_properties(*eid));
             rows.push(MutationRow {
                 event_kind: TriggerEventMask::EDGE_DELETE,
                 vid_or_eid: eid_to_i64(*eid),
                 label_or_type: etype,
-                old_value: old,
+                old_value: stored.cloned().map(serialize_properties),
+                new_value: None,
                 new_properties: None,
-                old_properties: old_props_map,
+                old_properties: stored.and_then(filtered),
+                changed: probe.map(|_| changed_properties(stored, None)),
             });
         }
 
-        Self { rows }
+        Self {
+            rows,
+            at: uni_common::statement_limits::statement_time(),
+        }
     }
 
     /// Create events for entities written without a transaction buffer (a
@@ -1891,59 +1998,57 @@ impl MutationEvents {
     /// A create has no pre-image, so `old_value` and `properties_old` are
     /// null. `properties_new` carries the values of `properties_referenced`
     /// (the keys some trigger predicate reads) and is null when that set is
-    /// empty; an entity whose properties were not read (`None`) gets an empty
-    /// map then.
+    /// empty.
     #[must_use]
     pub fn creates(
         vertices: impl IntoIterator<Item = CreatedVertex>,
         edges: impl IntoIterator<Item = CreatedEdge>,
         properties_referenced: &HashSet<String>,
     ) -> Self {
-        let filtered = |props: Option<&Properties>| -> Option<Properties> {
-            if properties_referenced.is_empty() {
-                return None;
+        let created = |event_kind, vid_or_eid, properties: &Properties| {
+            let new = without_nulls(properties);
+            MutationRow {
+                event_kind,
+                vid_or_eid,
+                label_or_type: String::new(),
+                old_value: None,
+                new_properties: (!properties_referenced.is_empty()).then(|| {
+                    properties_referenced
+                        .iter()
+                        .filter_map(|k| Some((k.clone(), new.get(k)?.clone())))
+                        .collect()
+                }),
+                old_properties: None,
+                changed: Some(changed_properties(None, Some(&new))),
+                new_value: Some(serialize_properties(new)),
             }
-            let mut out = Properties::new();
-            if let Some(props) = props {
-                for k in properties_referenced {
-                    if let Some(v) = props.get(k) {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Some(out)
         };
         let mut rows = Vec::new();
         for v in vertices {
-            let new_properties = filtered(v.properties.as_ref());
-            let id = vid_to_i64(v.vid);
-            let labels = if v.labels.is_empty() {
-                vec![String::new()]
-            } else {
-                v.labels
-            };
-            for label in labels {
-                rows.push(MutationRow {
-                    event_kind: TriggerEventMask::NODE_CREATE,
-                    vid_or_eid: id,
-                    label_or_type: label,
-                    old_value: None,
-                    new_properties: new_properties.clone(),
-                    old_properties: None,
-                });
-            }
+            let row = created(
+                TriggerEventMask::NODE_CREATE,
+                vid_to_i64(v.vid),
+                &v.properties,
+            );
+            rows.extend(row_labels(&v.labels).iter().map(|label| MutationRow {
+                label_or_type: label.clone(),
+                ..row.clone()
+            }));
         }
         for e in edges {
             rows.push(MutationRow {
-                event_kind: TriggerEventMask::EDGE_CREATE,
-                vid_or_eid: eid_to_i64(e.eid),
-                new_properties: filtered(e.properties.as_ref()),
                 label_or_type: e.edge_type,
-                old_value: None,
-                old_properties: None,
+                ..created(
+                    TriggerEventMask::EDGE_CREATE,
+                    eid_to_i64(e.eid),
+                    &e.properties,
+                )
             });
         }
-        Self { rows }
+        Self {
+            rows,
+            at: uni_common::statement_limits::statement_time(),
+        }
     }
 
     /// Number of event rows.
@@ -1996,15 +2101,9 @@ impl MutationEvents {
     /// `None`, i.e. "no rows match", so a trigger silently failed to fire on
     /// rows that did match.
     fn filter_for(&self, entry: &RouteEntry) -> anyhow::Result<Option<RecordBatch>> {
-        // property_filter is satisfied vacuously here — per-property
-        // event-row population (one row per (vid, property) write) is
-        // not the chosen surface; predicate authors instead reference
-        // `n.<prop>` directly and the property-bag column resolves it
-        // through `index`.
-        let _ = &entry.property_filter;
         let mut cols = EventRowColumns::default();
         for row in &self.rows {
-            if entry.matches(row.event_kind, &row.label_or_type) {
+            if entry.selects(row.event_kind, &row.label_or_type, row.changed.as_deref()) {
                 cols.push_row(row);
             }
         }
@@ -2016,7 +2115,7 @@ impl MutationEvents {
         // evaluation failure is an error, not "no rows match": the latter
         // silently suppresses a trigger that should have fired (#233).
         let batch = match &entry.compiled_predicate {
-            Some(predicate) => match apply_predicate(predicate, batch)? {
+            Some(predicate) => match apply_predicate(predicate, batch, self.at)? {
                 Some(b) => b,
                 None => return Ok(None),
             },
@@ -2039,9 +2138,9 @@ struct EventRowColumns {
     kinds: Vec<u8>,
     ids: Vec<i64>,
     labels: Vec<String>,
-    properties: Vec<String>,
-    olds: Vec<Option<Vec<u8>>>,
-    news: Vec<Option<Vec<u8>>>,
+    changed: Vec<Option<Arc<[String]>>>,
+    olds: Vec<Option<Arc<[u8]>>>,
+    news: Vec<Option<Arc<[u8]>>>,
     props_new: Vec<Option<Vec<u8>>>,
     props_old: Vec<Option<Vec<u8>>>,
 }
@@ -2052,7 +2151,7 @@ impl EventRowColumns {
             kinds: Vec::with_capacity(cap),
             ids: Vec::with_capacity(cap),
             labels: Vec::with_capacity(cap),
-            properties: Vec::with_capacity(cap),
+            changed: Vec::with_capacity(cap),
             olds: Vec::with_capacity(cap),
             news: Vec::with_capacity(cap),
             props_new: Vec::with_capacity(cap),
@@ -2064,9 +2163,9 @@ impl EventRowColumns {
         self.kinds.push(mask_to_discriminant(row.event_kind));
         self.ids.push(row.vid_or_eid);
         self.labels.push(row.label_or_type.clone());
-        self.properties.push(String::new());
+        self.changed.push(row.changed.clone());
         self.olds.push(row.old_value.clone());
-        self.news.push(None);
+        self.news.push(row.new_value.clone());
         self.props_new.push(
             row.new_properties
                 .as_ref()
@@ -2095,17 +2194,26 @@ impl EventRowColumns {
         if self.kinds.is_empty() {
             return Ok(None);
         }
-        // Build a nullable `LargeBinary` column from a `Vec<Option<Vec<u8>>>`.
-        let large_binary = |col: &[Option<Vec<u8>>]| -> Arc<dyn arrow_array::Array> {
-            let refs: Vec<Option<&[u8]>> = col.iter().map(|o| o.as_deref()).collect();
+        /// A nullable `LargeBinary` column of `cells`.
+        fn large_binary<B: std::ops::Deref<Target = [u8]>>(
+            cells: &[Option<B>],
+        ) -> Arc<dyn arrow_array::Array> {
+            let refs: Vec<Option<&[u8]>> = cells.iter().map(Option::as_deref).collect();
             Arc::new(LargeBinaryArray::from(refs))
-        };
+        }
+        let mut changed = ListBuilder::new(StringBuilder::new());
+        for names in &self.changed {
+            for name in names.iter().flat_map(|names| names.iter()) {
+                changed.values().append_value(name);
+            }
+            changed.append(names.is_some());
+        }
 
         let columns: Vec<Arc<dyn arrow_array::Array>> = vec![
             Arc::new(UInt8Array::from(self.kinds)),
             Arc::new(Int64Array::from(self.ids)),
             Arc::new(arrow_array::StringArray::from(self.labels)),
-            Arc::new(arrow_array::StringArray::from(self.properties)),
+            Arc::new(changed.finish()),
             large_binary(&self.olds),
             large_binary(&self.news),
             large_binary(&self.props_new),
@@ -2118,7 +2226,8 @@ impl EventRowColumns {
 
 /// Run a compiled trigger predicate against the candidate batch.
 ///
-/// Returns `Ok(None)` when the predicate eliminates every row.
+/// `at` is the clock its functions read. Returns `Ok(None)` when the predicate
+/// eliminates every row.
 ///
 /// # Errors
 ///
@@ -2129,11 +2238,20 @@ impl EventRowColumns {
 fn apply_predicate(
     predicate: &Arc<dyn PhysicalExpr>,
     batch: RecordBatch,
+    at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Option<RecordBatch>> {
     use datafusion::arrow::compute::filter_record_batch;
     use datafusion::logical_expr::ColumnarValue;
+    use uni_common::statement_limits::{DEFAULT_MAX_QUERY_MEMORY, StatementLimits, current};
 
-    let value = predicate.evaluate(&batch)?;
+    // No statement runs while a commit asks its triggers: only the clock is set.
+    let limits = current()
+        .map_or_else(
+            || StatementLimits::new(DEFAULT_MAX_QUERY_MEMORY, std::time::Duration::ZERO),
+            |limits| (*limits).clone(),
+        )
+        .with_statement_time(at);
+    let value = Arc::new(limits).enter(|| predicate.evaluate(&batch))?;
     let array = match value {
         ColumnarValue::Array(a) => a,
         ColumnarValue::Scalar(s) => s.to_array_of_size(batch.num_rows())?,
@@ -2575,7 +2693,7 @@ impl DeferralQueue {
                 continue;
             };
             // Re-decode the persisted MutationBatch from Arrow IPC.
-            let batch = match arrow_ipc_decode(&row.batch_ipc) {
+            let batch = match arrow_ipc_decode(&row.batch_ipc).and_then(in_current_schema) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(error = %e, "DeferralQueue: drop persisted item; IPC decode failed");
@@ -2898,6 +3016,22 @@ fn arrow_ipc_decode(bytes: &[u8]) -> Result<arrow_array::RecordBatch, String> {
 
 // ── Tests ──────────────────────────────────────────────────────────
 
+/// `batch` with the columns of [`event_row_schema`].
+///
+/// A deferral stored by a release before 7.0.0 has an empty `property` in
+/// place of `changed_properties`. What changed was not recorded, so the new
+/// column is null.
+fn in_current_schema(batch: RecordBatch) -> Result<RecordBatch, String> {
+    let Ok(at) = batch.schema().index_of("property") else {
+        return Ok(batch);
+    };
+    let schema = event_row_schema();
+    let mut columns = batch.columns().to_vec();
+    columns[at] = arrow_array::new_null_array(schema.field(at).data_type(), batch.num_rows());
+    RecordBatch::try_new(schema, columns)
+        .map_err(|e| format!("event row of an earlier release: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3145,18 +3279,18 @@ mod tests {
                 CreatedVertex {
                     vid: uni_common::Vid::new(1),
                     labels: vec!["A".into(), "B".into()],
-                    properties: Some(props.clone()),
+                    properties: props.clone(),
                 },
                 CreatedVertex {
                     vid: uni_common::Vid::new(2),
                     labels: Vec::new(),
-                    properties: None,
+                    properties: Properties::new(),
                 },
             ],
             [CreatedEdge {
                 eid: uni_common::Eid::new(9),
                 edge_type: "R".into(),
-                properties: Some(props),
+                properties: props.clone(),
             }],
             &HashSet::from(["x".to_owned()]),
         );
@@ -3192,12 +3326,29 @@ mod tests {
             decoded,
             Value::Map([("x".to_owned(), Value::Int(1))].into_iter().collect())
         );
-        assert!(news.is_valid(2), "an unread vertex gets an empty bag");
+        assert!(
+            news.is_valid(2),
+            "a vertex without properties gets an empty bag"
+        );
+        assert_eq!(new_values(&batch)[0], Some(Value::Map(props)));
+        assert_eq!(new_values(&batch)[2], Some(Value::Map(Properties::new())));
+        let names = |names: &[&str]| -> Option<Vec<String>> {
+            Some(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        assert_eq!(
+            changed_names(&batch),
+            [
+                names(&["x", "y"]),
+                names(&["x", "y"]),
+                names(&[]),
+                names(&["x", "y"])
+            ]
+        );
         let none = MutationEvents::creates(
             [CreatedVertex {
                 vid: uni_common::Vid::new(1),
                 labels: vec!["A".into()],
-                properties: None,
+                properties: Properties::new(),
             }],
             [],
             &HashSet::new(),
@@ -3267,6 +3418,137 @@ mod tests {
         let router = TriggerRouter::from_registry(&registry).expect("router");
         assert!(router.wants_node_events_for(&["_AuditMe".to_owned()]));
         assert!(!router.wants_node_events_for(&["Other".to_owned()]));
+    }
+
+    /// The comparison a property list selects by.
+    #[test]
+    fn changed_properties_compares_values() {
+        let props = |entries: &[(&str, Value)]| -> Properties {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect()
+        };
+        let changed =
+            |old: &Properties, new: &Properties| changed_properties(Some(old), Some(new)).to_vec();
+        let state = |json: &str| {
+            let json: serde_json::Value = serde_json::from_str(json).unwrap();
+            Value::from(json)
+        };
+        let ab = r#"{"t": "gs", "d": {"elements": ["a", "b"]}}"#;
+        let ba = r#"{"t": "gs", "d": {"elements": ["b", "a"]}}"#;
+        let old = props(&[("x", Value::Int(1)), ("c", state(ab))]);
+
+        assert!(changed(&old, &old).is_empty());
+        assert!(
+            changed(&old, &props(&[("x", Value::Int(1)), ("c", state(ba))])).is_empty(),
+            "one state in two orders"
+        );
+        let text = props(&[("x", Value::Int(1)), ("c", Value::String(ab.to_owned()))]);
+        assert!(changed(&old, &text).is_empty(), "one state as text");
+        let other = props(&[("x", Value::Null), ("c", state(ab)), ("y", Value::Int(3))]);
+        assert_eq!(changed(&old, &other), ["x", "y"]);
+        assert_eq!(
+            changed(&other, &props(&[("c", state(ab))])),
+            ["y"],
+            "a null and an absent property are the same"
+        );
+        assert_eq!(changed(&old, &Properties::new()), ["c", "x"]);
+    }
+
+    /// The decoded `new_value` of every row.
+    fn new_values(batch: &RecordBatch) -> Vec<Option<Value>> {
+        batch
+            .column_by_name("new_value")
+            .and_then(|c| c.as_any().downcast_ref::<LargeBinaryArray>())
+            .expect("new_value is LargeBinary")
+            .iter()
+            .map(|cell| cell.map(|bytes| cypher_value_codec::decode(bytes).unwrap()))
+            .collect()
+    }
+
+    /// The `changed_properties` of every row.
+    fn changed_names(batch: &RecordBatch) -> Vec<Option<Vec<String>>> {
+        batch
+            .column_by_name("changed_properties")
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::ListArray>())
+            .expect("changed_properties is a list")
+            .iter()
+            .map(|cell| {
+                cell.map(|names| {
+                    names
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .expect("of strings")
+                        .iter()
+                        .map(|n| n.unwrap().to_owned())
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// A write no trigger selects builds no row; one that is selected carries
+    /// both states and what differs.
+    #[test]
+    fn rows_are_built_for_the_triggers_that_take_them() {
+        let vid = uni_common::Vid::new(3);
+        let props = |x: i64| Properties::from([("x".to_owned(), Value::Int(x))]);
+        let mut tx = L0Buffer::new(0, None);
+        tx.update_vertex_with_labels(vid, props(2), &["V".to_owned(), "W".to_owned()]);
+        let probe = PreExistingProbe {
+            vertices: HashMap::from([(vid, props(1))]),
+            ..PreExistingProbe::default()
+        };
+        let none = HashSet::new();
+        let rows = |router: Option<&TriggerRouter>| {
+            MutationEvents::from_l0_with_probe(&tx, Some(&probe), &none, router, &|_| None)
+        };
+        assert_eq!(rows(None).len(), 2, "CDC takes every row");
+        let on_other = router_with(TriggerEventMask::NODE_UPDATE, Some(&["Other"]));
+        assert!(rows(Some(&on_other)).is_empty());
+        let on_create = router_with(TriggerEventMask::NODE_CREATE, Some(&["V"]));
+        assert!(rows(Some(&on_create)).is_empty());
+        let mut on_y = router_with(TriggerEventMask::NODE_UPDATE, Some(&["V"]));
+        on_y.by_phase[0][0].property_filter = Some(vec!["y".to_owned()]);
+        assert!(rows(Some(&on_y)).is_empty(), "only `x` changed");
+
+        let on_v = router_with(TriggerEventMask::NODE_UPDATE, Some(&["V"]));
+        let batch = rows(Some(&on_v)).materialize_all().unwrap().unwrap();
+        assert_eq!(new_values(&batch), [Some(Value::Map(props(2)))]);
+        assert_eq!(changed_names(&batch), [Some(vec!["x".to_owned()])]);
+    }
+
+    /// A deferral an earlier release stored is delivered, its changes unknown.
+    #[test]
+    fn an_earlier_event_row_gets_the_current_columns() {
+        let events = MutationEvents::creates(
+            [CreatedVertex {
+                vid: uni_common::Vid::new(1),
+                labels: vec!["A".into()],
+                properties: Properties::new(),
+            }],
+            [],
+            &HashSet::new(),
+        );
+        let current = events.materialize_all().unwrap().unwrap();
+        let at = current.schema().index_of("changed_properties").unwrap();
+        let mut fields: Vec<Field> = current
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields[at] = Field::new("property", DataType::Utf8, false);
+        let mut columns = current.columns().to_vec();
+        columns[at] = Arc::new(arrow_array::StringArray::from(vec![""]));
+        let earlier = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+        let read = in_current_schema(earlier).unwrap();
+        assert_eq!(read.schema(), event_row_schema());
+        assert_eq!(changed_names(&read), [None]);
+        assert_eq!(read.column(0), current.column(0));
+        assert_eq!(in_current_schema(current.clone()).unwrap(), current);
     }
 
     /// A vertex the transaction created has no committed state to read.

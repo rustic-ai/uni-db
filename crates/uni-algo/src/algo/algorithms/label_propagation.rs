@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::collections::HashMap;
@@ -19,11 +20,13 @@ pub struct LabelPropagation;
 
 /// Configuration for Label Propagation.
 #[derive(Debug, Clone)]
+///
+/// The algorithm is read-only: it returns `(node, community)` pairs and
+/// writes nothing. Persist the result with Cypher (`YIELD nodeId,
+/// communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId`).
 pub struct LabelPropagationConfig {
+    /// Maximum number of propagation rounds.
     pub max_iterations: usize,
-    pub seed_property: Option<String>,
-    pub write: bool,
-    pub write_property: String,
     /// RNG seed for the processing-order shuffle and tie-breaks. `None` =>
     /// `DEFAULT_SEED` (deterministic by default).
     pub seed: Option<u64>,
@@ -33,9 +36,6 @@ impl Default for LabelPropagationConfig {
     fn default() -> Self {
         Self {
             max_iterations: 10,
-            seed_property: None,
-            write: false,
-            write_property: "community".to_string(),
             seed: None,
         }
     }
@@ -88,6 +88,7 @@ impl Algorithm for LabelPropagation {
         let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or(DEFAULT_SEED));
 
         while iterations < config.max_iterations {
+            checkpoint();
             let mut changes = 0;
 
             // Shuffle processing order to prevent oscillation
@@ -194,7 +195,6 @@ mod tests {
         let config = LabelPropagationConfig {
             max_iterations: 20,
             seed: Some(123),
-            ..Default::default()
         };
         let a = LabelPropagation::run(&graph, config.clone());
         let b = LabelPropagation::run(&graph, config);

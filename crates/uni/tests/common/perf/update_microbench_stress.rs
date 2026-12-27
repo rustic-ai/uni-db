@@ -195,10 +195,13 @@ async fn update_microbench_stress() -> anyhow::Result<()> {
         );
         let mut accounted = 0.0_f64;
         for (i, op) in profile.runtime_stats.iter().enumerate() {
-            accounted += op.time_ms;
+            accounted += op.time_ms.unwrap_or(0.0);
             eprintln!(
                 "  [{i}] {:<24} rows={:>6}  time={:>9.3} ms",
-                op.operator, op.actual_rows, op.time_ms
+                op.operator,
+                op.actual_rows
+                    .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                op.time_ms.unwrap_or(f64::NAN)
             );
         }
         let total = profile.total_time_ms as f64;

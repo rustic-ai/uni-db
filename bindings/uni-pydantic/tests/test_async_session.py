@@ -17,6 +17,7 @@ from uni_pydantic import (
     UniNode,
     Vector,
     before_create,
+    before_delete,
 )
 
 # Skip all tests if uni_db is not available
@@ -225,6 +226,55 @@ class TestAsyncEdgeCRUD:
         count = await async_session.delete_edge(alice, "FRIEND_OF", bob)
         assert count >= 1
 
+    async def test_update_edge(self, async_session):
+        """`update_edge` sets edge properties, as the sync session's does."""
+        async_session.register(Person, FriendshipEdge)
+        await async_session.sync_schema()
+
+        alice = Person(name="Alice", email="alice@test.com")
+        bob = Person(name="Bob", email="bob@test.com")
+        async_session.add_all([alice, bob])
+        await async_session.commit()
+        await async_session.create_edge(
+            alice, "FRIEND_OF", bob, {"since": date(2020, 1, 1)}
+        )
+
+        count = await async_session.update_edge(
+            alice, "FRIEND_OF", bob, {"since": date(2021, 2, 3)}
+        )
+        assert count == 1
+        rows = await async_session.cypher(
+            "MATCH (:Person {name: 'Alice'})-[r:FRIEND_OF]->(:Person {name: 'Bob'}) "
+            "RETURN r.since AS since"
+        )
+        assert rows == [{"since": date(2021, 2, 3)}]
+
+    async def test_get_edge(self, async_session):
+        """`get_edge` returns dicts, or edge model instances, as the sync one does."""
+        async_session.register(Person, FriendshipEdge)
+        await async_session.sync_schema()
+
+        alice = Person(name="Alice", email="alice@test.com")
+        bob = Person(name="Bob", email="bob@test.com")
+        async_session.add_all([alice, bob])
+        await async_session.commit()
+        await async_session.create_edge(
+            alice, "FRIEND_OF", bob, {"since": date(2020, 1, 1)}
+        )
+
+        dicts = await async_session.get_edge(alice, "FRIEND_OF", bob)
+        assert len(dicts) == 1
+        assert dicts[0]["since"] == date(2020, 1, 1)
+        assert dicts[0]["_eid"] is not None
+
+        edges = await async_session.get_edge(
+            alice, "FRIEND_OF", bob, edge_model=FriendshipEdge
+        )
+        assert len(edges) == 1
+        assert isinstance(edges[0], FriendshipEdge)
+        assert edges[0].since == date(2020, 1, 1)
+        assert (edges[0].src_vid, edges[0].dst_vid) == (alice.vid, bob.vid)
+
 
 class TestAsyncBulkAdd:
     """Tests for async bulk add operations."""
@@ -376,6 +426,101 @@ class TestAsyncTransaction:
         assert not alice.is_persisted
         assert not any(v is alice for v in async_session._identity_map.values())
         assert await async_session.get(Person, email="alice@test.com") is None
+
+
+class TestAsyncBegin:
+    async def test_begin_returns_a_started_transaction(self, async_session):
+        """`begin()` starts the transaction; the caller commits it."""
+        async_session.register(Person)
+        await async_session.sync_schema()
+
+        tx = await async_session.begin()
+        alice = Person(name="Alice", email="alice@test.com")
+        tx.add(alice)
+        await tx.commit()
+
+        assert alice.is_persisted
+        rows = await async_session.cypher("MATCH (p:Person) RETURN p.name AS name")
+        assert rows == [{"name": "Alice"}]
+
+    async def test_begin_rollback_writes_nothing(self, async_session):
+        async_session.register(Person)
+        await async_session.sync_schema()
+
+        tx = await async_session.begin()
+        tx.add(Person(name="Alice", email="alice@test.com"))
+        await tx.rollback()
+
+        rows = await async_session.cypher("MATCH (p:Person) RETURN p.name AS name")
+        assert rows == []
+
+
+class AsyncGuarded(UniNode):
+    """A node whose deletion can be refused, to fail a commit part-way."""
+
+    __label__ = "AsyncGuarded"
+
+    name: str
+    score: int = 0
+
+    @before_delete
+    def refuse_protected(self):
+        if self.name == "protected":
+            raise RuntimeError("deletion refused")
+
+
+class TestAsyncAtomicCommit:
+    """`AsyncUniSession.commit()` applies every pending change, or none."""
+
+    async def test_a_failing_change_leaves_nothing_written(self, async_session):
+        async_session.register(AsyncGuarded)
+        await async_session.sync_schema()
+        kept = AsyncGuarded(name="kept")
+        protected = AsyncGuarded(name="protected")
+        async_session.add_all([kept, protected])
+        await async_session.commit()
+
+        # One insert, one update and a deletion that its hook refuses.
+        fresh = AsyncGuarded(name="fresh")
+        async_session.add(fresh)
+        kept.score = 5
+        async_session.delete(protected)
+        with pytest.raises(RuntimeError, match="deletion refused"):
+            await async_session.commit()
+
+        rows = await async_session.cypher(
+            "MATCH (g:AsyncGuarded) RETURN g.name AS name, g.score AS score "
+            "ORDER BY name"
+        )
+        assert rows == [
+            {"name": "kept", "score": 0},
+            {"name": "protected", "score": 0},
+        ]
+        assert not fresh.is_persisted
+        assert kept.is_dirty
+        assert protected.is_persisted
+
+    async def test_a_failing_write_leaves_nothing_written(self, async_session):
+        """The engine refusing one write (a unique violation) rolls back all."""
+        async_session.register(Person)
+        await async_session.sync_schema()
+        bob = Person(name="Bob", email="bob@test.com")
+        async_session.add(bob)
+        await async_session.commit()
+
+        alice = Person(name="Alice", email="alice@test.com")
+        clash = Person(name="Clash", email="bob@test.com")
+        async_session.add_all([alice, clash])
+        bob.age = 41
+        with pytest.raises(Exception):
+            await async_session.commit()
+
+        rows = await async_session.cypher(
+            "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name"
+        )
+        assert rows == [{"name": "Bob", "age": None}]
+        assert not alice.is_persisted
+        assert not clash.is_persisted
 
 
 class TestAsyncOptionalVector:

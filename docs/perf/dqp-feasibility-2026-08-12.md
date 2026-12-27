@@ -165,7 +165,8 @@ The read-path plan cache is real; its hits are counted on
 counter. **The plan-cache lever's witness must therefore be a delta on
 `Session::metrics()` across the two sides, not a per-query flag.** This is pinned
 by the non-ignored test
-`plan_cache_hit_is_observable_only_via_session_metrics_on_the_read_path`.
+`plan_cache_hit_is_observable_on_the_read_path`. (Since 7.0.0 `plan_cache_hit`
+is set on every path that consults a plan cache.)
 
 ### 4.2 Phase 1 work list
 

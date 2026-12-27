@@ -11,15 +11,12 @@ authors = [
 ]
 license = { text = "Apache-2.0" }
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Database",
     "Topic :: Database :: Database Engines/Servers",
@@ -83,14 +80,13 @@ dev = [
 # `microsoft/onnxruntime` repository was taken offline while Microsoft
 # investigates. No report says `onnxruntime` is affected, but 1.32.0 was
 # uploaded on 2026-11-13, four days earlier and through the same publisher.
-# With the cap the lock settles on 1.24.3 (uploaded 2026-03-05) for every
-# Python version; that is the release the Python 3.10 lock already used.
+# With the cap the lock settles on 1.24.3 (uploaded 2026-03-05).
 # Remove this once Microsoft publishes its findings.
 constraint-dependencies = ["onnxruntime<1.32"]
 
 [tool.black]
 line-length = 88
-target-version = ['py310']
+target-version = ['py312']
 include = '\.pyi?$'
 
 [tool.ruff]
@@ -102,7 +98,7 @@ include = '\.pyi?$'
 # documentation; their code samples are formatted for a reader, not a linter.
 extend-exclude = ["*.md"]
 line-length = 88
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]
@@ -115,6 +111,6 @@ asyncio_mode = "auto"
 module-name = "uni_db._uni_db"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 strict = true
 ignore_missing_imports = true

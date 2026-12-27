@@ -13,6 +13,7 @@
 use std::sync::atomic::Ordering;
 
 use uni_common::core::fork::ForkId;
+use uni_common::core::names::{self, NameKind};
 use uni_common::{Result, UniError};
 
 use crate::api::{Uni, fork_diff};
@@ -205,6 +206,19 @@ impl Uni {
         // queue. yield_now repeatedly lets the runtime work through
         // those destructors before we check holder_count.
         self.wait_for_holders_drained(preview.id).await;
+        // Every table on disk: the fork may have a branch it did not record.
+        // Listed while a failure still leaves the fork as it is.
+        let tables = self
+            .inner
+            .storage
+            .head_backend()
+            .table_names()
+            .await
+            .map_err(|e| UniError::ForkLifecycle {
+                name: name.to_string(),
+                stage: "drop",
+                source: e.into(),
+            })?;
         let info = self.inner.fork_registry.begin_drop(name).await?;
         // Crash seam: the tombstone and the Tombstoned registry entry are now
         // durable, and nothing else has happened. Recovery must finish the drop.
@@ -233,7 +247,7 @@ impl Uni {
                         .into(),
                 })?;
         let mut delete_failure: Option<String> = None;
-        for (dataset, branch) in &info.datasets {
+        for (dataset, branch) in &uni_store::fork::recovery::branches_to_delete(&info, &tables) {
             if let Err(e) = branching.delete_branch(dataset, branch).await {
                 tracing::warn!(
                     dataset = %dataset,
@@ -606,11 +620,24 @@ impl Uni {
     /// Returns [`UniError::ReadOnly`] on a read-only handle,
     /// [`UniError::LabelNotFound`] / [`UniError::EdgeTypeNotFound`]
     /// when a pattern targets a label or edge type the fork declared but
-    /// primary does not, or
+    /// primary does not, [`UniError::InvalidArgument`] when a catalog or
+    /// replacement scan serves it,
+    /// [`UniError::ForkLifecycle`] at stage `promote_lookup` when what primary
+    /// already holds cannot be looked up, or
     /// any error from the underlying fork flush, transaction, or commit.
+    /// Nothing is promoted on any error, so the call can be retried.
     ///
     /// [`options`]: fork_diff::PromoteOptions
     pub async fn promote_from_fork_with_options(
+        &self,
+        fork_name: &str,
+        patterns: &[fork_diff::PromotePattern],
+        options: &fork_diff::PromoteOptions,
+    ) -> Result<fork_diff::PromoteReport> {
+        names::unjudged(self.promote_patterns(fork_name, patterns, options)).await
+    }
+
+    async fn promote_patterns(
         &self,
         fork_name: &str,
         patterns: &[fork_diff::PromotePattern],
@@ -631,47 +658,72 @@ impl Uni {
         // promote engine's reads see them. Without this, edges
         // committed via a now-dropped fork session may not be visible
         // to the fresh fork session we just opened.
-        fork.flush().await?;
+        fork.flush_unjudged().await?;
         // Every pattern's target (label or edge type) must be one primary can
         // take: declared on primary, or undeclared on both sides (schemaless,
         // #306), which the promote sink inserts schemalessly. A target the
         // fork declared in its overlay but primary lacks is refused before
         // the transaction opens: promoting it schemalessly would silently
         // drop the fork's declaration (types, constraints, indexes).
+        // Nor may a plugin serve the name: primary would read the plugin's
+        // table, never the rows promoted.
+        let names = patterns.iter().map(|pat| {
+            if pat.is_edge() {
+                (NameKind::EdgeType, pat.edge_type_name())
+            } else {
+                (NameKind::Label, pat.label_name())
+            }
+        });
+        self.inner.schema.refuse_claimed(names, "promote into")?;
         let primary_schema = self.inner.schema.schema();
         let fork_schema = fork.db.schema.schema();
         for pat in patterns {
             if pat.is_edge() {
                 let edge_type = pat.edge_type_name();
-                if !primary_schema.edge_types.contains_key(edge_type)
-                    && fork_schema.edge_types.contains_key(edge_type)
+                if primary_schema.resolve_edge_type(edge_type).is_none()
+                    && fork_schema.resolve_edge_type(edge_type).is_some()
                 {
-                    return Err(UniError::EdgeTypeNotFound {
-                        edge_type: edge_type.to_string(),
-                    });
+                    return Err(primary_schema.edge_type_not_found(edge_type));
                 }
             } else {
                 let label = pat.label_name();
-                if !primary_schema.labels.contains_key(label)
-                    && fork_schema.labels.contains_key(label)
+                if primary_schema.resolve_label(label).is_none()
+                    && fork_schema.resolve_label(label).is_some()
                 {
-                    return Err(UniError::LabelNotFound {
-                        label: label.to_string(),
-                    });
+                    return Err(primary_schema.label_not_found(label));
                 }
             }
         }
         // Delete-promotion and conflict detection need the fork-point
         // baseline: primary's state as of the fork point, read by pinning a
-        // session at the fork's parent snapshot. Built only for merge mode.
-        let baseline = if options.delete_promotion {
-            Some(self.build_promote_baseline(fork_name, patterns).await?)
+        // session at the fork's parent snapshot.
+        // An upsert needs it for one thing: a CRDT the fork removed and wrote
+        // again looks like an ordinary addition without the state it had.
+        let has_crdt = |label: &str| {
+            primary_schema.label_properties(label).is_some_and(|props| {
+                props
+                    .values()
+                    .any(|m| matches!(m.r#type, uni_common::core::schema::DataType::Crdt(_)))
+            })
+        };
+        let crdt_only = !options.delete_promotion;
+        let baseline = if options.delete_promotion
+            || (options.upsert
+                && patterns
+                    .iter()
+                    .any(|p| !p.is_edge() && has_crdt(p.label_name())))
+        {
+            let mut baseline = self.build_promote_baseline(fork_name, patterns).await?;
+            baseline.crdt_only = crdt_only;
+            Some(baseline)
         } else {
             None
         };
 
         let primary_tx = primary.tx().await?;
+        // An error drops `primary_tx`, which rolls back what it holds.
         let report = fork_diff::run_promote(
+            fork_name,
             &fork,
             &primary,
             &primary_tx,
@@ -712,11 +764,13 @@ impl Uni {
         base_session
             .pin_to_version(&info.parent_snapshot_id)
             .await?;
+        // Without these every baseline row reads as having no `ext_id`, which
+        // turns conflict detection and delete-promotion off.
         let ext_ids = base_session
             .storage()
             .get_vertex_ext_ids()
             .await
-            .unwrap_or_default();
+            .map_err(UniError::Internal)?;
 
         let mut labels: Vec<&str> = patterns
             .iter()
@@ -727,8 +781,10 @@ impl Uni {
         labels.dedup();
 
         for label in labels {
-            let escaped = label.replace('`', "``");
-            let cypher = format!("MATCH (n:`{escaped}`) RETURN n");
+            let cypher = format!(
+                "MATCH (n:{}) RETURN n",
+                uni_common::cypher_text::quote_identifier(label)
+            );
             let rs = base_session.query(&cypher).await?;
             for row in rs.rows() {
                 if let Some(Value::Node(node)) = row.value("n") {
@@ -778,11 +834,13 @@ impl Uni {
     ///
     /// - [`UniError::ForkNotFound`] if the fork is unknown.
     /// - [`UniError::ReadOnly`] on a read-only handle.
-    /// - [`UniError::InvalidArgument`] for an empty tag name.
+    /// - [`UniError::InvalidArgument`] for an empty tag name, for one with
+    ///   another character than an ASCII letter, a digit, `.`, `-` or `_`, and
+    ///   for one too long for the name of a file; 64 bytes always fit.
     /// - [`UniError::ForkLifecycle`] (stage = `tag`) when the fork has no
     ///   branched datasets even after the flush (nothing to tag), when it
-    ///   already has this tag, or on Lance failures (invalid tag
-    ///   characters, IO).
+    ///   already has this tag, or on Lance failures (a tag name
+    ///   with `..`, IO).
     pub async fn tag_fork(&self, fork_name: &str, tag: &str) -> Result<()> {
         // A tag is a Lance ref written to the store: a read-only handle
         // writes none, and a fenced one no longer may.
@@ -795,6 +853,19 @@ impl Uni {
             return Err(UniError::InvalidArgument {
                 arg: "tag".to_string(),
                 message: "a fork tag name cannot be empty".to_string(),
+            });
+        }
+        // Lance writes a tag with a letter beyond ASCII, and then neither lists
+        // the tags of the table nor removes this one.
+        if let Some(c) = tag
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        {
+            return Err(UniError::InvalidArgument {
+                arg: "tag".to_string(),
+                message: format!(
+                    "a fork tag name has only ASCII letters, digits, '.', '-' and '_', not {c:?}"
+                ),
             });
         }
         self.inner
@@ -810,7 +881,7 @@ impl Uni {
         // gives a fork that has only buffered writes something to tag.
         {
             let fork = self.session().fork(fork_name).await?;
-            fork.flush().await?;
+            fork.flush_unjudged().await?;
         }
         let info = self.inner.fork_registry.get(fork_name).await?;
         if info.datasets.is_empty() {
@@ -818,6 +889,23 @@ impl Uni {
                 name: fork_name.to_string(),
                 stage: "tag",
                 source: "fork has no branched datasets: nothing to tag".into(),
+            });
+        }
+        // Before the first is written.
+        let longest = info
+            .datasets
+            .keys()
+            .map(|dataset| fork_lance_tag_name(info.id, tag, dataset).len())
+            .max()
+            .unwrap_or_default();
+        if longest > uni_store::fork::MAX_REF {
+            return Err(UniError::InvalidArgument {
+                arg: "tag".to_string(),
+                message: format!(
+                    "a fork tag name of {} bytes is too long here: use at most {}",
+                    tag.len(),
+                    (tag.len() + uni_store::fork::MAX_REF).saturating_sub(longest)
+                ),
             });
         }
         let branching = self.fork_branching(fork_name, "tag")?;
@@ -961,7 +1049,7 @@ impl Uni {
     }
 
     /// The backend's branching surface, or a `stage` lifecycle error.
-    fn fork_branching(
+    pub(crate) fn fork_branching(
         &self,
         fork_name: &str,
         stage: &'static str,
@@ -993,6 +1081,7 @@ struct ForkBranchTag {
 /// Lance tags are table-wide, so the fork id is part of the name: two forks
 /// tagging the same name on one dataset must not collide.
 fn fork_lance_tag_name(fork_id: ForkId, tag: &str, dataset: &str) -> String {
+    let dataset = uni_store::fork::ref_part(dataset);
     format!("fork_{fork_id}_{tag}_{dataset}")
 }
 
@@ -1004,20 +1093,20 @@ fn fork_lance_tag_name(fork_id: ForkId, tag: &str, dataset: &str) -> String {
 /// branch all the same.
 fn fork_tag_from_lance_name(lance_tag: &str, fork_id: ForkId, dataset: &str) -> String {
     let scoped = format!("fork_{fork_id}_");
-    let suffix = format!("_{dataset}");
-    if let Some(tag) = lance_tag
-        .strip_prefix(&scoped)
-        .and_then(|rest| rest.strip_suffix(&suffix))
-        .filter(|t| !t.is_empty())
-    {
-        return tag.to_string();
-    }
-    if let Some(tag) = lance_tag
-        .strip_prefix("fork_")
-        .and_then(|rest| rest.strip_suffix(&suffix))
-        .filter(|t| !t.is_empty())
-    {
-        return tag.to_string();
+    // The name of a dataset was written whole, however long.
+    let suffixes = [
+        format!("_{}", uni_store::fork::ref_part(dataset)),
+        format!("_{}", uni_store::fork::whole_ref_part(dataset)),
+    ];
+    for prefix in [scoped.as_str(), "fork_"] {
+        let rest = lance_tag.strip_prefix(prefix);
+        let tag = suffixes
+            .iter()
+            .find_map(|suffix| rest?.strip_suffix(suffix.as_str()))
+            .filter(|tag| !tag.is_empty());
+        if let Some(tag) = tag {
+            return tag.to_string();
+        }
     }
     lance_tag.to_string()
 }
@@ -1075,5 +1164,27 @@ mod tests {
             fork_tag_from_lance_name("pinned", id, "vertices_Person"),
             "pinned"
         );
+    }
+
+    #[test]
+    fn a_tag_of_a_dataset_with_a_long_name_leads_back_too() {
+        let id = ForkId::new();
+        let tag = "t".repeat(64);
+        for len in [100, 102, 103, 104, 124, 125, 126, 200, 1_000] {
+            for unit in ["x", "\u{65e5}"] {
+                let dataset = format!("vertices_{}", unit.repeat(len));
+                let name = fork_lance_tag_name(id, &tag, &dataset);
+                assert!(name.len() <= uni_store::fork::MAX_REF, "{name}");
+                assert_eq!(fork_tag_from_lance_name(&name, id, &dataset), tag);
+                // As an earlier release wrote it.
+                let whole = uni_store::fork::whole_ref_part(&dataset).into_owned();
+                for name in [
+                    format!("fork_{id}_{tag}_{whole}"),
+                    format!("fork_{tag}_{whole}"),
+                ] {
+                    assert_eq!(fork_tag_from_lance_name(&name, id, &dataset), tag);
+                }
+            }
+        }
     }
 }

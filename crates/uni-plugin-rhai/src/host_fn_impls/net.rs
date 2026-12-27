@@ -24,7 +24,7 @@ use crate::loader::RhaiLoader;
 pub fn register(loader: &mut RhaiLoader) {
     let http = loader.http();
     let placeholder = Capability::Network {
-        allow: vec!["**".into()],
+        allow: uni_plugin::AllowList::everything(),
     };
     let get_http = http.clone();
     loader.host_fns_mut().register(RhaiHostFnSpec::gated(
@@ -77,9 +77,9 @@ fn http_request(
     let response =
         host_services::http_request(http.as_ref(), caps, url, body, traceparent.as_deref())
             .map_err(|e| match e {
-                HttpPolicyError::NotAllowed => rt_err(format!(
-                    "uni.http: url `{url}` not in granted Network allow-list"
-                )),
+                HttpPolicyError::NotAllowed(refusal) => {
+                    rt_err(format!("uni.http: url `{url}` {refusal}"))
+                }
                 HttpPolicyError::NoEgress => {
                     rt_err("uni.http: no HTTP egress configured".to_string())
                 }

@@ -15,6 +15,9 @@ Uni stores data in Lance tables on local disk or in an object store: Amazon S3 a
     ```rust
     use uni_db::{CloudStorageConfig, Uni};
 
+    // Runs inside an async fn, e.g. `#[tokio::main] async fn main() -> uni_db::Result<()>`
+    // (a complete program is on the Embedded & Serverless page).
+
     // Configured from the environment (AWS_* variables, IRSA, ECS task roles, ...).
     let db = Uni::open("s3://my-bucket/graph").build().await?;
 
@@ -78,7 +81,7 @@ One set of options configures both storage clients — Uni's own (catalog, WAL, 
 1. **The environment**: `AWS_*` (including `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, web-identity (IRSA) and container credentials, and a named profile through `AWS_PROFILE` — its credentials, including SSO, assumed roles and `credential_process`, and its `region` and `endpoint_url` where nothing else sets them. Uni reads `~/.aws` only for the profile `AWS_PROFILE` names: set `AWS_PROFILE=default` to use the default profile), `GOOGLE_*` and `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_*` (`AZURE_STORAGE_ACCOUNT` is accepted for the account name).
 2. **The URI**: bucket or container, and the prefix.
 3. **The typed configuration** (`cloud_storage` / `cloud_config`). A field left unset falls back to the environment.
-4. **Raw storage options** (`storage_option` / `storage_options` / `--storage-option`), using [`object_store` configuration keys](https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html) such as `aws_endpoint`, `aws_conditional_put`, `google_service_account`, `azure_storage_use_emulator`, `timeout`. Keys only Lance understands (`client_max_retries`, …) are passed to Lance alone.
+4. **Raw storage options** (`storage_option` / `storage_options` / `--storage-option`), using [`object_store` configuration keys](https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html) such as `aws_endpoint`, `aws_conditional_put`, `google_service_account`, `azure_storage_use_emulator`, `timeout`. Keys only Lance understands (`allow_http`, `block_size`, `download_retry_count`, `client_max_retries`, `client_retry_timeout`, `expires_at_millis`, `refresh_offset_millis`, `use_opendal`, `google_storage_token`, `dynamodb_endpoint`) are passed to Lance alone. Any other key is refused when the store opens, naming it: Lance keeps only the keys it knows and drops the rest, so a misspelled option used to be ignored. A key a newer Lance reads that is not in this list can be passed as `lance.<key>`, which reaches Lance as `<key>` unchecked. A local path takes no storage options.
 
 Also:
 
@@ -95,6 +98,8 @@ Also:
 | GCS | `gs://bucket/prefix` (also `gcs://`) |
 | Azure | `az://container/prefix`, account from the configuration or `AZURE_STORAGE_ACCOUNT_NAME`; or `abfss://container@account.dfs.core.windows.net/prefix` |
 | Local | a path, or `file:///path` |
+
+A local path is resolved once, when the store is opened: made absolute, and symbolic links followed. All spellings of a directory are the same store, and a store opened by a relative path stays the same if the process changes its working directory. A link that leads to nothing is an error. `uri()` returns the path as you gave it.
 
 The form `az://account/container` documented before 6.0 is no longer read: `az://acme/data` is container `acme` with prefix `data`, whatever account is configured. Write `az://container/prefix` with the account in the configuration. (The old reading made `az://acme/data` mean container `data` only when the configured account was `acme`, so a container named like its account could not be addressed.)
 
@@ -121,6 +126,8 @@ Nothing a store writes leaves its prefix, so several stores can share a bucket. 
 
 === "Rust"
     ```rust
+    // Runs inside an async fn, e.g. `#[tokio::main] async fn main() -> uni_db::Result<()>`
+    // (a complete program is on the Embedded & Serverless page).
     let db = Uni::open("./local-wal")
         .hybrid("s3://my-bucket/graph")
         .build()

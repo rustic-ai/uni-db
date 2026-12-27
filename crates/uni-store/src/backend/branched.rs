@@ -19,11 +19,13 @@ use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
+use futures::StreamExt;
 
 use super::branching::ForkBranching;
 use super::traits::{RecordBatchStream, StorageBackend};
 use super::types::*;
 use crate::fork::ForkScope;
+use crate::fork::check::BranchRead;
 
 /// Backend decorator that routes reads through a fork's branches.
 ///
@@ -84,6 +86,28 @@ impl BranchedBackend {
         self.scope.clone()
     }
 
+    /// The read of `table` on `branch`, to explain its error with.
+    ///
+    /// Every read of a branch passes its failure, the errors of a stream's
+    /// items included, through [`BranchRead::explain`].
+    fn read_of(&self, table: &str, branch: &str) -> BranchRead {
+        BranchRead {
+            branching: self.branching.clone(),
+            fork: self.scope.fork_info().name.clone(),
+            table: table.to_string(),
+            branch: branch.to_string(),
+        }
+    }
+
+    /// Scan a table on the branch `request` names, explaining a failure.
+    async fn scan_branch(&self, request: ScanRequest, branch: &str) -> Result<Vec<RecordBatch>> {
+        let read = self.read_of(&request.table_name, branch);
+        match self.inner.scan(request).await {
+            Ok(batches) => Ok(batches),
+            Err(e) => Err(read.explain(e).await),
+        }
+    }
+
     /// Apply the fork's branch to a `ScanRequest` if the table has one
     /// recorded in the scope and the request hasn't already set a branch.
     fn apply_branch(&self, mut request: ScanRequest) -> ScanRequest {
@@ -101,20 +125,31 @@ impl BranchedBackend {
     /// name to write to.
     ///
     /// Errors when `table_name` doesn't exist on primary either —
-    /// the caller (typically a write or a delete) needs a
-    /// schema-bearing path (`create_table` / `create_empty_table`) to
-    /// materialize the dataset.
+    /// the caller (typically a delete) needs a schema-bearing path
+    /// (`create_table` / `create_empty_table`) to materialize the
+    /// dataset.
     async fn ensure_branch_for_existing(&self, table_name: &str) -> Result<String> {
-        if let Some(b) = self.scope.branch_for(table_name) {
-            return Ok(b);
-        }
-        let schema = self
-            .inner
-            .get_table_schema(table_name)
+        self.branch_if_stored(table_name)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("no schema for absent fork table {table_name}"))?;
+            .ok_or_else(|| anyhow::anyhow!("no schema for absent fork table {table_name}"))
+    }
+
+    /// The fork's branch of `table_name`, cut now if the table exists and the
+    /// fork has not branched it; `None` when there is no such table.
+    ///
+    /// Every failure is an error. A write used to take any of them (a schema
+    /// that could not be read, a branch that could not be cut or recorded)
+    /// for `None` and create the table again.
+    async fn branch_if_stored(&self, table_name: &str) -> Result<Option<String>> {
+        if let Some(b) = self.scope.branch_for(table_name) {
+            return Ok(Some(b));
+        }
+        let Some(schema) = self.inner.get_table_schema(table_name).await? else {
+            return Ok(None);
+        };
         self.ensure_branch_for_new(table_name, schema, Vec::new())
             .await
+            .map(Some)
     }
 
     /// Phase 2 Day 10: ensure a branch exists, creating both the
@@ -133,15 +168,39 @@ impl BranchedBackend {
             return Ok(b);
         }
         let branching = self.branching()?;
-        let branch_name = format!("fork_{}_{}", self.scope.fork_id(), table_name);
+        let branch_name = crate::fork::branch_name(&self.scope.fork_id(), table_name);
+        // Until the branch exists and keeps the version read here.
+        let _hold = self.inner.hold_cleanup();
         if branching.table_exists(table_name).await? {
             // No mapping means absent in this fork's snapshot. Create a
             // private empty tip before publishing the mapping, even if main
             // has acquired rows since the fork point.
             let parent_v = branching.current_version(table_name).await?;
-            branching
+            if let Err(first) = branching
                 .create_branch(table_name, &branch_name, parent_v)
-                .await?;
+                .await
+            {
+                // An earlier attempt may have cut the branch and failed to
+                // register it. Creating a branch is not repeatable, so clear
+                // the way; one the registry records is never cleared.
+                let info = self
+                    .scope
+                    .registry()
+                    .get_by_id(self.scope.fork_id())
+                    .await?;
+                if info.datasets.contains_key(table_name) {
+                    return Err(first);
+                }
+                tracing::warn!(
+                    table = table_name,
+                    branch = %branch_name,
+                    "creating a fork's branch failed; clearing it and trying again: {first:#}"
+                );
+                branching.delete_branch(table_name, &branch_name).await?;
+                branching
+                    .create_branch(table_name, &branch_name, parent_v)
+                    .await?;
+            }
             branching
                 .replace_branch_tip(table_name, &branch_name, Vec::new(), schema.clone())
                 .await?;
@@ -247,20 +306,49 @@ impl StorageBackend for BranchedBackend {
         self.inner.check_write_fence()
     }
 
+    /// The commits of the wrapped backend record in the cut. A fork's own
+    /// commits go to its branches, whose versions no cut names.
+    fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
+    }
+
     // ── Reads — branch-aware ─────────────────────────────────────────
 
     async fn scan(&self, request: ScanRequest) -> Result<Vec<RecordBatch>> {
-        if self.scope.branch_for(&request.table_name).is_none() {
+        let Some(branch) = self.scope.branch_for(&request.table_name) else {
             return Ok(Vec::new());
-        }
-        self.inner.scan(self.apply_branch(request)).await
+        };
+        let request = self.apply_branch(request);
+        let branch = request.branch.clone().unwrap_or(branch);
+        self.scan_branch(request, &branch).await
     }
 
     async fn scan_stream(&self, request: ScanRequest) -> Result<RecordBatchStream> {
-        if self.scope.branch_for(&request.table_name).is_none() {
+        let Some(branch) = self.scope.branch_for(&request.table_name) else {
             return Ok(Box::pin(futures::stream::empty()));
-        }
-        self.inner.scan_stream(self.apply_branch(request)).await
+        };
+        let request = self.apply_branch(request);
+        let branch = request.branch.clone().unwrap_or(branch);
+        let read = self.read_of(&request.table_name, &branch);
+        let stream = match self.inner.scan_stream(request).await {
+            Ok(stream) => stream,
+            Err(e) => return Err(read.explain(e).await),
+        };
+        // The files are opened as the stream is read, so most of what is
+        // missing shows in its items.
+        Ok(Box::pin(stream.then(move |batch| {
+            let read = batch.is_err().then(|| read.clone());
+            async move {
+                match (batch, read) {
+                    (Err(e), Some(read)) => Err(read.explain(e).await),
+                    (batch, _) => batch,
+                }
+            }
+        })))
     }
 
     async fn full_text_search_with_unstored(
@@ -275,12 +363,16 @@ impl StorageBackend for BranchedBackend {
         _counters: Option<Arc<crate::runtime::counters::QueryCounters>>,
     ) -> Result<TextSearch> {
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .full_text_search_with_unstored_on_branch(
                     table, &branch, column, query, k, &filter, unstored, analyzer,
                 )
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(TextSearch {
             stored: Vec::new(),
@@ -296,12 +388,12 @@ impl StorageBackend for BranchedBackend {
         // Primary path counts via `Table::count_rows`. Branched count
         // delegates by scanning the branch and summing row counts; the
         // upstream lancedb 0.27.1 doesn't expose branch-aware count.
-        if let Some(_branch) = self.scope.branch_for(table_name) {
-            let mut request = ScanRequest::all(table_name).with_branch(_branch);
+        if let Some(branch) = self.scope.branch_for(table_name) {
+            let mut request = ScanRequest::all(table_name).with_branch(branch.as_str());
             if let Some(f) = filter {
                 request = request.with_filter(f.clone());
             }
-            let batches = self.inner.scan(request).await?;
+            let batches = self.scan_branch(request, &branch).await?;
             Ok(batches.iter().map(|b| b.num_rows()).sum())
         } else {
             Ok(0)
@@ -338,10 +430,14 @@ impl StorageBackend for BranchedBackend {
         // `_deleted = false` guard, and the version HWM pin are all
         // honored — matching the non-branch path's semantics.
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .vector_search_on_branch(table, &branch, column, query, k, metric, &filter, opts)
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(Vec::new())
     }
@@ -389,10 +485,14 @@ impl StorageBackend for BranchedBackend {
         // rows via `base_paths`. The `filter` (M6) is threaded through so
         // the predicate, `_deleted = false`, and the HWM pin are honored.
         if let Some(branch) = self.scope.branch_for(table) {
-            return self
+            let found = self
                 .branching()?
                 .full_text_search_on_branch(table, &branch, column, query, k, &filter)
                 .await;
+            return match found {
+                Ok(found) => Ok(found),
+                Err(e) => Err(self.read_of(table, &branch).explain(e).await),
+            };
         }
         Ok(Vec::new())
     }
@@ -510,9 +610,9 @@ impl StorageBackend for BranchedBackend {
         // primary doesn't have it either, materialize dataset+branch
         // on the fork using the supplied batches as the seed.
         let arrow_schema = batches[0].schema();
-        let branch = match self.ensure_branch_for_existing(table_name).await {
-            Ok(b) => b,
-            Err(_) => {
+        let branch = match self.branch_if_stored(table_name).await? {
+            Some(b) => b,
+            None => {
                 // Dataset doesn't exist on primary either — create it
                 // on the fork via `ensure_branch_for_new`, seeded with
                 // the batches. The branch returned then receives any
@@ -590,9 +690,9 @@ impl StorageBackend for BranchedBackend {
         // If no branch exists, ensure one — branch from primary when
         // possible, otherwise create dataset+branch with the supplied
         // schema.
-        let branch = match self.ensure_branch_for_existing(name).await {
-            Ok(b) => b,
-            Err(_) => {
+        let branch = match self.branch_if_stored(name).await? {
+            Some(b) => b,
+            None => {
                 self.ensure_branch_for_new(name, schema.clone(), Vec::new())
                     .await?
             }
@@ -736,6 +836,10 @@ impl StorageBackend for BranchedBackend {
         self.inner.hold_staged_files(table_name)
     }
 
+    fn hold_cleanup(&self) -> crate::backend::traits::CleanupHold {
+        self.inner.hold_cleanup()
+    }
+
     async fn discard_staged(
         &self,
         table_name: &str,
@@ -764,6 +868,21 @@ impl StorageBackend for BranchedBackend {
 
     async fn rollback_table(&self, _table_name: &str, _target_version: u64) -> Result<()> {
         anyhow::bail!("rollback_table on a forked backend is not supported in Phase 1")
+    }
+
+    /// Nothing to remove: a fork refuses to pin table versions
+    /// (`tag_table_version`), and must not touch primary's pins.
+    async fn delete_table_tag(&self, _table_name: &str, _tag: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// `None`: the versions name primary's tables, not the fork's branches,
+    /// so a pinned fork reads its branches under its version ceiling.
+    fn at_table_versions(
+        &self,
+        _versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        None
     }
 
     // ── Maintenance ──────────────────────────────────────────────────

@@ -128,10 +128,7 @@ impl PhysicalExpr for ReduceExecExpr {
         // for that (`compile_reduce`), and decoding them as any narrower type
         // would coerce them — as the accumulator's type, floats became integers.
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };
@@ -139,9 +136,8 @@ impl PhysicalExpr for ReduceExecExpr {
         // Normalize to LargeList
         let list_array = if let DataType::List(field) = list_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Cast failed: {}", e))
-            })?
+            cast(&list_array, &target_type)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {}", e), e))?
         } else {
             list_array
         };
@@ -176,6 +172,7 @@ impl PhysicalExpr for ReduceExecExpr {
         }
 
         for i in 0..max_len {
+            uni_common::statement_limits::check().map_err(crate::typed_error::df_error)?;
             // Identify active rows (list len > i)
             let mut active_indices_builder =
                 datafusion::arrow::array::UInt32Builder::with_capacity(batch.num_rows());
@@ -200,14 +197,14 @@ impl PhysicalExpr for ReduceExecExpr {
 
             // Construct inner batch for active rows
             // 1. Take outer columns using active_indices
-            let mut inner_columns = Vec::with_capacity(batch.num_columns() + 2);
-            for col in batch.columns() {
-                let taken = datafusion::arrow::compute::take(col, &active_indices, None)?;
-                inner_columns.push(taken);
-            }
+            let mut inner_columns =
+                super::common::repeat_outer_columns(batch, &active_indices, &self.outer_refs)?;
 
             // Construct inner schema with accumulator and variable fields
             let mut inner_fields = batch.schema().fields().to_vec();
+            for name in [&self.accumulator_name, &self.variable_name] {
+                super::common::hide_columns_of(&mut inner_fields, name);
+            }
             let acc_field = Arc::new(Field::new(
                 &self.accumulator_name,
                 current_acc.data_type().clone(),

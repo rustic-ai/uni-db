@@ -6,4 +6,4 @@ The full Rust API reference is generated during site builds. In published docs, 
 /api/rust/uni_db/index.html
 ```
 
-If you are viewing the docs locally, build the site to generate the API reference.
+A local site build does not generate it. To browse it locally, run `cargo doc --no-deps -p uni-db --open` from the repository root.

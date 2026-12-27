@@ -3,7 +3,6 @@
 
 //! uni.algo.degreeCentrality procedure implementation.
 
-use crate::algo::ProjectionBuilder;
 use crate::algo::algorithms::{
     Algorithm, DegreeCentrality, DegreeCentralityConfig, DegreeDirection,
 };
@@ -36,12 +35,12 @@ impl GraphAlgoAdapter for DegreeCentralityAdapter {
         Ok(vid_pair_rows(result.scores))
     }
 
-    fn customize_projection(builder: ProjectionBuilder, args: &[Value]) -> ProjectionBuilder {
+    fn reverse_adjacency(args: &[Value]) -> bool {
         // An unknown spelling used to land here as OUTGOING *and* as
         // include_reverse(false), so a typo'd `direction:'INCOMMING'` reported
         // outgoing degrees; `to_config` now rejects it before the projection is
         // built, and a genuine INCOMING/BOTH still gets the reverse CSR.
-        builder.include_reverse(include_reverse_for(args[0].as_str().unwrap_or("OUTGOING")))
+        include_reverse_for(args.first().and_then(Value::as_str).unwrap_or("OUTGOING"))
     }
 }
 

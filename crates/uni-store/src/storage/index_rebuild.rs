@@ -8,7 +8,7 @@
 
 #[cfg(feature = "lance-backend")]
 use crate::storage::index_manager::IndexManager;
-use crate::storage::index_manager::{IndexRebuildStatus, IndexRebuildTask};
+use crate::storage::index_manager::{IndexKinds, IndexRebuildStatus, IndexRebuildTask};
 use crate::storage::manager::StorageManager;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use uni_common::config::IndexRebuildConfig;
 use uni_common::core::schema::{IndexDefinition, IndexStatus, SchemaManager};
 use uni_common::core::snapshot::SnapshotManifest;
@@ -221,8 +221,13 @@ impl IndexRebuildManager {
             Err(object_store::Error::NotFound { .. }) => {
                 // No persisted state, start fresh
             }
+            // Going on without the queue would drop its rebuilds: the next
+            // `save_state` replaces the file.
             Err(e) => {
-                warn!("Failed to load index rebuild state: {}", e);
+                return Err(anyhow::Error::new(e).context(format!(
+                    "could not read the index rebuild queue `{}`",
+                    self.state_path
+                )));
             }
         }
         Ok(())
@@ -255,7 +260,21 @@ impl IndexRebuildManager {
     /// Returns an error if the task state cannot be persisted; the tasks
     /// stay queued in memory either way.
     pub async fn schedule(&self, labels: Vec<String>) -> Result<Vec<String>> {
-        let task_ids = self.enqueue(labels);
+        self.schedule_kinds(labels, IndexKinds::ALL).await
+    }
+
+    /// [`Self::schedule`], rebuilding only the indexes of `kinds` on each
+    /// label.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::schedule`].
+    pub async fn schedule_kinds(
+        &self,
+        labels: Vec<String>,
+        kinds: IndexKinds,
+    ) -> Result<Vec<String>> {
+        let task_ids = self.enqueue_kinds(labels, kinds);
 
         // Persist state
         self.save_state().await?;
@@ -272,21 +291,34 @@ impl IndexRebuildManager {
     /// Returns the task IDs, reusing an existing pending or in-progress task
     /// for a label that already has one.
     pub fn enqueue(&self, labels: Vec<String>) -> Vec<String> {
+        self.enqueue_kinds(labels, IndexKinds::ALL)
+    }
+
+    /// [`Self::enqueue`], rebuilding only the indexes of `kinds`.
+    ///
+    /// A pending task for the label takes the union of its kinds and
+    /// `kinds`; an in-progress one is reused only when it covers `kinds`.
+    pub fn enqueue_kinds(&self, labels: Vec<String>, kinds: IndexKinds) -> Vec<String> {
         let mut task_ids = Vec::with_capacity(labels.len());
         let now = Utc::now();
 
         {
             let mut tasks = self.tasks.write();
             for label in labels {
-                // Check if there's already a pending/in-progress task for this label
+                // A pending task for this label absorbs these kinds; an
+                // in-progress one serves only if it already covers them.
                 let existing = tasks
-                    .values()
+                    .values_mut()
                     .find(|t| {
                         t.label == label
                             && (t.status == IndexRebuildStatus::Pending
-                                || t.status == IndexRebuildStatus::InProgress)
+                                || (t.status == IndexRebuildStatus::InProgress
+                                    && t.kinds.union(kinds) == t.kinds))
                     })
-                    .map(|t| t.id.clone());
+                    .map(|t| {
+                        t.kinds = t.kinds.union(kinds);
+                        t.id.clone()
+                    });
 
                 if let Some(existing_id) = existing {
                     info!(
@@ -307,6 +339,7 @@ impl IndexRebuildManager {
                     completed_at: None,
                     error: None,
                     retry_count: 0,
+                    kinds,
                 };
                 tasks.insert(task_id.clone(), task);
                 task_ids.push(task_id);
@@ -465,13 +498,13 @@ impl IndexRebuildManager {
             if let Some(task) = pending {
                 task.status = IndexRebuildStatus::InProgress;
                 task.started_at = Some(Utc::now());
-                Some((task.id.clone(), task.label.clone()))
+                Some((task.id.clone(), task.label.clone(), task.kinds))
             } else {
                 None
             }
         };
 
-        let Some((task_id, label)) = task_to_process else {
+        let Some((task_id, label, kinds)) = task_to_process else {
             return;
         };
 
@@ -481,14 +514,14 @@ impl IndexRebuildManager {
         }
 
         info!("Starting index rebuild for label '{}'", label);
-        self.set_index_status_for_label(&label, IndexStatus::Building);
+        self.set_index_status_for_label(&label, kinds, IndexStatus::Building);
 
         // Execute the index rebuild
-        let result = self.execute_rebuild(&label).await;
+        let result = self.execute_rebuild(&label, kinds).await;
 
         match result {
-            Ok(()) => self.handle_rebuild_success(&task_id, &label).await,
-            Err(e) => self.handle_rebuild_failure(&task_id, &label, e),
+            Ok(()) => self.handle_rebuild_success(&task_id, &label, kinds).await,
+            Err(e) => self.handle_rebuild_failure(&task_id, &label, kinds, e),
         }
 
         // Save state and schema after processing
@@ -501,7 +534,7 @@ impl IndexRebuildManager {
     }
 
     /// Handle a successful index rebuild: mark task completed and update index metadata.
-    async fn handle_rebuild_success(&self, task_id: &str, label: &str) {
+    async fn handle_rebuild_success(&self, task_id: &str, label: &str, kinds: IndexKinds) {
         let now = Utc::now();
         let row_count = self.get_label_row_count(label).await;
 
@@ -522,6 +555,7 @@ impl IndexRebuildManager {
         // (#356).
         self.update_index_metadata_for_label_where(
             label,
+            kinds,
             IndexStatus::Online,
             Some(now),
             row_count,
@@ -531,7 +565,13 @@ impl IndexRebuildManager {
 
     /// Handle a failed index rebuild: mark task failed; the worker retries it
     /// after `retry_delay` while attempts remain.
-    fn handle_rebuild_failure(&self, task_id: &str, label: &str, err: anyhow::Error) {
+    fn handle_rebuild_failure(
+        &self,
+        task_id: &str,
+        label: &str,
+        kinds: IndexKinds,
+        err: anyhow::Error,
+    ) {
         let (retry_count, exhausted) = {
             let mut tasks = self.tasks.write();
             if let Some(task) = tasks.get_mut(task_id) {
@@ -550,9 +590,9 @@ impl IndexRebuildManager {
         error!("Index rebuild failed for label '{}': {}", label, err);
 
         if exhausted {
-            self.set_index_status_for_label(label, IndexStatus::Failed);
+            self.set_unbuilt_status_for_label(label, kinds, IndexStatus::Failed);
         } else {
-            self.set_index_status_for_label(label, IndexStatus::Stale);
+            self.set_unbuilt_status_for_label(label, kinds, IndexStatus::Stale);
             info!(
                 "Will retry index rebuild for '{}' after delay (attempt {}/{})",
                 label, retry_count, self.config.max_retries
@@ -560,11 +600,33 @@ impl IndexRebuildManager {
         }
     }
 
-    /// Set the lifecycle status for all indexes on a given label.
-    fn set_index_status_for_label(&self, label: &str, status: IndexStatus) {
+    /// Set the lifecycle status for the indexes of `kinds` on a given label.
+    fn set_index_status_for_label(&self, label: &str, kinds: IndexKinds, status: IndexStatus) {
+        self.set_index_status_where(label, kinds, status, |_| true);
+    }
+
+    /// [`Self::set_index_status_for_label`] after a failed rebuild, for the
+    /// indexes it left unbuilt: one index that fails does not stop the others,
+    /// and those built are `Online` (the rebuild began by setting every one
+    /// `Building`). One that can never be built (`Failed`) stays so.
+    fn set_unbuilt_status_for_label(&self, label: &str, kinds: IndexKinds, status: IndexStatus) {
+        self.set_index_status_where(label, kinds, status, |current| {
+            !matches!(current, IndexStatus::Online | IndexStatus::Failed)
+        });
+    }
+
+    /// Set the status of the indexes of `kinds` on a label whose current status
+    /// `select` accepts.
+    fn set_index_status_where(
+        &self,
+        label: &str,
+        kinds: IndexKinds,
+        status: IndexStatus,
+        select: impl Fn(&IndexStatus) -> bool,
+    ) {
         let schema = self.schema_manager.schema();
         for idx in &schema.indexes {
-            if idx.label() == label {
+            if idx.label() == label && kinds.covers(idx) && select(&idx.metadata().status) {
                 let name = idx.name().to_string();
                 if let Err(e) = self.schema_manager.update_index_metadata(&name, |m| {
                     m.status = status.clone();
@@ -593,6 +655,7 @@ impl IndexRebuildManager {
     fn update_index_metadata_for_label_where(
         &self,
         label: &str,
+        kinds: IndexKinds,
         status: IndexStatus,
         last_built_at: Option<chrono::DateTime<Utc>>,
         row_count: Option<u64>,
@@ -600,7 +663,7 @@ impl IndexRebuildManager {
     ) {
         let schema = self.schema_manager.schema();
         for idx in &schema.indexes {
-            if idx.label() == label && select(&idx.metadata().status) {
+            if idx.label() == label && kinds.covers(idx) && select(&idx.metadata().status) {
                 let name = idx.name().to_string();
                 if let Err(e) = self.schema_manager.update_index_metadata(&name, |m| {
                     m.status = status.clone();
@@ -625,36 +688,47 @@ impl IndexRebuildManager {
         }
     }
 
-    /// Get the current row count for a label from the latest snapshot.
+    /// The label's row count in the latest snapshot; `None` when the snapshot
+    /// has none for it or could not be read (logged). The index is then
+    /// recorded without a count, which leaves its earlier count in place.
     async fn get_label_row_count(&self, label: &str) -> Option<u64> {
-        let manifest = self
-            .storage
-            .snapshot_manager()
-            .load_latest_snapshot()
-            .await
-            .ok()
-            .flatten()?;
+        let manifest = match self.storage.snapshot_manager().load_latest_snapshot().await {
+            Ok(manifest) => manifest?,
+            Err(e) => {
+                tracing::warn!(
+                    label,
+                    error = %e,
+                    "the rebuilt indexes' row count was not updated: the latest snapshot could \
+                     not be read"
+                );
+                return None;
+            }
+        };
         manifest.vertices.get(label).map(|ls| ls.count)
     }
 
     /// Execute the actual index rebuild for a label.
     #[cfg(feature = "lance-backend")]
-    async fn execute_rebuild(&self, label: &str) -> Result<()> {
+    async fn execute_rebuild(&self, label: &str, kinds: IndexKinds) -> Result<()> {
         fail::fail_point!("index_rebuild::execute", |_| Err(anyhow!(
             "injected index rebuild failure"
         )));
         let idx_mgr = IndexManager::new(self.storage.base_path(), self.schema_manager.clone())
             .with_backend(self.storage.head_backend_arc())
             .with_read_cut(std::sync::Arc::clone(self.storage.read_cut()));
-        idx_mgr.rebuild_indexes_for_label(label).await?;
+        let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
         // Every reader reads the rebuilt indexes before the catalog records
-        // them built.
-        self.storage.publish_cut().await
+        // them built. Published also when one of them failed: the others are
+        // built.
+        self.storage.publish_cut().await?;
+        // A vector index the storage engine refuses stays `Stale`; repeating
+        // the label's whole rebuild at once would refuse it again.
+        super::index_manager::first_fault(failed)
     }
 
     /// Execute the actual index rebuild for a label (stub when lance-backend is disabled).
     #[cfg(not(feature = "lance-backend"))]
-    async fn execute_rebuild(&self, _label: &str) -> Result<()> {
+    async fn execute_rebuild(&self, _label: &str, _kinds: IndexKinds) -> Result<()> {
         Err(anyhow!("Index rebuild requires the lance-backend feature"))
     }
 }
@@ -683,6 +757,7 @@ mod tests {
             completed_at: Some(failed_at),
             error: Some("boom".to_string()),
             retry_count,
+            kinds: IndexKinds::ALL,
         };
         let mut tasks: HashMap<String, IndexRebuildTask> = [
             ("retryable".to_string(), task("retryable", 1)),
@@ -728,6 +803,10 @@ mod tests {
             completed_at: None,
             error: None,
             retry_count: 0,
+            kinds: IndexKinds {
+                vector: true,
+                scalar: false,
+            },
         };
 
         let json = serde_json::to_string(&task).unwrap();
@@ -735,20 +814,26 @@ mod tests {
         assert_eq!(parsed.id, task.id);
         assert_eq!(parsed.label, task.label);
         assert_eq!(parsed.status, task.status);
+        assert_eq!(parsed.kinds, task.kinds);
+    }
+
+    /// A task persisted before kinds existed rebuilds every kind.
+    #[test]
+    fn task_without_kinds_rebuilds_every_kind() {
+        let json = r#"{"id":"t","label":"L","status":"Pending",
+            "created_at":"2026-01-01T00:00:00Z","started_at":null,
+            "completed_at":null,"error":null,"retry_count":0}"#;
+        let parsed: IndexRebuildTask = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.kinds, IndexKinds::ALL);
     }
 
     fn make_test_manifest(label: &str, count: u64) -> SnapshotManifest {
         use uni_common::core::snapshot::LabelSnapshot;
 
         let mut manifest = SnapshotManifest::new("test".into(), 1);
-        manifest.vertices.insert(
-            label.to_string(),
-            LabelSnapshot {
-                version: 1,
-                count,
-                lance_version: 0,
-            },
-        );
+        manifest
+            .vertices
+            .insert(label.to_string(), LabelSnapshot { version: 1, count });
         manifest
     }
 

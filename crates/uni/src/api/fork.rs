@@ -58,7 +58,7 @@ impl<'a> ForkBuilder<'a> {
 
     /// Phase 4a: set a wall-clock TTL on the fork. The background
     /// sweeper drops the fork (cascade) once `Utc::now()` passes
-    /// `created_at + ttl`. Override of `UniConfig::fork_default_ttl`
+    /// `created_at + ttl` (never, when that is past the year 9999). Override of `UniConfig::fork_default_ttl`
     /// for this fork only.
     ///
     /// Has no effect when the fork already exists (open-or-create
@@ -88,6 +88,7 @@ impl<'a> ForkBuilder<'a> {
         let _name_guard = name_lock.lock().await;
 
         // Open-or-create dispatch.
+        let mut vertices_at_fork_point = None;
         let info = match registry.get(&self.name).await {
             Ok(existing) => {
                 if self.must_create {
@@ -131,9 +132,20 @@ impl<'a> ForkBuilder<'a> {
                 });
             }
             Err(UniError::ForkNotFound { .. }) => {
+                // Creating a fork branches every table and writes the
+                // catalog: an act on the database as a whole, as a snapshot
+                // is. Opening one needs nothing beyond what is run on it.
+                parent.authorize_action(
+                    uni_query::authz::AuthzVerb::Dbms,
+                    "<create-fork>",
+                    &Default::default(),
+                )?;
                 // Resolve effective TTL: builder override > config default > None.
                 let effective_ttl = self.ttl.or(parent.db.config.fork_default_ttl);
-                create_fork_2pc(parent, &registry, self.name.clone(), effective_ttl).await?
+                let (info, vertices) =
+                    create_fork_2pc(parent, &registry, self.name.clone(), effective_ttl).await?;
+                vertices_at_fork_point = vertices;
+                info
             }
             Err(other) => return Err(other),
         };
@@ -164,8 +176,17 @@ impl<'a> ForkBuilder<'a> {
                 existing
             }
             None => {
-                let (new_inner, recovered_loads, recovered_commits) =
-                    parent.db.at_fork(scope.clone()).await?;
+                let opened = parent
+                    .db
+                    .at_fork(scope.clone(), vertices_at_fork_point)
+                    .await;
+                let (new_inner, recovered_loads, recovered_commits) = match opened {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        let storage = &parent.db.storage;
+                        return Err(super::fork_check::explain_failed_open(&info, storage, e).await);
+                    }
+                };
                 let new_inner = Arc::new(new_inner);
                 parent
                     .db
@@ -181,10 +202,10 @@ impl<'a> ForkBuilder<'a> {
             }
         };
 
-        // Phase 4a: link the new forked session's cancellation to the
-        // parent's so a parent cancel cascades to the child (spec §4.6).
-        let parent_token = parent.cancellation_token();
-        Ok(Session::new_forked(forked_inner_arc, scope, parent_token))
+        // The forked session's cancellation is linked to the parent's, so a
+        // parent cancel cascades to the child, and it acts for the parent's
+        // principal.
+        Ok(Session::new_forked(forked_inner_arc, scope, parent))
     }
 }
 
@@ -307,20 +328,32 @@ fn bulk_publish_wait() -> Duration {
     FORK_BULK_PUBLISH_WAIT
 }
 
+/// When a fork created at `now` with `ttl` expires.
+///
+/// `None`, never, for an end past the year 9999: `now + ttl` panics once it
+/// leaves chrono's range, and no reader of the date (RFC 3339, Python's
+/// `datetime`) can hold a later year.
+fn expiry(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl: Duration,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::Datelike;
+    now.checked_add_signed(chrono::Duration::from_std(ttl).ok()?)
+        .filter(|end| end.year() <= 9999)
+}
+
 async fn create_fork_2pc(
     parent: &Session,
     registry: &Arc<ForkRegistryHandle>,
     name: String,
     ttl: Option<Duration>,
-) -> Result<ForkInfo> {
-    // L6 backstop: every schema label/edge-type name becomes a `vertices_
-    // {label}` / `deltas_…` / `adjacency_…` dataset path and a `fork_{id}_…`
-    // Lance branch name, so a name with a path separator/whitespace/control
-    // char would fail Lance branch creation mid-loop and leave residue.
-    // `add_label`/`add_edge_type` already reject such names, but the
-    // schemaless `get_or_assign_edge_type_id` interning path is infallible
-    // and bypasses that — so re-validate here, before any flush, registry
-    // entry, or branch is created. Fails fast with no residue.
+) -> Result<(ForkInfo, Option<u64>)> {
+    // L6 backstop: every schema label/edge-type name becomes part of the name of
+    // a dataset and of a `fork_{id}_…` Lance branch.
+    // `add_label`/`add_edge_type` already reject a name that cannot be used,
+    // but the schemaless `get_or_assign_edge_type_id` interning path is
+    // infallible and bypasses that — so re-validate here, before any flush,
+    // registry entry, or branch is created. Fails fast with no residue.
     {
         use uni_common::core::schema::SchemaManager;
         let schema = parent.db.schema.schema();
@@ -330,8 +363,9 @@ async fn create_fork_2pc(
         for edge_type in schema.edge_types.keys() {
             SchemaManager::validate_schema_element_name("Edge type", edge_type)?;
         }
-        // Schemaless edge types name `deltas_…` datasets and branches too.
-        for edge_type in schema.schemaless_registry.names() {
+        // Schemaless edge types name `deltas_…` datasets and branches too,
+        // provisional ones included: a running transaction may commit them.
+        for edge_type in schema.schemaless_registry.all_names() {
             SchemaManager::validate_schema_element_name("Edge type", edge_type)?;
         }
     }
@@ -368,6 +402,12 @@ async fn create_fork_2pc(
     // The captured per-dataset versions are passed into
     // `build_datasets_for_fork` so branches are cut at the fork-point
     // version rather than a re-read live tip.
+    // Asked for before the catalog is read, and compared once the Pending entry
+    // below is persisted: a restore in between may bring back a dataset the
+    // list lacks. `Writer::restore_epoch` covers one that has not begun to
+    // replace the state by then.
+    let state = parent.db.storage.store_states().settled().await?;
+    let restore_epoch = parent.db.writer.as_ref().map(|w| w.restore_epoch());
     let candidate_datasets = fork_candidate_dataset_names(&parent.db.schema.schema());
     // For a nested fork, resolve the parent's branch name per dataset so the
     // writer can capture each parent-branch tip under `flush_lock` (the child
@@ -380,9 +420,9 @@ async fn create_fork_2pc(
             .collect(),
         None => BTreeMap::new(),
     };
-    // Read before the capture; compared once the Pending entry below is
-    // persisted (see `Writer::restore_epoch`).
-    let restore_epoch = parent.db.writer.as_ref().map(|w| w.restore_epoch());
+    // From before the versions to branch from are read until the branches keep
+    // them: a version cleanup in between could delete them.
+    let hold = parent.db.storage.backend().hold_cleanup();
     // A bulk load publishes table by table, hidden from the parent's readers
     // by its bulk visibility gate until the last table lands. A fork point
     // captured part way through would cut the branches with only some of the
@@ -464,11 +504,7 @@ async fn create_fork_2pc(
     info.parent_fork_id = parent.fork_scope().map(|s| s.fork_id());
     // Phase 4a: stamp TTL expiry at create time. The sweeper reads
     // `ttl_expires_at` and drops once `Utc::now()` is past it.
-    if let Some(d) = ttl
-        && let Ok(chrono_d) = chrono::Duration::from_std(d)
-    {
-        info.ttl_expires_at = Some(chrono::Utc::now() + chrono_d);
-    }
+    info.ttl_expires_at = ttl.and_then(|ttl| expiry(chrono::Utc::now(), ttl));
 
     // Crash/race seam: the fork point is captured but the fork is not yet
     // registered, so a restore running now cannot see it.
@@ -478,9 +514,10 @@ async fn create_fork_2pc(
     registry.begin_create(info).await?;
     // A restore that started after the capture rewound primary under the
     // fork point just taken, and could not see this fork to refuse. Any
-    // restore starting from here on sees the Pending entry and refuses.
+    // restore starting from here on sees the Pending entry and refuses. The
+    // rename or drop of a property counts as one.
     if let Some(writer) = parent.db.writer.as_ref()
-        && restore_epoch != Some(writer.restore_epoch())
+        && (restore_epoch != Some(writer.restore_epoch()) || state.check().is_err())
     {
         if let Err(rb) = registry.rollback_create(&name).await {
             tracing::warn!("rollback after a racing snapshot restore failed: {rb}");
@@ -488,8 +525,9 @@ async fn create_fork_2pc(
         return Err(UniError::ForkLifecycle {
             name,
             stage: "restore_race",
-            source: "a snapshot restore ran while the fork was being created, so its fork \
-                     point predates the restored state; retry the fork"
+            source: "a snapshot restore, or a rename or drop of a property, ran while the \
+                     fork was being created, so its fork point predates the state served now; \
+                     retry the fork"
                 .into(),
         });
     }
@@ -549,9 +587,29 @@ async fn create_fork_2pc(
         }
     };
 
+    drop(hold);
+
     // Step 4: promote to Active with the full datasets map.
-    let active = registry.finish_create(&name, datasets).await?;
-    Ok(active)
+    match registry.finish_create(&name, datasets.clone()).await {
+        Ok(active) => {
+            let vertices = uni_store::backend::table_names::main_vertex_table_name();
+            let versions = match parent.fork_scope() {
+                Some(_) => &fork_point.parent_branch_versions,
+                None => &fork_point.dataset_versions,
+            };
+            Ok((active, versions.get(vertices).copied()))
+        }
+        Err(e) => {
+            // The entry goes first. The write that failed may have landed, so
+            // until it is known to be gone the stored fork may be Active, and
+            // must keep its branches.
+            match registry.rollback_create(&name).await {
+                Ok(()) => delete_branches(parent, &datasets).await,
+                Err(rb) => tracing::warn!("rollback after a failed registration failed: {rb}"),
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Record every schemaless edge type `schema` has interned in the fork's
@@ -587,6 +645,8 @@ pub(crate) async fn record_fork_schemaless_edge_types(
 pub(crate) fn fork_candidate_dataset_names(
     schema: &uni_common::core::schema::Schema,
 ) -> Vec<String> {
+    use uni_store::backend::table_names;
+
     let mut names: Vec<String> = Vec::new();
 
     // Main label-agnostic tables. `flush_to_l1` always writes here.
@@ -595,30 +655,51 @@ pub(crate) fn fork_candidate_dataset_names(
 
     // Per-label vertex tables.
     for label in schema.labels.keys() {
-        names.push(format!("vertices_{label}"));
+        names.push(table_names::vertex_table_name(label));
     }
 
     // Per-edge-type delta + adjacency tables, for declared and schemaless
     // edge types alike: a schemaless type flushes to `deltas_{type}_*` just
     // as a declared one does. Leaving it out left its tables unbranched, so
     // the fork read primary's live table and saw primary's post-fork edges.
+    // Provisional names included: a transaction running on the parent may
+    // commit edges of one after the fork point, and an unbranched table would
+    // show them to the fork.
     let schemaless = schema
         .schemaless_registry
-        .names()
-        .filter(|name| !schema.edge_types.contains_key(*name));
+        .all_names()
+        .filter(|name| schema.resolve_edge_type(name).is_none());
     for edge_type in schema
         .edge_types
         .keys()
         .map(String::as_str)
         .chain(schemaless)
     {
-        names.push(format!("deltas_{edge_type}_fwd"));
-        names.push(format!("deltas_{edge_type}_bwd"));
-        names.push(format!("adjacency_{edge_type}_fwd"));
-        names.push(format!("adjacency_{edge_type}_bwd"));
+        for direction in ["fwd", "bwd"] {
+            names.push(table_names::delta_table_name(edge_type, direction));
+            names.push(table_names::adjacency_table_name(edge_type, direction));
+        }
     }
 
     names
+}
+
+/// Deletes the branches of a fork that was not created.
+///
+/// One that cannot be deleted is left behind and logged: no fork names it.
+async fn delete_branches(parent: &Session, datasets: &BTreeMap<String, String>) {
+    let Some(branching) = parent.db.storage.backend().branching() else {
+        return;
+    };
+    for (dataset, branch) in datasets {
+        if let Err(e) = branching.delete_branch(dataset, branch).await {
+            tracing::warn!(
+                %dataset,
+                %branch,
+                "deleting a branch after a failed fork creation failed: {e}"
+            );
+        }
+    }
 }
 
 /// Walk the schema's labels and edge types, calling
@@ -684,7 +765,7 @@ async fn build_datasets_for_fork(
                 continue;
             }
 
-            let branch_name = format!("fork_{fork_id}_{dataset_name}");
+            let branch_name = uni_store::fork::branch_name(&fork_id, &dataset_name);
             attempted.push((dataset_name.clone(), branch_name.clone()));
             match parent_scope
                 .as_ref()

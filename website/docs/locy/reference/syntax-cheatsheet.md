@@ -2,7 +2,8 @@
 
 ## Rule
 
-```cypher
+<!-- doc-check: skip reason="rule grammar notation, not a rule" -->
+```locy
 CREATE RULE name [PRIORITY n] AS
 MATCH ...
 [WHERE ...]                         // pre-aggregation filter
@@ -48,7 +49,7 @@ The second `WHERE` (after `FOLD`) filters on aggregated values — equivalent to
 `SUM` and `MSUM` over integers keep the total an exact integer, as Cypher's
 `sum` does: two ledger amounts of `9007199254740992` and `1` fold to
 `9007199254740993`. Should the total leave the 64-bit integer range it
-continues as a float (Neo4j's rule) rather than wrapping or failing, and a
+continues as a float (sum overflow widens) rather than wrapping or failing, and a
 float among the inputs makes the total a float. Over floats the result is a
 float, as before. A group with no non-null input sums to `0` (an integer over
 an integer column, `0.0` over a float column).
@@ -59,7 +60,8 @@ The aggregates marked *unbounded* are monotone but have no top element, so a rec
 
 ## Goal Query
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 QUERY name [WHERE ...] [RETURN [DISTINCT] items [ORDER BY ...] [SKIP n] [LIMIT n]]
 ```
 
@@ -68,40 +70,45 @@ QUERY name [WHERE ...] [RETURN [DISTINCT] items [ORDER BY ...] [SKIP n] [LIMIT n
 
 ## Derive Command
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 DERIVE name [WHERE ...]
 ```
 
+A rule with a `DERIVE` clause writes only when this command names it; defining the rule alone changes nothing.
+
 ## Explain
 
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 EXPLAIN RULE name [WHERE ...]
 ```
 
 ## Assume
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
 ASSUME { <cypher mutations> } THEN { <locy/cypher body> }
 ```
 
 ## Abduce
 
-```cypher
-ABDUCE [NOT] name [WHERE ...] [RETURN ...]
+<!-- doc-check: skip reason="grammar notation, not a query" -->
+```locy
+ABDUCE [NOT] name [WHERE ...]
 ```
 
 ## Neural Predicates
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a model declaration" -->
+```locy
 CREATE MODEL name AS
   INPUT (binding [: Label])
   [FEATURES feature_expr (, feature_expr)*]
   [FEATURES (subject, column) FROM source_rule]
-  OUTPUT (PROB | SCORE | LABEL | VECTOR) result_name
+  OUTPUT (PROB | SCORE) result_name
   USING xervo('provider_alias' [, embedder = 'embed_alias'])
-  [CALIBRATION (platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | dirichlet | conformal | conformal(alpha) | none)]
+  [CALIBRATION (platt_scaling | isotonic_regression | temperature_scaling | beta_calibration | conformal | conformal(alpha) | none)]
   [VERSION 'string']
 
 CALIBRATE model_name ON MATCH pattern [WHERE expr] TARGET expr METHOD calibration_method [HOLDOUT fraction]
@@ -112,8 +119,8 @@ VALIDATE  rule_name  ON MATCH pattern [WHERE expr] TARGET expr METRICS metric (,
 
 ## Modules
 
-<!-- doctest: skip -->
-```cypher
+<!-- doc-check: skip reason="grammar notation, not a program" -->
+```locy
 MODULE my.module                    // qualifies this program's rules: my.module.<rule>
 QUERY my.module.rule_name ...       // short or fully qualified name
 USE shared.rules [{ a, b }]         // import a registered module's rules (all, or the listed ones)

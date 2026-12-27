@@ -92,8 +92,12 @@ pub struct TriggerSubscription {
     /// Optional edge-type allow-list; bare names, with a leading `:`
     /// accepted as for [`Self::labels`].
     pub edge_types: Option<Vec<SmolStr>>,
-    /// Optional property allow-list — for `*Update` events, restrict to
-    /// updates touching these properties.
+    /// Optional property allow-list: an update is delivered only when one of
+    /// these properties has another value than before the transaction.
+    ///
+    /// A null and an absent property are the same, and setting a property to
+    /// the value it has is no change. Creates, deletes and label changes are
+    /// not filtered by it.
     pub properties: Option<Vec<SmolStr>>,
     /// Cypher boolean expression evaluated per event (parsed by host).
     pub predicate_source: Option<String>,
@@ -134,8 +138,11 @@ impl TriggerEventMask {
     pub const EDGE_UPDATE: Self = Self(1 << 4);
     /// Edge deletion.
     pub const EDGE_DELETE: Self = Self(1 << 5);
-    /// Property change (covered by Node/Edge Update — independent bit for
-    /// finer-grained matching).
+    /// Property change, reported as a node or edge update.
+    ///
+    /// No event has this kind of its own, so a subscription to it without
+    /// `NODE_UPDATE` or `EDGE_UPDATE` is refused. To react to some properties
+    /// only, list them in [`TriggerSubscription::properties`].
     pub const PROPERTY_CHANGE: Self = Self(1 << 6);
     /// Label added.
     pub const LABEL_ADDED: Self = Self(1 << 7);
@@ -303,7 +310,14 @@ impl<'a> TriggerContext<'a> {
 /// Batch of mutation events delivered to a trigger.
 ///
 /// The batch's `RecordBatch` schema is host-defined and stable:
-/// `event_kind | vid_or_eid | label | property | old_value | new_value | …`.
+/// `event_kind | vid_or_eid | label | changed_properties | old_value | new_value | …`,
+/// one row per entity and label.
+///
+/// `old_value` and `new_value` hold the entity's properties before and after
+/// the transaction, each as a map in the CypherValue codec
+/// (`uni_common::cypher_value_codec::decode`). `old_value` is null for a
+/// create, `new_value` for a delete, both for a label change.
+/// `changed_properties` lists the names of the properties that differ.
 #[derive(Clone, Debug)]
 pub struct MutationBatch {
     /// The events as a typed columnar batch.

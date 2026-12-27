@@ -30,8 +30,10 @@ pub mod classifier;
 pub mod convert;
 pub mod core;
 pub mod exceptions;
+mod shared;
 pub mod sparse;
 pub mod sync_api;
+pub mod temporal;
 pub mod types;
 
 use pyo3::prelude::*;
@@ -157,6 +159,8 @@ fn _uni_db(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<types::PyForkId>()?;
     m.add_class::<types::PyForkStatus>()?;
     m.add_class::<types::PyForkInfo>()?;
+    m.add_class::<types::PyForkCheck>()?;
+    m.add_class::<types::PyForkTableCheck>()?;
     m.add_class::<builders::PyForkBuilder>()?;
     m.add_class::<builders::PyForkSchemaBuilder>()?;
     m.add_class::<async_api::AsyncForkBuilder>()?;
@@ -240,6 +244,17 @@ fn _uni_db(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // BTIC temporal interval
     m.add_class::<btic::PyBtic>()?;
+
+    // The text of durations, for `uni_db/_temporal.py`
+    // Set, not added: `add_function` would export them with `import *`.
+    m.setattr(
+        "_duration_to_text",
+        wrap_pyfunction!(temporal::duration_to_text, m)?,
+    )?;
+    m.setattr(
+        "_duration_from_text",
+        wrap_pyfunction!(temporal::duration_from_text, m)?,
+    )?;
 
     // Learned-sparse (SPLADE) vector
     m.add_class::<sparse::PySparseVector>()?;

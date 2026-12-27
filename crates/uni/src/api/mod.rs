@@ -39,6 +39,7 @@ pub mod fork_diff {
     pub use uni_fork::types::*;
 }
 pub(crate) mod fork_admin;
+pub(crate) mod fork_check;
 pub(crate) mod fork_maintenance;
 pub mod fork_schema;
 pub mod functions;
@@ -68,10 +69,15 @@ pub mod retry;
 pub mod rule_registry;
 pub mod schema;
 pub mod session;
+pub(crate) mod statement;
+pub(crate) mod statement_hooks;
+pub(crate) mod statement_stack;
 pub mod sync;
 pub mod template;
 pub mod transaction;
+pub(crate) mod tx_gate;
 pub(crate) mod wal_recovery;
+pub use wal_recovery::RecoveryTriggerSkip;
 pub(crate) mod writer_lock;
 /// Trigger dispatch engine — moved to `uni-plugin-host`; re-exported to keep
 /// the `uni_db::api::triggers::*` path stable.
@@ -156,6 +162,12 @@ pub struct UniInner {
     /// the underlying `plugin_registry` is shared too — reloading a
     /// plugin on any session must be observable to siblings.
     pub(crate) plugins: Arc<parking_lot::RwLock<HashMap<uni_plugin::PluginId, UniPluginEntry>>>,
+    /// Install serialization, install order and the built-ins' teardown
+    /// list; shared with derived views like `plugins`.
+    pub(crate) plugin_admin: Arc<plugins::PluginAdmin>,
+    /// Whether this inner owns the plugins: the primary database does, and
+    /// shuts them down at teardown; a fork or snapshot view does not.
+    pub(crate) owns_plugins: bool,
     /// In-memory deferral queue for `TriggerOutcome::Defer` (M11 v1).
     /// Persistent backing is `TODO(M11-persist)`. The background tick
     /// task spawned in `Uni::build` drives this queue; the trigger
@@ -212,6 +224,9 @@ pub struct UniInner {
     pub(crate) total_commits: AtomicU64,
     /// Database-level registry of custom scalar functions.
     pub(crate) custom_functions: Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
+    /// The triggers that did not fire for the commits recovered from the WAL
+    /// at open ([`Uni::recovery_trigger_skips`]).
+    pub(crate) recovery_trigger_skips: parking_lot::Mutex<Vec<RecoveryTriggerSkip>>,
     /// DataFusion `SessionContext` template with all Cypher UDFs
     /// pre-registered. Cloned per query (O(1) Arc bump) when the executor
     /// has no custom UDFs installed, skipping the ~140 µs cost of building
@@ -230,7 +245,7 @@ pub struct UniInner {
     /// after which only per-query fields (transaction_l0, id_reservoir,
     /// custom_functions, cancellation_token) need to be set.
     ///
-    /// Skips ~25 µs/query of `Executor::new` + repeated setter dispatches.
+    /// Skips ~25 µs/query of `Executor::root` + repeated setter dispatches.
     pub(crate) executor_template: Arc<uni_query::Executor>,
     /// Fork registry — persists `catalog/fork_registry.json` and runs
     /// the create/drop 2PC. Built once during `Uni::open` and shared
@@ -275,8 +290,8 @@ pub struct UniInner {
     pub(crate) _temp_dir: Option<Arc<ScratchDir>>,
     /// Transparent plan cache for the transaction write path.
     ///
-    /// Caches the pre-rewrite logical plan keyed by query-text hash + schema
-    /// version, so repeated `Transaction::execute` of the same statement shape
+    /// Caches the pre-rewrite logical plan keyed by query-text hash +
+    /// [`PlanVersion`], so repeated `Transaction::execute` of the same statement shape
     /// (e.g. ingest `UNWIND … CREATE`) skips parse and planning. Shared db-wide
     /// via `Arc`. Forks/snapshots get a fresh empty cache in `derived_clone`
     /// because their storage layout (and thus the fork-fusion rewrite) differs.
@@ -294,6 +309,21 @@ pub struct UniInner {
     /// `index_rebuild_state.json` from its own task map, so two of them
     /// overwrite each other's tasks.
     pub(crate) index_rebuild: tokio::sync::OnceCell<Arc<uni_store::storage::IndexRebuildManager>>,
+}
+
+/// What a cached or prepared plan was made against.
+///
+/// A plan is reused only while this is unchanged. The catalog is not all of it:
+/// a label may since have become a plugin's, which a plan made before would
+/// still write to, and read from the graph. A function may aggregate in one
+/// session only, and sessions share the plan cache of their transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanVersion {
+    schema: u32,
+    /// The revision of the database's plugin registry.
+    plugins: u64,
+    /// The revision of the session's own; 0 without one.
+    session_plugins: u64,
 }
 
 /// Capacity of the transaction-write-path plan cache (entries).
@@ -387,6 +417,32 @@ pub struct DatabaseMetrics {
     /// Bytes held by the storage engine's index cache, bounded by
     /// `UniConfig::lance_index_cache_bytes`. `0` for a backend without one.
     pub storage_index_cache_bytes: u64,
+    /// Bytes of cached adjacency CSRs, leased or not, across this database,
+    /// its forks and its pinned views (they share one budget). At or under
+    /// [`Self::adjacency_cache_max_bytes`] whenever no running query holds a
+    /// CSR; above it only by the CSRs running queries read.
+    pub adjacency_cache_bytes: u64,
+    /// The adjacency cache budget, `UniConfig::cache_size`.
+    pub adjacency_cache_max_bytes: u64,
+    /// Cached CSRs evicted to stay within the budget since the database
+    /// opened.
+    pub adjacency_cache_evictions: u64,
+    /// CSRs built from storage since the database opened (cache misses).
+    /// Rising steadily under a repeated workload means the working set does
+    /// not fit the budget.
+    pub adjacency_cache_warms: u64,
+    /// CSRs built although each alone was larger than the whole budget
+    /// (admitted for the query that needed them, evicted after).
+    pub adjacency_cache_oversize_admissions: u64,
+    /// Estimated bytes of edges held in the in-memory overlay that no
+    /// compaction has folded into a CSR yet. Not charged to the budget.
+    pub adjacency_overlay_bytes: u64,
+    /// Estimated bytes of deleted-edge history kept for pinned readers. Not
+    /// charged to the budget.
+    pub adjacency_shadow_bytes: u64,
+    /// Estimated bytes held by the property cache, bounded by
+    /// `UniConfig::cache_size`.
+    pub property_cache_bytes: u64,
 }
 
 /// Main entry point for Uni embedded database.
@@ -421,7 +477,7 @@ pub struct Uni {
 ///
 /// Populates every session-constant field on `Executor` so each query can
 /// clone this template (cheap Arc bumps + a fresh `warnings` Mutex via the
-/// manual `Clone` impl) instead of running `Executor::new` + six setters.
+/// manual `Clone` impl) instead of running `Executor::root` + six setters.
 #[allow(clippy::too_many_arguments)]
 fn build_executor_template(
     storage: Arc<StorageManager>,
@@ -433,7 +489,7 @@ fn build_executor_template(
     properties: Arc<PropertyManager>,
     df_session_template: Arc<datafusion::execution::context::SessionContext>,
 ) -> Arc<uni_query::Executor> {
-    let mut e = uni_query::Executor::new(storage);
+    let mut e = uni_query::Executor::root(storage);
     e.set_config(config);
     e.set_xervo_runtime(xervo_runtime);
     e.set_procedure_registry(procedure_registry);
@@ -517,6 +573,12 @@ impl UniInner {
             .cloned()
     }
 
+    /// What judges the statements of a caller running with `plugins`: the
+    /// policies of the instance registry, over the current catalog.
+    pub(crate) fn judge(&self, plugins: uni_query::PluginContext) -> uni_query::authz::Judge {
+        uni_query::authz::Judge::new(plugins, Some(self.schema.schema()))
+    }
+
     /// Build a [`uni_bulk::BulkBackend`] handle bundle from this inner's
     /// fields for the bulk-write driver (`bulk_writer`/`appender`).
     pub(crate) fn bulk_backend(self: &Arc<Self>) -> uni_bulk::BulkBackend {
@@ -556,6 +618,8 @@ impl UniInner {
             // Weak, like `rebuild_manager`: the backend must not keep the
             // database alive.
             events: Some(Arc::new(bulk_events::DbBulkEventSink::new(self))),
+            // Set by the transaction whose principal the load acts for.
+            authorize: None,
         }
     }
 
@@ -598,6 +662,8 @@ impl UniInner {
             procedure_registry: self.procedure_registry.clone(),
             plugin_registry: self.plugin_registry.clone(),
             plugins: self.plugins.clone(),
+            plugin_admin: Arc::clone(&self.plugin_admin),
+            owns_plugins: false,
             defer_queue: self.defer_queue.clone(),
             ec_queue: self.ec_queue.clone(),
             scheduler_host: Arc::clone(&self.scheduler_host),
@@ -621,6 +687,8 @@ impl UniInner {
             total_queries: AtomicU64::new(0),
             total_commits: AtomicU64::new(0),
             custom_functions: self.custom_functions.clone(),
+            // Recovery runs on the primary only.
+            recovery_trigger_skips: parking_lot::Mutex::new(Vec::new()),
             df_session_template: self.df_session_template.clone(),
             executor_template,
             fork_registry: self.fork_registry.clone(),
@@ -645,6 +713,9 @@ impl UniInner {
     /// Returns a new `UniInner` that is pinned to the specified snapshot state.
     /// The returned instance is read-only.
     pub(crate) async fn at_snapshot(&self, snapshot_id: &str) -> Result<UniInner> {
+        // The view takes the catalog, the tables and the labels one by one.
+        // Checked at the end, so that they are of one state.
+        let state = self.storage.store_states().settled().await?;
         let manifest = self
             .storage
             .snapshot_manager()
@@ -659,9 +730,6 @@ impl UniInner {
         let schema = self
             .schema
             .with_overlay(&uni_common::core::fork::SchemaDelta::empty());
-        schema
-            .distrust_verifications_after(manifest.created_at)
-            .map_err(UniError::Internal)?;
         // An explicit snapshot reads its tables at the versions its restore
         // point tagged; a flush manifest has none and reads the live tables
         // under its version ceiling.
@@ -671,10 +739,23 @@ impl UniInner {
             .load_restore_point(snapshot_id)
             .await
             .map_err(UniError::Internal)?;
+        // Those versions have the columns the catalog named then: a property
+        // renamed, dropped or retyped since is read as it was.
+        let then = restore_point
+            .as_ref()
+            .and_then(|point| point.catalog.as_ref())
+            .and_then(|then| self.schema.schema().as_of(then));
+        if let Some(then) = then {
+            schema.replace_schema(then);
+        }
+        schema
+            .distrust_verifications_after(manifest.created_at)
+            .map_err(UniError::Internal)?;
         let pinned_storage = Arc::new(match &restore_point {
-            Some(point) => self
-                .storage
-                .pinned_at_restore_point(manifest, &point.tables),
+            Some(point) => {
+                self.storage
+                    .pinned_at_restore_point(manifest, &point.tables, Arc::clone(&schema))
+            }
             None => self.storage.pinned(manifest),
         });
         if !pinned_storage.history_is_whole() {
@@ -695,6 +776,7 @@ impl UniInner {
             .rewind_vid_labels_index_to_pin(&self.storage)
             .await
             .map_err(UniError::Internal)?;
+        state.check()?;
 
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             pinned_storage.clone(),
@@ -746,12 +828,17 @@ impl UniInner {
     /// rule registry is a deep clone of primary's so rule registration
     /// on a forked session does not leak to primary.
     ///
+    /// `vertices_at_fork_point` is the version of the parent's main vertex
+    /// table that a fork created just now was branched at, and `None` for one
+    /// that is opened again.
+    ///
     /// Also returns the bulk loads on this fork that recovery completed and
     /// whose events are still to be delivered: hand them to
     /// `bulk_events::deliver_recovered_loads` once the inner is shared.
     pub(crate) async fn at_fork(
         &self,
         scope: Arc<uni_store::fork::ForkScope>,
+        vertices_at_fork_point: Option<u64>,
     ) -> Result<(
         UniInner,
         Vec<uni_bulk::RecoveredLoad>,
@@ -769,6 +856,10 @@ impl UniInner {
         // construction, which matches the spec's fork-point snapshot
         // isolation.
         let merged_schema = self.schema.with_overlay(&scope.overlay());
+        self.plugin_registry.watch_schema(&merged_schema);
+        // A NOT NULL property declared after this fork was created may lack a
+        // value on rows the fork already holds; the view records it nullable.
+        relax_post_fork_not_null(&scope, &merged_schema);
         // A verification of declared endpoints that started after this fork
         // was created never read the fork's base data, so it must not narrow
         // the fork's plans. A nested fork inherits its ancestors' bases too,
@@ -783,6 +874,9 @@ impl UniInner {
         merged_schema
             .distrust_verifications_after(trusted_since)
             .map_err(UniError::Internal)?;
+        if self.is_read_only() {
+            read_post_fork_labels_schemaless(&scope, &merged_schema);
+        }
         let forked_storage = Arc::new(
             self.storage
                 .at_fork_with_schema(scope.clone(), merged_schema.clone()),
@@ -803,6 +897,37 @@ impl UniInner {
         } else {
             Default::default()
         };
+
+        // A fork that is opened again may have been made by an older release or
+        // at another path; one created just now was not. A read-only handle
+        // corrects nothing, and its searches say what does.
+        if vertices_at_fork_point.is_none() {
+            if !self.is_read_only() {
+                fork_check::repair_inherited_indexes(&fork_info, &self.storage).await;
+            }
+            fork_check::warn_of_a_copy(&fork_info, &self.storage).await;
+        }
+
+        // The fork's view of its vertices' labels began as a copy of the
+        // parent's, which has none of the vertices the fork flushed in an
+        // earlier session or that were recovered just now, and has those the
+        // parent wrote since the fork point, under the same ids. The copy was
+        // taken above, and a flush or a load commits before it changes the
+        // parent's, so if the parent's table is still where the fork branched
+        // off the copy is what the fork holds.
+        let as_branched = vertices_at_fork_point.is_some()
+            && self
+                .storage
+                .main_vertex_version()
+                .await
+                .map_err(UniError::Internal)?
+                == vertices_at_fork_point;
+        if !as_branched {
+            forked_storage
+                .follow_fork_point(&self.storage)
+                .await
+                .map_err(UniError::Internal)?;
+        }
 
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             forked_storage.clone(),
@@ -864,6 +989,14 @@ impl UniInner {
                 .set_xervo_runtime(runtime.clone())
                 .map_err(UniError::Internal)?;
         }
+        forked_writer
+            .set_generated_columns(Arc::new(
+                uni_query::query::generated_columns::GeneratedColumnEvaluator::new(
+                    Arc::clone(&self.plugin_registry),
+                    Arc::clone(&self.custom_functions),
+                ),
+            ))
+            .map_err(UniError::Internal)?;
 
         // Phase 2 Day 6: replay any persisted WAL entries for this
         // fork into the freshly-built L0. Without this, a process
@@ -889,10 +1022,17 @@ impl UniInner {
             &forked_storage,
             &prop_manager,
             &self.plugin_registry,
+            &self.custom_functions,
             fork_wal_hwm,
-            true,
+            // A read-only handle announces nothing, as on the primary.
+            !self.is_read_only(),
         )
         .await?;
+        if replayed > 0 {
+            // As on the primary: the replayed ids may lie above what the
+            // allocator's file and the fork's manifest record.
+            forked_writer_arc.raise_id_floor_from_l0().await;
+        }
         // Replay re-resolves edge types by name and may intern a schemaless
         // one the overlay never recorded (a crash between the commit and its
         // overlay write). Record it now, before a flush can move its edges
@@ -900,6 +1040,17 @@ impl UniInner {
         // read-only database (no primary writer), which persists nothing.
         if !self.is_read_only() {
             crate::api::fork::record_fork_schemaless_edge_types(&scope, &merged_schema)
+                .await
+                .map_err(UniError::Internal)?;
+        }
+        // A label primary declared after this fork was created arrives in the
+        // merged schema, so this view reads it from its label table. But the
+        // fork's rows of it were written while it was schemaless, into the
+        // fork's branch of the main table only: primary's declaration
+        // backfilled primary's label table, never the fork's. Copy them now,
+        // as the declaration would have. See `migrate_post_fork_labels`.
+        if !self.is_read_only() {
+            migrate_post_fork_labels(&scope, &merged_schema, &forked_writer_arc)
                 .await
                 .map_err(UniError::Internal)?;
         }
@@ -917,6 +1068,12 @@ impl UniInner {
         )
         .await
         .map_err(UniError::Internal)?;
+        if !self.is_read_only() {
+            forked_writer_arc
+                .prepare_edge_keys()
+                .await
+                .map_err(UniError::Internal)?;
+        }
         if replayed > 0 {
             tracing::info!(
                 fork_id = %scope.fork_id(),
@@ -949,6 +1106,191 @@ impl UniInner {
             recovered_commits,
         ))
     }
+}
+
+/// Whether the WAL still holds every commit this store ever made: its oldest
+/// segment is LSN 1, the first a fresh log assigns.
+///
+/// Only a published flush truncates the WAL, deleting the segments at or below
+/// its mark, so a store with no manifest whose log still starts at LSN 1 has
+/// lost nothing to truncation. A store whose manifests were lost after a flush
+/// (issue #72) has had its oldest segments truncated and fails this. So does a
+/// fresh store whose very first WAL write failed (that LSN is consumed but no
+/// segment holds it): it is refused as before, conservatively.
+///
+/// # Errors
+///
+/// The WAL could not be listed or read.
+async fn wal_holds_every_commit(wal: &WriteAheadLog) -> Result<bool> {
+    let replay = wal
+        .replay_segments_since(0)
+        .await
+        .map_err(UniError::Internal)?;
+    Ok(replay.segments.first().is_some_and(|s| s.lsn == 1))
+}
+
+/// Labels primary declared after `scope`'s fork was created whose table the
+/// fork has no branch of.
+///
+/// Rows of a schemaless label live only in the main vertex table. Declaring
+/// the label on primary backfills primary's label table (#304) and adds the
+/// label to the schema every fork merges on open, so a reopened fork reads the
+/// label from its label table -- where the fork has no rows: they are in its
+/// branch of the main table, and its label table is unbranched (it reads
+/// empty). A label whose table the fork has a branch of was declared when the
+/// fork's rows of it were flushed, or was backfilled already.
+///
+/// Only labels created after the fork are considered, so an open does not
+/// scan the main table for every declared label. A catalog saved before
+/// labels carried `created_at` loads them as created now, which only costs
+/// an idempotent backfill.
+fn labels_awaiting_fork_backfill(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::Schema,
+) -> Vec<String> {
+    let created = scope.fork_info().created_at;
+    schema
+        .labels
+        .iter()
+        .filter(|(_, meta)| {
+            matches!(
+                meta.state,
+                uni_common::core::schema::SchemaElementState::Active
+            ) && meta.created_at >= created
+        })
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            scope
+                .branch_for(&uni_store::backend::table_names::vertex_table_name(name))
+                .is_none()
+        })
+        .collect()
+}
+
+/// Backfill a writable fork's label tables for the labels
+/// [`labels_awaiting_fork_backfill`] names.
+///
+/// Copies the fork's rows from its fused view of the main table into its
+/// branch of the label table, exactly as the declaration does on primary.
+/// The backfill is idempotent and appends only, so it is fork-safe: the
+/// writes land on a private branch tip (`BranchedBackend::ensure_branch_for_new`
+/// starts it empty even though primary's table already has rows), never on
+/// main, so no primary row written after the fork point leaks in.
+///
+/// # Errors
+///
+/// Propagates the backfill's failures.
+async fn migrate_post_fork_labels(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+    writer: &uni_store::runtime::writer::Writer,
+) -> anyhow::Result<()> {
+    for label in labels_awaiting_fork_backfill(scope, &schema.schema()) {
+        let copied = writer.backfill_declared_label(&label).await?;
+        if copied > 0 {
+            tracing::info!(
+                fork_id = %scope.fork_id(),
+                label,
+                copied,
+                "backfilled a fork's rows of a label primary declared after the fork"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Record nullable, in a fork's merged view, every `NOT NULL` property its
+/// parent declared after the fork was created.
+///
+/// Primary stores a `NOT NULL` declared over its own populated label or edge
+/// type nullable (`StorageManager::new_property_nullability`), but it counts
+/// only its own rows: a fork holding rows of the entity without the value
+/// (schemaless rows written before the declaration, flushed or still in the
+/// fork's WAL) saw the declaration as `NOT NULL`, and its next flush failed on
+/// the non-nullable column, for good. The fork's view, never saved, holds the
+/// property nullable instead.
+///
+/// The fork's own writes are not held to it either (`required_for_writes` is
+/// cleared in the view), unlike primary's writes after a populated
+/// declaration: the fork did not declare it, it was created under a schema
+/// without it, and its rows of the entity written before the declaration
+/// (which primary cannot count) are indistinguishable from those written
+/// after. The constraint binds where the parent's data is written: promoting
+/// such a row to primary is refused by primary's own check. A `NOT NULL`
+/// primary declared before the fork was created is inherited and enforced on
+/// the fork's writes. A property the fork
+/// declared itself (`SchemaDelta::added_properties`) keeps its declaration:
+/// the fork's own populated check applied to it. "After the fork" is
+/// `PropertyMeta::added_in` at or above `ForkInfo::schema_version_at_creation`
+/// (`added_in` is the version before the declaring DDL's bump).
+fn relax_post_fork_not_null(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+) {
+    let since = scope.fork_info().schema_version_at_creation;
+    let overlay = scope.overlay();
+    let current = schema.schema();
+    let mut view = (*current).clone();
+    let mut relaxed: Vec<String> = Vec::new();
+    for (entity, props) in &mut view.properties {
+        for (name, meta) in props.iter_mut() {
+            let fork_local = overlay
+                .added_properties
+                .iter()
+                .any(|a| &a.owner == entity && &a.property == name);
+            if meta.required_on_write() && meta.added_in >= since && !fork_local {
+                meta.nullable = true;
+                meta.required_for_writes = false;
+                relaxed.push(format!("{entity}.{name}"));
+            }
+        }
+    }
+    if relaxed.is_empty() {
+        return;
+    }
+    schema.replace_schema(view);
+    tracing::info!(
+        fork_id = %scope.fork_id(),
+        properties = ?relaxed,
+        "fork view records NOT NULL properties declared after the fork as nullable"
+    );
+}
+
+/// Leave the labels [`labels_awaiting_fork_backfill`] names out of a
+/// read-only fork view's schema.
+///
+/// A read-only view writes nothing, so it cannot backfill them; read as
+/// declared, it would find their label tables empty. Left undeclared, they are
+/// read as schemaless labels are -- from the main table and L0, by label name
+/// -- which is where every row this fork has of them is. The schema is the
+/// view's own merged copy, never saved.
+fn read_post_fork_labels_schemaless(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+) {
+    let current = schema.schema();
+    let pending = labels_awaiting_fork_backfill(scope, &current);
+    if pending.is_empty() {
+        return;
+    }
+    let mut view = (*current).clone();
+    for label in &pending {
+        view.labels.remove(label);
+        view.properties.remove(label);
+    }
+    view.indexes
+        .retain(|i| !pending.iter().any(|l| l == i.label()));
+    view.constraints.retain(|c| {
+        !matches!(&c.target,
+            uni_common::core::schema::ConstraintTarget::Label(l) if pending.contains(l))
+    });
+    schema.replace_schema(view);
+    tracing::info!(
+        fork_id = %scope.fork_id(),
+        labels = ?pending,
+        "read-only fork view reads labels primary declared after the fork as schemaless \
+         until a writable open backfills them"
+    );
 }
 
 impl Uni {
@@ -997,8 +1339,8 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// Returns an error if the registration could not be made durable, in
-    /// which case the job runs now but will not survive a restart.
+    /// Returns an error if the schedule could not be made durable. The job is
+    /// not scheduled then; one that already was keeps its schedule.
     pub fn periodic_schedule(
         &self,
         id: uni_plugin::QName,
@@ -1021,9 +1363,8 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// Returns an error if the cancellation could not be made durable, in
-    /// which case the job is cancelled in memory but its persisted row
-    /// survives and it resurrects on the next restart.
+    /// Returns an error if the cancellation could not be made durable. The job
+    /// is still scheduled then, and can be cancelled again.
     pub fn periodic_cancel(&self, id: &uni_plugin::QName) -> Result<bool> {
         // #233 Tier 1: this called the bare `Scheduler`, bypassing the
         // `SchedulerControl` impl that deletes the persisted row — so a
@@ -1059,14 +1400,22 @@ impl Uni {
         UniBuilder::new(uri.into())
     }
 
-    /// Open an existing database at the given path. Fails if it does not exist.
+    /// Open an existing database at the given path or object-store URI.
+    ///
+    /// [`build`](UniBuilder::build) fails with [`UniError::NotFound`] when no
+    /// database is stored there: a missing or empty directory, or an empty
+    /// object-store prefix. Nothing is written in that case.
     pub fn open_existing(uri: impl Into<String>) -> UniBuilder {
         let mut builder = UniBuilder::new(uri.into());
         builder.create_if_missing = false;
         builder
     }
 
-    /// Create a new database at the given path. Fails if it already exists.
+    /// Create a new database at the given path or object-store URI.
+    ///
+    /// [`build`](UniBuilder::build) fails when a database is already stored
+    /// there. An empty directory or prefix is not a database, and a new one
+    /// is created in it.
     pub fn create(uri: impl Into<String>) -> UniBuilder {
         let mut builder = UniBuilder::new(uri.into());
         builder.fail_if_exists = true;
@@ -1131,18 +1480,19 @@ impl Uni {
     ///
     /// # Examples
     ///
-    /// ```ignore
-    /// use uni_plugin::traits::connector::Credentials;
+    /// ```no_run
+    /// # fn demo(db: &uni_db::Uni) -> uni_db::Result<()> {
+    /// use uni_db::Credentials;
     /// let creds = Credentials::Basic {
     ///     username: "alice".into(),
     ///     password: "hunter2".into(),
     /// };
     /// let session = db.session_with_credentials(creds)?;
+    /// # let _ = session;
+    /// # Ok(())
+    /// # }
     /// ```
-    pub fn session_with_credentials(
-        &self,
-        creds: uni_plugin::traits::connector::Credentials,
-    ) -> Result<session::Session> {
+    pub fn session_with_credentials(&self, creds: crate::Credentials) -> Result<session::Session> {
         let scheme = match &creds {
             uni_plugin::traits::connector::Credentials::Basic { .. } => "basic",
             uni_plugin::traits::connector::Credentials::Bearer(_) => "bearer",
@@ -1207,6 +1557,8 @@ impl Uni {
             .backend()
             .cache_usage()
             .unwrap_or_default();
+        let adjacency = self.inner.storage.adjacency_manager();
+        let adjacency_budget = adjacency.budget();
         DatabaseMetrics {
             l0_mutation_count: self.inner.cached_l0_mutation_count.load(Ordering::Relaxed),
             l0_estimated_size_bytes: self.inner.cached_l0_estimated_size.load(Ordering::Relaxed),
@@ -1233,6 +1585,14 @@ impl Uni {
             total_commits: self.inner.total_commits.load(Ordering::Relaxed),
             storage_metadata_cache_bytes: cache_usage.metadata_bytes,
             storage_index_cache_bytes: cache_usage.index_bytes,
+            adjacency_cache_bytes: adjacency_budget.used_bytes() as u64,
+            adjacency_cache_max_bytes: adjacency_budget.max_bytes() as u64,
+            adjacency_cache_evictions: adjacency_budget.evictions(),
+            adjacency_cache_warms: adjacency_budget.warms(),
+            adjacency_cache_oversize_admissions: adjacency_budget.oversize_admissions(),
+            adjacency_overlay_bytes: adjacency.overlay_bytes() as u64,
+            adjacency_shadow_bytes: adjacency.shadow_bytes() as u64,
+            property_cache_bytes: self.inner.properties.cached_bytes() as u64,
         }
     }
 
@@ -1386,12 +1746,23 @@ impl Uni {
     }
 
     /// List all available snapshots.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::Internal`] when the snapshots cannot be listed, or when one
+    /// of them cannot be read: it would otherwise be missing from the list
+    /// with nothing to say so.
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
         let sm = self.inner.storage.snapshot_manager();
         let ids = sm.list_snapshots().await.map_err(UniError::Internal)?;
         let mut manifests = Vec::new();
         for id in ids {
-            if let Ok(m) = sm.load_snapshot(&id).await {
+            // A snapshot deleted since the listing is no longer available.
+            if let Some(m) = sm
+                .load_snapshot_if_present(&id)
+                .await
+                .map_err(UniError::Internal)?
+            {
                 manifests.push(m);
             }
         }
@@ -1406,7 +1777,8 @@ impl Uni {
     /// after it, whether those writes were flushed or not. Writes after the
     /// restore build on the restored state. The schema catalog is restored
     /// too: labels, edge types, properties, indexes and constraints declared,
-    /// dropped, renamed or retyped after the snapshot are back as they were.
+    /// dropped, renamed or retyped after the snapshot are back as they were,
+    /// and so are the values of a property renamed or dropped since.
     /// Background index builds wait for the restore and then run against the
     /// restored store.
     ///
@@ -1416,12 +1788,25 @@ impl Uni {
     /// [`UniError::SnapshotNotFound`] for an unknown id;
     /// [`UniError::RestoreBlockedByForks`] while the database has forks (a
     /// restore does not rewind fork branches, so drop them first);
+    /// [`UniError::RestoreBlocked`] while a transaction is open or a bulk load
+    /// is publishing;
     /// [`UniError::Internal`] when the snapshot was not taken by
     /// `create_snapshot` (a manifest written by an ordinary flush has no
     /// restore point) or was taken before restore points recorded the
-    /// catalog, while a transaction is open or a bulk load is publishing, or
-    /// when a step fails. A failure after the rewind started is completed by
-    /// the next open.
+    /// catalog, or when a step fails. A failure after the rewind started is
+    /// completed by the next open; until then this handle refuses reads and
+    /// writes with [`UniError::WriterFenced`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future before the restore replaces anything leaves
+    /// everything as it was. From there on the restore goes on to its end in the
+    /// background, and [`Self::shutdown`] waits for it.
+    ///
+    /// What runs meanwhile sees one state or the other: a statement, a
+    /// transaction or a schema change that begins while the state is replaced
+    /// waits, and a statement, transaction or bulk load that began before ends
+    /// with [`UniError::StoreRestored`].
     pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<()> {
         let writer = self
             .inner
@@ -1491,6 +1876,24 @@ impl Uni {
     /// Access custom Cypher function management.
     pub fn functions(&self) -> functions::Functions<'_> {
         functions::Functions { inner: &self.inner }
+    }
+
+    /// The triggers that did not fire for the commits this open recovered
+    /// (from the write-ahead log, or a bulk load the crash interrupted, which
+    /// counts as one commit), and why.
+    ///
+    /// The open announces the commits a crashed process made durable but
+    /// never announced, and fires their after-commit triggers. A trigger
+    /// whose `WHEN` predicate does not compile then (it calls a custom
+    /// function registered on the handle after the open, or a plugin function
+    /// loaded after it) cannot be routed: it does not fire for those commits,
+    /// while every other trigger does. Each such trigger is listed here, with
+    /// its compile error and the number of recovered commits it missed, and
+    /// logged at error level. Register the functions a predicate calls on the
+    /// builder ([`UniBuilder::function`]) so they exist during recovery.
+    #[must_use]
+    pub fn recovery_trigger_skips(&self) -> Vec<RecoveryTriggerSkip> {
+        self.inner.recovery_trigger_skips.lock().clone()
     }
 
     /// Shutdown the database gracefully, flushing pending data and stopping background tasks.
@@ -1595,6 +1998,10 @@ impl Uni {
             .shutdown_async()
             .await
             .map_err(UniError::Internal);
+
+        // Background work that may call plugin code has stopped: shut the
+        // plugins down, newest first (idempotent; `Drop` finds none left).
+        self.inner.shutdown_plugins();
 
         // Every task has stopped (or failed to): give the store up for the
         // next writer either way. Keeping the lease would only block the
@@ -1993,6 +2400,9 @@ impl Drop for UniInner {
         // derived from this one (a nested fork) are left alone, and the tasks
         // stay tracked by the root handle, whose shutdown still waits for them.
         self.shutdown_handle.release();
+        // The last handle to the primary database is gone: shut its plugins
+        // down (a no-op after `Uni::shutdown`, and on a fork or snapshot view).
+        self.shutdown_plugins();
         // Releasing the `Arc` is the whole teardown: `ScratchDir::drop` removes
         // the directory once no background task still holds a claim.
         drop(self._temp_dir.take());
@@ -2022,6 +2432,8 @@ pub struct UniBuilder {
     /// When true, persisted Locy rules that no longer compile are skipped
     /// (with a warning) on open instead of failing the open.
     skip_invalid_locy_rules: bool,
+    /// Custom functions registered before the open ([`Self::function`]).
+    functions: Vec<(String, uni_query::CustomScalarFn)>,
 }
 
 impl UniBuilder {
@@ -2044,7 +2456,28 @@ impl UniBuilder {
             plugin_trust: Arc::new(plugin_trust::PluginTrustConfig::default()),
             temp_dir: None,
             skip_invalid_locy_rules: false,
+            functions: Vec::new(),
         }
+    }
+
+    /// Registers a custom Cypher scalar function before the database opens.
+    ///
+    /// The same registration as `db.functions().register(name, func)`, made
+    /// before anything the open runs compiles a function call: the open
+    /// replays the write-ahead log and announces the commits a crashed
+    /// process never announced, firing the after-commit triggers whose
+    /// predicates match them, and reactivates the declared triggers. A
+    /// trigger predicate that calls a custom function compiles there only if
+    /// the function is registered here; one registered on the open handle
+    /// comes too late for those commits, and the trigger does not fire for
+    /// them (the open logs each such trigger and reports it in
+    /// `Uni::recovery_trigger_skips`).
+    pub fn function<F>(mut self, name: &str, func: F) -> Self
+    where
+        F: Fn(&[uni_common::Value]) -> Result<uni_common::Value> + Send + Sync + 'static,
+    {
+        self.functions.push((name.to_owned(), Arc::new(func)));
+        self
     }
 
     /// Skips persisted Locy rules that no longer compile, instead of failing.
@@ -2059,7 +2492,17 @@ impl UniBuilder {
         self
     }
 
-    /// Load schema from JSON file on initialization.
+    /// Declares the schema in a JSON file when the database opens.
+    ///
+    /// The file has the catalog's own form (`catalog/schema.json`) and is
+    /// applied as [`Uni::load_schema`] applies it, after the store is open:
+    /// labels, edge types, properties and indexes it adds are declared, and
+    /// existing ones must match. The file is decoded strictly: a key the
+    /// schema format does not have is refused, naming its path.
+    ///
+    /// [`build`](Self::build) fails when the file cannot be read or decoded,
+    /// when a declaration it makes is refused, and on a
+    /// [`read_only`](Self::read_only) handle, which declares nothing.
     pub fn schema_file(mut self, path: impl AsRef<Path>) -> Self {
         self.schema_file = Some(path.as_ref().to_path_buf());
         self
@@ -2222,19 +2665,58 @@ impl UniBuilder {
     }
 
     /// [`build`](Self::build), reporting the store hold it takes in `taken`.
-    async fn build_holding(
-        mut self,
-        taken: &mut Option<Arc<writer_lock::WriterHold>>,
-    ) -> Result<Uni> {
-        self.config.warn_deprecated_options();
-        let uri = self.uri.clone();
+    async fn build_holding(self, taken: &mut Option<Arc<writer_lock::WriterHold>>) -> Result<Uni> {
+        // Every builder input is named here, so a new one cannot be added
+        // without deciding where it is read (`consumed-inputs` rule).
+        let UniBuilder {
+            uri,
+            config,
+            schema_file,
+            xervo_catalog,
+            prebuilt_xervo_runtime,
+            hybrid_remote_url,
+            cloud_config,
+            storage_options,
+            create_if_missing,
+            fail_if_exists,
+            read_only,
+            set_aside_stale_wal,
+            write_lease,
+            plugin_trust,
+            temp_dir,
+            skip_invalid_locy_rules,
+            functions,
+        } = self;
+        config.warn_deprecated_options();
+        if let Some((arg, message)) = config.unsupported_option() {
+            return Err(UniError::InvalidArgument {
+                arg: arg.to_string(),
+                message,
+            });
+        }
+        // Load the schema file before anything writes: a file that cannot be
+        // read or decoded fails the open, and a read-only handle cannot take
+        // one at all.
+        let schema_file = match schema_file {
+            None => None,
+            Some(path) if read_only => {
+                return Err(UniError::InvalidArgument {
+                    arg: "schema_file".to_string(),
+                    message: format!(
+                        "{} cannot be loaded by a read-only handle, which declares nothing; \
+                         open the database writable to load it, or drop `.schema_file(..)`",
+                        path.display()
+                    ),
+                });
+            }
+            Some(path) => Some(schema::read_schema_file(&path).await?),
+        };
         // Share one guard between `UniInner` and every background task that can
         // write into the scratch directory, so removal is ordered after the
         // last writer rather than racing it. See `ScratchDir` (issue #167).
-        let scratch_dir: Option<Arc<ScratchDir>> =
-            self.temp_dir.take().map(|d| Arc::new(ScratchDir::new(d)));
+        let scratch_dir: Option<Arc<ScratchDir>> = temp_dir.map(|d| Arc::new(ScratchDir::new(d)));
         let primary_is_url = uri.contains("://");
-        let is_hybrid = self.hybrid_remote_url.is_some();
+        let is_hybrid = hybrid_remote_url.is_some();
 
         if is_hybrid && primary_is_url {
             return Err(UniError::Internal(anyhow::anyhow!(
@@ -2244,17 +2726,12 @@ impl UniBuilder {
         }
 
         // The local directory, for a local store or a hybrid store's WAL and
-        // ID allocator.
+        // ID allocator. Whether a database is there is asked of the store
+        // below, for local and object stores alike; a directory that exists
+        // may be empty, and an object store has no directory to test.
         let ensure_dir = |path: &Path| -> Result<()> {
-            if path.exists() {
-                if self.fail_if_exists {
-                    return Err(UniError::Internal(anyhow::anyhow!(
-                        "Database already exists at {}",
-                        path.display()
-                    )));
-                }
-            } else {
-                if !self.create_if_missing {
+            if !path.exists() {
+                if !create_if_missing {
                     return Err(UniError::NotFound {
                         path: path.to_path_buf(),
                     });
@@ -2272,21 +2749,24 @@ impl UniBuilder {
                 .ok_or_else(|| UniError::Internal(anyhow::anyhow!("Invalid file URI: {}", uri)))?;
             ensure_dir(&path)?;
         }
+        // What a hybrid store keeps locally, by its real path. That of any other
+        // local store comes from its location below; `uri` stays as it was given.
+        let hybrid_dir: Option<PathBuf> = is_hybrid
+            .then(|| uni_store::location::real_dir(Path::new(&uri)))
+            .transpose()
+            .map_err(UniError::Internal)?;
 
         // One resolved location for everything but a hybrid store's WAL and
         // ID allocator: the data root `R`, its option map, and the store
         // handles both object-store clients are built from.
         let location_spec = uni_store::location::LocationSpec {
-            uri: self
-                .hybrid_remote_url
-                .clone()
-                .unwrap_or_else(|| uri.clone()),
-            cloud: self.cloud_config.clone(),
-            options: self.storage_options.clone(),
+            uri: hybrid_remote_url.clone().unwrap_or_else(|| uri.clone()),
+            cloud: cloud_config.clone(),
+            options: storage_options.clone(),
         };
         let location = uni_store::location::StoreLocation::resolve_from_env(
             &location_spec,
-            &self.config.object_store,
+            &config.object_store,
         )
         .await
         .map_err(UniError::Internal)?;
@@ -2302,11 +2782,32 @@ impl UniBuilder {
             )));
         }
 
+        // `Uni::create` / `Uni::open_existing`: is a database stored here?
+        // Asked before anything writes, so a refused open leaves no trace.
+        if fail_if_exists || !create_if_missing {
+            let exists = location
+                .holds_database()
+                .await
+                .map_err(UniError::Internal)?;
+            if exists && fail_if_exists {
+                return Err(UniError::Internal(anyhow::anyhow!(
+                    "Database already exists at {}; open it with Uni::open or \
+                     Uni::open_existing, or create the new database elsewhere",
+                    location.root_uri()
+                )));
+            }
+            if !exists && !create_if_missing {
+                return Err(UniError::NotFound {
+                    path: PathBuf::from(location.root_uri()),
+                });
+            }
+        }
+
         // Decide the layout before anything writes.
         let (layout, record_layout) =
             match location.probe_layout().await.map_err(UniError::Internal)? {
                 uni_store::location::LayoutProbe::Recorded(layout) => (layout, false),
-                uni_store::location::LayoutProbe::Inferred(layout) => (layout, !self.read_only),
+                uni_store::location::LayoutProbe::Inferred(layout) => (layout, !read_only),
                 uni_store::location::LayoutProbe::LegacyPrefixed { root_files } => {
                     return Err(UniError::Internal(anyhow::anyhow!(
                         "The store at {root} looks like one written by uni-db 5.3.0 or older, \
@@ -2327,20 +2828,20 @@ impl UniBuilder {
         // before the first write. Read-only handles take neither, and their
         // fence starts tripped: storage, the fork registry and every Lance
         // commit refuse a write through them.
-        let fence = if self.read_only {
+        let fence = if read_only {
             uni_store::lease::WriteFence::read_only()
         } else {
             uni_store::lease::WriteFence::new()
         };
-        let mut write_lease = self.write_lease.take();
-        let writer_hold = if self.read_only {
+        let mut write_lease = write_lease;
+        let writer_hold = if read_only {
             None
         } else {
-            let lease_cfg = &self.config.writer_lease;
+            let lease_cfg = &config.writer_lease;
             writer_lock::acquire(
                 &mut write_lease,
                 &location,
-                is_hybrid.then(|| Path::new(&uri)),
+                hybrid_dir.as_deref(),
                 uni_store::lease::LeaseSettings {
                     ttl: lease_cfg.ttl,
                     renew_interval: lease_cfg.renew_interval,
@@ -2361,19 +2862,16 @@ impl UniBuilder {
 
         let data_store = location.meta_store();
         // The store the WAL and ID allocator use, when it is not `data_store`.
-        let local_store_opt: Option<Arc<dyn ObjectStore>> = if is_hybrid {
-            Some(Arc::new(
-                LocalFileSystem::new_with_prefix(&uri).map_err(|e| UniError::Io(e.into()))?,
-            ))
-        } else {
-            None
+        let local_store_opt: Option<Arc<dyn ObjectStore>> = match &hybrid_dir {
+            Some(dir) => Some(Arc::new(
+                LocalFileSystem::new_with_prefix(dir).map_err(|e| UniError::Io(e.into()))?,
+            )),
+            None => None,
         };
         // The local directory those live in, when there is one.
-        let wal_fs_root: Option<PathBuf> = if is_hybrid {
-            Some(PathBuf::from(&uri))
-        } else {
-            location.fs_root().map(Path::to_path_buf)
-        };
+        let wal_fs_root: Option<PathBuf> = hybrid_dir
+            .clone()
+            .or_else(|| location.fs_root().map(Path::to_path_buf));
 
         // Canonical schema location in metadata catalog.
         let schema_obj_path = object_store::path::Path::from("catalog/schema.json");
@@ -2390,7 +2888,7 @@ impl UniBuilder {
         };
         // A read-only open writes nothing: it reads the legacy file in place.
         let mut schema_load_path = schema_obj_path.clone();
-        if !has_catalog_schema && self.read_only {
+        if !has_catalog_schema && read_only {
             match data_store.head(&legacy_schema_obj_path).await {
                 Ok(_) => schema_load_path = legacy_schema_obj_path.clone(),
                 Err(object_store::Error::NotFound { .. }) => {}
@@ -2433,7 +2931,7 @@ impl UniBuilder {
         // The primary catalog (schema, Locy rules) is written only by a
         // handle that holds the store: a read-only handle's gate is closed
         // from the start, a writer's closes with its fence.
-        let catalog_gate = if self.read_only {
+        let catalog_gate = if read_only {
             let closed = uni_store::lease::WriteFence::new();
             closed.trip("the handle is read-only");
             closed
@@ -2459,33 +2957,57 @@ impl UniBuilder {
         // provider set that governs `PropertyManager`. Behavior-preserving
         // when no `CrdtKindProvider` is registered (native `try_merge`).
         let plugin_registry = Arc::new(uni_plugin::PluginRegistry::new());
+        // A name is the graph's or a plugin's, never both: each asks the other
+        // before it takes one.
+        let claims = Arc::downgrade(&plugin_registry);
+        schema_manager.set_name_claims(claims);
+        plugin_registry.watch_schema(&schema_manager);
         // M11 A.2: pass the data directory so `SystemLabelPersistence`
         // can be wired as the meta-plugin persistence backend. Remote /
         // object-store URIs (those containing "://") have no local
         // sidecar root — for those, persistence falls back to
         // `NullPersistence`.
         let persistence_data_path: Option<std::path::PathBuf> = wal_fs_root.clone();
-        let custom_persistence_sink =
-            register_builtin_plugins(&plugin_registry, persistence_data_path.as_deref()).expect(
-                "BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry",
-            );
+        // The `db.functions()` registry, shared by the query executors and
+        // by every trigger-predicate compile (declaration and commit).
+        // Functions registered on the builder are in place before WAL
+        // recovery and declared-trigger reactivation compile any predicate.
+        let custom_functions = Arc::new(std::sync::RwLock::new({
+            let mut registry = uni_query::CustomFunctionRegistry::new();
+            for (name, func) in functions {
+                registry.register(name, func);
+            }
+            registry
+        }));
+        let builtin_install = register_builtin_plugins(
+            &plugin_registry,
+            persistence_data_path.as_deref(),
+            &custom_functions,
+        )
+        .expect("BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry");
+        let custom_persistence_sink = builtin_install.cypher_sink;
+        let builtin_plugins = builtin_install.plugins;
 
         // Load and recompile persisted Locy rules (catalog/locy_rules.json).
         // A missing file yields an empty registry; a rule that no longer
         // compiles fails the open unless `skip_invalid_locy_rules` is set.
         let locy_rules_obj_path = object_store::path::Path::from("catalog/locy_rules.json");
-        let persisted_locy_sources =
-            locy_rule_catalog::LocyRulePersister::load(data_store.clone(), &locy_rules_obj_path)
-                .await?;
+        let (locy_rule_persister, persisted_locy_sources) =
+            locy_rule_catalog::LocyRulePersister::load(
+                data_store.clone(),
+                locy_rules_obj_path,
+                Arc::clone(&catalog_gate),
+            )
+            .await?;
         let loaded_locy_registry = impl_locy::build_locy_registry_from_persisted(
             &persisted_locy_sources,
-            self.skip_invalid_locy_rules,
-            &plugin_registry,
+            skip_invalid_locy_rules,
+            &uni_query::PluginContext {
+                instance: Some(Arc::clone(&plugin_registry)),
+                ..Default::default()
+            },
         )?;
-        let locy_rule_persister = Arc::new(
-            locy_rule_catalog::LocyRulePersister::new(data_store.clone(), locy_rules_obj_path)
-                .with_fence(Arc::clone(&catalog_gate)),
-        );
+        let locy_rule_persister = Arc::new(locy_rule_persister);
 
         // Declarations (and the restore and recovery paths that redo their
         // storage half on open) judge the values a property already holds by
@@ -2498,8 +3020,8 @@ impl UniBuilder {
             &location,
             layout,
             schema_manager.clone(),
-            self.config.clone(),
-            self.read_only,
+            config.clone(),
+            read_only,
         )
         .await
         .map_err(UniError::Internal)?;
@@ -2518,7 +3040,7 @@ impl UniBuilder {
         // Confined to this case because revalidation costs a Lance manifest
         // read per source table per query (~0.9ms on a small traversal), and
         // the writer-owning handle provably does not need it. Issue #168.
-        storage.set_requires_adjacency_revalidation(self.read_only);
+        storage.set_requires_adjacency_revalidation(read_only);
 
         let storage = Arc::new(storage);
 
@@ -2526,11 +3048,43 @@ impl UniBuilder {
         // compaction pass (a `current_thread` runtime cannot join it on drop).
         // Its table overwrites would discard this handle's first writes, so a
         // writable open waits it out. A no-op when nothing holds the lock.
-        if !self.read_only {
+        if !read_only {
             storage
                 .wait_for_foreign_compaction(FOREIGN_COMPACTION_WAIT)
                 .await
                 .map_err(UniError::Internal)?;
+        }
+
+        // The fork registry, from the metadata store (the same store the
+        // snapshot manager uses).
+        let fork_registry = Arc::new(
+            uni_store::fork::ForkRegistryHandle::load(data_store.clone())
+                .await
+                .map_err(|e| match e {
+                    UniError::Internal(inner) => UniError::Internal(inner),
+                    other => UniError::Internal(anyhow::anyhow!(other.to_string())),
+                })?,
+        );
+        fork_registry.set_write_fence(Arc::clone(&fence));
+        // Before anything below can clean up old versions, compaction first of
+        // all: forks made by earlier releases need their fork points pinned.
+        if !read_only && !fork_registry.snapshot().await.fork_points_pinned {
+            let head = storage.head_backend();
+            match (head.table_names().await, head.branching()) {
+                (Ok(tables), Some(branching)) => {
+                    uni_store::fork::recovery::pin_fork_points(
+                        &fork_registry,
+                        &tables,
+                        branching.as_ref(),
+                    )
+                    .await;
+                }
+                (Err(e), Some(_)) => tracing::warn!(
+                    "the tables of the store could not be listed to protect its forks against \
+                     version cleanup; the next open tries again: {e:#}"
+                ),
+                (_, None) => {}
+            }
         }
 
         // Create shutdown handle
@@ -2538,7 +3092,7 @@ impl UniBuilder {
 
         // Start background compaction with shutdown signal
         // Compaction rewrites tables: the writer's job, never a reader's.
-        if !self.read_only {
+        if !read_only {
             let compaction_handle = storage
                 .clone()
                 .start_background_compaction(shutdown_handle.subscribe());
@@ -2549,13 +3103,14 @@ impl UniBuilder {
             );
         }
 
-        // Initialize property manager
-        let prop_cache_capacity = self.config.cache_size / 1024;
-
+        // Initialize property manager. Its cache is bounded by `cache_size`
+        // bytes of (estimated) property values; it used to be bounded by
+        // `cache_size / 1024` entries, which let large values (vectors) retain
+        // several times the configured size.
         let prop_manager = Arc::new(PropertyManager::with_plugin_registry(
             storage.clone(),
             schema_manager.clone(),
-            prop_cache_capacity,
+            config.cache_size,
             plugin_registry.clone(),
         ));
 
@@ -2580,13 +3135,19 @@ impl UniBuilder {
         // cut). A writable handle records its commits from here, so a
         // manifest a recovery below saves names every table.
         storage
-            .begin_read_cut(!self.read_only)
+            .begin_read_cut(!read_only)
             .await
             .map_err(UniError::Internal)?;
-        if !self.read_only {
+        if !read_only {
             schema_manager.set_catalog_publisher(storage.catalog_publisher());
         }
-        let recovered_loads = if self.read_only {
+        // Before anything reads rows by the names in the catalog, a recovery
+        // below included: the rename or drop of a property may be in the
+        // tables and not in the catalog yet.
+        uni_store::storage::property_change::recover_interrupted_change(&storage, !read_only)
+            .await
+            .map_err(UniError::Internal)?;
+        let recovered_loads = if read_only {
             Vec::new()
         } else {
             uni_bulk::recover_interrupted_bulk_load(&storage)
@@ -2596,7 +3157,7 @@ impl UniBuilder {
         // A snapshot restore cut short rewinds the rest of the store and
         // publishes its manifest, so it too runs before the latest snapshot is
         // read.
-        if !self.read_only {
+        if !read_only {
             uni_store::snapshot::restore::recover_interrupted_restore(&storage)
                 .await
                 .map_err(UniError::Internal)?;
@@ -2604,30 +3165,61 @@ impl UniBuilder {
 
         // Determine start version and WAL high water mark from latest snapshot.
         // Detects and recovers from a lost manifest pointer.
-        let latest_snapshot = storage
+        let mut latest_snapshot = storage
             .snapshot_manager()
             .load_latest_snapshot()
             .await
             .map_err(UniError::Internal)?;
+        // A writer may have replaced the state since a reader took its cut and
+        // its catalog; both are then taken again.
+        while read_only
+            && latest_snapshot
+                .as_ref()
+                .is_some_and(|latest| storage.store_states().is_other(latest.restores))
+        {
+            storage
+                .begin_read_cut(false)
+                .await
+                .map_err(UniError::Internal)?;
+            uni_store::storage::property_change::recover_interrupted_change(&storage, false)
+                .await
+                .map_err(UniError::Internal)?;
+            latest_snapshot = storage
+                .snapshot_manager()
+                .load_latest_snapshot()
+                .await
+                .map_err(UniError::Internal)?;
+        }
 
         // The manifest the store resumes from, for its ID marks.
         let mut recovered_manifest = latest_snapshot.clone();
+        // Labels and edge types whose tables a crashed first flush's discard
+        // emptied: their indexes are rebuilt, as after a reconcile.
+        let mut first_flush_discarded: Vec<String> = Vec::new();
         let (start_version, wal_high_water_mark) = if let Some(ref snapshot) = latest_snapshot {
             (
                 snapshot.version_high_water_mark + 1,
                 snapshot.wal_high_water_mark,
             )
         } else {
-            // No latest snapshot — fresh DB or lost manifest?
+            // No latest snapshot — fresh DB or lost manifest? A listing that
+            // fails answers neither, so it fails the open: taken for "fresh",
+            // it started the store over at version 0 under its stored rows.
             let has_manifests = storage
                 .snapshot_manager()
                 .has_any_manifests()
                 .await
-                .unwrap_or(false);
+                .map_err(UniError::Internal)?;
 
+            // The same local root as the primary WAL below, so a `<db>/wal`
+            // that is not a directory fails here instead of reading as an
+            // empty log; and the error propagates, since taking "cannot tell"
+            // for "no WAL" opened the store as if it had no unpublished
+            // commits.
             let wal_check =
-                WriteAheadLog::new(wal_store.clone(), object_store::path::Path::from("wal"));
-            let has_wal = wal_check.has_segments().await.unwrap_or(false);
+                WriteAheadLog::new(wal_store.clone(), object_store::path::Path::from("wal"))
+                    .with_local_root(persistence_data_path.clone());
+            let has_wal = wal_check.has_segments().await.map_err(UniError::Internal)?;
 
             if has_manifests {
                 // Manifests exist but latest pointer is missing — try to recover from manifests
@@ -2704,6 +3296,29 @@ impl UniBuilder {
                          crashed before its first flush. Replaying WAL from version 0."
                     );
                     (0, 0)
+                } else if !read_only && wal_holds_every_commit(&wal_check).await? {
+                    // A crash inside the first flush, after it committed tables
+                    // and before its manifest: the #275 window, one step later.
+                    // Nothing was ever published (no manifest exists) and the
+                    // WAL was never truncated (only a published flush truncates
+                    // it, and it still starts at its first LSN), so the tables
+                    // hold nothing the WAL does not. Discard them as unpublished
+                    // commits are discarded, and replay from 0.
+                    first_flush_discarded = storage
+                        .discard_unpublished_first_flush()
+                        .await
+                        .map_err(UniError::Internal)?;
+                    (0, 0)
+                } else if read_only && wal_holds_every_commit(&wal_check).await? {
+                    // The same crash, but a read-only handle writes nothing, so
+                    // it cannot discard the unpublished tables it would read.
+                    return Err(UniError::Internal(anyhow::anyhow!(
+                        "Database crashed during its first flush: {} table(s) hold \
+                         commits no manifest names, and the WAL holds every commit. \
+                         Open it writable once to recover; a read-only open cannot \
+                         discard the unpublished tables.",
+                        tables.len()
+                    )));
                 } else {
                     return Err(UniError::Internal(anyhow::anyhow!(
                         "Database has WAL segments and {} table(s) but no snapshot \
@@ -2725,11 +3340,12 @@ impl UniBuilder {
         // never published (a crashed flush's commits, which the replay writes
         // again, or a stale writer's). A reader reads at those versions.
         let mut stale_index_labels: Vec<String> = Vec::new();
-        if self.read_only {
+        if read_only {
             if let Some(manifest) = recovered_manifest.as_ref() {
                 storage
-                    .read_cut()
-                    .publish(&manifest.snapshot_id, manifest.tables.clone());
+                    .read_at(manifest)
+                    .await
+                    .map_err(UniError::Internal)?;
             }
         } else {
             let undone = storage
@@ -2738,6 +3354,10 @@ impl UniBuilder {
                 .map_err(UniError::Internal)?;
             // An index recorded built over a version the reconcile rolled
             // back is rebuilt.
+            let mut undone = undone;
+            undone.extend(first_flush_discarded);
+            undone.sort_unstable();
+            undone.dedup();
             stale_index_labels = storage
                 .mark_indexes_stale(&undone)
                 .await
@@ -2753,9 +3373,9 @@ impl UniBuilder {
         // writer may have reused. A store whose WAL lives beside it shares the
         // WAL with every writer and is not checked.
         let mut skip_wal_replay = false;
-        if is_hybrid {
-            let wal_dir = Path::new(&uri).join("wal").display().to_string();
-            let local_wal_id = if self.read_only {
+        if let Some(hybrid_dir) = &hybrid_dir {
+            let wal_dir = hybrid_dir.join("wal").display().to_string();
+            let local_wal_id = if read_only {
                 wal_lineage::load(&wal_store).await
             } else {
                 wal_lineage::load_or_create(&wal_store).await.map(Some)
@@ -2766,7 +3386,7 @@ impl UniBuilder {
                 .map_err(UniError::Internal)?;
             // The directory this WAL lives in: a copy of it (a VM image, an
             // rsync to a standby) carries the WAL's id but not its home.
-            let home = wal_lineage::WalHome::of(Path::new(&uri));
+            let home = wal_lineage::WalHome::of(hybrid_dir);
             let followed = match (&claimed, local_wal_id.as_deref()) {
                 (Some(claim), Some(id)) => claim.names(id, Some(&home)),
                 (Some(_), None) => false,
@@ -2782,13 +3402,13 @@ impl UniBuilder {
                     // clean close seals. A writer moves the marks out of the
                     // way, since replay would read them as its own WAL's once
                     // the store is claimed below.
-                    if !self.read_only {
+                    if !read_only {
                         let moved = wal_lineage::set_aside(&wal_store, local)
                             .await
                             .map_err(UniError::Internal)?;
                         tracing::debug!(set_aside = %moved, "set aside an earlier writer's WAL marks");
                     }
-                } else if self.read_only {
+                } else if read_only {
                     tracing::warn!(
                         wal = %wal_dir,
                         segments,
@@ -2796,7 +3416,7 @@ impl UniBuilder {
                          ignores it and reads the store as the object store has it"
                     );
                     skip_wal_replay = true;
-                } else if self.set_aside_stale_wal {
+                } else if set_aside_stale_wal {
                     let moved = wal_lineage::set_aside(&wal_store, local)
                         .await
                         .map_err(UniError::Internal)?;
@@ -2818,7 +3438,7 @@ impl UniBuilder {
             // A writable open claims the store for its WAL before anything is
             // committed, so an earlier writer's WAL is recognised as such even
             // if this one never flushes.
-            if let Some(wal_id) = local_wal_id.as_deref().filter(|_| !self.read_only)
+            if let Some(wal_id) = local_wal_id.as_deref().filter(|_| !read_only)
                 && claimed
                     .as_ref()
                     .is_none_or(|c| c.wal_id != wal_id || c.home.as_ref() != Some(&home))
@@ -2833,7 +3453,7 @@ impl UniBuilder {
                 )
                 .await?;
             }
-        } else if !self.read_only {
+        } else if !read_only {
             // The store's WAL is shared by every writer, so nothing here is
             // checked. But a hybrid writer may have claimed the store: it
             // must find, on return, that the store has moved on.
@@ -2870,8 +3490,7 @@ impl UniBuilder {
         // above (before the allocator existed) carries the marks from before
         // the load. The tables are the ground truth then.
         // A read-only handle allocates nothing, so it skips the scan.
-        let id_floor = if allocator_file_missing && recovered_manifest.is_some() && !self.read_only
-        {
+        let id_floor = if allocator_file_missing && recovered_manifest.is_some() && !read_only {
             let scanned = storage.scan_id_floor().await.map_err(UniError::Internal)?;
             let floor = (marks.0.max(scanned.0), marks.1.max(scanned.1));
             tracing::info!(
@@ -2901,6 +3520,17 @@ impl UniBuilder {
             .await
             .map_err(UniError::Internal)?,
         );
+        if !read_only && allocator.is_past_assigned_ids().await {
+            // An earlier release resumed above an id no allocator had given.
+            let scanned = storage.scan_id_floor().await.map_err(UniError::Internal)?;
+            tracing::warn!(
+                vid = scanned.0,
+                eid = scanned.1,
+                "the ID allocator's marks are past every id it assigns; allocation resumes \
+                 above the ids in the tables"
+            );
+            allocator.restart_at(scanned.0, scanned.1).await;
+        }
         storage
             .snapshot_manager()
             .set_id_allocator(allocator.clone());
@@ -2913,7 +3543,7 @@ impl UniBuilder {
         // local root, enabling fsync-on-flush (LocalFileSystem `put` does
         // not fsync; without it a power loss can drop acknowledged
         // commits). Remote layouts rely on the PUT ack.
-        let wal = if self.config.wal_enabled {
+        let wal = if config.wal_enabled {
             Some(Arc::new(
                 WriteAheadLog::new(wal_store, object_store::path::Path::from("wal"))
                     .with_local_root(persistence_data_path.clone()),
@@ -2927,7 +3557,7 @@ impl UniBuilder {
                 storage.clone(),
                 schema_manager.clone(),
                 start_version,
-                self.config.clone(),
+                config.clone(),
                 wal,
                 Some(allocator),
                 None,
@@ -2945,15 +3575,15 @@ impl UniBuilder {
         // A prebuilt runtime (`.xervo_runtime(...)`) already carries its catalog, so it
         // satisfies the embedding-alias requirement just as a `.xervo_catalog(...)` does.
         if !required_embed_heads.is_empty()
-            && self.xervo_catalog.is_none()
-            && self.prebuilt_xervo_runtime.is_none()
+            && xervo_catalog.is_none()
+            && prebuilt_xervo_runtime.is_none()
         {
             return Err(UniError::Internal(anyhow::anyhow!(
                 "Uni-Xervo catalog is required because schema has vector indexes with embedding aliases"
             )));
         }
 
-        let xervo_runtime = if let Some(runtime) = self.prebuilt_xervo_runtime {
+        let xervo_runtime = if let Some(runtime) = prebuilt_xervo_runtime {
             // A prebuilt runtime carries its own catalog, so the alias set can be
             // verified but the per-alias capability check below cannot: that needs
             // `spec.task`, and uni-xervo keeps `lookup_spec` private. An alias bound
@@ -2970,7 +3600,7 @@ impl UniBuilder {
                 }
             }
             Some(runtime)
-        } else if let Some(catalog) = self.xervo_catalog {
+        } else if let Some(catalog) = xervo_catalog {
             // Capability check (#129/#130): each alias's task must produce — from a text
             // source — every embedding head its bound columns require. A hybrid alias
             // (e.g. BGE-M3) covers any subset; a single-task alias covers only its own
@@ -3014,6 +3644,16 @@ impl UniBuilder {
                 .set_xervo_runtime(runtime.clone())
                 .map_err(UniError::Internal)?;
         }
+        // The writer computes the columns of expression indexes on every write
+        // route, with this database's functions.
+        writer
+            .set_generated_columns(Arc::new(
+                uni_query::query::generated_columns::GeneratedColumnEvaluator::new(
+                    Arc::clone(&plugin_registry),
+                    Arc::clone(&custom_functions),
+                ),
+            ))
+            .map_err(UniError::Internal)?;
 
         // Replay the WAL to restore *committed* mutations that had not yet been
         // flushed to L1. The WAL is appended at commit time, and only entries
@@ -3034,21 +3674,30 @@ impl UniBuilder {
                 &storage,
                 &prop_manager,
                 &plugin_registry,
+                &custom_functions,
                 wal_high_water_mark,
-                !self.read_only,
+                !read_only,
             )
             .await?;
             if replayed > 0 {
                 info!("WAL recovery: replayed {} mutations", replayed);
                 writer.raise_id_floor_from_l0().await;
             }
+            storage.learn_names_of_catalog();
             // Replay re-resolves edge types by name and may intern a
             // schemaless one the catalog never saved (a crash between a
             // commit and its schema save). Save it before a flush moves the
             // edges into `deltas_{type}_*`, where only the name finds them.
-            if !self.read_only {
+            if !read_only {
                 schema_manager
                     .save_if_dirty()
+                    .await
+                    .map_err(UniError::Internal)?;
+                // Committed rows without a value for a property declared NOT
+                // NULL (written before it was enforced) would fail every flush:
+                // the declaration is relaxed, as over a populated entity.
+                writer
+                    .relax_replayed_not_null()
                     .await
                     .map_err(UniError::Internal)?;
             }
@@ -3058,22 +3707,32 @@ impl UniBuilder {
         // enforce declared edge endpoints voids the catalog's conformance
         // records; a read-only open downgrades its in-memory view only.
         writer
-            .distrust_conformance_after_unmarked_writes(!self.read_only)
+            .distrust_conformance_after_unmarked_writes(!read_only)
             .await
             .map_err(UniError::Internal)?;
+        warn_unrecorded_not_null(&schema_manager, read_only).await?;
         // A bulk load completed by recovery above, before the WAL was
         // replayed, has its edges' declared endpoints checked now, when a
         // label removal still in the WAL is visible.
-        uni_bulk::check_recovered_bulk_endpoints(&storage, &writer, !self.read_only)
+        uni_bulk::check_recovered_bulk_endpoints(&storage, &writer, !read_only)
             .await
             .map_err(UniError::Internal)?;
+        // Which edge holds which key, before the first write asks: a compacted
+        // edge cannot be found by a filter. Only edge types with a UNIQUE or
+        // relationship-key constraint cost anything here.
+        if !read_only {
+            writer
+                .prepare_edge_keys()
+                .await
+                .map_err(UniError::Internal)?;
+        }
         // A label declaration whose backfill a crash cut short (#304): the
         // catalog may already declare the label while its flushed rows are
         // still only in the main table. Finished here, before any write can
         // race it. The labels' indexes were built over the label table as it
         // stood, so each recovered label with an index is rebuilt below, once
         // the index machinery is up.
-        let recovered_backfills = if self.read_only {
+        let recovered_backfills = if read_only {
             Vec::new()
         } else {
             let recovered = storage
@@ -3094,25 +3753,44 @@ impl UniBuilder {
         // is filled by a table rewrite, which a flush never runs and a fork
         // cannot. A read-only handle writes nothing.
         #[cfg(feature = "lance-backend")]
-        if !self.read_only {
+        if !read_only {
             let upgraded = storage
                 .index_manager()
                 .upgrade_keyed_indexes()
                 .await
                 .map_err(UniError::Internal)?;
-            if !upgraded.is_empty() {
+            // An index the catalog records ONLINE or BUILDING with no
+            // artifact behind it (a crash between a declaration's publish and
+            // its build, or mid-rebuild) is marked STALE and rebuilt.
+            let reconciled = storage
+                .index_manager()
+                .reconcile_index_artifacts()
+                .await
+                .map_err(UniError::Internal)?;
+            // A vector index left without a usable artifact is built.
+            let built = storage.index_manager().build_missing_vector_indexes().await;
+            let built = built.map_err(UniError::Internal)?;
+            if !upgraded.is_empty() || !reconciled.is_empty() || !built.is_empty() {
                 storage.publish_cut().await.map_err(UniError::Internal)?;
             }
+            // Vertices an older binary bulk-loaded without registering them
+            // in their label's UID index are registered once, so fork promote
+            // finds them. After the conformance check above, which reads the
+            // latest manifest's writer features before this publishes one.
+            storage
+                .register_missing_uids()
+                .await
+                .map_err(UniError::Internal)?;
         }
 
         // Wire up IndexRebuildManager for post-flush automatic rebuild scheduling
         let mut auto_rebuild_manager = None;
-        if !self.read_only && self.config.index_rebuild.auto_rebuild_enabled {
+        if !read_only && config.index_rebuild.auto_rebuild_enabled {
             let rebuild_manager = Arc::new(
                 uni_store::storage::IndexRebuildManager::new(
                     storage.clone(),
                     schema_manager.clone(),
-                    self.config.index_rebuild.clone(),
+                    config.index_rebuild.clone(),
                 )
                 .await
                 .map_err(UniError::Internal)?,
@@ -3138,7 +3816,7 @@ impl UniBuilder {
         // is searched for and is not in the index. Nothing errors, so say so.
         // With automatic rebuilds on they are queued now, not at the next
         // flush that happens to check; otherwise the rebuild is the user's.
-        if !self.read_only {
+        if !read_only {
             let schema = schema_manager.schema();
             let mut outdated: Vec<(&str, &str)> = schema
                 .indexes
@@ -3178,9 +3856,7 @@ impl UniBuilder {
         // Start background flush checker for time-based auto-flush
         // A read-only open must not write L1: the auto-flush task calls
         // `flush_to_l1` on tick and on shutdown.
-        if !self.read_only
-            && let Some(interval) = self.config.auto_flush_interval
-        {
+        if !read_only && let Some(interval) = config.auto_flush_interval {
             let writer_clone = writer.clone();
             let mut shutdown_rx = shutdown_handle.subscribe();
             // Flush on the shutdown signal only when nothing else holds L0.
@@ -3194,7 +3870,7 @@ impl UniBuilder {
             // database it raced the directory's deletion (#167). Without the
             // WAL, L0 is the only copy, and a best-effort flush is still better
             // than none.
-            let flush_on_shutdown = !self.config.wal_enabled;
+            let flush_on_shutdown = !config.wal_enabled;
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
                 loop {
@@ -3240,14 +3916,36 @@ impl UniBuilder {
         {
             track_task_with_scratch_claim(&shutdown_handle, scratch_dir.as_ref(), handle);
         }
+        // A restore or a change of a property whose caller has left writes on;
+        // the shutdown waits for it. Weak: the writer must not keep the scratch
+        // directory, which its task claims.
+        writer.set_task_tracker({
+            let shutdown = Arc::clone(&shutdown_handle);
+            let scratch = scratch_dir.as_ref().map(Arc::downgrade);
+            Arc::new(move |handle| {
+                let scratch = scratch.as_ref().and_then(std::sync::Weak::upgrade);
+                track_task_with_scratch_claim(&shutdown, scratch.as_ref(), handle);
+            })
+        });
 
-        let (commit_tx, _) = tokio::sync::broadcast::channel(self.config.commit_channel_capacity);
+        let (commit_tx, _) = tokio::sync::broadcast::channel(config.commit_channel_capacity);
         // Lift the L0 tier out BEFORE the writer is dropped on a read-only open.
         // The WAL replay above landed committed-but-unflushed mutations in it;
         // dropping the only handle would make every read on this database
         // silently miss them — a partially-flushed database would answer from
         // its flushed half alone, with no error.
         let l0_manager_field = Some(Arc::clone(&writer.l0_manager));
+        if read_only {
+            // Those mutations are part of the state read now. A restore, or
+            // the rename or drop of a property, begins another, whose manifest
+            // covers what was committed before it.
+            let (l0, adjacency) = (Arc::clone(&writer.l0_manager), storage.adjacency_manager());
+            let gate = Arc::clone(storage.bulk_gate());
+            storage.store_states().on_leaving(move || {
+                l0.rotate(0, None);
+                gate.supersede(|| adjacency.reset());
+            });
+        }
         // Lift the id allocator out for the same reason as the L0 tier above.
         // A fork (created from a writable handle, opened from any) needs the parent's VID/EID
         // high-water marks to bootstrap the fork's allocator above them;
@@ -3256,23 +3954,13 @@ impl UniBuilder {
         // (issue #169, and exactly the collision `fork::id_alloc`'s rustdoc
         // warns about).
         let id_allocator_field = Some(Arc::clone(&writer.allocator));
-        let writer_field = if self.read_only { None } else { Some(writer) };
+        let writer_field = if read_only { None } else { Some(writer) };
 
-        // Build the fork registry from the metadata store (the same
-        // store the snapshot manager uses), then run recovery before
-        // any session is exposed. Recovery resumes any partial fork
-        // create or drop left behind by an earlier crash.
-        let fork_registry = Arc::new(
-            uni_store::fork::ForkRegistryHandle::load(data_store.clone())
-                .await
-                .map_err(|e| match e {
-                    UniError::Internal(inner) => UniError::Internal(inner),
-                    other => UniError::Internal(anyhow::anyhow!(other.to_string())),
-                })?,
-        );
-        fork_registry.set_write_fence(Arc::clone(&fence));
+        // Run fork recovery before any session is exposed. It resumes any
+        // partial fork create or drop left behind by an earlier crash. The
+        // registry was loaded above, before compaction started.
         // Phase 4a: apply the configured fork budget cap.
-        fork_registry.set_max_forks(self.config.max_forks).await;
+        fork_registry.set_max_forks(config.max_forks).await;
         // Let storage-side DDL reach the registry, so declaring a property
         // can widen live fork branches alongside primary (issue #249).
         storage.set_fork_registry(fork_registry.clone());
@@ -3281,9 +3969,27 @@ impl UniBuilder {
         // L3: pass the schema-derived candidate dataset names so recovery can
         // reconstruct and reclaim zombie `fork_{id}_{dataset}` branches left
         // by a create that crashed before recording them in the registry.
-        let recovery_candidates =
+        // An unfinished fork may have branched any table on disk, so these are
+        // added when there is one.
+        let mut recovery_candidates =
             crate::api::fork::fork_candidate_dataset_names(&schema_manager.schema());
-        let recovered = if self.read_only {
+        let unfinished = fork_registry
+            .snapshot()
+            .await
+            .forks
+            .values()
+            .any(|fork| fork.status != uni_common::core::fork::ForkStatus::Active);
+        if !read_only && unfinished {
+            let on_disk = storage
+                .head_backend()
+                .table_names()
+                .await
+                .map_err(UniError::Internal)?;
+            recovery_candidates.extend(on_disk);
+            recovery_candidates.sort_unstable();
+            recovery_candidates.dedup();
+        }
+        let recovered = if read_only {
             0
         } else {
             uni_store::fork::recovery::recover_forks(
@@ -3304,13 +4010,13 @@ impl UniBuilder {
 
         // Phase 4a: capture sweeper config + a shutdown subscription
         // before the config is consumed into UniInner.
-        let sweeper_interval = self.config.fork_sweeper_interval;
-        let sweeper_disabled = self.config.disable_fork_sweeper || self.read_only;
+        let sweeper_interval = config.fork_sweeper_interval;
+        let sweeper_disabled = config.disable_fork_sweeper || read_only;
         let sweeper_shutdown_rx = shutdown_handle.subscribe();
         // Phase 5a-impl Step 7: same for the fork index builder.
-        let index_builder_interval = self.config.fork_index_builder_interval;
-        let index_builder_threshold = self.config.fork_index_build_threshold;
-        let index_builder_disabled = self.config.disable_fork_index_builder || self.read_only;
+        let index_builder_interval = config.fork_index_builder_interval;
+        let index_builder_threshold = config.fork_index_build_threshold;
+        let index_builder_disabled = config.disable_fork_index_builder || read_only;
         let index_builder_shutdown_rx = shutdown_handle.subscribe();
 
         // Build the cached DataFusion SessionContext template once with all
@@ -3341,14 +4047,14 @@ impl UniBuilder {
             // This makes the limit real where DataFusion cooperates; it is not
             // a fix for #184.
             let session_config =
-                uni_query::query::executor::read::datafusion_session_config(&self.config);
-            let ctx = if self.config.max_query_memory == 0 {
+                uni_query::query::executor::read::datafusion_session_config(&config);
+            let ctx = if config.max_query_memory == 0 {
                 datafusion::execution::context::SessionContext::new_with_config(session_config)
             } else {
                 let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
                     .with_memory_pool(Arc::new(
                         datafusion::execution::memory_pool::GreedyMemoryPool::new(
-                            self.config.max_query_memory,
+                            config.max_query_memory,
                         ),
                     ))
                     .build_arc()
@@ -3372,7 +4078,7 @@ impl UniBuilder {
 
         let executor_template = build_executor_template(
             storage.clone(),
-            self.config.clone(),
+            config.clone(),
             writer_field.clone(),
             l0_manager_field.clone(),
             xervo_runtime.clone(),
@@ -3402,8 +4108,8 @@ impl UniBuilder {
         // `UniInner`.
         let ec_queue = crate::api::triggers::EcQueue::new(
             Some(Arc::clone(&defer_queue)),
-            self.config.ec_flush_interval,
-            self.config.ec_flush_threshold,
+            config.ec_flush_interval,
+            config.ec_flush_threshold,
         );
 
         // FU-4: spawn the CDC runtime. Snapshots registered CDC
@@ -3434,8 +4140,10 @@ impl UniBuilder {
                             // on a `current_thread` runtime is every task.
                             let (ec, queue) = (Arc::clone(&ec), Arc::clone(&queue));
                             let tick = tokio::task::spawn_blocking(move || {
-                                ec.flush_due(std::time::Instant::now());
-                                queue.tick();
+                                uni_plugin::host::allow_blocking(|| {
+                                    ec.flush_due(std::time::Instant::now());
+                                    queue.tick();
+                                });
                             });
                             if let Err(e) = tick.await {
                                 tracing::error!(error = %e, "deferral tick did not complete");
@@ -3530,7 +4238,7 @@ impl UniBuilder {
             )
             .expect("builtin uni manifest must pass the default Disabled policy");
             let mut r = PluginRegistrar::new(plugin_id, &caps, &plugin_registry);
-            uni_plugin_builtin::procedures::periodic::register_into(&mut r, scheduler_ctrl)
+            uni_plugin_builtin::procedures::periodic::register_into(&mut r, &scheduler_ctrl)
                 .expect("uni.periodic.* registration");
             r.commit_to_registry().expect("uni.periodic.* commit");
         }
@@ -3545,10 +4253,12 @@ impl UniBuilder {
                 l0_manager: l0_manager_field,
                 id_allocator: id_allocator_field,
                 xervo_runtime,
-                config: self.config,
+                config,
                 procedure_registry,
                 plugin_registry,
                 plugins: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                plugin_admin: Arc::new(plugins::PluginAdmin::new(builtin_plugins)),
+                owns_plugins: true,
                 defer_queue,
                 ec_queue,
                 scheduler_host: Arc::clone(&scheduler_host),
@@ -3560,13 +4270,12 @@ impl UniBuilder {
                 cdc_runtime: Some(cdc_runtime),
                 write_lease,
                 writer_hold,
-                plugin_trust: self.plugin_trust,
+                plugin_trust,
                 active_session_count: AtomicUsize::new(0),
                 total_queries: AtomicU64::new(0),
                 total_commits: AtomicU64::new(0),
-                custom_functions: Arc::new(std::sync::RwLock::new(
-                    uni_query::CustomFunctionRegistry::new(),
-                )),
+                custom_functions,
+                recovery_trigger_skips: parking_lot::Mutex::new(Vec::new()),
                 df_session_template,
                 executor_template,
                 fork_registry,
@@ -3613,10 +4322,8 @@ impl UniBuilder {
         // (ttl_sweep, etc.).
         scheduler_job_host.set_host_executor(Arc::clone(&host_cypher_exec));
 
-        // M11 A.7: wire the executor into the meta-plugin persistence sink so
-        // subsequent `declareFunction` / `declareProcedure` calls dual-write
-        // into the `_DeclaredPlugin` graph label (in addition to the JSON
-        // sidecar source-of-truth).
+        // M11 A.7: wire the executor into the meta-plugin persistence sink,
+        // for `_DeclaredPlugin` records the declaring transaction cannot hold.
         if let Some(sink) = &custom_persistence_sink {
             sink.set_host_executor(Arc::clone(&host_cypher_exec));
         }
@@ -3666,6 +4373,12 @@ impl UniBuilder {
         wal_recovery::deliver_recovered_commits(&db.inner, recovered_commits);
         bulk_events::deliver_recovered_loads(&db.inner, recovered_loads).await;
 
+        // `.schema_file(path)`: declared through the same path as
+        // `Uni::load_schema`, once the handle is complete.
+        if let Some(schema) = schema_file {
+            db.apply_loaded_schema(schema).await?;
+        }
+
         Ok(db)
     }
 
@@ -3691,6 +4404,41 @@ impl UniBuilder {
         let rt = uni_store::runtime::io_runtime::io_runtime().map_err(UniError::Io)?;
         rt.block_on(self.build())
     }
+}
+
+/// Warns once about `NOT NULL` declarations a catalog saved by an older
+/// binary may have lost, and stamps the catalog so later opens are quiet.
+///
+/// Such a binary recorded a `NOT NULL` declared over existing rows as a
+/// plain nullable property, with nothing else in the catalog, so the
+/// affected properties cannot be identified: every nullable property is
+/// listed as a candidate. Re-applying the schema records the declarations
+/// again (`PropertyMeta::required_for_writes`). A read-only handle cannot
+/// stamp the catalog, so it warns at every open until a writable one has.
+async fn warn_unrecorded_not_null(
+    schema_manager: &uni_common::core::schema::SchemaManager,
+    read_only: bool,
+) -> Result<()> {
+    let candidates = schema_manager
+        .unrecorded_not_null_candidates()
+        .map_err(UniError::Internal)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        writer_feature = uni_common::core::schema::WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
+        properties = %candidates.join(", "),
+        "this catalog was saved by a release that recorded a NOT NULL declared over existing \
+         rows as a nullable property and kept no record of the declaration, so which of these \
+         nullable properties were declared NOT NULL cannot be told, and none of them is \
+         enforced on writes; re-apply your schema (the schema builder's apply() or \
+         load_schema) to restore enforcement of its NOT NULL declarations on new writes"
+    );
+    if !read_only {
+        // Stamps the current writer features: the warning is not repeated.
+        schema_manager.save().await.map_err(UniError::Internal)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3730,7 +4478,7 @@ mod fork_inner_tests {
             registry,
         ));
 
-        let (forked_inner, _, _) = primary_inner.at_fork(scope.clone()).await.unwrap();
+        let (forked_inner, _, _) = primary_inner.at_fork(scope.clone(), None).await.unwrap();
         assert!(forked_inner.storage.fork_scope().is_some());
         // Phase 2 Day 4: a forked UniInner now carries its own Writer.
         // The Writer's storage is the fork-scoped clone; its allocator

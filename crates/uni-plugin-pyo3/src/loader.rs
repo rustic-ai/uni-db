@@ -20,25 +20,26 @@
 use std::ffi::CString;
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 use smol_str::SmolStr;
 
-use uni_plugin::traits::scalar::{ArgType, FnSignature, NullHandling};
+use uni_common::{PluginLimits, UniError};
+use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
+use uni_plugin::traits::scalar::{FnSignature, NullHandling};
 use uni_plugin::{Capability, CapabilitySet, PluginId, PluginRegistrar, QName};
 
 use crate::adapter_aggregate::{PyAggregateFn, build_py_agg_signature};
 use crate::adapter_procedure::PyProcedure;
 use crate::adapter_scalar::PyScalarFn;
-use crate::adapter_scalar_helpers::{
-    determinism_to_volatility, type_name_to_datatype as type_name_to_datatype_shared,
-};
+use crate::adapter_scalar_helpers::{DeclaredType, TemporalSlots, determinism_to_volatility};
 use crate::error::PyPluginError;
 use crate::manifest::{
     ManifestBuilder, PyAggregateEntry, PyManifest, PyProcedureEntry, PyScalarEntry,
 };
 use crate::runtime::PyPluginRuntime;
+use crate::watchdog::run_attached;
 
 /// Outcome of a successful Python plugin load.
 #[derive(Debug)]
@@ -62,7 +63,7 @@ pub struct LoadOutcome {
     pub algorithms_registered: Vec<String>,
     /// Strong reference to the per-plugin runtime. Adapters hold inner
     /// `Arc` clones; the host can drop this on unload to release the
-    /// captured callables.
+    /// captured callables. Its `limits` are what each call runs under.
     pub runtime: Arc<PyPluginRuntime>,
 }
 
@@ -126,6 +127,9 @@ impl PyPluginLoader {
     ///   Python errors raised by the module body.
     /// - [`PyPluginError::RegistrarRejected`] if the registrar rejects
     ///   an adapter (missing capability, duplicate qname).
+    /// - [`PyPluginError::Limits`] if `registrar_caps` hold a quota that Python
+    ///   cannot be held to ([`GuestLimits::resolve`]), or the module body goes
+    ///   over a limit.
     pub fn load(
         &self,
         py: Python<'_>,
@@ -142,17 +146,30 @@ impl PyPluginLoader {
         let module_src_c = CString::new(module_src).map_err(|e| {
             PyPluginError::ManifestInvalid(format!("module source contains NUL: {e}"))
         })?;
-        py.run(
-            module_src_c.as_c_str(),
-            Some(&module.dict()),
-            Some(&module.dict()),
-        )
+        // The module body is guest code like any call.
+        let limits = resolve_limits(module_name, registrar_caps)?;
+        let stopped = |e: FnError| match UniError::recover(&e) {
+            Some(limit) => PyPluginError::Limits(limit),
+            None => PyPluginError::Internal(e.to_string()),
+        };
+        // Never waits, which it must not with the interpreter's lock held: the
+        // limits are new, so the plugin has no other call.
+        let call = limits.begin().map_err(stopped)?;
+        run_attached(py, &call, |_| {
+            Ok(py.run(
+                module_src_c.as_c_str(),
+                Some(&module.dict()),
+                Some(&module.dict()),
+            ))
+        })
+        .map_err(stopped)?
         .map_err(|err| {
             // Tag the embedded "<unknown>" qname with the module name
             // so error messages tell the operator which module body
             // failed to import.
             PyPluginError::from(err).with_qname(format!("<module {module_name}>"))
         })?;
+        drop(call);
 
         // Phase 3: drain the builder and register adapters.
         let manifest = builder.into_manifest();
@@ -200,12 +217,14 @@ impl PyPluginLoader {
         manifest.validate_non_empty()?;
 
         let resolved_id = self.resolve_plugin_id(manifest, default_id)?;
-        let runtime = PyPluginRuntime::new(resolved_id.clone());
+        let limits = resolve_limits(resolved_id.as_str(), registrar_caps)?;
+        let runtime = PyPluginRuntime::with_limits(resolved_id.clone(), limits);
 
         let declared = derive_declared_capabilities(manifest);
         let (effective, denied) = intersect_caps(&declared, registrar_caps);
 
         registrar.set_plugin_id(resolved_id.clone());
+        registrar.limit_call_capabilities(&effective);
 
         let scalars_registered = if effective.contains(&Capability::ScalarFn) {
             register_scalars(
@@ -284,6 +303,19 @@ impl PyPluginLoader {
     }
 }
 
+/// The limits of `plugin` under the host's `grants`.
+///
+/// A Python module has no place to declare limits of its own.
+fn resolve_limits(plugin: &str, grants: &CapabilitySet) -> Result<Arc<GuestLimits>, UniError> {
+    GuestLimits::resolve(
+        GuestRuntime::Python,
+        plugin,
+        grants,
+        &PluginLimits::default(),
+        &CapabilitySet::new(),
+    )
+}
+
 /// Resolve an entry's effective determinism: a per-entry declaration wins, and
 /// the sentinel `"inherit"` (the decorator default) falls back to the
 /// manifest-wide value set via `db.set_determinism(...)`. This is what makes
@@ -306,18 +338,25 @@ fn register_scalars(
 ) -> Result<Vec<String>, PyPluginError> {
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
-        let args_types: Vec<ArgType> = entry
-            .args
-            .iter()
-            .map(|t| type_name_to_argtype(t.as_str()))
-            .collect::<Result<_, PyPluginError>>()?;
-        let returns_type = type_name_to_argtype(entry.returns.as_str())?;
+        let args = declared_types(&entry.args)?;
+        let returns = declared_type(entry.returns.as_str())?;
+        // PyArrow sees a column of these as opaque bytes.
+        let temporal = |ty: &DeclaredType| ty.temporal().is_some();
+        if entry.vectorized && (args.iter().any(temporal) || temporal(&returns)) {
+            return Err(PyPluginError::ManifestInvalid(format!(
+                "vectorized function `{}` declares a date, time or duration, which only a \
+                 function called row by row can take or return",
+                entry.name
+            )));
+        }
+        let temporals = TemporalSlots::of(&args, std::slice::from_ref(&returns));
         let determinism = effective_determinism(entry.determinism.as_str(), manifest_determinism);
         let sig = FnSignature {
-            args: args_types,
-            returns: returns_type,
-            volatility: determinism_to_volatility(determinism),
-            null_handling: NullHandling::PropagateNulls,
+            args: args.iter().map(DeclaredType::arg_type).collect(),
+            returns: returns.arg_type(),
+            volatility: determinism_to_volatility(determinism)
+                .map_err(|e| PyPluginError::ManifestInvalid(e.message))?,
+            null_handling: entry.null_handling,
         };
 
         let local_name = entry.name.clone();
@@ -331,7 +370,8 @@ fn register_scalars(
             PyScalarFn::new_vectorized(Arc::clone(&runtime), local_name, sig.clone())
         } else {
             PyScalarFn::new(Arc::clone(&runtime), local_name, sig.clone())
-        };
+        }
+        .with_temporals(temporals);
 
         registrar
             .scalar_fn(qname.clone(), sig, Arc::new(adapter))
@@ -351,8 +391,13 @@ fn register_aggregates(
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
         let determinism = effective_determinism(entry.determinism.as_str(), manifest_determinism);
-        let sig = build_py_agg_signature(&entry.args, &entry.returns, determinism)
-            .map_err(|e| PyPluginError::ManifestInvalid(e.message))?;
+        let sig = build_py_agg_signature(
+            &entry.args,
+            &entry.returns,
+            determinism,
+            entry.null_handling,
+        )
+        .map_err(|e| PyPluginError::ManifestInvalid(e.message))?;
         let local_name = entry.name.clone();
         let qname = QName::new(plugin_id.as_str(), local_name.clone());
 
@@ -373,7 +418,12 @@ fn register_aggregates(
             );
         });
 
-        let adapter = PyAggregateFn::new(Arc::clone(&runtime), local_name, sig.clone());
+        let temporals = TemporalSlots::of(
+            &declared_types(&entry.args)?,
+            &[declared_type(entry.returns.as_str())?],
+        );
+        let adapter = PyAggregateFn::new(Arc::clone(&runtime), local_name, sig.clone())
+            .with_temporals(temporals);
         registrar
             .aggregate_fn(qname.clone(), sig, Arc::new(adapter))
             .map_err(PyPluginError::from)?;
@@ -394,35 +444,41 @@ fn register_procedures(
 
     let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
-        let args: Vec<NamedArgType> = entry
-            .args
+        let arg_types = declared_types(&entry.args)?;
+        let args: Vec<NamedArgType> = arg_types
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let ty = type_name_to_argtype(t.as_str())?;
-                Ok(NamedArgType {
-                    name: SmolStr::from(format!("arg{i}")),
-                    ty,
-                    default: None,
-                    doc: String::new(),
-                })
+            .map(|(i, declared)| NamedArgType {
+                name: SmolStr::from(format!("arg{i}")),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
+                ty: declared.arg_type(),
+                default: None,
+                doc: String::new(),
             })
-            .collect::<Result<_, PyPluginError>>()?;
-        let yields: Vec<Field> = entry
+            .collect();
+        let (yields, yield_types): (Vec<Field>, Vec<DeclaredType>) = entry
             .yields
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let dt = type_name_to_datatype(t.as_str())?;
-                Ok(Field::new(format!("col{i}"), dt, true))
+            .map(|(i, spec)| {
+                // `"name:type"` names the column by the key the procedure's
+                // rows carry; a bare type is `col{i}`.
+                let (name, type_name) = match spec.split_once(':') {
+                    Some((name, type_name)) => (name.trim().to_owned(), type_name.trim()),
+                    None => (format!("col{i}"), spec.as_str()),
+                };
+                let declared = declared_type(type_name)?;
+                Ok((Field::new(name, declared.arrow(), true), declared))
             })
-            .collect::<Result<_, PyPluginError>>()?;
-        let mode = match entry.mode.trim().to_ascii_lowercase().as_str() {
-            "write" => ProcedureMode::Write,
-            "schema" => ProcedureMode::Schema,
-            "dbms" => ProcedureMode::Dbms,
-            _ => ProcedureMode::Read,
-        };
+            .collect::<Result<Vec<_>, PyPluginError>>()?
+            .into_iter()
+            .unzip();
+        let mode = ProcedureMode::from_name(&entry.mode).ok_or_else(|| {
+            PyPluginError::ManifestInvalid(format!(
+                "procedure `{}` declares unknown mode `{}`; expected read, write, schema or dbms",
+                entry.name, entry.mode
+            ))
+        })?;
         let side_effects = match mode {
             ProcedureMode::Read => SideEffects::ReadOnly,
             _ => SideEffects::Writes,
@@ -430,10 +486,11 @@ fn register_procedures(
         let sig = ProcedureSignature {
             args,
             yields,
+            // Python code can hold a database of its own.
+            reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode,
             side_effects,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: entry.null_handling,
             docs: String::new(),
         };
 
@@ -442,7 +499,8 @@ fn register_procedures(
 
         let callable = Python::attach(|py| entry.callable.clone_ref(py));
         runtime.insert(local_name.clone(), callable);
-        let adapter = PyProcedure::new(Arc::clone(&runtime), local_name, sig.clone());
+        let adapter = PyProcedure::new(Arc::clone(&runtime), local_name, sig.clone())
+            .with_temporals(TemporalSlots::of(&arg_types, &yield_types));
         registrar
             .procedure(qname.clone(), sig, Arc::new(adapter))
             .map_err(PyPluginError::from)?;
@@ -451,21 +509,19 @@ fn register_procedures(
     Ok(registered)
 }
 
-fn type_name_to_datatype(name: &str) -> Result<DataType, PyPluginError> {
-    type_name_to_datatype_shared(name).ok_or_else(|| {
+/// The type a manifest names for an argument, a result or a yield.
+fn declared_type(name: &str) -> Result<DeclaredType, PyPluginError> {
+    DeclaredType::from_name(name).ok_or_else(|| {
         let normalized = name.trim().to_ascii_lowercase();
-        PyPluginError::ManifestInvalid(format!("unknown yield/arg type `{normalized}`"))
+        PyPluginError::ManifestInvalid(format!(
+            "unknown type `{normalized}`; expected float, int, string, bool, date, localtime, \
+             time, localdatetime, datetime or duration"
+        ))
     })
 }
 
-fn type_name_to_argtype(name: &str) -> Result<ArgType, PyPluginError> {
-    let dt = type_name_to_datatype_shared(name).ok_or_else(|| {
-        let normalized = name.trim().to_ascii_lowercase();
-        PyPluginError::ManifestInvalid(format!(
-            "unknown argument/return type `{normalized}` — v1 covers float/int/string/bool"
-        ))
-    })?;
-    Ok(ArgType::Primitive(dt))
+fn declared_types(names: &[SmolStr]) -> Result<Vec<DeclaredType>, PyPluginError> {
+    names.iter().map(|name| declared_type(name)).collect()
 }
 
 fn derive_declared_capabilities(m: &PyManifest) -> CapabilitySet {
@@ -487,7 +543,7 @@ fn derive_declared_capabilities(m: &PyManifest) -> CapabilitySet {
         set.insert(Capability::GraphCompute);
         set.insert(Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         });
     }
     set
@@ -499,7 +555,6 @@ fn register_algorithms(
     plugin_id: &PluginId,
     entries: &[crate::manifest::PyAlgorithmEntry],
 ) -> Result<Vec<String>, PyPluginError> {
-    use arrow_schema::Field;
     use uni_plugin::adapter_common::arrow_types::arg_type_from_token;
     use uni_plugin::traits::algorithm::AlgorithmSignature;
     use uni_plugin::traits::procedure::NamedArgType;
@@ -525,6 +580,7 @@ fn register_algorithms(
                 })?;
                 Ok(NamedArgType {
                     name: SmolStr::from(format!("arg{i}")),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
                     ty,
                     default: None,
                     doc: String::new(),
@@ -536,32 +592,20 @@ fn register_algorithms(
         args.push(NamedArgType::projection_config());
         // Yields are declared `"name:type"` (e.g. `"score:float"`) so the
         // emitted column and the special `nodeId` column bind by name.
-        let output_fields: Vec<Field> = entry
+        let yields: Vec<(String, &str)> = entry
             .yields
             .iter()
             .enumerate()
-            .map(|(i, spec)| {
-                let (name, type_name) = match spec.split_once(':') {
-                    Some((n, t)) => (n.trim().to_string(), t.trim()),
-                    None => (format!("col{i}"), spec.as_str()),
-                };
-                // Algorithm yields are narrower than the general type map:
-                // the emit channel is `Vec<f64>` and `build_batch` can only
-                // assemble Int64/Float64, so accepting `string`/`bool` here
-                // registered an algorithm that failed on every CALL.
-                let dt = uni_plugin_builtin::algorithms::graph_compute::algorithm_yield_datatype(
-                    type_name,
-                )
-                .ok_or_else(|| {
-                    PyPluginError::ManifestInvalid(format!(
-                        "algorithm `{}` declares yield type `{type_name}`, which the emit \
-                         path cannot build; algorithm yields must be int or float",
-                        entry.name
-                    ))
-                })?;
-                Ok(Field::new(name, dt, false))
+            .map(|(i, spec)| match spec.split_once(':') {
+                Some((n, t)) => (n.trim().to_string(), t.trim()),
+                None => (format!("col{i}"), spec.as_str()),
             })
-            .collect::<Result<_, PyPluginError>>()?;
+            .collect();
+        let output_fields =
+            uni_plugin_builtin::algorithms::graph_compute::output::declared_fields(&yields)
+                .map_err(|e| {
+                    PyPluginError::ManifestInvalid(format!("algorithm `{}`: {e}", entry.name))
+                })?;
         let sig = AlgorithmSignature {
             output_fields,
             args,
@@ -672,12 +716,14 @@ impl PyDecoratorSink {
 
 #[pymethods]
 impl PyDecoratorSink {
-    /// `@db.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism='inherit')`
+    /// `@db.scalar_fn(name, args=[...], returns=..., vectorized=False, determinism='inherit', null_handling='propagate')`
     ///
     /// The default `"inherit"` takes the manifest-wide determinism set via
     /// `db.set_determinism(...)` (itself defaulting to `"pure"`); pass an explicit
-    /// spelling here to override it per entry.
-    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="inherit"))]
+    /// spelling here to override it per entry. A null argument makes the result
+    /// null; `null_handling="user_handled"` calls the function with `None`.
+    #[pyo3(signature = (name, args, returns, vectorized=false, determinism="inherit", null_handling="propagate"))]
+    #[allow(clippy::too_many_arguments)]
     fn scalar_fn(
         &self,
         py: Python<'_>,
@@ -686,6 +732,7 @@ impl PyDecoratorSink {
         returns: String,
         vectorized: bool,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         make_scalar_trampoline(
             py,
@@ -695,14 +742,16 @@ impl PyDecoratorSink {
             returns,
             vectorized,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@db.aggregate_fn(name, args=[...], returns=..., determinism='pure')`
+    /// `@db.aggregate_fn(name, args=[...], returns=..., determinism='pure', null_handling='propagate')`
     /// — the wrapped object MUST be a `dict` with `init`/`accumulate`/
     /// `merge`/`finalize` keys, or a class with those attributes. The
-    /// trampoline validates on call.
-    #[pyo3(signature = (name, args, returns, determinism="inherit"))]
+    /// trampoline validates on call. A row with a null argument is skipped;
+    /// `null_handling="user_handled"` accumulates it with `None`.
+    #[pyo3(signature = (name, args, returns, determinism="inherit", null_handling="propagate"))]
     fn aggregate_fn(
         &self,
         py: Python<'_>,
@@ -710,6 +759,7 @@ impl PyDecoratorSink {
         args: Bound<'_, PyAny>,
         returns: String,
         determinism: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
         make_aggregate_trampoline(
             py,
@@ -718,11 +768,16 @@ impl PyDecoratorSink {
             args,
             returns,
             determinism,
+            null_handling,
         )
     }
 
-    /// `@db.procedure(name, args=[...], yields=[...], mode='read')`
-    #[pyo3(signature = (name, args, yields, mode="read"))]
+    /// `@db.procedure(name, args=[...], yields=[...], mode='read', null_handling='user_handled')`
+    ///
+    /// A yield is a type or `"name:type"`, the name being the key of the rows'
+    /// dicts (`col0`, `col1`.. without one). `null_handling="propagate"` yields
+    /// nothing for a call with a null argument.
+    #[pyo3(signature = (name, args, yields, mode="read", null_handling="user_handled"))]
     fn procedure(
         &self,
         py: Python<'_>,
@@ -730,8 +785,17 @@ impl PyDecoratorSink {
         args: Bound<'_, PyAny>,
         yields: Bound<'_, PyAny>,
         mode: &str,
+        null_handling: &str,
     ) -> PyResult<Py<PyAny>> {
-        make_procedure_trampoline(py, Arc::clone(&self.builder), name, args, yields, mode)
+        make_procedure_trampoline(
+            py,
+            Arc::clone(&self.builder),
+            name,
+            args,
+            yields,
+            mode,
+            null_handling,
+        )
     }
 
     /// `@db.algorithm(name, args=[...], yields=[...])` — a GraphCompute algorithm
@@ -776,8 +840,13 @@ impl PyDecoratorSink {
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if `args` cannot be coerced to a list of strings.
+/// Returns a `PyErr` if `args` cannot be coerced to a list of strings, or
+/// `null_handling` is no policy.
 #[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one per keyword of the Python decorator"
+)]
 pub fn make_scalar_trampoline(
     py: Python<'_>,
     builder: Arc<ManifestBuilder>,
@@ -786,6 +855,7 @@ pub fn make_scalar_trampoline(
     returns: String,
     vectorized: bool,
     determinism: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let trampoline = PyDecoratorTrampoline::new_scalar(
@@ -795,6 +865,7 @@ pub fn make_scalar_trampoline(
         SmolStr::new(&returns),
         vectorized,
         SmolStr::new(determinism),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -804,7 +875,8 @@ pub fn make_scalar_trampoline(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if `args` cannot be coerced to a list of strings.
+/// Returns a `PyErr` if `args` cannot be coerced to a list of strings, or
+/// `null_handling` is no policy.
 #[doc(hidden)]
 pub fn make_aggregate_trampoline(
     py: Python<'_>,
@@ -813,6 +885,7 @@ pub fn make_aggregate_trampoline(
     args: Bound<'_, PyAny>,
     returns: String,
     determinism: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let trampoline = PyDecoratorTrampoline::new_aggregate(
@@ -821,6 +894,7 @@ pub fn make_aggregate_trampoline(
         args_vec,
         SmolStr::new(&returns),
         SmolStr::new(determinism),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -839,6 +913,7 @@ pub fn make_procedure_trampoline(
     args: Bound<'_, PyAny>,
     yields: Bound<'_, PyAny>,
     mode: &str,
+    null_handling: &str,
 ) -> PyResult<Py<PyAny>> {
     let args_vec = extract_args_list(&args)?;
     let yields_vec = extract_args_list(&yields)?;
@@ -848,6 +923,7 @@ pub fn make_procedure_trampoline(
         args_vec,
         yields_vec,
         SmolStr::new(mode),
+        parse_null_handling(null_handling)?,
     );
     Ok(Py::new(py, trampoline)?.into_any())
 }
@@ -869,6 +945,15 @@ pub fn make_algorithm_trampoline(
     let trampoline =
         PyDecoratorTrampoline::new_algorithm(builder, SmolStr::new(&name), args_vec, yields_vec);
     Ok(Py::new(py, trampoline)?.into_any())
+}
+
+/// Reads a decorator's `null_handling`.
+fn parse_null_handling(name: &str) -> PyResult<NullHandling> {
+    NullHandling::from_name(name).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown null_handling `{name}`; expected propagate or user_handled"
+        ))
+    })
 }
 
 fn extract_args_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SmolStr>> {
@@ -898,6 +983,7 @@ pub struct PyDecoratorTrampoline {
     mode: SmolStr,
     vectorized: bool,
     determinism: SmolStr,
+    null_handling: NullHandling,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -916,6 +1002,7 @@ impl PyDecoratorTrampoline {
         returns: SmolStr,
         vectorized: bool,
         determinism: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Scalar,
@@ -927,6 +1014,7 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized,
             determinism,
+            null_handling,
         }
     }
 
@@ -936,6 +1024,7 @@ impl PyDecoratorTrampoline {
         args: Vec<SmolStr>,
         returns: SmolStr,
         determinism: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Aggregate,
@@ -947,6 +1036,7 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized: false,
             determinism,
+            null_handling,
         }
     }
 
@@ -956,6 +1046,7 @@ impl PyDecoratorTrampoline {
         args: Vec<SmolStr>,
         yields: Vec<SmolStr>,
         mode: SmolStr,
+        null_handling: NullHandling,
     ) -> Self {
         Self {
             kind: TrampolineKind::Procedure,
@@ -967,6 +1058,7 @@ impl PyDecoratorTrampoline {
             mode,
             vectorized: false,
             determinism: SmolStr::default(),
+            null_handling,
         }
     }
 
@@ -986,6 +1078,8 @@ impl PyDecoratorTrampoline {
             mode: SmolStr::default(),
             vectorized: false,
             determinism: SmolStr::default(),
+            // An algorithm's arguments are checked by its signature.
+            null_handling: NullHandling::UserHandled,
         }
     }
 }
@@ -1001,6 +1095,7 @@ impl PyDecoratorTrampoline {
                     returns: self.returns.clone(),
                     vectorized: self.vectorized,
                     determinism: self.determinism.clone(),
+                    null_handling: self.null_handling,
                     callable: target.clone_ref(py),
                 };
                 self.builder.push_scalar(entry);
@@ -1015,6 +1110,7 @@ impl PyDecoratorTrampoline {
                     args: self.args.clone(),
                     returns: self.returns.clone(),
                     determinism: self.determinism.clone(),
+                    null_handling: self.null_handling,
                     init,
                     accumulate,
                     merge,
@@ -1028,6 +1124,7 @@ impl PyDecoratorTrampoline {
                     args: self.args.clone(),
                     yields: self.yields.clone(),
                     mode: self.mode.clone(),
+                    null_handling: self.null_handling,
                     callable: target.clone_ref(py),
                 };
                 self.builder.push_procedure(entry);
@@ -1092,6 +1189,28 @@ mod tests {
             Capability::Procedure,
         ]);
         (loader, caps)
+    }
+
+    /// A misspelled procedure mode registered a read-only procedure.
+    #[test]
+    fn loader_refuses_an_unknown_procedure_mode() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (loader, caps) = loader_with_caps();
+            let registry = PluginRegistry::new();
+            let mut r =
+                PluginRegistrar::new(PluginId::new("ai.test.placeholder"), &caps, &registry);
+            let src = r#"
+@db.procedure("p", args=[], yields=["int"], mode="wirte")
+def p():
+    return []
+"#;
+            let err = loader
+                .load(py, src, "ai.test.pyloader", &mut r, &caps)
+                .expect_err("the mode is not one of the four")
+                .to_string();
+            assert!(err.contains("wirte"), "{err}");
+        });
     }
 
     #[test]

@@ -775,7 +775,10 @@ impl ScratchGraph {
             let v = self.adjacency[u][i] as usize;
             let cap = self.edge_fields[u][i];
             if cap > 0.0 && level[v] == level[u] + 1 {
-                let pushed = self.dfs_push(v, sink, limit.min(cap), level, iter, units);
+                // One level per vertex of the path, so as deep as the graph.
+                let pushed = stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+                    self.dfs_push(v, sink, limit.min(cap), level, iter, units)
+                });
                 if pushed > 0.0 {
                     self.edge_fields[u][i] -= pushed;
                     let r = self.rev[u][i];
@@ -1195,6 +1198,41 @@ mod tests {
             Arena::new(arena_bytes, 1 << 20),
             0xABCD,
         )
+    }
+
+    /// An augmenting path as long as the graph does not overflow the stack.
+    ///
+    /// An overflow aborts the process, so the search runs in a child process.
+    #[test]
+    fn a_long_augmenting_path_does_not_overflow_the_stack() {
+        const CHILD_ENV: &str = "UNI_TEST_CHILD";
+        const N: u32 = 200_000;
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
+                .arg(std::env::current_exe().expect("current exe"))
+                .arg(concat!(
+                    "algorithms::graph_compute::scratch::tests::",
+                    "a_long_augmenting_path_does_not_overflow_the_stack"
+                ))
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("running 1 test"), "child ran nothing: {text}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{}: {err}", out.status);
+            return;
+        }
+        let mut g = graph(u64::MAX / 4, 1 << 28);
+        for _ in 0..N {
+            g.add_node(0.0).unwrap();
+        }
+        for i in 1..N {
+            g.add_flow_edge(i - 1, i, 2.0).unwrap();
+        }
+        assert_eq!(g.augment_batch(0, N - 1, 1).unwrap(), 2.0);
     }
 
     /// A complete binary tree: root 0 → {1,2}; 1 → {3,4}; 2 → {5,6}.

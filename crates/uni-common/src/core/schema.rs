@@ -5,6 +5,8 @@ use crate::core::edge_type::{
     MAX_SCHEMA_TYPE_ID, VIRTUAL_EDGE_TYPE_ID_SENTINEL, VIRTUAL_EDGE_TYPE_ID_START,
     is_schemaless_edge_type, make_schemaless_id,
 };
+use crate::core::name_claims::{FreeNames, NameClaims, refuse_claimed};
+use crate::core::names::{self, NameKind};
 use crate::sync::{acquire_read, acquire_write};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -13,10 +15,11 @@ use object_store::ObjectStoreExt;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectStorePath;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 mod index_types;
 pub use index_types::*;
@@ -434,21 +437,20 @@ impl DataType {
         )
     }
 
-    /// Returns `true` if `value` is directly storable in this column type without loss.
+    /// Whether a column of this type holds `value`, itself or in the form
+    /// [`Self::declared_form`] gives it.
     ///
-    /// This is the schema-level type guard used by the write path. `Value::Null` is
-    /// always accepted — column nullability is enforced separately by the `nullable`
-    /// flag, not here. `CypherValue`, `Crdt`, and `Point` columns accept any value.
-    /// For every other declared type, only the `Value` variants that the storage layer
-    /// persists *without silently nulling* are accepted (see the per-type converters in
-    /// `uni-store`'s `arrow_convert`), plus the intentional lossless widenings
-    /// `Int`→`Float`, `Int`→`Int32`, and `Temporal`→`Timestamp`.
+    /// Exact but for vector dimensions, which [`Self::check_vector_dims`]
+    /// checks: what this admits [`encode_column`] stores, and what it refuses
+    /// would be lost there. `Value::Null` is always accepted, since whether a
+    /// column admits nulls is a separate question; so is every value of a
+    /// `CypherValue` or `Crdt` column, of which the latter has its own check.
     ///
-    /// A `Value::String` destined for a `Date`/`Time`/`DateTime`/`Duration` column is
-    /// intentionally *not* accepted here: the write path first coerces such strings into
-    /// the proper `Temporal` value (matching the Cypher temporal constructors), then the
-    /// coerced value passes this check. This keeps `accepts` a pure, allocation-free
-    /// predicate.
+    /// The widenings are an `Int` into a float, a number of days into a
+    /// `Date` and one of nanoseconds into a `Timestamp`, text into a
+    /// `Timestamp` or `Btic`, and a list of numbers into a vector. A number
+    /// outside the range of the type is refused. So is text for the other
+    /// temporal types: the write path parses it first.
     ///
     /// # Examples
     /// ```
@@ -457,8 +459,11 @@ impl DataType {
     ///
     /// assert!(DataType::Float64.accepts(&Value::Int(3))); // Int widens to Float
     /// assert!(DataType::Bool.accepts(&Value::Null)); // Null always accepted
+    /// assert!(!DataType::Int32.accepts(&Value::Int(3_000_000_000))); // out of range
     /// assert!(!DataType::DateTime.accepts(&Value::String("2026-01-01T00:00:00Z".into())));
     /// ```
+    ///
+    /// [`encode_column`]: crate::arrow_value::encode_column
     pub fn accepts(&self, value: &crate::value::Value) -> bool {
         use crate::value::{TemporalValue, Value};
 
@@ -469,26 +474,23 @@ impl DataType {
 
         match self {
             // Opaque / dynamically-typed columns accept any value.
-            DataType::CypherValue | DataType::Crdt(_) | DataType::Point(_) => true,
+            DataType::CypherValue | DataType::Crdt(_) => true,
+            DataType::Point(kind) => crate::arrow_value::point_parts(value, *kind).is_some(),
 
             DataType::String => matches!(value, Value::String(_)),
-            DataType::Int32 | DataType::Int64 => matches!(value, Value::Int(_)),
+            DataType::Int32 => matches!(value, Value::Int(i) if i32::try_from(*i).is_ok()),
+            DataType::Int64 => matches!(value, Value::Int(_)),
             // Int widens to Float losslessly for the ranges we care about.
-            DataType::Float32 | DataType::Float64 => {
-                matches!(value, Value::Int(_) | Value::Float(_))
-            }
+            DataType::Float32 => value
+                .as_f64()
+                .and_then(crate::arrow_value::narrowed)
+                .is_some(),
+            DataType::Float64 => matches!(value, Value::Int(_) | Value::Float(_)),
             DataType::Bool => matches!(value, Value::Bool(_)),
 
             // Non-struct timestamp column: storage parses strings and accepts ints,
             // so both are lossless here (unlike the DateTime struct column below).
-            DataType::Timestamp => matches!(
-                value,
-                Value::String(_)
-                    | Value::Int(_)
-                    | Value::Temporal(
-                        TemporalValue::DateTime { .. } | TemporalValue::LocalDateTime { .. }
-                    )
-            ),
+            DataType::Timestamp => crate::arrow_value::instant_nanos(value).is_some(),
             DataType::DateTime => matches!(
                 value,
                 Value::Temporal(
@@ -496,25 +498,22 @@ impl DataType {
                 )
             ),
             DataType::Date => {
-                matches!(
-                    value,
-                    Value::Int(_) | Value::Temporal(TemporalValue::Date { .. })
-                )
+                matches!(value, Value::Temporal(TemporalValue::Date { .. }))
+                    || matches!(value, Value::Int(days) if i32::try_from(*days).is_ok())
             }
             DataType::Time => matches!(
                 value,
-                Value::Int(_)
-                    | Value::Temporal(TemporalValue::Time { .. } | TemporalValue::LocalTime { .. })
+                Value::Temporal(TemporalValue::Time { .. } | TemporalValue::LocalTime { .. })
             ),
             DataType::Duration => {
                 matches!(value, Value::Temporal(TemporalValue::Duration { .. }))
             }
             DataType::Bytes => matches!(value, Value::Bytes(_)),
-            // FixedSizeBinary(24) converter accepts the Btic temporal, raw strings, and lists.
-            DataType::Btic => matches!(
-                value,
-                Value::String(_) | Value::List(_) | Value::Temporal(TemporalValue::Btic { .. })
-            ),
+            DataType::Btic => match value {
+                Value::Temporal(TemporalValue::Btic { .. }) => true,
+                Value::String(text) => uni_btic::parse::parse_btic_literal(text).is_ok(),
+                _ => false,
+            },
             // Shape-only: declared dimensions are enforced by `check_vector_dims`,
             // which the write paths call alongside this predicate (issue #137).
             DataType::Vector { .. } => matches!(value, Value::Vector(_) | Value::List(_)),
@@ -522,9 +521,7 @@ impl DataType {
             // when round-tripped through `#[serde(untagged)]` persistence (e.g.
             // the WAL's serde_json mutation log); accept it like `Vector` accepts
             // `List`. The column builder re-extracts `{indices, values}`.
-            DataType::SparseVector { .. } => {
-                matches!(value, Value::SparseVector { .. } | Value::Map(_))
-            }
+            DataType::SparseVector { .. } => value.sparse_parts().is_some(),
             // Shape-only: the declared lane count is enforced by
             // `check_vector_dims`. A `Value::List` of byte-valued integers is the
             // literal input form, coerced to `BinaryVector` by the write path.
@@ -533,8 +530,18 @@ impl DataType {
             }
             // Shape-only: for `List(Vector)` multi-vector columns, per-token
             // dimensions are enforced by `check_vector_dims` (issue #137).
-            DataType::List(_) => matches!(value, Value::List(_)),
-            DataType::Map(_, _) => matches!(value, Value::Map(_)),
+            DataType::List(inner) => {
+                matches!(value, Value::List(items) if items.iter().all(|v| inner.accepts(v)))
+            }
+            // Values of the other types are stored encoded, as any value.
+            DataType::Map(key, inner) => {
+                matches!(**key, DataType::String)
+                    && matches!(
+                        value,
+                        Value::Map(entries)
+                            if !inner.map_value_is_typed() || entries.values().all(|v| inner.accepts(v))
+                    )
+            }
         }
     }
 
@@ -567,7 +574,12 @@ impl DataType {
             DataType::BinaryVector { dimensions } => check_binary_vector_value(value, *dimensions),
             DataType::List(inner) => {
                 let DataType::Vector { dimensions } = inner.as_ref() else {
-                    return Ok(());
+                    return match value {
+                        Value::List(items) => {
+                            items.iter().try_for_each(|v| inner.check_vector_dims(v))
+                        }
+                        _ => Ok(()),
+                    };
                 };
                 let Value::List(tokens) = value else {
                     return Err(VectorDimError::NotATokenList {
@@ -583,7 +595,167 @@ impl DataType {
             _ => Ok(()),
         }
     }
+
+    /// Checks that every date and time `value` holds for this type is one a
+    /// 64-bit nanosecond timestamp represents.
+    ///
+    /// The temporal constructors carry one outside that range as text. A
+    /// `DATETIME` or `TIMESTAMP` column cannot hold it and stored NULL. Looks
+    /// inside declared lists and maps; every other type returns `Ok(())`, so
+    /// callers may invoke this unconditionally.
+    ///
+    /// # Errors
+    /// [`DatetimeRangeError`] with the first offending text.
+    pub fn check_datetime_range(
+        &self,
+        value: &crate::value::Value,
+    ) -> Result<(), DatetimeRangeError> {
+        use crate::value::Value;
+        match (self, value) {
+            (DataType::DateTime | DataType::Timestamp, Value::String(text))
+                if crate::datetime::is_out_of_range(text) =>
+            {
+                Err(DatetimeRangeError {
+                    value: text.clone(),
+                })
+            }
+            (DataType::List(inner), Value::List(items)) => items
+                .iter()
+                .try_for_each(|item| inner.check_datetime_range(item)),
+            (DataType::Map(_, inner), Value::Map(entries)) => entries
+                .values()
+                .try_for_each(|item| inner.check_datetime_range(item)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a column of this type stores `value` as it is, without loss:
+    /// what [`Self::accepts`] admits, at the declared vector dimensions and
+    /// within the range of a timestamp.
+    #[must_use]
+    pub fn stores_as_is(&self, value: &crate::value::Value) -> bool {
+        self.accepts(value)
+            && self.check_vector_dims(value).is_ok()
+            && self.check_datetime_range(value).is_ok()
+    }
+
+    /// Rewrites `value` into the form a flushed row of a column of this type
+    /// reads back as.
+    ///
+    /// [`DataType::accepts`] admits more spellings of a value than a column
+    /// has: an `Int` into a float column or as the days of a `Date`, a number
+    /// a `Float32` rounds, a list of numbers as a vector, a date and time
+    /// whose offset a `Timestamp` has no place for, a point with a null `z`.
+    /// Every write path stores the one form, so the content UID, which hashes
+    /// a `Vector` and a `List` differently, and what a row reads as do not
+    /// depend on the path that wrote it or on whether it has been flushed.
+    ///
+    /// Every other value is returned unchanged, including one this type does
+    /// not accept: refusing it is the caller's type check.
+    #[must_use]
+    pub fn declared_form(&self, value: crate::value::Value) -> crate::value::Value {
+        use crate::arrow_value::{instant_nanos, narrowed, point_keys, point_map, point_parts};
+        use crate::value::{TemporalValue, Value};
+
+        let form = match (self, &value) {
+            (_, Value::Null) => None,
+            (DataType::Float64, Value::Int(_)) => value.as_f64().map(Value::Float),
+            (DataType::Float32, _) => value
+                .as_f64()
+                .and_then(narrowed)
+                .map(|f| Value::Float(f.into())),
+            (DataType::Date, Value::Int(days)) => i32::try_from(*days)
+                .ok()
+                .map(|days_since_epoch| Value::Temporal(TemporalValue::Date { days_since_epoch })),
+            (DataType::Timestamp, _) => instant_nanos(&value).map(|nanos_since_epoch| {
+                Value::Temporal(TemporalValue::DateTime {
+                    nanos_since_epoch,
+                    offset_seconds: 0,
+                    timezone_name: None,
+                })
+            }),
+            (DataType::Btic, Value::String(text)) => {
+                uni_btic::parse::parse_btic_literal(text).ok().map(|b| {
+                    Value::Temporal(TemporalValue::Btic {
+                        lo: b.lo(),
+                        hi: b.hi(),
+                        meta: b.meta(),
+                    })
+                })
+            }
+            (DataType::Point(kind), Value::Map(_)) => point_parts(&value, *kind)
+                .map(|(coordinates, crs)| point_map(point_keys(*kind).0, &coordinates, crs)),
+            (DataType::SparseVector { .. }, Value::Map(_)) => value
+                .sparse_parts()
+                .map(|(indices, values)| Value::SparseVector { indices, values }),
+            (DataType::Vector { .. }, Value::List(items)) => items
+                .iter()
+                .map(|v| v.as_f64().and_then(narrowed))
+                .collect::<Option<_>>()
+                .map(Value::Vector),
+            (DataType::BinaryVector { .. }, Value::List(items)) => items
+                .iter()
+                .map(|v| v.as_i64().and_then(|lane| u8::try_from(lane).ok()))
+                .collect::<Option<_>>()
+                .map(Value::BinaryVector),
+            _ => None,
+        };
+        if let Some(form) = form {
+            return form;
+        }
+        match (self, value) {
+            (DataType::List(inner), Value::List(items)) => {
+                Value::List(items.into_iter().map(|v| inner.declared_form(v)).collect())
+            }
+            (DataType::Map(_, inner), Value::Map(entries)) if inner.map_value_is_typed() => {
+                Value::Map(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (k, inner.declared_form(v)))
+                        .collect(),
+                )
+            }
+            (_, value) => value,
+        }
+    }
 }
+
+/// A date and time no declared `DATETIME` or `TIMESTAMP` property can hold.
+///
+/// Produced by [`DataType::check_datetime_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatetimeRangeError {
+    /// The value, as text.
+    value: String,
+}
+
+impl DatetimeRangeError {
+    /// The refusal of the value for `property`, declared as `declared`: the
+    /// type error a write of any other value the type cannot hold gets.
+    #[must_use]
+    pub fn for_property(&self, property: &str, declared: &DataType) -> crate::api::error::UniError {
+        crate::api::error::UniError::Type {
+            expected: format!(
+                "TypeError: property '{property}' is declared {declared:?} but {self}"
+            ),
+            actual: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for DatetimeRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is outside the supported range, {} to {}",
+            self.value,
+            crate::datetime::MIN_DATETIME,
+            crate::datetime::MAX_DATETIME
+        )
+    }
+}
+
+impl std::error::Error for DatetimeRangeError {}
 
 /// Why a value cannot be stored in a declared `VECTOR(dim)` or multi-vector column.
 ///
@@ -853,6 +1025,33 @@ pub struct PropertyMeta {
         with = "property_default_serde"
     )]
     pub default: Option<crate::value::Value>,
+    /// Declared `NOT NULL` while the stored column is nullable.
+    ///
+    /// `nullable` is the stored column's nullability. A `NOT NULL` property
+    /// declared on a label or edge type that already holds rows is stored
+    /// nullable, since those rows have no value for it, and this flag records
+    /// the declaration: every write after it (a created row, or an update)
+    /// must leave the property non-null. Rows that existed at the declaration
+    /// keep reading `null` until a write supplies a value. Read it through
+    /// [`PropertyMeta::required_on_write`].
+    ///
+    /// Absent from catalogs written before the flag existed; such a catalog
+    /// loads with `false` (the relaxed property is not enforced, as before)
+    /// until the property is declared `NOT NULL` again (`SchemaBuilder`
+    /// re-applies record it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_for_writes: bool,
+}
+
+impl PropertyMeta {
+    /// Whether a write must leave this property non-null.
+    ///
+    /// True for a property declared `NOT NULL`: one stored non-nullable, or
+    /// one declared over existing rows ([`Self::required_for_writes`]).
+    #[must_use]
+    pub fn required_on_write(&self) -> bool {
+        !self.nullable || self.required_for_writes
+    }
 }
 
 /// Serde for [`PropertyMeta::default`]: the value-codec encoding, as base64.
@@ -952,8 +1151,47 @@ pub enum EndpointConformance {
 /// records no longer hold (see [`SchemaManager::distrust_all_conformance`]).
 pub const WRITER_FEATURE_ENDPOINT_ENFORCEMENT: &str = "endpoint_enforcement";
 
+/// Writer feature: every vertex the bulk writer stores is registered in its
+/// label's UID index, as a flush registers the rows it writes.
+///
+/// A latest snapshot manifest without it may cover vertices an older binary
+/// bulk-loaded without registering them, which fork promote would take for
+/// absent and insert again. A writable primary open then registers every
+/// stored vertex the index lacks and publishes a manifest that carries the
+/// feature (`StorageManager::register_missing_uids`).
+pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
+
+/// Writer feature: a `NOT NULL` declared over existing rows is recorded
+/// ([`PropertyMeta::required_for_writes`]) and enforced on new writes.
+///
+/// Older binaries recorded such a declaration as a plain nullable property,
+/// so a catalog saved without this feature cannot tell those properties from
+/// ones declared nullable. Its first writable open warns once, listing every
+/// nullable property as a candidate, and saves the catalog with the feature
+/// ([`SchemaManager::unrecorded_not_null_candidates`]).
+pub const WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED: &str = "not_null_declarations_recorded";
+
+/// Writer feature: every flushed vertex is registered under the UID of its
+/// content as this binary computes it: without nulls and the columns the
+/// engine fills.
+///
+/// Older binaries hashed both, so the UID index may hold such a vertex under a
+/// UID nothing computes any more. The same holds after a property of a label
+/// was renamed or dropped, which changes the content of its rows where they
+/// are: the manifest of that change leaves the feature out. Unlike the other features this one describes
+/// the stored rows, not the last writer: a manifest made from one without it
+/// does not gain it (`SnapshotManager::save_snapshot`). While the latest
+/// manifest lacks it, a UID the index does not hold is looked up by content
+/// (`StorageManager::uid_index_is_complete`).
+pub const WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS: &str = "content_uids_without_nulls";
+
 /// The writer features this binary records on what it writes.
-pub const WRITER_FEATURES: &[&str] = &[WRITER_FEATURE_ENDPOINT_ENFORCEMENT];
+pub const WRITER_FEATURES: &[&str] = &[
+    WRITER_FEATURE_ENDPOINT_ENFORCEMENT,
+    WRITER_FEATURE_BULK_UID_INDEX,
+    WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
+    WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS,
+];
 
 /// The writer features this binary records, as owned strings.
 #[must_use]
@@ -968,6 +1206,23 @@ pub fn writer_enforces_endpoints(features: &[String]) -> bool {
     features
         .iter()
         .any(|f| f == WRITER_FEATURE_ENDPOINT_ENFORCEMENT)
+}
+
+/// `true` when `features` (read from a snapshot manifest) says its writer
+/// registered every bulk-loaded vertex in its label's UID index.
+#[must_use]
+pub fn writer_registers_bulk_uids(features: &[String]) -> bool {
+    features.iter().any(|f| f == WRITER_FEATURE_BULK_UID_INDEX)
+}
+
+/// `true` when `features` (read from a snapshot manifest) says no vertex the
+/// manifest covers was registered under a content UID that hashed nulls or the
+/// engine's columns.
+#[must_use]
+pub fn content_uids_leave_out_nulls(features: &[String]) -> bool {
+    features
+        .iter()
+        .any(|f| f == WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS)
 }
 
 impl EndpointConformance {
@@ -1032,6 +1287,25 @@ pub enum ConstraintTarget {
     EdgeType(String),
 }
 
+impl ConstraintTarget {
+    /// The label or edge-type name the constraint applies to.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            ConstraintTarget::Label(n) | ConstraintTarget::EdgeType(n) => n,
+        }
+    }
+
+    /// `"label"` or `"edge type"`, for messages.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ConstraintTarget::Label(_) => "label",
+            ConstraintTarget::EdgeType(_) => "edge type",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Constraint {
     pub name: String,
@@ -1040,17 +1314,206 @@ pub struct Constraint {
     pub enabled: bool,
 }
 
+impl Constraint {
+    /// Whether `other` states the same rule: the same kind over the same
+    /// properties (or expression) of the same target. The name is not
+    /// compared.
+    #[must_use]
+    pub fn same_rule(&self, other: &Constraint) -> bool {
+        self.target == other.target && self.constraint_type == other.constraint_type
+    }
+
+    /// The name a constraint declared without one is given:
+    /// `{target}_{properties}_unique`, `_node_key`, `_exists`, or
+    /// `{target}_{property}_check`.
+    ///
+    /// `{label}_{prop}_unique` is the name `CREATE LABEL ... UNIQUE` has
+    /// always given, so the same constraint gets the same name whichever
+    /// surface declares it. Distinct rules can share a base name (two CHECK
+    /// constraints on one property, or names joined by `_`):
+    /// [`Schema::name_new_constraint`] then disambiguates.
+    #[must_use]
+    pub fn derived_name(target: &ConstraintTarget, constraint_type: &ConstraintType) -> String {
+        let t = target.name();
+        match constraint_type {
+            ConstraintType::Unique { properties } => {
+                format!("{t}_{}_unique", properties.join("_"))
+            }
+            ConstraintType::NodeKey { properties } => {
+                format!("{t}_{}_node_key", properties.join("_"))
+            }
+            ConstraintType::Exists { property } => format!("{t}_{property}_exists"),
+            ConstraintType::Check { expression } => {
+                match crate::core::check_constraint::supported_property(expression) {
+                    Ok(property) => format!("{t}_{property}_check"),
+                    Err(_) => format!("{t}_check"),
+                }
+            }
+        }
+    }
+
+    /// A stable 64-bit FNV-1a digest of the rule (target kind and name,
+    /// constraint kind and its properties or expression), in hex.
+    ///
+    /// Stable across builds and platforms, unlike `std`'s hasher, because a
+    /// derived name is persisted in the catalog.
+    fn rule_digest(&self) -> String {
+        let mut text = format!("{}\u{1f}{}\u{1f}", self.target.kind(), self.target.name());
+        match &self.constraint_type {
+            ConstraintType::Unique { properties } => {
+                text.push_str("unique\u{1f}");
+                text.push_str(&properties.join("\u{1f}"));
+            }
+            ConstraintType::NodeKey { properties } => {
+                text.push_str("node_key\u{1f}");
+                text.push_str(&properties.join("\u{1f}"));
+            }
+            ConstraintType::Exists { property } => {
+                text.push_str("exists\u{1f}");
+                text.push_str(property);
+            }
+            ConstraintType::Check { expression } => {
+                text.push_str("check\u{1f}");
+                text.push_str(expression);
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// What [`Schema::name_new_constraint`] decided for a declaration.
+#[derive(Clone, Debug)]
+pub enum ConstraintDeclaration {
+    /// The constraint to record, with its final name.
+    Add(Constraint),
+    /// The catalog already records it (`IF NOT EXISTS`, or the same unnamed
+    /// rule declared again): nothing to do.
+    AlreadyRecorded,
+}
+
 /// Bidirectional registry for dynamically-assigned schemaless edge type IDs.
 ///
 /// Edge types not defined in the schema are assigned IDs at runtime with
 /// bit 31 set (see [`crate::core::edge_type`]). This registry maintains
 /// the name-to-ID and ID-to-name mappings for those types.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// # Provisional names
+///
+/// A name is interned on the per-row write path, before the writing
+/// transaction has committed, and its id is shared at once: a concurrent
+/// transaction writing the same type resolves the same id, so the two
+/// converge. Such a name is *provisional* until an edge of its type lands in
+/// the committed store (a transaction's commit merges it, a write outside a
+/// transaction applies it, WAL replay or a fork overlay restores it), when it
+/// is *published* ([`Self::publish`]). A provisional name is never saved and
+/// is not listed by [`Self::names`]; it keeps its id in memory, so a
+/// transaction that still holds the id commits under it. A rolled-back
+/// transaction's names therefore stay provisional and leave no trace in the
+/// catalog. They are not deleted: another open transaction may hold the same
+/// id, and deleting the name would orphan its edges (#366 K1).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "SavedSchemalessEdgeTypeRegistryOwned")]
 pub struct SchemalessEdgeTypeRegistry {
     name_to_id: HashMap<String, u32>,
     id_to_name: HashMap<u32, String>,
     /// Next local ID to assign (0 is reserved for invalid).
     next_local_id: u32,
+    /// Ids of names no committed edge uses yet; see the type docs. In memory
+    /// only: a loaded catalog holds published names alone.
+    #[serde(skip)]
+    provisional: std::collections::HashSet<u32>,
+}
+
+/// The decoded form of a saved registry, validated into a
+/// [`SchemalessEdgeTypeRegistry`] (decode, validate, then publish).
+#[derive(Deserialize)]
+struct SavedSchemalessEdgeTypeRegistryOwned {
+    name_to_id: HashMap<String, u32>,
+    id_to_name: HashMap<u32, String>,
+    next_local_id: u32,
+}
+
+impl TryFrom<SavedSchemalessEdgeTypeRegistryOwned> for SchemalessEdgeTypeRegistry {
+    type Error = String;
+
+    /// Refuses a registry whose two maps disagree or that holds an id
+    /// outside the schemaless id space; repairs a counter that does not
+    /// exceed every held id. A stale counter handed a held id to a second
+    /// name, so both types resolved to one name (P3 catalog probe 3).
+    fn try_from(saved: SavedSchemalessEdgeTypeRegistryOwned) -> Result<Self, String> {
+        if saved.name_to_id.len() != saved.id_to_name.len() {
+            return Err(format!(
+                "schemaless registry maps disagree: {} names, {} ids",
+                saved.name_to_id.len(),
+                saved.id_to_name.len()
+            ));
+        }
+        let mut max_local = 0u32;
+        for (name, id) in &saved.name_to_id {
+            if saved.id_to_name.get(id) != Some(name) {
+                return Err(format!(
+                    "schemaless registry maps disagree on {name:?} (id {id:#x})"
+                ));
+            }
+            if !is_schemaless_edge_type(*id) || id & MAX_SCHEMA_TYPE_ID == 0 {
+                return Err(format!(
+                    "schemaless type {name:?} has id {id:#x}, outside the schemaless id space"
+                ));
+            }
+            max_local = max_local.max(id & MAX_SCHEMA_TYPE_ID);
+        }
+        let next_local_id = saved.next_local_id.max(max_local.saturating_add(1)).max(1);
+        if next_local_id != saved.next_local_id {
+            tracing::warn!(
+                saved = saved.next_local_id,
+                repaired = next_local_id,
+                "schemaless registry counter did not exceed every held id; repaired"
+            );
+        }
+        Ok(Self {
+            name_to_id: saved.name_to_id,
+            id_to_name: saved.id_to_name,
+            next_local_id,
+            provisional: std::collections::HashSet::new(),
+        })
+    }
+}
+
+/// The saved form of a [`SchemalessEdgeTypeRegistry`]: its published names.
+#[derive(Serialize)]
+struct SavedSchemalessEdgeTypeRegistry<'a> {
+    name_to_id: HashMap<&'a str, u32>,
+    id_to_name: HashMap<u32, &'a str>,
+    next_local_id: u32,
+}
+
+impl Serialize for SchemalessEdgeTypeRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let published = |id: &u32| !self.provisional.contains(id);
+        SavedSchemalessEdgeTypeRegistry {
+            name_to_id: self
+                .name_to_id
+                .iter()
+                .filter(|(_, id)| published(id))
+                .map(|(name, id)| (name.as_str(), *id))
+                .collect(),
+            id_to_name: self
+                .id_to_name
+                .iter()
+                .filter(|(id, _)| published(id))
+                .map(|(id, name)| (*id, name.as_str()))
+                .collect(),
+            // Ids are never reused, so the counter keeps a provisional id's
+            // slot even though its name is not saved.
+            next_local_id: self.next_local_id,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl SchemalessEdgeTypeRegistry {
@@ -1059,22 +1522,43 @@ impl SchemalessEdgeTypeRegistry {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             next_local_id: 1,
+            provisional: std::collections::HashSet::new(),
         }
     }
 
     /// Returns the schemaless ID for `type_name`, assigning a new one if needed.
+    ///
+    /// A newly assigned name is provisional until [`Self::publish`]; see the
+    /// type docs.
     pub fn get_or_assign_id(&mut self, type_name: &str) -> u32 {
         if let Some(&id) = self.name_to_id.get(type_name) {
             return id;
         }
 
-        let id = make_schemaless_id(self.next_local_id);
+        // Never hand out a held id, whatever the counter says.
+        let mut id = make_schemaless_id(self.next_local_id);
         self.next_local_id += 1;
+        while self.id_to_name.contains_key(&id) {
+            id = make_schemaless_id(self.next_local_id);
+            self.next_local_id += 1;
+        }
 
         self.name_to_id.insert(type_name.to_string(), id);
         self.id_to_name.insert(id, type_name.to_string());
+        self.provisional.insert(id);
 
         id
+    }
+
+    /// Marks `type_id` published: an edge of its type is in the committed
+    /// store. Returns `true` when it was provisional.
+    pub fn publish(&mut self, type_id: u32) -> bool {
+        self.provisional.remove(&type_id)
+    }
+
+    /// Whether `type_id` names a provisional (not yet committed) type.
+    pub fn is_provisional(&self, type_id: u32) -> bool {
+        self.provisional.contains(&type_id)
     }
 
     /// Looks up the edge type name for a schemaless ID.
@@ -1092,21 +1576,26 @@ impl SchemalessEdgeTypeRegistry {
         self.name_to_id.get(type_name).copied()
     }
 
-    /// Looks up the edge type ID for `type_name` with case-insensitive matching.
-    pub fn id_by_name_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.name_to_id
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(type_name))
-            .map(|(_, &id)| id)
-    }
-
     /// Returns all registered schemaless type IDs.
     pub fn all_type_ids(&self) -> Vec<u32> {
         self.id_to_name.keys().copied().collect()
     }
 
-    /// Returns every registered schemaless type name, in no particular order.
+    /// Returns every published schemaless type name, in no particular order.
+    ///
+    /// Provisional names are left out: no committed edge has their type.
     pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.name_to_id
+            .iter()
+            .filter(|(_, id)| !self.provisional.contains(id))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Returns every interned schemaless type name, provisional ones included.
+    ///
+    /// For callers that must cover a type a running transaction may commit
+    /// later, such as the datasets a new fork branches.
+    pub fn all_names(&self) -> impl Iterator<Item = &str> {
         self.name_to_id.keys().map(String::as_str)
     }
 
@@ -1130,12 +1619,6 @@ impl Default for SchemalessEdgeTypeRegistry {
 pub const VIRTUAL_LABEL_ID_START: u16 = 0xFF00;
 /// Sentinel "no label" marker, kept distinct from any allocatable ID.
 pub const VIRTUAL_LABEL_ID_SENTINEL: u16 = 0xFFFF;
-
-/// Maximum byte length of a label or edge-type name. (L6)
-///
-/// Generous; the cap is hygiene — the name lands in on-disk dataset paths
-/// and Lance branch names — not a storage limit.
-const MAX_SCHEMA_NAME_LEN: usize = 255;
 
 /// Returns `true` if `id` is in the virtual (catalog-resolved) range.
 #[inline]
@@ -1182,6 +1665,42 @@ pub struct Schema {
     pub trusted_unmarked_manifest: Option<String>,
 }
 
+impl Schema {
+    /// Checks that every label and declared edge type id is held by one name,
+    /// and that declared edge type ids stay out of the schemaless id space.
+    ///
+    /// # Errors
+    ///
+    /// Describes the first violation.
+    pub fn validate_ids(&self) -> Result<()> {
+        let mut labels: HashMap<u16, &str> = HashMap::new();
+        for (name, meta) in &self.labels {
+            if let Some(other) = labels.insert(meta.id, name) {
+                return Err(anyhow!(
+                    "labels {other:?} and {name:?} share id {}",
+                    meta.id
+                ));
+            }
+        }
+        let mut types: HashMap<u32, &str> = HashMap::new();
+        for (name, meta) in &self.edge_types {
+            if is_schemaless_edge_type(meta.id) {
+                return Err(anyhow!(
+                    "declared edge type {name:?} has id {:#x}, in the schemaless id space",
+                    meta.id
+                ));
+            }
+            if let Some(other) = types.insert(meta.id, name) {
+                return Err(anyhow!(
+                    "edge types {other:?} and {name:?} share id {}",
+                    meta.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Schema {
     fn default() -> Self {
         Self {
@@ -1199,6 +1718,59 @@ impl Default for Schema {
 }
 
 impl Schema {
+    /// What the schema declares for the nodes that carry `label`.
+    ///
+    /// A label and an edge type of one name share an entry in
+    /// [`Self::properties`]. While only the edge type is declared, that entry
+    /// is not about nodes: they are of an undeclared label, hold whatever was
+    /// written, and are judged when the label is declared.
+    #[must_use]
+    pub fn label_properties(&self, label: &str) -> Option<&HashMap<String, PropertyMeta>> {
+        self.types_nodes(label)
+            .then(|| self.properties.get(label))
+            .flatten()
+    }
+
+    /// Those of a node's `labels` whose entry in [`Self::properties`] is about
+    /// nodes; see [`Self::label_properties`].
+    #[must_use]
+    pub fn typing_labels<'a>(&self, labels: &'a [String]) -> Cow<'a, [String]> {
+        if labels.iter().all(|label| self.types_nodes(label)) {
+            return Cow::Borrowed(labels);
+        }
+        let typing = labels.iter().filter(|label| self.types_nodes(label));
+        Cow::Owned(typing.cloned().collect())
+    }
+
+    fn types_nodes(&self, label: &str) -> bool {
+        self.labels.contains_key(label) || !self.edge_types.contains_key(label)
+    }
+
+    /// The first property `entity` declares `NOT NULL` that `props` lacks or
+    /// holds as null, in name order.
+    ///
+    /// `entity` is a label or an edge type; one the catalog does not declare
+    /// has no required property. Write paths call this on the row they are
+    /// about to store (after DDL `DEFAULT`s are applied) and refuse the write
+    /// when it names a property.
+    pub fn missing_required_property<'a>(
+        &'a self,
+        entity: &str,
+        props: &crate::Properties,
+    ) -> Option<&'a str> {
+        let declared = self.properties.get(entity)?;
+        let mut missing: Option<&'a str> = None;
+        for (name, meta) in declared {
+            if meta.required_on_write()
+                && props.get(name).is_none_or(crate::Value::is_null)
+                && missing.is_none_or(|m| name.as_str() < m)
+            {
+                missing = Some(name.as_str());
+            }
+        }
+        missing
+    }
+
     /// Fill `props` with the DDL `DEFAULT` of every active property one of
     /// `entities` (labels or edge types) declares and `props` does not name.
     ///
@@ -1295,6 +1867,8 @@ impl Schema {
     ///   alternative must declare `prop` at the same type, since a single
     ///   alternative that does not leaves its values untyped.
     ///
+    /// For a node, pass those of its labels that [`Self::typing_labels`] gives.
+    ///
     /// `None` when the scope is empty, no label in it declares `prop`, or the
     /// declarations disagree. The caller then types the column as the
     /// dynamically typed stored value (`DataType::CypherValue`), which holds
@@ -1342,43 +1916,217 @@ impl Schema {
         self.edge_types.get(type_name).map(|meta| meta.id)
     }
 
-    /// Returns the vector index configuration for a given label and property.
+    /// The constraints `after` records that this catalog does not (compared
+    /// by name).
     ///
-    /// Performs a linear scan over all indexes. This is efficient because
-    /// the number of indexes in a schema is typically small.
-    pub fn vector_index_for_property(
-        &self,
-        label: &str,
-        property: &str,
-    ) -> Option<&VectorIndexConfig> {
-        self.indexes.iter().find_map(|idx| {
-            if let IndexDefinition::Vector(config) = idx
-                && config.label == label
-                && config.property == property
-                && config.metadata.status == IndexStatus::Online
-            {
-                return Some(config);
-            }
-            None
-        })
+    /// A DDL learns which constraints its draft adds from a dry run
+    /// ([`dry_run_draft`]), so it can check them against existing rows before
+    /// the catalog changes.
+    #[must_use]
+    pub fn constraints_added_in(&self, after: &Schema) -> Vec<Constraint> {
+        after
+            .constraints
+            .iter()
+            .filter(|c| !self.constraints.iter().any(|b| b.name == c.name))
+            .cloned()
+            .collect()
     }
 
-    /// Returns the scored sparse-vector index configuration for a label/property.
-    pub fn sparse_index_for_property(
+    /// Decides what a constraint declaration records against this catalog:
+    /// validates it, names it, and reports a rule already recorded.
+    ///
+    /// Every surface that declares a constraint goes through this (Cypher
+    /// `CREATE CONSTRAINT` and `... UNIQUE` property definitions,
+    /// `uni.schema.*`, the schema builder), so the rules are one:
+    /// - the target must be a declared, active label or edge type: a
+    ///   constraint on anything else would never be enforced;
+    /// - a UNIQUE / NODE KEY needs at least one property and every one of
+    ///   them declared on the target (the uniqueness probe reads the typed
+    ///   column); an EXISTS needs a property; a CHECK expression must be in
+    ///   the grammar the write path enforces
+    ///   ([`crate::core::check_constraint::supported_property`]);
+    /// - with no `name`, the name is [`Constraint::derived_name`], or, when a
+    ///   different rule already holds that name, the name followed by a digest
+    ///   of the rule, so two different rules never share a name;
+    /// - the same rule recorded already (under any name) is
+    ///   [`ConstraintDeclaration::AlreadyRecorded`] when `if_not_exists`, and
+    ///   an error otherwise; a name another rule holds is
+    ///   `AlreadyRecorded` when `if_not_exists`, and an error otherwise.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Schema` naming the constraint, why it is refused and what
+    /// to do instead.
+    pub fn name_new_constraint(
+        &self,
+        name: Option<&str>,
+        target: ConstraintTarget,
+        constraint_type: ConstraintType,
+        if_not_exists: bool,
+    ) -> Result<ConstraintDeclaration> {
+        let display = name
+            .map(str::to_string)
+            .unwrap_or_else(|| Constraint::derived_name(&target, &constraint_type));
+        let refuse = |reason: String| -> anyhow::Error {
+            crate::UniError::Schema {
+                message: format!("cannot create constraint '{display}': {reason}"),
+            }
+            .into()
+        };
+        let target_name = target.name();
+        let active = |state: &SchemaElementState| matches!(state, SchemaElementState::Active);
+        let declared = match &target {
+            ConstraintTarget::Label(l) => self.labels.get(l).is_some_and(|m| active(&m.state)),
+            ConstraintTarget::EdgeType(t) => {
+                self.edge_types.get(t).is_some_and(|m| active(&m.state))
+            }
+        };
+        if !declared {
+            let how = match &target {
+                ConstraintTarget::Label(_) => format!("CREATE LABEL {target_name} (...)"),
+                ConstraintTarget::EdgeType(_) => {
+                    format!("CREATE EDGE TYPE {target_name} (...) FROM ... TO ...")
+                }
+            };
+            let hint = match &target {
+                ConstraintTarget::Label(_) => self.label_hint(target_name),
+                ConstraintTarget::EdgeType(_) => self.edge_type_hint(target_name),
+            };
+            return Err(refuse(format!(
+                "{} '{target_name}' is not declared, and constraints are enforced only on \
+                 declared {}s; declare it first ({how}, or the schema builder){hint}",
+                target.kind(),
+                target.kind()
+            )));
+        }
+        let declared_props = self.properties.get(target_name);
+        match &constraint_type {
+            ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                if properties.is_empty() {
+                    return Err(refuse("it names no property".to_string()));
+                }
+                if let Some(missing) = properties
+                    .iter()
+                    .find(|p| !declared_props.is_some_and(|d| d.contains_key(*p)))
+                {
+                    return Err(refuse(format!(
+                        "property '{missing}' is not declared on {} '{target_name}', and a \
+                         uniqueness constraint is enforced through the declared column; \
+                         declare the property first (ALTER ... ADD PROPERTY, or the schema \
+                         builder)",
+                        target.kind()
+                    )));
+                }
+            }
+            ConstraintType::Exists { property } => {
+                if property.is_empty() {
+                    return Err(refuse("it names no property".to_string()));
+                }
+            }
+            ConstraintType::Check { expression } => {
+                crate::core::check_constraint::supported_property(expression).map_err(refuse)?;
+            }
+        }
+        let mut candidate = Constraint {
+            name: display.clone(),
+            constraint_type,
+            target,
+            enabled: true,
+        };
+        if let Some(existing) = self.constraints.iter().find(|c| c.same_rule(&candidate)) {
+            if if_not_exists {
+                return Ok(ConstraintDeclaration::AlreadyRecorded);
+            }
+            return Err(refuse(format!(
+                "constraint '{}' already states the same rule; drop it first, or use \
+                 CREATE CONSTRAINT IF NOT EXISTS",
+                existing.name
+            )));
+        }
+        let taken = |n: &str| self.constraints.iter().any(|c| c.name == n);
+        if name.is_some() {
+            if taken(&display) {
+                if if_not_exists {
+                    return Ok(ConstraintDeclaration::AlreadyRecorded);
+                }
+                return Err(refuse(
+                    "another constraint has this name; choose another name, or drop that \
+                     constraint first"
+                        .to_string(),
+                ));
+            }
+            return Ok(ConstraintDeclaration::Add(candidate));
+        }
+        if taken(&candidate.name) {
+            candidate.name = format!("{}_{}", candidate.name, candidate.rule_digest());
+            if taken(&candidate.name) {
+                return Err(refuse(format!(
+                    "the derived name '{}' is taken; give the constraint a name",
+                    candidate.name
+                )));
+            }
+        }
+        Ok(ConstraintDeclaration::Add(candidate))
+    }
+
+    /// The vector index declared on `property` of `label`, whatever the state
+    /// of its artifact; an `Online` one first.
+    ///
+    /// What a declaration says (the metric, the embedding model, the refine
+    /// default) holds while the index is built, waits for a rebuild or could
+    /// not be built: a search then compares the rows exactly, by the same
+    /// metric. Ask [`Self::online_vector_index`] where the artifact itself is
+    /// read.
+    #[must_use]
+    pub fn declared_vector_index(&self, label: &str, property: &str) -> Option<&VectorIndexConfig> {
+        online_first(
+            self.indexes.iter().filter_map(|idx| match idx {
+                IndexDefinition::Vector(config)
+                    if config.label == label && config.property == property =>
+                {
+                    Some(config)
+                }
+                _ => None,
+            }),
+            |config| &config.metadata,
+        )
+    }
+
+    /// The scored sparse-vector index declared on `property` of `label`,
+    /// whatever the state of its artifact; an `Online` one first.
+    ///
+    /// As [`Self::declared_vector_index`]: its embedding model and its IDF
+    /// setting hold in every state.
+    #[must_use]
+    pub fn declared_sparse_index(
         &self,
         label: &str,
         property: &str,
     ) -> Option<&SparseVectorIndexConfig> {
-        self.indexes.iter().find_map(|idx| {
-            if let IndexDefinition::Sparse(config) = idx
-                && config.label == label
-                && config.property == property
-                && config.metadata.status == IndexStatus::Online
-            {
-                return Some(config);
-            }
-            None
-        })
+        online_first(
+            self.indexes.iter().filter_map(|idx| match idx {
+                IndexDefinition::Sparse(config)
+                    if config.label == label && config.property == property =>
+                {
+                    Some(config)
+                }
+                _ => None,
+            }),
+            |config| &config.metadata,
+        )
+    }
+
+    /// The vector index on `property` of `label` whose artifact may be read:
+    /// the declared one, if it is `Online`.
+    ///
+    /// For a caller that reads the artifact itself. For what was declared
+    /// (the metric, the model) ask [`Self::declared_vector_index`]: a search
+    /// that took the metric from here ranked by another one whenever the
+    /// index was not `Online`.
+    #[must_use]
+    pub fn online_vector_index(&self, label: &str, property: &str) -> Option<&VectorIndexConfig> {
+        self.declared_vector_index(label, property)
+            .filter(|config| config.metadata.status == IndexStatus::Online)
     }
 
     /// Returns the full-text index configuration for a given label and property.
@@ -1404,7 +2152,7 @@ impl Schema {
 
     /// Returns the scalar index a seek on this label/property could use.
     ///
-    /// The sibling of [`Self::vector_index_for_property`] and friends for the
+    /// The sibling of [`Self::declared_vector_index`] and friends for the
     /// scalar kinds, so a plan-time caller can ask whether an equality on a
     /// property is backed by an index without reaching for an async catalog
     /// read. Used by the planner to rank candidate pattern anchors (#268).
@@ -1414,6 +2162,9 @@ impl Schema {
     /// [`Self::fulltext_index_for_property`] does would over-claim. `BTree`
     /// could serve a prefix, but the distinction is not worth a per-kind rule
     /// for a caller that only needs "is a seek plausible here".
+    ///
+    /// An index that is being rebuilt still answers
+    /// ([`ScalarIndexConfig::narrows_lookups`]).
     pub fn scalar_index_for_property(
         &self,
         label: &str,
@@ -1423,7 +2174,7 @@ impl Schema {
             if let IndexDefinition::Scalar(config) = idx
                 && config.label == label
                 && config.properties.first().is_some_and(|p| p == property)
-                && config.metadata.status == IndexStatus::Online
+                && config.narrows_lookups()
             {
                 return Some(config);
             }
@@ -1431,61 +2182,102 @@ impl Schema {
         })
     }
 
-    /// Get label metadata with case-insensitive lookup.
+    /// The declaration of the label `name`, if the schema has one.
     ///
-    /// This allows queries to match labels regardless of case, providing
-    /// better user experience when label names vary in casing.
-    pub fn get_label_case_insensitive(&self, name: &str) -> Option<&LabelMeta> {
-        self.labels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
+    /// Case matters: `paper` is not `Paper`. Every route that takes a label
+    /// (patterns, DDL, bulk loads, procedures, forks, policies) looks it up
+    /// here, so that all of them agree on what a name stands for.
+    #[must_use]
+    pub fn resolve_label(&self, name: &str) -> Option<&LabelMeta> {
+        self.labels.get(name)
     }
 
-    /// Get the schema-canonical spelling of a label, matched case-insensitively.
+    /// The declaration of the edge type `name`, if the schema has one.
     ///
-    /// Returns the stored label name whose spelling differs only in case from
-    /// `name`, or `None` if no such label is registered. Callers use this to
-    /// normalize a user-supplied label to the canonical form the storage tier
-    /// keys on, so case variants resolve to the same vertex table.
-    pub fn canonical_label_name(&self, name: &str) -> Option<String> {
-        self.labels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(k, _)| k.clone())
+    /// Case matters, as for [`Self::resolve_label`]. A type that is written
+    /// without a declaration is found by [`Self::edge_type_id_unified`].
+    #[must_use]
+    pub fn resolve_edge_type(&self, name: &str) -> Option<&EdgeTypeMeta> {
+        self.edge_types.get(name)
     }
 
-    /// Get label ID with case-insensitive lookup.
-    pub fn label_id_by_name_case_insensitive(&self, label_name: &str) -> Option<u16> {
-        self.get_label_case_insensitive(label_name)
-            .map(|meta| meta.id)
-    }
-
-    /// Get edge type metadata with case-insensitive lookup.
+    /// The declared label an undeclared `name` differs from only in case.
     ///
-    /// This allows queries to match edge types regardless of case, providing
-    /// better user experience when type names vary in casing.
-    pub fn get_edge_type_case_insensitive(&self, name: &str) -> Option<&EdgeTypeMeta> {
-        self.edge_types
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
+    /// For a hint ([`Self::label_hint`]), never for a lookup. `None` when
+    /// `name` is declared, and when the caller may not be shown the label
+    /// ([`names::scope`]).
+    #[must_use]
+    pub fn label_in_other_case(&self, name: &str) -> Option<&str> {
+        if self.labels.contains_key(name) {
+            return None;
+        }
+        let active = |meta: &LabelMeta| matches!(meta.state, SchemaElementState::Active);
+        let declared = self.labels.iter().filter(|(_, meta)| active(meta));
+        names::in_other_case(
+            NameKind::Label,
+            name,
+            declared.map(|(known, _)| known.as_str()),
+        )
     }
 
-    /// Get edge type ID with case-insensitive lookup (schema-defined types only).
-    pub fn edge_type_id_by_name_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.get_edge_type_case_insensitive(type_name)
-            .map(|meta| meta.id)
+    /// The edge type an unknown `name` differs from only in case.
+    ///
+    /// Knows the declared types and those with committed edges; otherwise as
+    /// [`Self::label_in_other_case`].
+    #[must_use]
+    pub fn edge_type_in_other_case(&self, name: &str) -> Option<&str> {
+        if self.edge_type_id_unified(name).is_some() {
+            return None;
+        }
+        let active = |meta: &EdgeTypeMeta| matches!(meta.state, SchemaElementState::Active);
+        let declared = self.edge_types.iter().filter(|(_, meta)| active(meta));
+        names::in_other_case(
+            NameKind::EdgeType,
+            name,
+            declared
+                .map(|(known, _)| known.as_str())
+                .chain(self.schemaless_registry.names()),
+        )
     }
 
-    /// Get edge type ID with case-insensitive lookup, checking both
-    /// schema-defined and schemaless registries.
-    pub fn edge_type_id_unified_case_insensitive(&self, type_name: &str) -> Option<u32> {
-        self.edge_type_id_by_name_case_insensitive(type_name)
-            .or_else(|| {
-                self.schemaless_registry
-                    .id_by_name_case_insensitive(type_name)
-            })
+    /// The end of a message about the undeclared label `name`: which declared
+    /// one may be meant, or nothing.
+    #[must_use]
+    pub fn label_hint(&self, name: &str) -> String {
+        names::did_you_mean(self.label_in_other_case(name))
+    }
+
+    /// [`Self::label_hint`] for an edge type.
+    #[must_use]
+    pub fn edge_type_hint(&self, name: &str) -> String {
+        names::did_you_mean(self.edge_type_in_other_case(name))
+    }
+
+    /// The hint for `name`, which is neither a label nor an edge type.
+    #[must_use]
+    pub fn label_or_type_hint(&self, name: &str) -> String {
+        names::did_you_mean(
+            self.label_in_other_case(name)
+                .or_else(|| self.edge_type_in_other_case(name)),
+        )
+    }
+
+    /// The error for the undeclared label `name`.
+    #[must_use]
+    pub fn label_not_found(&self, name: &str) -> crate::UniError {
+        crate::UniError::LabelNotFound {
+            label: name.to_owned(),
+            similar: self.label_in_other_case(name).map(str::to_owned),
+        }
+    }
+
+    /// The error for the undeclared edge type `name`.
+    #[must_use]
+    pub fn edge_type_not_found(&self, name: &str) -> crate::UniError {
+        crate::UniError::EdgeTypeNotFound {
+            edge_type: name.to_owned(),
+            similar: self.edge_type_in_other_case(name).map(str::to_owned),
+        }
     }
 
     /// Returns the edge type ID for `type_name`, checking the schema first
@@ -1507,6 +2299,28 @@ impl Schema {
         let id = self.schemaless_registry.get_or_assign_id(type_name);
         self.bump_version();
         id
+    }
+
+    /// Publishes the schemaless edge types among `type_ids`: edges of theirs
+    /// are now in the committed store. Bumps the schema version when any was
+    /// provisional, so the next `save_if_dirty` writes the names. Declared
+    /// ids and unknown ids are ignored.
+    ///
+    /// Returns `true` when any id was published.
+    pub fn publish_schemaless_edge_types(
+        &mut self,
+        type_ids: impl IntoIterator<Item = u32>,
+    ) -> bool {
+        let mut changed = false;
+        for id in type_ids {
+            if is_schemaless_edge_type(id) {
+                changed |= self.schemaless_registry.publish(id);
+            }
+        }
+        if changed {
+            self.bump_version();
+        }
+        changed
     }
 
     /// Read-only unified exact lookup: schema-defined edge type id, falling
@@ -1585,10 +2399,24 @@ pub struct SchemaManager {
     save_order: tokio::sync::Mutex<()>,
     /// Runs before every save; see [`crate::core::write_gate::CatalogPublisher`].
     publisher: std::sync::RwLock<Option<Arc<dyn crate::core::write_gate::CatalogPublisher>>>,
+    /// Knows the names plugins serve; see [`SchemaManager::refuse_claimed`].
+    /// Weak: the plugin registry behind it knows this manager, too.
+    claims: RwLock<Option<Weak<dyn NameClaims>>>,
     /// The bytes of the last save that failed without a verdict (a timeout,
     /// a transport error): it may have landed, and the next save that finds
     /// it stored swaps from it instead of taking it for another writer's.
     unconfirmed: std::sync::Mutex<Option<Vec<u8>>>,
+    /// Serializes [`SchemaManager::transact`]s: one DDL's draft, widening,
+    /// save and publish complete before the next DDL takes its base.
+    ddl_order: tokio::sync::Mutex<()>,
+    /// Set when the live catalog holds changes the store lacks although
+    /// `schema_version` says otherwise; see [`SchemaManager::transact`]. Set
+    /// and cleared only under `save_order`.
+    force_dirty: AtomicBool,
+    /// A fork's merged view ([`SchemaManager::with_overlay`]). It shares
+    /// primary's `path`, so it is never saved: fork schema changes persist
+    /// through the fork registry's overlay.
+    overlay: bool,
 }
 
 impl SchemaManager {
@@ -1664,7 +2492,11 @@ impl SchemaManager {
                     gate: std::sync::RwLock::new(None),
                     save_order: tokio::sync::Mutex::new(()),
                     publisher: std::sync::RwLock::new(None),
+                    claims: RwLock::new(None),
                     unconfirmed: std::sync::Mutex::new(None),
+                    ddl_order: tokio::sync::Mutex::new(()),
+                    force_dirty: AtomicBool::new(false),
+                    overlay: false,
                 })
             }
             Err(object_store::Error::NotFound { .. }) => Ok(Self {
@@ -1680,7 +2512,11 @@ impl SchemaManager {
                 gate: std::sync::RwLock::new(None),
                 save_order: tokio::sync::Mutex::new(()),
                 publisher: std::sync::RwLock::new(None),
+                claims: RwLock::new(None),
                 unconfirmed: std::sync::Mutex::new(None),
+                ddl_order: tokio::sync::Mutex::new(()),
+                force_dirty: AtomicBool::new(false),
+                overlay: false,
             }),
             Err(e) => Err(anyhow::Error::from(e)),
         }
@@ -1718,18 +2554,47 @@ impl SchemaManager {
         }
     }
 
+    /// Asks `claims` about every name a write or a declaration brings in.
+    ///
+    /// Without it, as in a store opened without a database around it, no
+    /// plugin serves anything. A fork's overlay asks what its parent asks.
+    pub fn set_name_claims(&self, claims: Weak<dyn NameClaims>) {
+        if let Ok(mut held) = self.claims.write() {
+            *held = Some(claims);
+        }
+    }
+
+    fn name_claims(&self) -> Option<Weak<dyn NameClaims>> {
+        self.claims.read().ok().and_then(|c| c.clone())
+    }
+
+    /// Refuses a write of labels or edge types a plugin serves.
+    ///
+    /// [`crate::core::name_claims::refuse_claimed`] for writes that are not
+    /// planned: a bulk load, an import, a declaration. Call it once for all
+    /// the names of one operation, not once per row.
+    ///
+    /// # Errors
+    ///
+    /// Names the first one that is claimed.
+    pub fn refuse_claimed<'n>(
+        &self,
+        names: impl IntoIterator<Item = (NameKind, &'n str)>,
+        op: &str,
+    ) -> crate::Result<()> {
+        let Some(claims) = self.name_claims().and_then(|claims| claims.upgrade()) else {
+            return Ok(());
+        };
+        refuse_claimed(&self.schema(), &*claims, names, op, &FreeNames::default())
+    }
+
     fn write_gate(&self) -> Option<Arc<dyn crate::core::write_gate::WriteGate>> {
         self.gate.read().ok().and_then(|g| g.clone())
     }
 
     pub async fn save(&self) -> Result<()> {
-        if let Some(gate) = self.write_gate() {
-            gate.check()?;
-        }
-        let publisher = self.publisher.read().ok().and_then(|p| p.clone());
-        if let Some(publisher) = publisher {
-            publisher.before_save().await?;
-        }
+        self.refuse_overlay()?;
+        self.before_save().await?;
         let _ordered = self.save_order.lock().await;
         let (content, version) = {
             let schema_guard = acquire_read(&self.schema, "schema")?;
@@ -1738,9 +2603,51 @@ impl SchemaManager {
                 schema_guard.schema_version,
             )
         };
+        self.put_catalog(content).await?;
+        // Recorded only after the PUT succeeds, and it is the version that was
+        // actually serialized rather than the live one, so a concurrent bump
+        // between the two leaves the manager dirty instead of falsely clean.
+        self.persisted_version.store(version, Ordering::Release);
+        // The live catalog was read under `save_order`, which a transact's
+        // publish also holds, so whatever forced this save is now written.
+        self.force_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuses a write through a fork's merged view, which shares primary's
+    /// catalog path: saving it would replace primary's catalog with the
+    /// fork's view. Fork schema changes persist through the fork registry.
+    fn refuse_overlay(&self) -> Result<()> {
+        if self.overlay {
+            return Err(anyhow!(
+                "schema DDL is not supported on a forked session; use \
+                 Session::fork_schema() to add labels or edge types to a fork"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The write gate and the publisher, run before every save.
+    async fn before_save(&self) -> Result<()> {
+        if let Some(gate) = self.write_gate() {
+            gate.check()?;
+        }
+        let publisher = self.publisher.read().ok().and_then(|p| p.clone());
+        if let Some(publisher) = publisher {
+            publisher.before_save().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `content` as the catalog, compare-and-swap from the version this
+    /// handle last read or wrote. The caller holds `save_order`.
+    async fn put_catalog(&self, content: String) -> Result<()> {
         // Test-only seam (no-op without `fail/failpoints`): a save holding a
-        // serialized catalog that has not reached the store yet.
-        fail::fail_point!("schema::save::before-put");
+        // serialized catalog that has not reached the store yet. `return`
+        // fails the save as a store error would.
+        fail::fail_point!("schema::save::before-put", |_| Err(anyhow!(
+            "injected: catalog save failed before the put"
+        )));
         let mut expected = self
             .stored
             .lock()
@@ -1766,11 +2673,104 @@ impl SchemaManager {
             .stored
             .lock()
             .map_err(|_| anyhow::anyhow!("schema catalog state poisoned"))? = written;
-        // Recorded only after the PUT succeeds, and it is the version that was
-        // actually serialized rather than the live one, so a concurrent bump
-        // between the two leaves the manager dirty instead of falsely clean.
-        self.persisted_version.store(version, Ordering::Release);
         Ok(())
+    }
+
+    /// Builds a catalog change on a draft and publishes it only if every step
+    /// succeeds.
+    ///
+    /// The steps, in order:
+    /// 1. `build` runs on a private copy of the live catalog (a
+    ///    [`SchemaDraft`]). An `Err` ends the call; nothing has changed.
+    /// 2. When the draft differs from the live catalog, `widen` receives what
+    ///    it adds ([`SchemaChangeSet`]) and must give every added property its
+    ///    storage column. Storage first, catalog second: a column the catalog
+    ///    does not name is invisible, a named column storage lacks is a read
+    ///    failure.
+    /// 3. The draft is saved, compare-and-swap, as every catalog write is.
+    /// 4. The draft replaces the live catalog.
+    ///
+    /// Any `Err` before step 4 leaves the live catalog and its
+    /// `schema_version` exactly as they were, so no later commit's
+    /// `save_if_dirty` can persist half a DDL. A draft identical to the live
+    /// catalog is not saved again; the call still writes a catalog left dirty
+    /// by an earlier change, as every DDL's save did.
+    ///
+    /// # Concurrency
+    ///
+    /// Transacts are serialized (`ddl_order`): DDL is rare, and a second
+    /// DDL's draft must be taken from the first's published result, or its
+    /// widening is computed against a stale base. Synchronous mutators outside
+    /// DDL (schemaless edge-type interning on the write path, index build
+    /// bookkeeping) are not serialized with it. When one changed the live
+    /// catalog after the draft was taken, `build` runs again on the current
+    /// catalog at publish time, so neither change is lost, and the catalog is
+    /// marked dirty for the next save to write both. `build` must therefore be
+    /// repeatable (`FnMut`) and free of side effects. If that second run
+    /// fails, the live catalog keeps the concurrent change, the next save
+    /// overwrites the saved draft, and the call returns the error.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `build`, `widen` or the save. Refused when the draft
+    /// declares a label or edge type a plugin serves
+    /// ([`Self::refuse_claimed`]), before `widen` runs, and for a fork's
+    /// merged view, which shares primary's catalog path: fork schema changes
+    /// go through `Session::fork_schema()`.
+    pub async fn transact<R, B, W, Fut>(&self, mut build: B, widen: W) -> Result<R>
+    where
+        B: FnMut(&mut SchemaDraft<'_>) -> Result<R>,
+        W: FnOnce(SchemaChangeSet) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.refuse_overlay()?;
+        let _ddl = self.ddl_order.lock().await;
+        let base = self.schema();
+        let mut next = (*base).clone();
+        let result = build(&mut SchemaDraft::new(&mut next))?;
+        if serde_json::to_value(&*base)? == serde_json::to_value(&next)? {
+            self.save_if_dirty().await?;
+            return Ok(result);
+        }
+        let changes = SchemaChangeSet::between(&base, &next);
+        self.refuse_claimed(changes.new_names(&base, &next), "declare")?;
+        widen(changes).await?;
+        self.before_save().await?;
+        // Held through the publish: a plain `save` that ran between this put
+        // and the swap would write the pre-DDL catalog over the draft and then
+        // count the DDL as persisted.
+        let _ordered = self.save_order.lock().await;
+        let version = next.schema_version;
+        self.put_catalog(serde_json::to_string_pretty(&next)?)
+            .await?;
+        let mut live = acquire_write(&self.schema, "schema")?;
+        if Arc::ptr_eq(&live, &base) {
+            *live = Arc::new(next);
+            self.persisted_version.store(version, Ordering::Release);
+            return Ok(result);
+        }
+        // A synchronous mutator changed the live catalog after the draft was
+        // taken. Holding `base` keeps that catalog shared, so any such change
+        // replaced the `Arc` and is detected here. Rebuild on the current one.
+        let mut rebased = (**live).clone();
+        let result = match build(&mut SchemaDraft::new(&mut rebased)) {
+            Ok(result) => result,
+            Err(e) => {
+                // The store holds the draft, the live catalog does not: the
+                // next save must write the live one over it.
+                self.force_dirty.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        *live = Arc::new(rebased);
+        self.force_dirty.store(true, Ordering::Release);
+        Ok(result)
+    }
+
+    /// Runs `op` on the live catalog in place, for the synchronous mutators.
+    fn edit<R>(&self, op: impl FnOnce(&mut SchemaDraft<'_>) -> Result<R>) -> Result<R> {
+        let mut guard = acquire_write(&self.schema, "schema")?;
+        op(&mut SchemaDraft::new(Arc::make_mut(&mut *guard)))
     }
 
     /// One save attempt: `Ok(Ok(state))` written, `Ok(Err(state))` this
@@ -1871,7 +2871,9 @@ impl SchemaManager {
             let schema_guard = acquire_read(&self.schema, "schema")?;
             schema_guard.schema_version
         };
-        if live == self.persisted_version.load(Ordering::Acquire) {
+        if live == self.persisted_version.load(Ordering::Acquire)
+            && !self.force_dirty.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         self.save().await
@@ -1905,12 +2907,28 @@ impl SchemaManager {
 
     /// Normalize function names in an expression to uppercase for case-insensitive matching.
     /// Examples: "lower(email)" -> "LOWER(email)", "trim(name)" -> "TRIM(name)"
+    ///
+    /// Quoted text is kept: `'a('` and `'A('` are two strings. Earlier versions
+    /// changed it, so a stored column may have another name than this gives its
+    /// expression, or the name this gives another one: the catalog, not the
+    /// name, says which expression a column holds.
     fn normalize_function_names(expr: &str) -> String {
         let mut result = String::with_capacity(expr.len());
         let mut chars = expr.chars().peekable();
 
         while let Some(ch) = chars.next() {
-            if ch.is_alphabetic() {
+            if matches!(ch, '\'' | '"' | '`') {
+                result.push(ch);
+                while let Some(quoted) = chars.next() {
+                    result.push(quoted);
+                    if quoted == ch {
+                        break;
+                    }
+                    if quoted == '\\' && ch != '`' {
+                        result.extend(chars.next());
+                    }
+                }
+            } else if ch.is_alphabetic() {
                 // Collect identifier
                 let mut ident = String::new();
                 ident.push(ch);
@@ -1966,6 +2984,19 @@ impl SchemaManager {
         format!("_gen_{}_{:x}", sanitized, hash)
     }
 
+    /// The catalog as the store holds it now, without making it the live one.
+    ///
+    /// For a read-only handle, whose live catalog does not follow the writer's
+    /// by itself. [`Self::replace_schema`] installs the result.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read or parsed.
+    pub async fn stored_schema(&self) -> Result<Schema> {
+        let stored = Self::load_from_store(Arc::clone(&self.store), &self.path).await?;
+        Ok((*stored.schema()).clone())
+    }
+
     pub fn replace_schema(&self, new_schema: Schema) {
         let mut schema = self
             .schema
@@ -1993,11 +3024,42 @@ impl SchemaManager {
             (*primary).clone()
         } else {
             let mut merged = (*primary).clone();
-            for (name, label) in &overlay.added_labels {
-                merged.labels.insert(name.clone(), label.clone());
+            // A fork-local label or edge type took `max + 1` over the fork's
+            // view; primary's later DDL can give that id to another name.
+            // Restoring it verbatim put two names under one id, and reads
+            // resolved the id to either (P3 catalog probe 1). Data is keyed by
+            // name (tables, WAL records), so the name is authoritative: a name
+            // primary also declares keeps primary's id, and an overlay id held
+            // by another name is replaced with a fresh one. Overlay entries are
+            // visited in name order so every open assigns the same ids.
+            let mut labels: Vec<&(String, LabelMeta)> = overlay.added_labels.iter().collect();
+            labels.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, label) in labels {
+                let mut label = label.clone();
+                if let Some(primary_meta) = merged.labels.get(name) {
+                    label.id = primary_meta.id;
+                } else if merged.labels.values().any(|l| l.id == label.id) {
+                    label.id = merged.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
+                }
+                merged.labels.insert(name.clone(), label);
             }
-            for (name, edge_type) in &overlay.added_edge_types {
-                merged.edge_types.insert(name.clone(), edge_type.clone());
+            let mut types: Vec<&(String, EdgeTypeMeta)> = overlay.added_edge_types.iter().collect();
+            types.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, edge_type) in types {
+                let mut edge_type = edge_type.clone();
+                if let Some(primary_meta) = merged.edge_types.get(name) {
+                    edge_type.id = primary_meta.id;
+                } else if merged.edge_types.values().any(|t| t.id == edge_type.id) {
+                    edge_type.id = merged
+                        .edge_types
+                        .values()
+                        .map(|t| t.id)
+                        .filter(|id| !is_schemaless_edge_type(*id))
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                }
+                merged.edge_types.insert(name.clone(), edge_type);
             }
             for addition in &overlay.added_properties {
                 let props = merged.properties.entry(addition.owner.clone()).or_default();
@@ -2011,6 +3073,7 @@ impl SchemaManager {
                         generation_expression: None,
                         description: None,
                         default: None,
+                        required_for_writes: false,
                     },
                 );
             }
@@ -2018,8 +3081,10 @@ impl SchemaManager {
             // registry. The id is assigned here, not restored: primary may
             // have handed the fork's original id to another name since, so
             // only the name is authoritative (WAL replay remaps by name too).
+            // They are committed fork data, so published.
             for name in &overlay.added_schemaless_edge_types {
-                merged.get_or_assign_edge_type_id(name);
+                let id = merged.get_or_assign_edge_type_id(name);
+                merged.publish_schemaless_edge_types([id]);
             }
             merged
         };
@@ -2044,7 +3109,12 @@ impl SchemaManager {
             gate: std::sync::RwLock::new(self.write_gate()),
             save_order: tokio::sync::Mutex::new(()),
             publisher: std::sync::RwLock::new(None),
+            // Whoever writes through the overlay is refused the same names.
+            claims: RwLock::new(self.name_claims()),
             unconfirmed: std::sync::Mutex::new(None),
+            ddl_order: tokio::sync::Mutex::new(()),
+            force_dirty: AtomicBool::new(false),
+            overlay: true,
         })
     }
 
@@ -2077,83 +3147,68 @@ impl SchemaManager {
 
     /// Validate a label or edge-type name at definition time. (L6)
     ///
-    /// Names flow into on-disk dataset paths (`vertices_{name}.lance`) and
-    /// Lance branch names (`fork_{id}_{…}`); a name with a path separator,
-    /// whitespace, or a control character corrupts those paths and breaks
-    /// fork creation. Such names were never actually usable, so they are
-    /// rejected up front rather than failing later. `.` is allowed
-    /// (path-safe and common in qualified names).
+    /// A name may hold any character and have any length: a table whose name no
+    /// file could have is stored under an escaped one, cut behind a hash if it
+    /// is long ([`names::escaped`]).
     ///
     /// Public so the fork-create path can apply the same rule as a backstop
     /// over names that entered the schema through an infallible interning
     /// path (e.g. schemaless `get_or_assign_edge_type_id`).
     ///
     /// # Errors
-    /// Returns an error if `name` is empty/all-whitespace, exceeds
-    /// `MAX_SCHEMA_NAME_LEN` bytes, or contains a control, whitespace,
-    /// `/`, or `\` character.
+    /// Returns an error if `name` is empty.
     pub fn validate_schema_element_name(kind: &str, name: &str) -> Result<()> {
-        if name.is_empty() || name.chars().all(char::is_whitespace) {
-            return Err(anyhow!(
-                "{kind} name must be non-empty and not all whitespace"
-            ));
-        }
-        if name.len() > MAX_SCHEMA_NAME_LEN {
-            return Err(anyhow!("{kind} name exceeds {MAX_SCHEMA_NAME_LEN} bytes"));
-        }
-        if let Some(c) = name
-            .chars()
-            .find(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
-        {
-            return Err(anyhow!(
-                "{kind} name '{name}' contains an unsafe character ({c:?})"
-            ));
+        if name.is_empty() {
+            return Err(anyhow!("{kind} name must not be empty"));
         }
         Ok(())
     }
 
+    /// Applies [`SchemaDraft::add_label`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_label`], or when the schema lock is poisoned.
     pub fn add_label(&self, name: &str) -> Result<u16> {
-        self.add_label_with_desc(name, None)
+        self.edit(|draft| draft.add_label(name))
     }
 
+    /// Applies [`SchemaDraft::add_label_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_label_with_desc`], or when the schema lock is poisoned.
     pub fn add_label_with_desc(&self, name: &str, description: Option<String>) -> Result<u16> {
-        Self::validate_schema_element_name("Label", name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        if schema.labels.contains_key(name) {
-            return Err(anyhow!("Label '{}' already exists", name));
-        }
-
-        let id = schema.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
-        if id >= VIRTUAL_LABEL_ID_START {
-            return Err(anyhow!(
-                "Native label space exhausted (next id {id:#x} would enter the \
-                 virtual range {VIRTUAL_LABEL_ID_START:#x}..{VIRTUAL_LABEL_ID_SENTINEL:#x} \
-                 reserved for catalog-resolved labels)"
-            ));
-        }
-        schema.labels.insert(
-            name.to_string(),
-            LabelMeta {
-                id,
-                created_at: Utc::now(),
-                state: SchemaElementState::Active,
-                description,
-            },
-        );
-        schema.bump_version();
-        Ok(id)
+        self.edit(|draft| draft.add_label_with_desc(name, description))
     }
 
+    /// Applies [`SchemaDraft::add_edge_type`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_edge_type`], or when the schema lock is poisoned.
     pub fn add_edge_type(
         &self,
         name: &str,
         src_labels: Vec<String>,
         dst_labels: Vec<String>,
     ) -> Result<u32> {
-        self.add_edge_type_with_desc(name, src_labels, dst_labels, None)
+        self.edit(|draft| draft.add_edge_type(name, src_labels, dst_labels))
     }
 
+    /// Applies [`SchemaDraft::add_edge_type_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_edge_type_with_desc`], or when the schema lock is poisoned.
     pub fn add_edge_type_with_desc(
         &self,
         name: &str,
@@ -2161,74 +3216,22 @@ impl SchemaManager {
         dst_labels: Vec<String>,
         description: Option<String>,
     ) -> Result<u32> {
-        Self::validate_schema_element_name("Edge type", name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        if schema.edge_types.contains_key(name) {
-            return Err(anyhow!("Edge type '{}' already exists", name));
-        }
-
-        let id = schema.edge_types.values().map(|t| t.id).max().unwrap_or(0) + 1;
-
-        // Stay in the schema-defined sub-range (bit 31 = 0, and below the
-        // virtual reservation `VIRTUAL_EDGE_TYPE_ID_START`) — same bound as
-        // `add_edge_type`, so the two entry points cannot disagree on the
-        // legal ceiling.
-        if id >= VIRTUAL_EDGE_TYPE_ID_START {
-            return Err(anyhow!(
-                "Native edge type space exhausted (next id {id:#x} would enter the \
-                 virtual range {VIRTUAL_EDGE_TYPE_ID_START:#x}..{VIRTUAL_EDGE_TYPE_ID_SENTINEL:#x} \
-                 reserved for catalog-resolved edge types)"
-            ));
-        }
-
-        // A new type's edges are all written under enforcement -- unless the
-        // name already labels schemaless edges, which were written unchecked
-        // and which the declared type reads by name.
-        let endpoint_conformance = if schema.schemaless_registry.id_by_name(name).is_some() {
-            EndpointConformance::Unverified
-        } else {
-            EndpointConformance::Enforced
-        };
-        schema.edge_types.insert(
-            name.to_string(),
-            EdgeTypeMeta {
-                id,
-                src_labels,
-                dst_labels,
-                state: SchemaElementState::Active,
-                description,
-                endpoint_conformance,
-            },
-        );
-        schema.bump_version();
-        Ok(id)
+        self.edit(|draft| draft.add_edge_type_with_desc(name, src_labels, dst_labels, description))
     }
 
-    /// Record what is known about `name`'s stored edges conforming to its
-    /// declared endpoints.
+    /// Applies [`SchemaDraft::set_endpoint_conformance`] to the live catalog in place.
     ///
-    /// Bumps the schema version so plans built under the previous state are
-    /// not reused.
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
     ///
     /// # Errors
-    /// When `name` is not a declared edge type, or the schema lock is poisoned.
+    /// As [`SchemaDraft::set_endpoint_conformance`], or when the schema lock is poisoned.
     pub fn set_endpoint_conformance(
         &self,
         name: &str,
         conformance: EndpointConformance,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let meta = schema
-            .edge_types
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Edge type '{}' not found", name))?;
-        if meta.endpoint_conformance != conformance {
-            meta.endpoint_conformance = conformance;
-            schema.bump_version();
-        }
-        Ok(())
+        self.edit(|draft| draft.set_endpoint_conformance(name, conformance))
     }
 
     /// Distrust every verification that started after `fork_created_at`.
@@ -2268,6 +3271,45 @@ impl SchemaManager {
     #[must_use]
     pub fn loaded_writer_features(&self) -> &[String] {
         &self.loaded_writer_features
+    }
+
+    /// The properties that may have lost a `NOT NULL` declaration, as
+    /// `Entity.property`, sorted: every active nullable property, when the
+    /// catalog as loaded was saved by a binary without
+    /// [`WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED`]; empty otherwise.
+    ///
+    /// Such a binary recorded a `NOT NULL` declared over existing rows as a
+    /// nullable property and kept nothing else, so which of these were
+    /// declared `NOT NULL` cannot be told from the catalog. None of them is
+    /// enforced on writes until the schema is applied again.
+    ///
+    /// # Errors
+    /// When the schema lock is poisoned.
+    pub fn unrecorded_not_null_candidates(&self) -> Result<Vec<String>> {
+        if self
+            .loaded_writer_features
+            .iter()
+            .any(|f| f == WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED)
+        {
+            return Ok(Vec::new());
+        }
+        let schema = acquire_read(&self.schema, "schema")?;
+        let mut candidates: Vec<String> = schema
+            .properties
+            .iter()
+            .flat_map(|(entity, props)| {
+                props
+                    .iter()
+                    .filter(|(_, meta)| {
+                        meta.nullable
+                            && !meta.required_for_writes
+                            && meta.state == SchemaElementState::Active
+                    })
+                    .map(move |(name, _)| format!("{entity}.{name}"))
+            })
+            .collect();
+        candidates.sort();
+        Ok(candidates)
     }
 
     /// The accepted pre-existing unmarked manifest, when the catalog on disk
@@ -2353,7 +3395,61 @@ impl SchemaManager {
         schema.get_or_assign_edge_type_id(type_name)
     }
 
-    /// Names of every schemaless (undeclared) edge type this schema has interned.
+    /// [`Self::get_or_assign_edge_type_id`] for a type an edge is about to be
+    /// written with: a new name is held to the rule for a declared one.
+    ///
+    /// # Errors
+    /// As [`SchemaManager::validate_schema_element_name`], for a name that is
+    /// not known yet.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn edge_type_id_for_write(&self, type_name: &str) -> Result<u32> {
+        if let Some(id) = self.schema().edge_type_id_unified(type_name) {
+            return Ok(id);
+        }
+        SchemaManager::validate_schema_element_name("Edge type", type_name)?;
+        Ok(self.get_or_assign_edge_type_id(type_name))
+    }
+
+    /// Publishes the schemaless edge types among `type_ids`; see
+    /// [`Schema::publish_schemaless_edge_types`]. Call it once edges of
+    /// those types are in the committed store.
+    ///
+    /// Read-lock fast path: almost every commit publishes nothing new.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn publish_schemaless_edge_types(&self, type_ids: &[u32]) {
+        {
+            let guard = acquire_read(&self.schema, "schema")
+                .expect("Schema lock poisoned - a thread panicked while holding it");
+            if !type_ids
+                .iter()
+                .any(|id| guard.schemaless_registry.is_provisional(*id))
+            {
+                return;
+            }
+        }
+        let mut guard = acquire_write(&self.schema, "schema")
+            .expect("Schema lock poisoned - a thread panicked while holding it");
+        Arc::make_mut(&mut *guard).publish_schemaless_edge_types(type_ids.iter().copied());
+    }
+
+    /// Interns `type_name` for an edge already in the committed store (WAL
+    /// replay), so the name is published at once.
+    ///
+    /// # Panics
+    /// Panics if the schema lock is poisoned.
+    pub fn get_or_assign_committed_edge_type_id(&self, type_name: &str) -> u32 {
+        let id = self.get_or_assign_edge_type_id(type_name);
+        self.publish_schemaless_edge_types(&[id]);
+        id
+    }
+
+    /// Names of every published schemaless (undeclared) edge type: interned
+    /// and used by a committed edge. A rolled-back transaction's names are
+    /// not among them.
     ///
     /// # Panics
     /// Panics if the schema lock is poisoned.
@@ -2375,8 +3471,732 @@ impl SchemaManager {
         schema.edge_type_name_by_id_unified(type_id)
     }
 
+    /// Applies [`SchemaDraft::add_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_property`], or when the schema lock is poisoned.
     pub fn add_property(
         &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+    ) -> Result<()> {
+        self.edit(|draft| draft.add_property(label_or_type, prop_name, data_type, nullable))
+    }
+
+    /// Applies [`SchemaDraft::add_property_with_desc`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_property_with_desc`], or when the schema lock is poisoned.
+    pub fn add_property_with_desc(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+        description: Option<String>,
+    ) -> Result<()> {
+        self.edit(|draft| {
+            draft.add_property_with_desc(label_or_type, prop_name, data_type, nullable, description)
+        })
+    }
+
+    /// Applies [`SchemaDraft::declare_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::declare_property`], or when the schema lock is poisoned.
+    pub fn declare_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+        description: Option<String>,
+    ) -> Result<bool> {
+        self.edit(|draft| {
+            draft.declare_property(label_or_type, prop_name, data_type, nullable, description)
+        })
+    }
+
+    /// Applies [`SchemaDraft::add_internal_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_internal_property`], or when the schema lock is poisoned.
+    pub fn add_internal_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        nullable: bool,
+    ) -> Result<bool> {
+        self.edit(|draft| {
+            draft.add_internal_property(label_or_type, prop_name, data_type, nullable)
+        })
+    }
+
+    /// Applies [`SchemaDraft::add_generated_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_generated_property`], or when the schema lock is poisoned.
+    pub fn add_generated_property(
+        &self,
+        label_or_type: &str,
+        prop_name: &str,
+        data_type: DataType,
+        expr: String,
+    ) -> Result<()> {
+        self.edit(|draft| draft.add_generated_property(label_or_type, prop_name, data_type, expr))
+    }
+
+    /// Applies [`SchemaDraft::set_label_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_label_description`], or when the schema lock is poisoned.
+    pub fn set_label_description(&self, name: &str, description: Option<String>) -> Result<()> {
+        self.edit(|draft| draft.set_label_description(name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_edge_type_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_edge_type_description`], or when the schema lock is poisoned.
+    pub fn set_edge_type_description(&self, name: &str, description: Option<String>) -> Result<()> {
+        self.edit(|draft| draft.set_edge_type_description(name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_property_description`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_property_description`], or when the schema lock is poisoned.
+    pub fn set_property_description(
+        &self,
+        entity: &str,
+        prop_name: &str,
+        description: Option<String>,
+    ) -> Result<()> {
+        self.edit(|draft| draft.set_property_description(entity, prop_name, description))
+    }
+
+    /// Applies [`SchemaDraft::set_property_default`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::set_property_default`], or when the schema lock is poisoned.
+    pub fn set_property_default(
+        &self,
+        entity: &str,
+        prop_name: &str,
+        default: Option<crate::value::Value>,
+    ) -> Result<()> {
+        self.edit(|draft| draft.set_property_default(entity, prop_name, default))
+    }
+
+    /// Applies [`SchemaDraft::add_index`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_index`], or when the schema lock is poisoned.
+    pub fn add_index(&self, index_def: IndexDefinition) -> Result<()> {
+        self.edit(|draft| draft.add_index(index_def))
+    }
+
+    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
+        let schema = self.schema.read().expect("Schema lock poisoned");
+        schema.indexes.iter().find(|i| i.name() == name).cloned()
+    }
+
+    /// Applies [`SchemaDraft::update_index_metadata`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::update_index_metadata`], or when the schema lock is poisoned.
+    pub fn update_index_metadata(
+        &self,
+        index_name: &str,
+        f: impl FnOnce(&mut IndexMetadata),
+    ) -> Result<()> {
+        self.edit(|draft| draft.update_index_metadata(index_name, f))
+    }
+
+    /// Applies [`SchemaDraft::remove_index`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::remove_index`], or when the schema lock is poisoned.
+    pub fn remove_index(&self, name: &str) -> Result<()> {
+        self.edit(|draft| draft.remove_index(name))
+    }
+
+    /// Applies [`SchemaDraft::add_constraint`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::add_constraint`], or when the schema lock is poisoned.
+    pub fn add_constraint(&self, constraint: Constraint) -> Result<()> {
+        self.edit(|draft| draft.add_constraint(constraint))
+    }
+
+    /// Applies [`SchemaDraft::drop_constraint`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_constraint`], or when the schema lock is poisoned.
+    pub fn drop_constraint(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_constraint(name, if_exists))
+    }
+
+    /// Applies [`SchemaDraft::drop_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_property`], or when the schema lock is poisoned.
+    pub fn drop_property(&self, label_or_type: &str, prop_name: &str) -> Result<()> {
+        self.edit(|draft| draft.drop_property(label_or_type, prop_name))
+    }
+
+    /// Applies [`SchemaDraft::rename_property`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::rename_property`], or when the schema lock is poisoned.
+    pub fn rename_property(
+        &self,
+        label_or_type: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        self.edit(|draft| draft.rename_property(label_or_type, old_name, new_name))
+    }
+
+    /// Applies [`SchemaDraft::drop_label`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_label`], or when the schema lock is poisoned.
+    pub fn drop_label(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_label(name, if_exists))
+    }
+
+    /// Applies [`SchemaDraft::drop_edge_type`] to the live catalog in place.
+    ///
+    /// Outside a DDL only: a DDL builds its change with
+    /// [`SchemaManager::transact`] so a failure leaves no trace.
+    ///
+    /// # Errors
+    /// As [`SchemaDraft::drop_edge_type`], or when the schema lock is poisoned.
+    pub fn drop_edge_type(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.edit(|draft| draft.drop_edge_type(name, if_exists))
+    }
+}
+
+/// A private copy of the catalog that one DDL is built on.
+///
+/// [`SchemaManager::transact`] hands a draft to the DDL's closure. Every
+/// mutator here changes only the draft; the live catalog changes when the
+/// whole DDL has succeeded, its storage has been widened and the catalog
+/// has been saved. A DDL that fails part-way therefore leaves no trace, live
+/// or on disk.
+#[derive(Debug)]
+pub struct SchemaDraft<'a> {
+    schema: &'a mut Schema,
+}
+
+/// What a draft adds over the catalog it was taken from.
+///
+/// Passed to the `widen` step of [`SchemaManager::transact`], which must give
+/// every added property a storage column before the catalog names it
+/// ("storage first, catalog second").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchemaChangeSet {
+    /// Labels the draft declares that the base catalog lacks.
+    pub added_labels: Vec<String>,
+    /// Edge types the draft declares that the base catalog lacks.
+    pub added_edge_types: Vec<String>,
+    /// `(entity, property, type)` for every property the draft declares that
+    /// the base catalog lacks, sorted.
+    pub added_properties: Vec<(String, String, DataType)>,
+}
+
+impl SchemaChangeSet {
+    /// The additions of `next` over `base`.
+    #[must_use]
+    pub fn between(base: &Schema, next: &Schema) -> Self {
+        let mut added_labels: Vec<String> = next
+            .labels
+            .keys()
+            .filter(|name| !base.labels.contains_key(*name))
+            .cloned()
+            .collect();
+        added_labels.sort();
+        let mut added_edge_types: Vec<String> = next
+            .edge_types
+            .keys()
+            .filter(|name| !base.edge_types.contains_key(*name))
+            .cloned()
+            .collect();
+        added_edge_types.sort();
+        let mut added_properties = Vec::new();
+        for (entity, props) in &next.properties {
+            let before = base.properties.get(entity);
+            for (name, meta) in props {
+                if !before.is_some_and(|b| b.contains_key(name)) {
+                    added_properties.push((entity.clone(), name.clone(), meta.r#type.clone()));
+                }
+            }
+        }
+        added_properties.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Self {
+            added_labels,
+            added_edge_types,
+            added_properties,
+        }
+    }
+
+    /// Every label and edge type `next` names and `base` did not.
+    ///
+    /// Those it declares, and undeclared ones it puts a constraint or an index
+    /// on. May repeat a name.
+    fn new_names<'s>(&'s self, base: &Schema, next: &'s Schema) -> Vec<(NameKind, &'s str)> {
+        let labels = self.added_labels.iter().map(|n| (NameKind::Label, n));
+        let types = self
+            .added_edge_types
+            .iter()
+            .map(|n| (NameKind::EdgeType, n));
+        let constrained = next
+            .constraints
+            .iter()
+            .filter(|c| !base.constraints.iter().any(|b| b.name == c.name))
+            .map(|c| match &c.target {
+                ConstraintTarget::Label(n) => (NameKind::Label, n),
+                ConstraintTarget::EdgeType(n) => (NameKind::EdgeType, n),
+            });
+        let indexed = next
+            .indexes
+            .iter()
+            .filter(|i| !base.indexes.iter().any(|b| b.name() == i.name()))
+            .map(IndexDefinition::label)
+            .filter(|n| next.resolve_edge_type(n).is_none())
+            .map(|n| (NameKind::Label, n));
+        labels
+            .chain(types)
+            .chain(constrained)
+            .map(|(kind, name)| (kind, name.as_str()))
+            .chain(indexed)
+            .collect()
+    }
+
+    /// Whether the draft adds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_labels.is_empty()
+            && self.added_edge_types.is_empty()
+            && self.added_properties.is_empty()
+    }
+
+    /// Checks that storage was widened for every added property.
+    ///
+    /// For a DDL that widened storage itself before building its draft (under
+    /// the writer's declaration lock): `widened` holds the `(entity,
+    /// property)` pairs it widened. A property the draft adds that is not in
+    /// it would reach the catalog with no column behind it.
+    ///
+    /// # Errors
+    /// Names the first added property that `widened` does not cover.
+    pub fn ensure_widened<'w>(
+        &self,
+        widened: impl IntoIterator<Item = (&'w str, &'w str)>,
+    ) -> Result<()> {
+        let widened: std::collections::HashSet<(&str, &str)> = widened.into_iter().collect();
+        for (entity, name, _) in &self.added_properties {
+            if !widened.contains(&(entity.as_str(), name.as_str())) {
+                return Err(anyhow!(
+                    "internal: property '{name}' on '{entity}' would enter the catalog \
+                     before its storage column was added"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `widen` step of [`SchemaManager::transact`] for a change that adds no
+/// property: refuses a draft that does add one, since nothing widened storage
+/// for it.
+///
+/// # Errors
+/// When `changes` adds a property.
+pub async fn no_widening(changes: SchemaChangeSet) -> Result<()> {
+    changes.ensure_widened(std::iter::empty())
+}
+
+impl Schema {
+    /// The catalog to read the tables of an earlier snapshot with, whose own
+    /// was `then`; `None` when this one, the live catalog, will do.
+    ///
+    /// The live one will do unless a property has been renamed, dropped or
+    /// retyped since: the snapshot's tables have the column it had then. What
+    /// was declared since is no reason, since a property the tables lack reads
+    /// as null.
+    ///
+    /// An index of the snapshot is kept only where the live catalog has it
+    /// with the same configuration, and under the live build status, since
+    /// what is stored beside the tables is the live index.
+    #[must_use]
+    pub fn as_of(&self, then: &Self) -> Option<Self> {
+        let is_live = |entity: &str, name: &str, meta: &PropertyMeta| {
+            self.properties
+                .get(entity)
+                .and_then(|props| props.get(name))
+                .is_some_and(|live| live.r#type == meta.r#type)
+        };
+        let all_live = then
+            .properties
+            .iter()
+            .all(|(entity, props)| props.iter().all(|(name, meta)| is_live(entity, name, meta)));
+        if all_live {
+            return None;
+        }
+        let mut read = then.clone();
+        read.indexes = then
+            .indexes
+            .iter()
+            .filter_map(|index| self.indexes.iter().find(|live| live.same_config_as(index)))
+            .cloned()
+            .collect();
+        read.writer_features.clone_from(&self.writer_features);
+        read.trusted_unmarked_manifest
+            .clone_from(&self.trusted_unmarked_manifest);
+        Some(read)
+    }
+
+    /// What in the catalog uses `property` of the label or edge type `entity`,
+    /// besides its own declaration, in words for a message.
+    ///
+    /// Indexes (on the property, embedding from it, or filtered by it),
+    /// constraints, and generated columns computed from it. A rename or drop
+    /// of the property would leave each with a name that means nothing.
+    #[must_use]
+    pub fn users_of_property(&self, entity: &str, property: &str) -> Vec<String> {
+        let mut users = Vec::new();
+        for index in self.indexes.iter().filter(|i| i.label() == entity) {
+            let embeds = match index {
+                IndexDefinition::Vector(c) => c.embedding_config.as_ref(),
+                IndexDefinition::Sparse(c) => c.embedding_config.as_ref(),
+                _ => None,
+            };
+            let filter = match index {
+                IndexDefinition::Scalar(c) => c.where_clause.as_deref(),
+                _ => None,
+            };
+            if index.properties().contains(&property)
+                || embeds.is_some_and(|e| e.source_properties.iter().any(|p| p == property))
+                || filter.is_some_and(|text| mentions_name(text, property))
+            {
+                users.push(format!("index '{}'", index.name()));
+            }
+        }
+        for constraint in &self.constraints {
+            let uses = match &constraint.constraint_type {
+                ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                    properties.iter().any(|p| p == property)
+                }
+                ConstraintType::Exists { property: p } => p == property,
+                ConstraintType::Check { expression } => mentions_name(expression, property),
+            };
+            if uses && constraint.target.name() == entity {
+                users.push(format!("constraint '{}'", constraint.name));
+            }
+        }
+        let columns = self.properties.get(entity).into_iter().flatten();
+        let mut generated: Vec<String> = columns
+            .filter(|(name, _)| name.as_str() != property)
+            .filter_map(|(name, meta)| {
+                let expression = meta.generation_expression.as_deref()?;
+                mentions_name(expression, property)
+                    .then(|| format!("generated column '{name}' ({expression})"))
+            })
+            .collect();
+        generated.sort();
+        users.append(&mut generated);
+        users
+    }
+}
+
+/// The first `Online` index of `declared`, else the first one.
+fn online_first<'a, T>(
+    declared: impl Iterator<Item = &'a T>,
+    metadata: fn(&T) -> &IndexMetadata,
+) -> Option<&'a T> {
+    let mut first = None;
+    for config in declared {
+        if metadata(config).status == IndexStatus::Online {
+            return Some(config);
+        }
+        first = first.or(Some(config));
+    }
+    first
+}
+
+/// Whether the expression `text` contains `name` as a whole word, or quoted.
+///
+/// A string literal that spells the name counts too: a use too many is
+/// refused with a message, one too few would break the expression.
+fn mentions_name(text: &str, name: &str) -> bool {
+    text.contains(&format!("`{name}`"))
+        || text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+}
+
+/// Runs `build` on a private copy of `base` and returns the copy, for a DDL
+/// that must know what its draft adds before it transacts.
+///
+/// `build` is the closure the DDL passes to [`SchemaManager::transact`],
+/// which already requires it repeatable and free of side effects. The DDL
+/// learns the constraints it adds (`Schema::constraints_added_in`) and
+/// checks them against existing rows before the catalog changes.
+///
+/// # Errors
+/// The error of `build`.
+pub fn dry_run_draft<R>(
+    base: &Schema,
+    build: impl FnOnce(&mut SchemaDraft<'_>) -> Result<R>,
+) -> Result<Schema> {
+    let mut scratch = base.clone();
+    build(&mut SchemaDraft::new(&mut scratch))?;
+    Ok(scratch)
+}
+
+impl<'a> SchemaDraft<'a> {
+    /// A draft over `schema`, a copy the caller owns.
+    ///
+    /// The live catalog is reached only through [`SchemaManager::transact`];
+    /// a draft built here changes nothing but `schema`, for checking a change
+    /// on a scratch copy.
+    pub fn new(schema: &'a mut Schema) -> Self {
+        Self { schema }
+    }
+
+    /// The catalog as this draft currently holds it.
+    #[must_use]
+    pub fn schema(&self) -> &Schema {
+        self.schema
+    }
+
+    /// The index named `name`, as this draft holds it.
+    #[must_use]
+    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
+        self.schema
+            .indexes
+            .iter()
+            .find(|i| i.name() == name)
+            .cloned()
+    }
+
+    /// Delegates to [`Schema::get_or_assign_edge_type_id`].
+    pub fn get_or_assign_edge_type_id(&mut self, type_name: &str) -> u32 {
+        self.schema.get_or_assign_edge_type_id(type_name)
+    }
+
+    /// Replaces the whole draft with `schema` (loading a schema file).
+    ///
+    /// Decode, validate, then publish: the schema's ids are checked
+    /// ([`Schema::validate_ids`]). The schemaless registry is not taken from
+    /// the file: schemaless types are identified by name, and their ids are
+    /// in use by committed edges, so the draft's live registry is kept and
+    /// any name the file lists that it lacks is interned (with a fresh id).
+    /// Taking the file's registry let a stale counter, or a file without the
+    /// registry, hand a live type's id to a new name.
+    ///
+    /// # Errors
+    ///
+    /// When the schema's ids are inconsistent; the draft is unchanged.
+    pub fn replace(&mut self, mut schema: Schema) -> Result<()> {
+        schema.validate_ids()?;
+        let mut registry = self.schema.schemaless_registry.clone();
+        let mut file_names: Vec<&str> = schema.schemaless_registry.names().collect();
+        file_names.sort_unstable();
+        for name in file_names {
+            if !registry.contains(name) {
+                let id = registry.get_or_assign_id(name);
+                registry.publish(id);
+            }
+        }
+        schema.schemaless_registry = registry;
+        *self.schema = schema;
+        Ok(())
+    }
+
+    pub fn add_label(&mut self, name: &str) -> Result<u16> {
+        self.add_label_with_desc(name, None)
+    }
+
+    pub fn add_label_with_desc(&mut self, name: &str, description: Option<String>) -> Result<u16> {
+        SchemaManager::validate_schema_element_name("Label", name)?;
+        let schema = &mut *self.schema;
+        if schema.labels.contains_key(name) {
+            return Err(anyhow!("Label '{}' already exists", name));
+        }
+
+        let id = schema.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
+        if id >= VIRTUAL_LABEL_ID_START {
+            return Err(anyhow!(
+                "Native label space exhausted (next id {id:#x} would enter the \
+                 virtual range {VIRTUAL_LABEL_ID_START:#x}..{VIRTUAL_LABEL_ID_SENTINEL:#x} \
+                 reserved for catalog-resolved labels)"
+            ));
+        }
+        schema.labels.insert(
+            name.to_string(),
+            LabelMeta {
+                id,
+                created_at: Utc::now(),
+                state: SchemaElementState::Active,
+                description,
+            },
+        );
+        // What an edge type of the name declares was not asked of the nodes
+        // that carry the label already: `NOT NULL` holds for writes from now
+        // on, over a column that takes the rows without a value.
+        for (_, meta) in schema.properties.get_mut(name).into_iter().flatten() {
+            if !meta.nullable {
+                meta.nullable = true;
+                meta.required_for_writes = true;
+            }
+        }
+        schema.bump_version();
+        Ok(id)
+    }
+
+    pub fn add_edge_type(
+        &mut self,
+        name: &str,
+        src_labels: Vec<String>,
+        dst_labels: Vec<String>,
+    ) -> Result<u32> {
+        self.add_edge_type_with_desc(name, src_labels, dst_labels, None)
+    }
+
+    pub fn add_edge_type_with_desc(
+        &mut self,
+        name: &str,
+        src_labels: Vec<String>,
+        dst_labels: Vec<String>,
+        description: Option<String>,
+    ) -> Result<u32> {
+        SchemaManager::validate_schema_element_name("Edge type", name)?;
+        let schema = &mut *self.schema;
+        if schema.edge_types.contains_key(name) {
+            return Err(anyhow!("Edge type '{}' already exists", name));
+        }
+
+        let id = schema.edge_types.values().map(|t| t.id).max().unwrap_or(0) + 1;
+
+        // Stay in the schema-defined sub-range (bit 31 = 0, and below the
+        // virtual reservation `VIRTUAL_EDGE_TYPE_ID_START`) — same bound as
+        // `add_edge_type`, so the two entry points cannot disagree on the
+        // legal ceiling.
+        if id >= VIRTUAL_EDGE_TYPE_ID_START {
+            return Err(anyhow!(
+                "Native edge type space exhausted (next id {id:#x} would enter the \
+                 virtual range {VIRTUAL_EDGE_TYPE_ID_START:#x}..{VIRTUAL_EDGE_TYPE_ID_SENTINEL:#x} \
+                 reserved for catalog-resolved edge types)"
+            ));
+        }
+
+        // A new type's edges are all written under enforcement -- unless the
+        // name already labels schemaless edges, which were written unchecked
+        // and which the declared type reads by name.
+        let endpoint_conformance = if schema.schemaless_registry.id_by_name(name).is_some() {
+            EndpointConformance::Unverified
+        } else {
+            EndpointConformance::Enforced
+        };
+        schema.edge_types.insert(
+            name.to_string(),
+            EdgeTypeMeta {
+                id,
+                src_labels,
+                dst_labels,
+                state: SchemaElementState::Active,
+                description,
+                endpoint_conformance,
+            },
+        );
+        schema.bump_version();
+        Ok(id)
+    }
+
+    /// Record what is known about `name`'s stored edges conforming to its
+    /// declared endpoints.
+    ///
+    /// Bumps the schema version so plans built under the previous state are
+    /// not reused.
+    ///
+    /// # Errors
+    /// When `name` is not a declared edge type, or the schema lock is poisoned.
+    pub fn set_endpoint_conformance(
+        &mut self,
+        name: &str,
+        conformance: EndpointConformance,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
+        let Some(meta) = schema.edge_types.get_mut(name) else {
+            let hint = schema.edge_type_hint(name);
+            return Err(anyhow!("Edge type '{}' not found{hint}", name));
+        };
+        if meta.endpoint_conformance != conformance {
+            meta.endpoint_conformance = conformance;
+            schema.bump_version();
+        }
+        Ok(())
+    }
+
+    pub fn add_property(
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2386,7 +4206,7 @@ impl SchemaManager {
     }
 
     pub fn add_property_with_desc(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2394,8 +4214,8 @@ impl SchemaManager {
         description: Option<String>,
     ) -> Result<()> {
         validate_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        validate_declared_type(&data_type)?;
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2420,6 +4240,7 @@ impl SchemaManager {
                 generation_expression: None,
                 description,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -2445,7 +4266,7 @@ impl SchemaManager {
     /// historically string-matched to ignore benign re-adds), or when the property
     /// name is invalid.
     pub fn declare_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2453,8 +4274,7 @@ impl SchemaManager {
         description: Option<String>,
     ) -> Result<bool> {
         validate_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2478,6 +4298,7 @@ impl SchemaManager {
             ));
         }
 
+        validate_declared_type(&data_type)?;
         props.insert(
             prop_name.to_string(),
             PropertyMeta {
@@ -2488,6 +4309,7 @@ impl SchemaManager {
                 generation_expression: None,
                 description,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -2506,15 +4328,14 @@ impl SchemaManager {
     /// so for concurrent callers exactly one observes `true` — letting callers gate
     /// expensive one-time work (e.g. the MUVERA backfill) on the winner.
     pub fn add_internal_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
         nullable: bool,
     ) -> Result<bool> {
         validate_reserved_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2542,6 +4363,7 @@ impl SchemaManager {
                 generation_expression: None,
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         schema.bump_version();
@@ -2549,7 +4371,7 @@ impl SchemaManager {
     }
 
     pub fn add_generated_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         prop_name: &str,
         data_type: DataType,
@@ -2558,8 +4380,7 @@ impl SchemaManager {
         // System-generated `_gen_*` columns bypass the underscore-prefix rule
         // but must still avoid storage-layer column-name collisions.
         validate_reserved_property_name(prop_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let version = schema.schema_version;
         let props = schema
             .properties
@@ -2580,6 +4401,7 @@ impl SchemaManager {
                 generation_expression: Some(expr),
                 description: None,
                 default: None,
+                required_for_writes: false,
             },
         );
         // Bump after stamping `added_in` with the pre-bump `version`.
@@ -2587,40 +4409,41 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn set_label_description(&self, name: &str, description: Option<String>) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let meta = schema
-            .labels
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Label '{}' does not exist", name))?;
+    pub fn set_label_description(&mut self, name: &str, description: Option<String>) -> Result<()> {
+        let schema = &mut *self.schema;
+        let Some(meta) = schema.labels.get_mut(name) else {
+            let hint = schema.label_hint(name);
+            return Err(anyhow!("Label '{}' does not exist{hint}", name));
+        };
         meta.description = description;
         Ok(())
     }
 
-    pub fn set_edge_type_description(&self, name: &str, description: Option<String>) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let meta = schema
-            .edge_types
-            .get_mut(name)
-            .ok_or_else(|| anyhow!("Edge type '{}' does not exist", name))?;
+    pub fn set_edge_type_description(
+        &mut self,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
+        let Some(meta) = schema.edge_types.get_mut(name) else {
+            let hint = schema.edge_type_hint(name);
+            return Err(anyhow!("Edge type '{}' does not exist{hint}", name));
+        };
         meta.description = description;
         Ok(())
     }
 
     pub fn set_property_description(
-        &self,
+        &mut self,
         entity: &str,
         prop_name: &str,
         description: Option<String>,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let props = schema
-            .properties
-            .get_mut(entity)
-            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let schema = &mut *self.schema;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
         let meta = props
             .get_mut(prop_name)
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
@@ -2631,22 +4454,62 @@ impl SchemaManager {
     /// Set (or clear) the DDL `DEFAULT` of a declared property. `default`
     /// must already be in the property's declared form.
     pub fn set_property_default(
-        &self,
+        &mut self,
         entity: &str,
         prop_name: &str,
         default: Option<crate::value::Value>,
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
-        let props = schema
-            .properties
-            .get_mut(entity)
-            .ok_or_else(|| anyhow!("Entity '{}' does not exist", entity))?;
+        let schema = &mut *self.schema;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
         let meta = props
             .get_mut(prop_name)
             .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
         meta.default = default;
         schema.bump_version();
+        Ok(())
+    }
+
+    /// Record whether a declared property is required on write while its
+    /// stored column is nullable ([`PropertyMeta::required_for_writes`]).
+    ///
+    /// For a `NOT NULL` property declared over existing rows: the property is
+    /// added nullable (those rows have no value), then marked here so every
+    /// later write is held to it. A no-op when the flag already has that value.
+    ///
+    /// # Errors
+    ///
+    /// The entity or the property is not declared, or `required` is asked of
+    /// a property whose stored column is non-nullable (its storage already
+    /// requires it).
+    pub fn set_required_for_writes(
+        &mut self,
+        entity: &str,
+        prop_name: &str,
+        required: bool,
+    ) -> Result<()> {
+        let schema = &mut *self.schema;
+        let Some(props) = schema.properties.get_mut(entity) else {
+            let hint = schema.label_or_type_hint(entity);
+            return Err(anyhow!("Entity '{}' does not exist{hint}", entity));
+        };
+        let meta = props
+            .get_mut(prop_name)
+            .ok_or_else(|| anyhow!("Property '{}' does not exist on '{}'", prop_name, entity))?;
+        if required && !meta.nullable {
+            return Err(anyhow!(
+                "Property '{}' on '{}' is stored NOT NULL; it cannot also be marked \
+                 required over a nullable column",
+                prop_name,
+                entity
+            ));
+        }
+        if meta.required_for_writes != required {
+            meta.required_for_writes = required;
+            schema.bump_version();
+        }
         Ok(())
     }
 
@@ -2658,18 +4521,20 @@ impl SchemaManager {
     /// without bloating `schema.indexes` and lets the rebuild epilogue inside
     /// every `IndexManager::create_*_index` re-record metadata updates without
     /// duplicating entries (issue rustic-ai/uni-db#63).
-    pub fn add_index(&self, mut index_def: IndexDefinition) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn add_index(&mut self, mut index_def: IndexDefinition) -> Result<()> {
+        let schema = &mut *self.schema;
         // A scalar index's key is chosen from its property's declared type
         // here, where every declaration path registers it. A new index on a
         // column type it cannot index is refused (#356). One already in the
         // catalog is still accepted as it is: an existing catalog must open,
         // and the build records it `Failed`.
+        if let Some(clash) = schema.index_name_clash(&index_def) {
+            return Err(anyhow!(
+                "Cannot create index '{}': {clash}",
+                index_def.name()
+            ));
+        }
         if let IndexDefinition::Scalar(cfg) = &mut index_def {
-            if let Some(clash) = schema.scalar_index_name_clash(cfg) {
-                return Err(anyhow!("Cannot create index '{}': {clash}", cfg.name));
-            }
             let mut resolved = cfg.clone();
             match schema.resolve_scalar_index(&mut resolved) {
                 Ok(()) => *cfg = resolved,
@@ -2692,22 +4557,16 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn get_index(&self, name: &str) -> Option<IndexDefinition> {
-        let schema = self.schema.read().expect("Schema lock poisoned");
-        schema.indexes.iter().find(|i| i.name() == name).cloned()
-    }
-
     /// Updates the lifecycle metadata for an index by name.
     ///
     /// The closure receives a mutable reference to the index's `IndexMetadata`,
     /// allowing callers to update status, timestamps, etc.
     pub fn update_index_metadata(
-        &self,
+        &mut self,
         index_name: &str,
         f: impl FnOnce(&mut IndexMetadata),
     ) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let idx = schema
             .indexes
             .iter_mut()
@@ -2717,9 +4576,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn remove_index(&self, name: &str) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn remove_index(&mut self, name: &str) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(pos) = schema.indexes.iter().position(|i| i.name() == name) {
             schema.indexes.remove(pos);
             schema.bump_version();
@@ -2729,9 +4587,8 @@ impl SchemaManager {
         }
     }
 
-    pub fn add_constraint(&self, constraint: Constraint) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn add_constraint(&mut self, constraint: Constraint) -> Result<()> {
+        let schema = &mut *self.schema;
         if schema.constraints.iter().any(|c| c.name == constraint.name) {
             return Err(anyhow!("Constraint '{}' already exists", constraint.name));
         }
@@ -2740,9 +4597,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn drop_constraint(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_constraint(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(pos) = schema.constraints.iter().position(|c| c.name == name) {
             schema.constraints.remove(pos);
             schema.bump_version();
@@ -2754,11 +4610,13 @@ impl SchemaManager {
         }
     }
 
-    pub fn drop_property(&self, label_or_type: &str, prop_name: &str) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_property(&mut self, label_or_type: &str, prop_name: &str) -> Result<()> {
+        let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
-            return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
+            let hint = schema.label_or_type_hint(label_or_type);
+            return Err(anyhow!(
+                "Label or Edge Type '{label_or_type}' not found{hint}"
+            ));
         };
         if props.remove(prop_name).is_none() {
             return Err(anyhow!(
@@ -2772,7 +4630,7 @@ impl SchemaManager {
     }
 
     pub fn rename_property(
-        &self,
+        &mut self,
         label_or_type: &str,
         old_name: &str,
         new_name: &str,
@@ -2782,10 +4640,12 @@ impl SchemaManager {
         // underscore rule, letting a user property collide with an internal Arrow
         // column (e.g. `_vid`, `src_vid`, `overflow_json`).
         validate_property_name(new_name)?;
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+        let schema = &mut *self.schema;
         let Some(props) = schema.properties.get_mut(label_or_type) else {
-            return Err(anyhow!("Label or Edge Type '{}' not found", label_or_type));
+            let hint = schema.label_or_type_hint(label_or_type);
+            return Err(anyhow!(
+                "Label or Edge Type '{label_or_type}' not found{hint}"
+            ));
         };
         let Some(meta) = props.remove(old_name) else {
             return Err(anyhow!(
@@ -2804,9 +4664,8 @@ impl SchemaManager {
         Ok(())
     }
 
-    pub fn drop_label(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_label(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(label_meta) = schema.labels.get_mut(name) {
             label_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the label
@@ -2815,13 +4674,15 @@ impl SchemaManager {
         } else if if_exists {
             Ok(())
         } else {
-            Err(anyhow!("Label '{}' not found", name))
+            Err(anyhow!(
+                "Label '{name}' not found{}",
+                schema.label_hint(name)
+            ))
         }
     }
 
-    pub fn drop_edge_type(&self, name: &str, if_exists: bool) -> Result<()> {
-        let mut guard = acquire_write(&self.schema, "schema")?;
-        let schema = Arc::make_mut(&mut *guard);
+    pub fn drop_edge_type(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let schema = &mut *self.schema;
         if let Some(edge_meta) = schema.edge_types.get_mut(name) {
             edge_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the edge type
@@ -2830,7 +4691,10 @@ impl SchemaManager {
         } else if if_exists {
             Ok(())
         } else {
-            Err(anyhow!("Edge Type '{}' not found", name))
+            Err(anyhow!(
+                "Edge Type '{name}' not found{}",
+                schema.edge_type_hint(name)
+            ))
         }
     }
 }
@@ -3017,34 +4881,129 @@ pub fn is_reserved_property_name(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+/// Whether `name` is a column the engine fills from a row's other properties
+/// (see [`RESERVED_PROPERTY_PREFIXES`]).
+///
+/// Its value belongs to the engine: a caller's write of one is refused
+/// ([`check_written_property_names`]), a row read back to be written again
+/// loses it ([`drop_engine_columns`]) and gets a new one, and it is not part
+/// of a row's content UID.
+#[must_use]
+pub fn is_engine_column_name(name: &str) -> bool {
+    RESERVED_PROPERTY_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Drops the columns the engine fills from a row read back from storage.
+///
+/// For a path that reads a row to write it again: the write computes them
+/// anew, and refuses a row that carries them.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::{Properties, Value};
+/// use uni_common::core::schema::drop_engine_columns;
+///
+/// let mut row = Properties::from([
+///     ("email".to_owned(), Value::String("A@x".into())),
+///     ("_gen_LOWER_email_1".to_owned(), Value::String("a@x".into())),
+/// ]);
+/// drop_engine_columns(&mut row);
+/// assert_eq!(row.len(), 1);
+/// ```
+pub fn drop_engine_columns(row: &mut crate::Properties) {
+    row.retain(|name, _| !is_engine_column_name(name));
+}
+
 /// Reject a write whose property map uses a reserved key (see
 /// [`is_reserved_property_name`]).
 ///
-/// A [`RESERVED_PROPERTY_PREFIXES`] name the schema declares is the engine's
-/// own column (a generated property's `_gen_*`, a MUVERA index's `__fde_*`)
-/// and is allowed: the engine writes it, and a write that stages an entity's
-/// current properties back carries it. An undeclared name of those families,
-/// and every [`RESERVED_PROPERTY_NAMES`] entry, is refused.
+/// Every reserved name is refused, whether or not the schema declares it. The
+/// engine's own columns (a generated property's `_gen_*`, a MUVERA index's
+/// `__fde_*`) are declared, and a caller's value for one would stand in for
+/// the one the engine computes; the engine adds them after this check.
+///
+/// A name that only ends like an engine's column is none: `` `a._vid` `` is a
+/// property like any other.
 ///
 /// # Errors
 ///
 /// Returns [`crate::UniError::InvalidIdentifier`] naming the first reserved key.
 pub fn check_written_property_names<'a>(
     keys: impl IntoIterator<Item = &'a String>,
-    schema: &Schema,
 ) -> std::result::Result<(), crate::UniError> {
-    let refused = |k: &str| {
-        RESERVED_PROPERTY_NAMES.contains(&k)
-            || (is_reserved_property_name(k)
-                && !schema
-                    .properties
-                    .values()
-                    .any(|props| props.contains_key(k)))
-    };
-    match keys.into_iter().find(|k| refused(k)) {
+    match keys.into_iter().find(|k| is_reserved_property_name(k)) {
         Some(name) => Err(crate::UniError::reserved_property_name(name)),
         None => Ok(()),
     }
+}
+
+/// How many lists and maps a declared data type may nest.
+///
+/// The catalog is JSON, whose parser stops at 128 levels: a type nested past
+/// that saved a catalog no later open could read.
+pub const MAX_TYPE_NESTING: usize = 32;
+
+fn type_too_deep() -> crate::UniError {
+    crate::UniError::InvalidArgument {
+        arg: "data type".into(),
+        message: format!("a data type nests at most {MAX_TYPE_NESTING} lists and maps"),
+    }
+}
+
+/// Refuses the text of a data type nested past [`MAX_TYPE_NESTING`].
+///
+/// For the parsers of type text, which recurse per `LIST<` and `MAP<` (`list:`
+/// and `map:` in Python) on the native stack.
+///
+/// # Errors
+///
+/// `UniError::InvalidArgument` for a type nested too deeply.
+pub fn check_type_nesting(text: &str) -> std::result::Result<(), crate::UniError> {
+    let text = text.to_ascii_lowercase();
+    let nested =
+        text.matches('<').count() + text.matches("list:").count() + text.matches("map:").count();
+    if nested > MAX_TYPE_NESTING {
+        return Err(type_too_deep());
+    }
+    Ok(())
+}
+
+/// The most dimensions a vector property can be declared with.
+///
+/// Every row of the label stores the full width, one without the vector too,
+/// so the declared width is what a row costs.
+pub const MAX_VECTOR_DIMENSIONS: usize = 65_536;
+
+/// Refuses a type nested past [`MAX_TYPE_NESTING`], or one of a vector wider
+/// than [`MAX_VECTOR_DIMENSIONS`].
+fn validate_declared_type(data_type: &DataType) -> Result<()> {
+    fn within(data_type: &DataType, levels: usize) -> Result<()> {
+        let inside = || levels.checked_sub(1).ok_or_else(type_too_deep);
+        match data_type {
+            DataType::Vector { dimensions } | DataType::BinaryVector { dimensions }
+                if *dimensions > MAX_VECTOR_DIMENSIONS =>
+            {
+                Err(crate::UniError::InvalidArgument {
+                    arg: "dimensions".into(),
+                    message: format!(
+                        "a vector property has at most {MAX_VECTOR_DIMENSIONS} dimensions, \
+                         got {dimensions}"
+                    ),
+                }
+                .into())
+            }
+            DataType::List(inner) => within(inner, inside()?),
+            DataType::Map(key, value) => {
+                within(key, inside()?)?;
+                within(value, inside()?)
+            }
+            _ => Ok(()),
+        }
+    }
+    within(data_type, MAX_TYPE_NESTING)
 }
 
 /// Reject names that collide with storage-layer Arrow column names.
@@ -3167,6 +5126,7 @@ mod tests {
                 generation_expression: None,
                 description: None,
                 default: Some(default.clone()),
+                required_for_writes: false,
             };
             let json = serde_json::to_string(&meta).unwrap();
             let back: PropertyMeta = serde_json::from_str(&json).unwrap();
@@ -3181,6 +5141,7 @@ mod tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         })
         .unwrap();
         assert!(old.get("default").is_none());
@@ -3205,6 +5166,7 @@ mod tests {
                 generation_expression: None,
                 description: None,
                 default: Some(Value::Int(1)),
+                required_for_writes: false,
             },
         );
         schema.properties.insert("L".to_string(), props);
@@ -3255,6 +5217,7 @@ mod tests {
             generation_expression: None,
             description: None,
             default: None,
+            required_for_writes: false,
         };
         let mut schema = Schema::default();
         for (label, t) in [
@@ -3643,6 +5606,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_written_name_the_engine_reserves_is_refused() {
+        let check = |name: &str| check_written_property_names([&name.to_owned()]);
+        for name in ["_vid", "_gen_LOWER_a_1", "__fde_i", "__jfts_a", "__key_a"] {
+            assert!(
+                matches!(check(name), Err(crate::UniError::InvalidIdentifier { name: n, .. }) if n == name),
+                "{name}"
+            );
+        }
+        for name in ["name", "_id", "ext_id", "a._gen_b", "_genre", "__fd"] {
+            assert!(check(name).is_ok(), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn test_schema_management() -> Result<()> {
         let dir = tempdir()?;
@@ -3786,6 +5763,22 @@ mod tests {
         assert_eq!(col1, col2);
         assert_eq!(col2, col3);
         assert!(col1.starts_with("_gen_LOWER_email_"));
+    }
+
+    #[test]
+    fn quoted_text_of_an_index_expression_keeps_its_case() {
+        let column = SchemaManager::generated_column_name;
+        for (one, other) in [
+            ("replace(s, 'a(', '')", "replace(s, 'A(', '')"),
+            ("replace(s, '\\'a(', '')", "replace(s, '\\'A(', '')"),
+            ("lower(`a(b`)", "lower(`A(b`)"),
+        ] {
+            assert_ne!(column(one), column(other));
+        }
+        assert_eq!(
+            column("replace(s, 'x', lower(t))"),
+            column("REPLACE(s, 'x', LOWER(t))")
+        );
     }
 
     #[test]
@@ -4017,50 +6010,195 @@ mod tests {
         Ok(())
     }
 
+    /// A declaration is found in every state, an `Online` one first; only an
+    /// `Online` one is found where the artifact is read.
     #[test]
-    fn test_vector_index_for_property_skips_non_online() {
-        let mut schema = Schema::default();
-        schema.labels.insert(
-            "Document".to_string(),
-            LabelMeta {
-                id: 1,
-                created_at: chrono::Utc::now(),
-                state: SchemaElementState::Active,
-                description: None,
-            },
-        );
-
-        // Add a vector index with Stale status
-        schema
-            .indexes
-            .push(IndexDefinition::Vector(VectorIndexConfig {
-                name: "vec_doc_embedding".to_string(),
+    fn a_declared_index_is_found_in_every_state() {
+        let vector = |name: &str, metric: DistanceMetric, status: IndexStatus| {
+            IndexDefinition::Vector(VectorIndexConfig {
+                name: name.to_string(),
                 label: "Document".to_string(),
                 property: "embedding".to_string(),
                 index_type: VectorIndexType::Flat,
-                metric: DistanceMetric::Cosine,
+                metric,
                 embedding_config: None,
                 metadata: IndexMetadata {
-                    status: IndexStatus::Stale,
+                    status,
                     ..Default::default()
                 },
                 default_refine_factor: None,
-            }));
-
-        // Stale index should NOT be returned
-        assert!(
+            })
+        };
+        let sparse = |status: IndexStatus| {
+            IndexDefinition::Sparse(SparseVectorIndexConfig {
+                name: "sparse".to_string(),
+                label: "Document".to_string(),
+                property: "terms".to_string(),
+                dimensions: 100,
+                quantize: true,
+                embedding_config: None,
+                idf_modifier: true,
+                metadata: IndexMetadata {
+                    status,
+                    ..Default::default()
+                },
+            })
+        };
+        for status in [
+            IndexStatus::Online,
+            IndexStatus::Building,
+            IndexStatus::Stale,
+            IndexStatus::Failed,
+        ] {
+            let mut schema = Schema::default();
             schema
-                .vector_index_for_property("Document", "embedding")
-                .is_none()
-        );
+                .indexes
+                .push(vector("cosine", DistanceMetric::Cosine, status.clone()));
+            schema.indexes.push(sparse(status.clone()));
 
-        // Set to Online — should now be returned
-        if let IndexDefinition::Vector(cfg) = &mut schema.indexes[0] {
-            cfg.metadata.status = IndexStatus::Online;
+            let declared = schema.declared_vector_index("Document", "embedding");
+            assert_eq!(
+                declared.map(|config| config.metric.clone()),
+                Some(DistanceMetric::Cosine),
+                "{status:?}"
+            );
+            assert!(
+                schema
+                    .declared_sparse_index("Document", "terms")
+                    .is_some_and(|config| config.idf_modifier),
+                "{status:?}"
+            );
+            assert_eq!(
+                schema
+                    .online_vector_index("Document", "embedding")
+                    .is_some(),
+                status == IndexStatus::Online,
+                "{status:?}"
+            );
+
+            // An `Online` index declared later comes before one that is not.
+            schema
+                .indexes
+                .push(vector("dot", DistanceMetric::Dot, IndexStatus::Online));
+            let first = if status == IndexStatus::Online {
+                "cosine"
+            } else {
+                "dot"
+            };
+            for found in [
+                schema.declared_vector_index("Document", "embedding"),
+                schema.online_vector_index("Document", "embedding"),
+            ] {
+                assert_eq!(
+                    found.map(|config| config.name.as_str()),
+                    Some(first),
+                    "{status:?}"
+                );
+            }
+
+            assert!(schema.declared_vector_index("Document", "other").is_none());
+            assert!(schema.declared_vector_index("Other", "embedding").is_none());
         }
-        let result = schema.vector_index_for_property("Document", "embedding");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().metric, DistanceMetric::Cosine);
+    }
+
+    /// A snapshot is read with its own catalog once a property it has is not
+    /// declared like that any more, and with the live one otherwise.
+    #[test]
+    fn an_earlier_snapshot_is_read_with_the_names_it_has() {
+        let mut then = Schema::default();
+        let mut draft = SchemaDraft::new(&mut then);
+        draft.add_label("Doc").unwrap();
+        draft
+            .add_property("Doc", "a", DataType::String, true)
+            .unwrap();
+        let after = |change: &dyn Fn(&mut SchemaDraft<'_>) -> Result<()>| {
+            dry_run_draft(&then, change).unwrap()
+        };
+        let added = after(&|draft| draft.add_property("Doc", "b", DataType::Int64, true));
+        assert!(added.as_of(&then).is_none());
+        for changed in [
+            after(&|draft| draft.rename_property("Doc", "a", "c")),
+            after(&|draft| draft.drop_property("Doc", "a")),
+            after(&|draft| {
+                draft.drop_property("Doc", "a")?;
+                draft.add_property("Doc", "a", DataType::Int64, true)
+            }),
+        ] {
+            let read = changed.as_of(&then).expect("the names of the snapshot");
+            assert_eq!(read.properties["Doc"]["a"].r#type, DataType::String);
+            assert!(!read.properties["Doc"].contains_key("c"));
+        }
+    }
+
+    /// Everything that names a property is found, and nothing else: not what
+    /// another label has of the same name, nor a longer name around it.
+    #[test]
+    fn the_users_of_a_property_are_found_by_name() {
+        let scalar = |name: &str, label: &str, property: &str, filter: Option<&str>| {
+            IndexDefinition::Scalar(ScalarIndexConfig {
+                name: name.to_string(),
+                label: label.to_string(),
+                properties: vec![property.to_string()],
+                index_type: ScalarIndexType::BTree,
+                where_clause: filter.map(str::to_string),
+                metadata: IndexMetadata::default(),
+                key: None,
+            })
+        };
+        let constraint = |name: &str, constraint_type| Constraint {
+            name: name.to_string(),
+            constraint_type,
+            target: ConstraintTarget::Label("Doc".to_string()),
+            enabled: true,
+        };
+        let indexes = vec![
+            scalar("on_a", "Doc", "a", None),
+            scalar("on_ab", "Doc", "ab", None),
+            scalar("partial", "Doc", "b", Some("n.a > 3")),
+            scalar("elsewhere", "Other", "a", None),
+        ];
+        let constraints = vec![
+            constraint(
+                "check_a",
+                ConstraintType::Check {
+                    expression: "n.a > 0".to_string(),
+                },
+            ),
+            constraint(
+                "key",
+                ConstraintType::NodeKey {
+                    properties: vec!["b".to_string(), "a".to_string()],
+                },
+            ),
+            constraint(
+                "exists_b",
+                ConstraintType::Exists {
+                    property: "b".to_string(),
+                },
+            ),
+        ];
+        let mut schema = Schema {
+            indexes,
+            constraints,
+            ..Schema::default()
+        };
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("Doc").expect("a label");
+        draft
+            .add_generated_property("Doc", "_gen_a", DataType::String, "lower(a)".to_string())
+            .expect("a generated column");
+        assert_eq!(
+            schema.users_of_property("Doc", "a"),
+            [
+                "index 'on_a'",
+                "index 'partial'",
+                "constraint 'check_a'",
+                "constraint 'key'",
+                "generated column '_gen_a' (lower(a))",
+            ]
+        );
+        assert_eq!(schema.users_of_property("Doc", "ab"), ["index 'on_ab'"]);
+        assert!(schema.users_of_property("Doc", "c").is_empty());
     }
 
     #[tokio::test]
@@ -4140,8 +6278,11 @@ mod tests {
         let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
         let path = ObjectStorePath::from("schema.json");
         let primary = SchemaManager::load_from_store(store, &path).await?;
-        let shared = primary.get_or_assign_edge_type_id("SHARED");
-        let foo = primary.get_or_assign_edge_type_id("FOO");
+        // Primary's types with committed edges; a provisional name (a running
+        // transaction's) is carried with its id but not listed.
+        let shared = primary.get_or_assign_committed_edge_type_id("SHARED");
+        let foo = primary.get_or_assign_committed_edge_type_id("FOO");
+        let pending = primary.get_or_assign_edge_type_id("PENDING");
 
         let delta = SchemaDelta {
             added_schemaless_edge_types: vec!["SHARED".into(), "LINK".into()],
@@ -4160,6 +6301,11 @@ mod tests {
         assert!(is_schemaless_edge_type(link));
         assert_ne!(link, shared);
         assert_ne!(link, foo);
+        assert_ne!(link, pending);
+        assert_eq!(
+            overlay.schema().edge_type_id_unified("PENDING"),
+            Some(pending)
+        );
         assert_eq!(
             overlay.edge_type_name_by_id_unified(link).as_deref(),
             Some("LINK")
@@ -4209,6 +6355,41 @@ mod tests {
     /// (the plan cache keys on it; untyped traversals bake `all_edge_type_ids()`
     /// into the plan, so a stale plan would silently drop edges of the new
     /// type). Re-resolving an existing type must NOT bump. (review C5)
+    /// A schemaless name is provisional until published: unlisted and
+    /// unsaved, yet it keeps its id, so a later publish (a commit that holds
+    /// the id) saves it under that id. Publishing bumps the version so the
+    /// commit's `save_if_dirty` writes it; publishing twice does not.
+    #[test]
+    fn schemaless_name_is_provisional_until_published() -> Result<()> {
+        let mut schema = Schema::default();
+        let id = schema.get_or_assign_edge_type_id("PENDING");
+        assert!(schema.schemaless_registry.is_provisional(id));
+        assert_eq!(schema.schemaless_registry.names().count(), 0);
+        assert_eq!(schema.schemaless_registry.all_names().count(), 1);
+        assert_eq!(schema.get_or_assign_edge_type_id("PENDING"), id);
+
+        let saved: Schema = serde_json::from_str(&serde_json::to_string(&schema)?)?;
+        assert_eq!(saved.schemaless_registry.id_by_name("PENDING"), None);
+        assert_eq!(saved.schemaless_registry.type_name_by_id(id), None);
+        // The counter is saved, so the provisional id is never handed out again.
+        let mut saved = saved;
+        assert_ne!(saved.get_or_assign_edge_type_id("OTHER"), id);
+
+        let v = schema.schema_version;
+        assert!(schema.publish_schemaless_edge_types([id]));
+        assert_eq!(schema.schema_version, v.wrapping_add(1));
+        assert!(!schema.publish_schemaless_edge_types([id]));
+        assert_eq!(schema.schema_version, v.wrapping_add(1));
+        assert_eq!(
+            schema.schemaless_registry.names().collect::<Vec<_>>(),
+            vec!["PENDING"]
+        );
+        let saved: Schema = serde_json::from_str(&serde_json::to_string(&schema)?)?;
+        assert_eq!(saved.schemaless_registry.id_by_name("PENDING"), Some(id));
+        assert!(!saved.schemaless_registry.is_provisional(id));
+        Ok(())
+    }
+
     #[test]
     fn test_new_schemaless_edge_type_bumps_schema_version() {
         let mut schema = Schema::default();
@@ -4243,21 +6424,587 @@ mod tests {
     /// control chars are rejected at definition; benign names (incl. `.`)
     /// are accepted.
     #[test]
-    fn validate_schema_element_name_rejects_unsafe() {
-        for bad in ["", "   ", "a/b", "a b", "a\nb", "a\\b", "x\0y"] {
+    fn a_type_nesting_is_bounded() {
+        let nested = |n| (0..n).fold(DataType::Int64, |t, _| DataType::List(Box::new(t)));
+        assert!(validate_declared_type(&nested(MAX_TYPE_NESTING)).is_ok());
+        assert!(validate_declared_type(&nested(MAX_TYPE_NESTING + 1)).is_err());
+        for level in ["LIST<", "map<string,", "list:", "map:string:"] {
+            assert!(check_type_nesting(&level.repeat(MAX_TYPE_NESTING)).is_ok());
+            assert!(check_type_nesting(&level.repeat(MAX_TYPE_NESTING + 1)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_vector_width_is_bounded() {
+        let vector = |dimensions| DataType::Vector { dimensions };
+        assert!(validate_declared_type(&vector(MAX_VECTOR_DIMENSIONS)).is_ok());
+        for wide in [
+            vector(MAX_VECTOR_DIMENSIONS + 1),
+            DataType::List(Box::new(vector(usize::MAX))),
+            DataType::BinaryVector {
+                dimensions: 1 << 31,
+            },
+        ] {
+            let e = validate_declared_type(&wide).unwrap_err();
+            assert!(e.to_string().contains("at most 65536"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_label_or_edge_type_has_any_name_but_an_empty_one() {
+        let check = |name: &str| SchemaManager::validate_schema_element_name("Label", name);
+        for name in [
+            "Person", "My.Label", "edge_2", " ", "a/b", "a b", "a\nb", "a\\b", "x\0y",
+        ] {
+            assert!(check(name).is_ok(), "{name:?}");
+        }
+        assert!(check("").is_err());
+        for unit in ["x", " ", "-", "\u{65e5}"] {
+            for units in [40, 60, 255, 256, 10_000] {
+                assert!(check(&unit.repeat(units)).is_ok(), "{units} of {unit:?}");
+            }
+        }
+    }
+
+    async fn memory_manager() -> (Arc<dyn ObjectStore>, ObjectStorePath, SchemaManager) {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let path = ObjectStorePath::from("catalog/schema.json");
+        let manager = SchemaManager::load_from_store(store.clone(), &path)
+            .await
+            .unwrap();
+        manager.add_label("Base").unwrap();
+        manager.save().await.unwrap();
+        (store, path, manager)
+    }
+
+    /// A build that fails part-way leaves the live catalog, its version and
+    /// the stored catalog as they were.
+    #[tokio::test]
+    async fn transact_build_error_leaves_no_trace() {
+        let (store, path, manager) = memory_manager().await;
+        let before = manager.schema().schema_version;
+        let err = manager
+            .transact(
+                |draft| {
+                    draft.add_label("Ghost")?;
+                    draft.add_property("Ghost", "_vid", DataType::String, true)
+                },
+                no_widening,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("_vid"), "{err}");
+        assert!(!manager.schema().labels.contains_key("Ghost"));
+        assert_eq!(manager.schema().schema_version, before);
+        manager.save_if_dirty().await.unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(!reopened.schema().labels.contains_key("Ghost"));
+    }
+
+    /// A failed widening publishes nothing.
+    #[tokio::test]
+    async fn transact_widen_error_leaves_no_trace() {
+        let (_store, _path, manager) = memory_manager().await;
+        let before = manager.schema().schema_version;
+        let seen = std::sync::Mutex::new(None);
+        let err = manager
+            .transact(
+                |draft| draft.add_property("Base", "p", DataType::Int64, true),
+                |changes| {
+                    *seen.lock().unwrap() = Some(changes);
+                    async { Err(anyhow!("widen failed")) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "widen failed");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.added_properties.clone()),
+            Some(vec![("Base".to_string(), "p".to_string(), DataType::Int64)])
+        );
+        assert!(
+            manager
+                .schema()
+                .properties
+                .get("Base")
+                .is_none_or(|p| !p.contains_key("p"))
+        );
+        assert_eq!(manager.schema().schema_version, before);
+    }
+
+    /// `no_widening` refuses a draft that adds a property.
+    #[tokio::test]
+    async fn transact_no_widening_refuses_an_added_property() {
+        let (_store, _path, manager) = memory_manager().await;
+        let err = manager
+            .transact(
+                |draft| draft.add_property("Base", "p", DataType::Int64, true),
+                no_widening,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("storage column"), "{err}");
+        assert!(
+            manager
+                .schema()
+                .properties
+                .get("Base")
+                .is_none_or(|p| p.is_empty())
+        );
+    }
+
+    #[derive(Debug)]
+    struct Refuse;
+
+    impl crate::core::write_gate::WriteGate for Refuse {
+        fn check(&self) -> anyhow::Result<()> {
+            Err(anyhow!("fenced"))
+        }
+        fn trip(&self, _reason: String) {}
+    }
+
+    /// A refused save publishes nothing, and a later save does not write the
+    /// refused change.
+    #[tokio::test]
+    async fn transact_save_error_leaves_no_trace() {
+        let (_store, _path, manager) = memory_manager().await;
+        manager.set_write_gate(Arc::new(Refuse));
+        let err = manager
+            .transact(|draft| draft.add_label("Ghost"), no_widening)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "fenced");
+        assert!(!manager.schema().labels.contains_key("Ghost"));
+    }
+
+    /// A success is saved and live.
+    #[tokio::test]
+    async fn transact_success_is_saved_and_live() {
+        let (store, path, manager) = memory_manager().await;
+        let id = manager
+            .transact(|draft| draft.add_label("New"), no_widening)
+            .await
+            .unwrap();
+        assert_eq!(manager.schema().labels["New"].id, id);
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert_eq!(reopened.schema().labels["New"].id, id);
+    }
+
+    /// A synchronous mutation of the live catalog while the DDL widens is
+    /// kept, the DDL is applied over it, and the next save writes both.
+    #[tokio::test]
+    async fn transact_keeps_a_concurrent_synchronous_mutation() {
+        let (store, path, manager) = memory_manager().await;
+        manager
+            .transact(
+                |draft| draft.add_label("Ddl"),
+                |_| async {
+                    // A committed name (a provisional one is never saved).
+                    manager.get_or_assign_committed_edge_type_id("RACED");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let live = manager.schema();
+        assert!(live.labels.contains_key("Ddl"));
+        assert!(live.schemaless_registry.id_by_name("RACED").is_some());
+        manager.save_if_dirty().await.unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(reopened.schema().labels.contains_key("Ddl"));
+        assert!(
+            reopened
+                .schema()
+                .schemaless_registry
+                .id_by_name("RACED")
+                .is_some()
+        );
+    }
+
+    /// A fork's merged view refuses DDL: it shares primary's catalog path.
+    #[tokio::test]
+    async fn transact_refuses_a_fork_overlay() {
+        let (_store, _path, manager) = memory_manager().await;
+        let fork = manager.with_overlay(&crate::core::fork::SchemaDelta::default());
+        let err = fork
+            .transact(|draft| draft.add_label("ForkOnly"), no_widening)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("forked session"), "{err}");
+        assert!(!fork.schema().labels.contains_key("ForkOnly"));
+    }
+
+    /// Claims the label `Out` and the edge type `OUT`.
+    #[derive(Debug)]
+    struct Outside;
+
+    impl NameClaims for Outside {
+        fn claims(&self, kind: NameKind, name: &str) -> bool {
+            matches!(
+                (kind, name),
+                (NameKind::Label, "Out") | (NameKind::EdgeType, "OUT")
+            )
+        }
+    }
+
+    /// A draft that brings in a name a plugin serves is refused before its
+    /// storage is widened, however it names it.
+    #[tokio::test]
+    async fn transact_refuses_a_claimed_name() {
+        let (_store, _path, manager) = memory_manager().await;
+        let claims = Arc::new(Outside);
+        let weak = Arc::downgrade(&claims);
+        manager.set_name_claims(weak);
+        let unique = |target| Constraint {
+            name: "c".to_string(),
+            constraint_type: ConstraintType::Unique {
+                properties: vec!["p".to_string()],
+            },
+            target,
+            enabled: true,
+        };
+        type Build<'a> = Box<dyn FnMut(&mut SchemaDraft<'_>) -> Result<()> + 'a>;
+        let index = IndexDefinition::Scalar(ScalarIndexConfig {
+            name: "i".to_string(),
+            label: "Out".to_string(),
+            properties: vec!["p".to_string()],
+            index_type: ScalarIndexType::BTree,
+            where_clause: None,
+            metadata: IndexMetadata::default(),
+            key: None,
+        });
+        let builds: [(&str, Build<'_>); 4] = [
+            ("index", Box::new(|d| d.add_index(index.clone()))),
+            ("label", Box::new(|d| d.add_label("Out").map(drop))),
+            (
+                "edge type",
+                Box::new(|d| d.add_edge_type("OUT", vec![], vec![]).map(drop)),
+            ),
+            (
+                "constraint",
+                Box::new(|d| d.add_constraint(unique(ConstraintTarget::Label("Out".into())))),
+            ),
+        ];
+        for (what, mut build) in builds {
+            let mut widened = false;
+            let refused = manager
+                .transact(&mut build, |_| {
+                    widened = true;
+                    async { Ok(()) }
+                })
+                .await;
+            let Err(err) = refused else {
+                panic!("{what}: accepted");
+            };
+            assert!(err.downcast_ref::<crate::UniError>().is_some(), "{what}");
+            assert!(err.to_string().contains("read-only"), "{what}: {err}");
+            assert!(!widened, "{what}: storage was widened");
+        }
+        // A fork's view asks the same.
+        let fork = manager.with_overlay(&crate::core::fork::SchemaDelta::default());
+        assert!(
+            fork.refuse_claimed([(NameKind::Label, "Out")], "declare")
+                .is_err()
+        );
+        manager
+            .transact(|draft| draft.add_label("OUT"), no_widening)
+            .await
+            .expect("only an edge type OUT is claimed");
+    }
+
+    /// An unchanged draft is not saved again but still writes a dirty catalog.
+    #[tokio::test]
+    async fn transact_unchanged_draft_saves_only_if_dirty() {
+        let (store, path, manager) = memory_manager().await;
+        // A committed name (a provisional one is never saved).
+        manager.get_or_assign_committed_edge_type_id("DIRTY");
+        manager
+            .transact(|draft| draft.drop_label("Missing", true), no_widening)
+            .await
+            .unwrap();
+        let reopened = SchemaManager::load_from_store(store, &path).await.unwrap();
+        assert!(
+            reopened
+                .schema()
+                .schemaless_registry
+                .id_by_name("DIRTY")
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod constraint_declaration_tests {
+    use super::*;
+
+    fn schema() -> Schema {
+        let mut schema = Schema::default();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("Person").unwrap();
+        draft
+            .add_property("Person", "email", DataType::String, true)
+            .unwrap();
+        draft
+            .add_edge_type("KNOWS", vec!["Person".into()], vec!["Person".into()])
+            .unwrap();
+        draft
+            .add_property("KNOWS", "since", DataType::Int64, true)
+            .unwrap();
+        schema
+    }
+
+    fn unique(props: &[&str]) -> ConstraintType {
+        ConstraintType::Unique {
+            properties: props.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
+
+    fn add(schema: &mut Schema, decision: ConstraintDeclaration) -> String {
+        match decision {
+            ConstraintDeclaration::Add(c) => {
+                let name = c.name.clone();
+                schema.constraints.push(c);
+                name
+            }
+            ConstraintDeclaration::AlreadyRecorded => panic!("expected Add"),
+        }
+    }
+
+    #[test]
+    fn unnamed_constraints_get_rule_derived_distinct_names() {
+        let mut s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        let d = s.name_new_constraint(None, person(), unique(&["email"]), false);
+        assert_eq!(add(&mut s, d.unwrap()), "Person_email_unique");
+        let check = |e: &str| ConstraintType::Check {
+            expression: e.into(),
+        };
+        let first = s.name_new_constraint(None, person(), check("n.email <> \"x\""), false);
+        assert_eq!(add(&mut s, first.unwrap()), "Person_email_check");
+        let second = s.name_new_constraint(None, person(), check("n.email <> \"y\""), false);
+        let second = add(&mut s, second.unwrap());
+        assert!(second.starts_with("Person_email_check_"), "{second}");
+        // Deterministic: the same rule on the same catalog gets the same name.
+        s.constraints.pop();
+        let again = s.name_new_constraint(None, person(), check("n.email <> \"y\""), false);
+        assert_eq!(add(&mut s, again.unwrap()), second);
+        let exists = s.name_new_constraint(
+            None,
+            ConstraintTarget::EdgeType("KNOWS".into()),
+            ConstraintType::Exists {
+                property: "since".into(),
+            },
+            false,
+        );
+        assert_eq!(add(&mut s, exists.unwrap()), "KNOWS_since_exists");
+    }
+
+    #[test]
+    fn same_rule_and_taken_names_follow_if_not_exists() {
+        let mut s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        let d = s.name_new_constraint(Some("c"), person(), unique(&["email"]), false);
+        add(&mut s, d.unwrap());
+        // Same rule, any name.
+        assert!(
+            s.name_new_constraint(None, person(), unique(&["email"]), false)
+                .is_err()
+        );
+        assert!(matches!(
+            s.name_new_constraint(Some("other"), person(), unique(&["email"]), true),
+            Ok(ConstraintDeclaration::AlreadyRecorded)
+        ));
+        // Name taken by another rule.
+        let exists = ConstraintType::Exists {
+            property: "email".into(),
+        };
+        assert!(
+            s.name_new_constraint(Some("c"), person(), exists.clone(), false)
+                .is_err()
+        );
+        assert!(matches!(
+            s.name_new_constraint(Some("c"), person(), exists, true),
+            Ok(ConstraintDeclaration::AlreadyRecorded)
+        ));
+    }
+
+    #[test]
+    fn unenforceable_declarations_are_refused() {
+        let s = schema();
+        let person = || ConstraintTarget::Label("Person".into());
+        for (target, ctype) in [
+            (ConstraintTarget::Label("Ghost".into()), unique(&["email"])),
+            (person(), unique(&["undeclared"])),
+            (person(), unique(&[])),
+            (
+                person(),
+                ConstraintType::Check {
+                    expression: "n.email > 1 AND n.email < 3".into(),
+                },
+            ),
+            (
+                person(),
+                ConstraintType::Check {
+                    expression: "n.email > n.other".into(),
+                },
+            ),
+        ] {
+            let r = s.name_new_constraint(None, target.clone(), ctype.clone(), false);
+            let err = r.expect_err(&format!("{target:?} {ctype:?} was accepted"));
             assert!(
-                SchemaManager::validate_schema_element_name("Label", bad).is_err(),
-                "expected {bad:?} to be rejected"
+                matches!(
+                    err.downcast_ref::<crate::UniError>(),
+                    Some(crate::UniError::Schema { .. })
+                ),
+                "{err}"
             );
         }
-        for good in ["Person", "My.Label", "edge_2", "KNOWS"] {
-            assert!(
-                SchemaManager::validate_schema_element_name("Label", good).is_ok(),
-                "expected {good:?} to be accepted"
-            );
-        }
-        // Over-length is rejected.
-        let long = "x".repeat(MAX_SCHEMA_NAME_LEN + 1);
-        assert!(SchemaManager::validate_schema_element_name("Label", &long).is_err());
+    }
+
+    #[test]
+    fn check_grammar_is_validated() {
+        use crate::core::check_constraint::supported_property;
+        assert_eq!(supported_property("n.age >= 18").unwrap(), "age");
+        assert_eq!(supported_property("(age<>\"x\")").unwrap(), "age");
+        assert_eq!(supported_property("r.ok = true").unwrap(), "ok");
+        assert!(supported_property("size(n.name) > 0").is_err());
+        assert!(supported_property("n.a > n.b").is_err());
+        assert!(supported_property("n.a > 1 OR n.a < 0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod missing_required_property_tests {
+    use super::*;
+    use crate::Value;
+
+    fn schema() -> Schema {
+        let mut schema = Schema::default();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_edge_type("KNOWS", vec!["P".into()], vec!["P".into()])
+            .unwrap();
+        draft
+            .add_property("KNOWS", "since", DataType::Int64, false)
+            .unwrap();
+        draft
+            .add_property("KNOWS", "a_req", DataType::Int64, false)
+            .unwrap();
+        draft
+            .add_property("KNOWS", "note", DataType::String, true)
+            .unwrap();
+        schema
+    }
+
+    #[test]
+    fn names_the_first_missing_or_null_not_null_property() {
+        let schema = schema();
+        let mut props = crate::Properties::new();
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("a_req")
+        );
+        props.insert("a_req".into(), Value::Int(1));
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("since")
+        );
+        props.insert("since".into(), Value::Null);
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("since")
+        );
+        props.insert("since".into(), Value::Int(2));
+        assert_eq!(schema.missing_required_property("KNOWS", &props), None);
+    }
+
+    /// What an edge type declares is not about nodes of an undeclared label of
+    /// its name, until that label is declared.
+    #[test]
+    fn an_edge_type_types_no_nodes() {
+        let mut schema = schema();
+        let labels = ["KNOWS".to_string(), "Other".to_string()];
+        assert!(schema.label_properties("KNOWS").is_none());
+        assert_eq!(*schema.typing_labels(&labels), labels[1..]);
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft.add_label("KNOWS").unwrap();
+        let since = &schema.label_properties("KNOWS").unwrap()["since"];
+        assert!(since.nullable && since.required_on_write());
+        assert_eq!(*schema.typing_labels(&labels), labels);
+    }
+
+    #[test]
+    fn an_undeclared_entity_requires_nothing() {
+        assert_eq!(
+            schema().missing_required_property("OTHER", &crate::Properties::new()),
+            None
+        );
+    }
+
+    /// A `NOT NULL` declared over existing rows is stored nullable and still
+    /// required on write.
+    #[test]
+    fn a_required_for_writes_property_is_required() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_property("KNOWS", "weight", DataType::Int64, true)
+            .unwrap();
+        draft
+            .set_required_for_writes("KNOWS", "weight", true)
+            .unwrap();
+        let mut props = crate::Properties::new();
+        props.insert("a_req".into(), Value::Int(1));
+        props.insert("since".into(), Value::Int(1));
+        assert_eq!(
+            schema.missing_required_property("KNOWS", &props),
+            Some("weight")
+        );
+        props.insert("weight".into(), Value::Int(1));
+        assert_eq!(schema.missing_required_property("KNOWS", &props), None);
+    }
+
+    /// Marking a property stored `NOT NULL` is refused: storage already
+    /// requires it.
+    #[test]
+    fn a_stored_not_null_property_cannot_be_marked() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        assert!(
+            draft
+                .set_required_for_writes("KNOWS", "since", true)
+                .is_err()
+        );
+        assert!(
+            draft
+                .set_required_for_writes("KNOWS", "nope", true)
+                .is_err()
+        );
+    }
+
+    /// The flag round-trips through the catalog JSON, and a catalog written
+    /// before it existed loads with the flag off.
+    #[test]
+    fn required_for_writes_round_trips_and_older_catalogs_load() {
+        let mut schema = schema();
+        let mut draft = SchemaDraft::new(&mut schema);
+        draft
+            .add_property("KNOWS", "weight", DataType::Int64, true)
+            .unwrap();
+        draft
+            .set_required_for_writes("KNOWS", "weight", true)
+            .unwrap();
+        let json = serde_json::to_string(&schema).unwrap();
+        let back: Schema = serde_json::from_str(&json).unwrap();
+        assert!(back.properties["KNOWS"]["weight"].required_for_writes);
+        assert!(!back.properties["KNOWS"]["note"].required_for_writes);
+        // Written only when set, so an unchanged catalog's JSON is unchanged.
+        assert_eq!(json.matches("required_for_writes").count(), 1);
+        let older = r#"{"type":"Int64","nullable":true,"added_in":1}"#;
+        let meta: PropertyMeta = serde_json::from_str(older).unwrap();
+        assert!(!meta.required_for_writes && !meta.required_on_write());
     }
 }

@@ -43,6 +43,20 @@ def config_values(tmp_path):
             "clock_skew": 3.0,
         },
         "read_cut_refresh": 0.5,
+        "plugin_limits": {
+            "call_timeout": 12.5,
+            "fuel_per_call": 20_000_000,
+            "max_memory_bytes": 2**28,
+            "max_output_bytes": 2**24,
+            "max_call_depth": 48,
+            "max_concurrent_calls": 6,
+        },
+        "plugin_runtime_limits": {
+            "rhai": {},
+            "wasm": {"call_timeout": 2.5, "max_call_depth": None},
+            "extism": {"max_output_bytes": 2**20, "max_concurrent_calls": 3},
+            "python": {"fuel_per_call": None, "max_memory_bytes": None},
+        },
         "strict_schema": False,
         "defer_embeddings": True,
         "fork_fragment_warn_threshold": 8,
@@ -62,6 +76,7 @@ def config_values(tmp_path):
         "ssi_enabled": False,
         "ec_flush_interval": 1.5,
         "ec_flush_threshold": 100,
+        "crdt_decode_mode": "lenient",
     }
 
 
@@ -217,6 +232,8 @@ def test_transaction_builders_bulk_params_and_session_retry():
     session.set_replacement_scans(False)
     assert session.replacement_scans_enabled() is False
     assert db.background_task_count() >= 0
+    # Nothing was recovered from the WAL, so no trigger was skipped.
+    assert db.recovery_trigger_skips() == []
     db.shutdown()
 
 
@@ -226,6 +243,7 @@ async def test_async_session_new_methods_and_params():
     await session.execute_with_retry("CREATE (:N {v: 1})")
     await session.set_replacement_scans(False)
     assert await session.replacement_scans_enabled() is False
+    assert db.recovery_trigger_skips() == []
     await session.compile_locy_with_config(
         "CREATE RULE r AS MATCH (n:N) YIELD KEY n",
         uni_db.LocyConfig(classifier_cache_max=17),

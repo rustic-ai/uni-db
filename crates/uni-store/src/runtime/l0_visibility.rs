@@ -15,6 +15,7 @@
 
 use crate::runtime::context::QueryContext;
 use crate::runtime::l0::L0Buffer;
+use crate::runtime::l0_manager::PendingBuffers;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -125,6 +126,28 @@ pub fn overlay_l0_neighbors(
     neighbors.sort_unstable();
 }
 
+/// Adds to `out` every vertex that lists an edge of `edge_types` along
+/// `direction` in `l0`, deleted ones included.
+pub fn collect_l0_edge_sources(
+    l0: &L0Buffer,
+    edge_types: &[u32],
+    direction: crate::storage::direction::Direction,
+    out: &mut std::collections::HashSet<Vid>,
+) {
+    use crate::storage::direction::Direction;
+    for edge in l0.graph.edges() {
+        if !edge_types.contains(&edge.edge_type) {
+            continue;
+        }
+        if matches!(direction, Direction::Outgoing | Direction::Both) {
+            out.insert(edge.src_vid);
+        }
+        if matches!(direction, Direction::Incoming | Direction::Both) {
+            out.insert(edge.dst_vid);
+        }
+    }
+}
+
 /// Look up a vertex property in the L0 chain.
 /// Returns the value if found, or None if not present in any L0 buffer.
 /// Does NOT check tombstones - caller should check `is_vertex_deleted` first.
@@ -165,7 +188,7 @@ pub fn accumulate_vertex_props(vid: Vid, ctx: Option<&QueryContext>) -> Option<P
     let mut result: Option<Properties> = None;
 
     // Start from pending flush L0s (oldest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter() {
+    for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.vertex_properties.get(&vid) {
             let entry = result.get_or_insert_with(HashMap::new);
@@ -210,7 +233,7 @@ pub fn accumulate_edge_props(eid: Eid, ctx: Option<&QueryContext>) -> Option<Pro
     let mut result: Option<Properties> = None;
 
     // Start from pending flush L0s (oldest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter() {
+    for pending_l0_arc in ctx.pending_flush_l0s.oldest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.edge_properties.get(&eid) {
             let entry = result.get_or_insert_with(HashMap::new);
@@ -274,7 +297,7 @@ where
     }
 
     // Pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if visitor(&pending_l0) {
             return true;
@@ -311,7 +334,7 @@ where
             return Some(v);
         }
     }
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(v) = visitor(&pending_l0) {
             return Some(v);
@@ -361,7 +384,7 @@ pub fn get_vertex_labels(vid: Vid, ctx: &QueryContext) -> Vec<String> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(labels) = pending_l0.get_vertex_labels(vid) {
             return labels.to_vec();
@@ -389,7 +412,7 @@ pub fn get_vertex_labels_optional(vid: Vid, ctx: &QueryContext) -> Option<Vec<St
             return Some(labels.to_vec());
         }
     }
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(labels) = pending_l0.get_vertex_labels(vid) {
             return Some(labels.to_vec());
@@ -422,7 +445,7 @@ pub fn get_edge_type(eid: Eid, ctx: &QueryContext) -> Option<String> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(edge_type) = pending_l0.get_edge_type(eid) {
             return Some(edge_type.to_string());
@@ -470,7 +493,7 @@ pub fn get_edge_endpoints(eid: Eid, ctx: &QueryContext) -> Option<(Vid, Vid)> {
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(endpoints) = pending_l0.get_edge_endpoints(eid) {
             return Some(endpoints);
@@ -530,7 +553,7 @@ pub fn get_vertex_properties(vid: Vid, ctx: &QueryContext) -> Option<uni_common:
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.vertex_properties.get(&vid) {
             return Some(props.clone());
@@ -565,7 +588,7 @@ pub fn get_edge_properties(eid: Eid, ctx: &QueryContext) -> Option<uni_common::P
     }
 
     // Check pending flush L0s (newest first)
-    for pending_l0_arc in ctx.pending_flush_l0s.iter().rev() {
+    for pending_l0_arc in ctx.pending_flush_l0s.newest_first() {
         let pending_l0 = pending_l0_arc.read();
         if let Some(props) = pending_l0.edge_properties.get(&eid) {
             return Some(props.clone());
@@ -659,6 +682,142 @@ pub fn lookup_edges(eids: &[Eid], ctx: &QueryContext) -> L0EdgeLookup {
         false
     });
     lookup
+}
+
+/// L0 buffer visibility context for MVCC reads.
+///
+/// Maintains references to all L0 buffers that should be visible to a query:
+/// - Current L0: The active write buffer
+/// - Transaction L0: Buffer for the current transaction (if any)
+/// - Pending flush L0s: Buffers being flushed to disk (still visible to reads)
+///
+/// The visibility order is: pending flush L0s (oldest first) → current L0 → transaction L0.
+#[derive(Clone, Default)]
+pub struct L0Context {
+    /// Current active L0 buffer.
+    pub current_l0: Option<Arc<RwLock<L0Buffer>>>,
+
+    /// Transaction-local L0 buffer (if in a transaction).
+    pub transaction_l0: Option<Arc<RwLock<L0Buffer>>>,
+
+    /// L0 buffers pending flush to disk.
+    /// These remain visible until flush completes.
+    pub pending_flush_l0s: PendingBuffers,
+}
+
+impl std::fmt::Debug for L0Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L0Context")
+            .field("current_l0", &self.current_l0.is_some())
+            .field("transaction_l0", &self.transaction_l0.is_some())
+            .field("pending_flush_l0s_count", &self.pending_flush_l0s.len())
+            .finish()
+    }
+}
+
+impl L0Context {
+    /// Create an empty L0 context with no buffers.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Create L0 context with just a current buffer.
+    pub fn with_current(l0: Arc<RwLock<L0Buffer>>) -> Self {
+        Self {
+            current_l0: Some(l0),
+            ..Self::default()
+        }
+    }
+
+    /// Create L0 context from a query context.
+    pub fn from_query_context(ctx: &QueryContext) -> Self {
+        Self {
+            current_l0: Some(ctx.l0.clone()),
+            transaction_l0: ctx.transaction_l0.clone(),
+            pending_flush_l0s: ctx.pending_flush_l0s.clone(),
+        }
+    }
+
+    /// A read-only [`L0Manager`] presenting exactly this visibility, for
+    /// readers that take a manager rather than a context (algorithm
+    /// projections, a procedure's inner query).
+    ///
+    /// The single way to hand a query's L0 view to such a reader: the
+    /// transaction buffer stays the newest layer
+    /// ([`L0Manager::from_view`]) instead of being listed as one more,
+    /// oldest, pending-flush generation. `None` when there is no current
+    /// buffer.
+    ///
+    /// [`L0Manager`]: crate::runtime::l0_manager::L0Manager
+    /// [`L0Manager::from_view`]: crate::runtime::l0_manager::L0Manager::from_view
+    #[must_use]
+    pub fn read_view(&self) -> Option<Arc<crate::runtime::l0_manager::L0Manager>> {
+        self.current_l0.as_ref().map(|current| {
+            Arc::new(crate::runtime::l0_manager::L0Manager::from_view(
+                Arc::clone(current),
+                self.pending_flush_l0s.clone(),
+                self.transaction_l0.clone(),
+            ))
+        })
+    }
+
+    /// Iterate over all L0 buffers in visibility order.
+    /// Order: pending flush L0s (oldest first), then current L0, then transaction L0.
+    pub fn iter_l0_buffers(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
+        self.pending_flush_l0s
+            .oldest_first()
+            .chain(self.current_l0.iter())
+            .chain(self.transaction_l0.iter())
+    }
+
+    /// The smallest vid at or above `lo` of a vertex carrying `label` in any
+    /// visible buffer, or of any vertex when `label` is `None`.
+    ///
+    /// A scan walking a label in `_vid` ranges asks flushed storage where the
+    /// label continues; unflushed rows answer here. Tombstoned vertices are
+    /// not excluded: the answer only decides where the walk looks next, and
+    /// the range scan itself drops them.
+    pub fn min_vertex_vid_at_or_above(&self, label: Option<&str>, lo: u64) -> Option<u64> {
+        self.iter_l0_buffers()
+            .filter_map(|l0| {
+                let guard = l0.read();
+                let above = |vid: &Vid| Some(vid.as_u64()).filter(|raw| *raw >= lo);
+                match label {
+                    Some(label) => guard
+                        .label_to_vids
+                        .get(label)
+                        .and_then(|vids| vids.iter().filter_map(above).min()),
+                    None => guard.vertex_properties.keys().filter_map(above).min(),
+                }
+            })
+            .min()
+    }
+
+    /// How many rows of `entity` — vertices of that label, or edges of that
+    /// type — the visible buffers hold. An upper bound, like
+    /// [`Self::vertex_count`].
+    pub fn entity_count(&self, entity: &str) -> usize {
+        let edges: usize = self
+            .iter_l0_buffers()
+            .map(|l0| l0.read().eids_for_type(entity).len())
+            .sum();
+        self.vertex_count(Some(entity)) + edges
+    }
+
+    /// How many vertices carrying `label` (any vertex when `None`) the
+    /// visible buffers hold. An upper bound: a vertex written in more than one
+    /// buffer, or also flushed, is counted each time.
+    pub fn vertex_count(&self, label: Option<&str>) -> usize {
+        self.iter_l0_buffers()
+            .map(|l0| {
+                let guard = l0.read();
+                match label {
+                    Some(label) => guard.label_to_vids.get(label).map_or(0, HashSet::len),
+                    None => guard.vertex_properties.len(),
+                }
+            })
+            .sum()
+    }
 }
 
 #[cfg(test)]
@@ -858,7 +1017,7 @@ mod tests {
         let ctx = QueryContext::new_with_pending(
             Arc::new(RwLock::new(main_l0)),
             Some(Arc::new(RwLock::new(tx_l0))),
-            vec![Arc::new(RwLock::new(pending))],
+            PendingBuffers::from_oldest_first([Arc::new(RwLock::new(pending))]),
         );
 
         let eids: Vec<Eid> = (1..=5).map(Eid::from).collect();
@@ -897,141 +1056,5 @@ mod tests {
         // No transaction_l0 / occ_read_set: must not panic and must behave as before.
         assert!(is_vertex_deleted(Vid::from(1), Some(&ctx)));
         assert!(get_vertex_labels(Vid::from(2), &ctx).is_empty());
-    }
-}
-
-/// L0 buffer visibility context for MVCC reads.
-///
-/// Maintains references to all L0 buffers that should be visible to a query:
-/// - Current L0: The active write buffer
-/// - Transaction L0: Buffer for the current transaction (if any)
-/// - Pending flush L0s: Buffers being flushed to disk (still visible to reads)
-///
-/// The visibility order is: pending flush L0s (oldest first) → current L0 → transaction L0.
-#[derive(Clone, Default)]
-pub struct L0Context {
-    /// Current active L0 buffer.
-    pub current_l0: Option<Arc<RwLock<L0Buffer>>>,
-
-    /// Transaction-local L0 buffer (if in a transaction).
-    pub transaction_l0: Option<Arc<RwLock<L0Buffer>>>,
-
-    /// L0 buffers pending flush to disk.
-    /// These remain visible until flush completes.
-    pub pending_flush_l0s: Vec<Arc<RwLock<L0Buffer>>>,
-}
-
-impl std::fmt::Debug for L0Context {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("L0Context")
-            .field("current_l0", &self.current_l0.is_some())
-            .field("transaction_l0", &self.transaction_l0.is_some())
-            .field("pending_flush_l0s_count", &self.pending_flush_l0s.len())
-            .finish()
-    }
-}
-
-impl L0Context {
-    /// Create an empty L0 context with no buffers.
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Create L0 context with just a current buffer.
-    pub fn with_current(l0: Arc<RwLock<L0Buffer>>) -> Self {
-        Self {
-            current_l0: Some(l0),
-            ..Self::default()
-        }
-    }
-
-    /// Create L0 context from a query context.
-    pub fn from_query_context(ctx: &QueryContext) -> Self {
-        Self {
-            current_l0: Some(ctx.l0.clone()),
-            transaction_l0: ctx.transaction_l0.clone(),
-            pending_flush_l0s: ctx.pending_flush_l0s.clone(),
-        }
-    }
-
-    /// A read-only [`L0Manager`] presenting exactly this visibility, for
-    /// readers that take a manager rather than a context (algorithm
-    /// projections, a procedure's inner query).
-    ///
-    /// The single way to hand a query's L0 view to such a reader: the
-    /// transaction buffer stays the newest layer
-    /// ([`L0Manager::from_view`]) instead of being listed as one more,
-    /// oldest, pending-flush generation. `None` when there is no current
-    /// buffer.
-    ///
-    /// [`L0Manager`]: crate::runtime::l0_manager::L0Manager
-    /// [`L0Manager::from_view`]: crate::runtime::l0_manager::L0Manager::from_view
-    #[must_use]
-    pub fn read_view(&self) -> Option<Arc<crate::runtime::l0_manager::L0Manager>> {
-        self.current_l0.as_ref().map(|current| {
-            Arc::new(crate::runtime::l0_manager::L0Manager::from_view(
-                Arc::clone(current),
-                self.pending_flush_l0s.clone(),
-                self.transaction_l0.clone(),
-            ))
-        })
-    }
-
-    /// Iterate over all L0 buffers in visibility order.
-    /// Order: pending flush L0s (oldest first), then current L0, then transaction L0.
-    pub fn iter_l0_buffers(&self) -> impl Iterator<Item = &Arc<RwLock<L0Buffer>>> {
-        self.pending_flush_l0s
-            .iter()
-            .chain(self.current_l0.iter())
-            .chain(self.transaction_l0.iter())
-    }
-
-    /// The smallest vid at or above `lo` of a vertex carrying `label` in any
-    /// visible buffer, or of any vertex when `label` is `None`.
-    ///
-    /// A scan walking a label in `_vid` ranges asks flushed storage where the
-    /// label continues; unflushed rows answer here. Tombstoned vertices are
-    /// not excluded: the answer only decides where the walk looks next, and
-    /// the range scan itself drops them.
-    pub fn min_vertex_vid_at_or_above(&self, label: Option<&str>, lo: u64) -> Option<u64> {
-        self.iter_l0_buffers()
-            .filter_map(|l0| {
-                let guard = l0.read();
-                let above = |vid: &Vid| Some(vid.as_u64()).filter(|raw| *raw >= lo);
-                match label {
-                    Some(label) => guard
-                        .label_to_vids
-                        .get(label)
-                        .and_then(|vids| vids.iter().filter_map(above).min()),
-                    None => guard.vertex_properties.keys().filter_map(above).min(),
-                }
-            })
-            .min()
-    }
-
-    /// How many rows of `entity` — vertices of that label, or edges of that
-    /// type — the visible buffers hold. An upper bound, like
-    /// [`Self::vertex_count`].
-    pub fn entity_count(&self, entity: &str) -> usize {
-        let edges: usize = self
-            .iter_l0_buffers()
-            .map(|l0| l0.read().eids_for_type(entity).len())
-            .sum();
-        self.vertex_count(Some(entity)) + edges
-    }
-
-    /// How many vertices carrying `label` (any vertex when `None`) the
-    /// visible buffers hold. An upper bound: a vertex written in more than one
-    /// buffer, or also flushed, is counted each time.
-    pub fn vertex_count(&self, label: Option<&str>) -> usize {
-        self.iter_l0_buffers()
-            .map(|l0| {
-                let guard = l0.read();
-                match label {
-                    Some(label) => guard.label_to_vids.get(label).map_or(0, HashSet::len),
-                    None => guard.vertex_properties.len(),
-                }
-            })
-            .sum()
     }
 }

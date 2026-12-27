@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, Wcc, WccConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, arg_u64, vid_pair_rows,
+    GenericAlgoProcedure, GraphAlgoAdapter, req_u64, vid_pair_rows,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
@@ -27,7 +27,7 @@ impl GraphAlgoAdapter for WccAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<WccConfig> {
         Ok(WccConfig {
-            min_component_size: Some(arg_u64(&args, 0, "minComponentSize")? as usize),
+            min_component_size: Some(req_u64(&args, 0, Self::NAME, "minComponentSize")? as usize),
         })
     }
 

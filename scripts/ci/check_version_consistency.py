@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Assert every Python-visible version tracks the workspace Cargo version.
+"""Assert every Python-visible version tracks the workspace Cargo version, and
+that the workspace's crates ask for exactly each other's version.
 
 `release.yml` already checks `bindings/uni-pydantic/pyproject.toml`, but only at
 release time and only for that one file. Two gaps let a wrong version ship:
@@ -12,6 +13,12 @@ release time and only for that one file. Two gaps let a wrong version ship:
 This runs in `release-guards` on every PR. It asserts the pyproject version
 matches the workspace, and that `__init__.py` derives `__version__` rather than
 restating it, so the duplicate cannot come back.
+
+The crates are released together and use each other's internals. A requirement
+of `"5.0.0"` also admits 5.3.0, and cargo picks the newest, so an exact
+`uni-db = "=5.0.0"` was built with the internal crates of 5.3.0 and did not
+compile. Each entry of `[workspace.dependencies]` with a path must therefore say
+`"=X.Y.Z"`, and no member may state a version of its own for a path dependency.
 
 Exit code 0 = consistent, 1 = drift.
 """
@@ -37,6 +44,37 @@ def workspace_version() -> str:
         return str(tomllib.load(fh)["workspace"]["package"]["version"])
 
 
+def inexact_requirements(want: str) -> list[str]:
+    """The path dependencies that do not ask for exactly `want`."""
+    with (ROOT / "Cargo.toml").open("rb") as fh:
+        workspace = tomllib.load(fh)["workspace"]
+    shared = {
+        name: dep
+        for name, dep in workspace["dependencies"].items()
+        if isinstance(dep, dict) and "path" in dep
+    }
+    if not shared:
+        return ["Cargo.toml: no path entry found in [workspace.dependencies]"]
+    failures = [
+        f"Cargo.toml: {name} asks for {dep.get('version')!r}, not '={want}'"
+        for name, dep in shared.items()
+        if dep.get("version") != f"={want}"
+    ]
+    for pattern in workspace["members"]:
+        for manifest in sorted(ROOT.glob(f"{pattern}/Cargo.toml")):
+            with manifest.open("rb") as fh:
+                package = tomllib.load(fh)
+            for table in (package, *package.get("target", {}).values()):
+                for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for name, dep in table.get(kind, {}).items():
+                        if isinstance(dep, dict) and "path" in dep and "version" in dep:
+                            failures.append(
+                                f"{manifest.relative_to(ROOT)}: {name} states its own "
+                                "version; use `workspace = true`"
+                            )
+    return failures
+
+
 def main() -> int:
     failures: list[str] = []
     want = workspace_version()
@@ -56,6 +94,8 @@ def main() -> int:
             "source of truth and drifts silently."
         )
 
+    failures.extend(inexact_requirements(want))
+
     if failures:
         print("Version consistency check FAILED:\n")
         for f in failures:
@@ -64,7 +104,7 @@ def main() -> int:
         print("See docs/releasing_version_bump.md for the bump checklist.")
         return 1
 
-    print(f"OK: Python package versions consistent at {want}")
+    print(f"OK: package versions and crate requirements consistent at {want}")
     return 0
 
 

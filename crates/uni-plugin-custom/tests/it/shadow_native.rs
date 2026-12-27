@@ -3,9 +3,10 @@
 //!
 //! When a native scalar is already registered under qname `mycorp.foo`
 //! and the user calls `uni.plugin.declareFunction('mycorp.foo', ...)`,
-//! the declaration should still succeed but be marked `active=false`
-//! in the [`DeclaredPluginStore`]; the native registration must continue
-//! to resolve as the live scalar.
+//! the declaration is refused and nothing is recorded: a record kept as
+//! `active=false` would take the name at the first open without the native
+//! plugin. A record an earlier release kept is replayed after the active
+//! ones, so that it does not take their place.
 //!
 //! # Reverse direction not covered
 //!
@@ -19,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{BooleanArray, StringArray};
+use arrow_array::StringArray;
 use arrow_schema::DataType;
 use datafusion::logical_expr::{ColumnarValue, Volatility};
 use datafusion::scalar::ScalarValue;
@@ -31,7 +32,10 @@ use uni_plugin::{
     PluginManifest, PluginRegistrar, PluginRegistry, ProvidedSurfaces, QName, Scope, SideEffects,
 };
 use uni_plugin_custom::procedures::DeclareFunctionProcedure;
-use uni_plugin_custom::{CustomPlugin, DeclaredPluginStore, NullPersistence, Persistence};
+use uni_plugin_custom::{
+    CustomPlugin, DeclaredPlugin, DeclaredPluginStore, NullPersistence, Persistence,
+    PersistenceError,
+};
 
 /// A native scalar that returns the literal `"native"` regardless of
 /// inputs — used to verify it keeps dispatching after a declaration
@@ -113,32 +117,6 @@ impl Plugin for NativePlugin {
     }
 }
 
-fn collect_registered(
-    stream_result: Result<datafusion::execution::SendableRecordBatchStream, FnError>,
-) -> bool {
-    let stream = stream_result.expect("declareFunction invoke");
-    // We can't easily await here without runtime; instead spin up tokio.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    rt.block_on(async move {
-        use futures::StreamExt;
-        let mut stream = stream;
-        let batch = stream
-            .next()
-            .await
-            .expect("at least one batch")
-            .expect("batch ok");
-        let col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .expect("bool col");
-        col.value(0)
-    })
-}
-
 #[test]
 fn declared_function_shadowed_by_native() {
     let registry = Arc::new(PluginRegistry::new());
@@ -166,18 +144,17 @@ fn declared_function_shadowed_by_native() {
         ColumnarValue::Scalar(ScalarValue::Utf8(Some(r#"["x"]"#.to_owned()))),
     ];
     let ctx = ProcedureContext::new();
-    let registered = collect_registered(declare.invoke(ctx, &args));
-
-    // Declare should report `registered=false` because the qname is
-    // shadowed.
-    assert!(!registered, "expected registered=false when native shadows");
-
-    // Store should still hold the declaration as `active=false`.
-    let entry = custom
-        .store()
-        .get("mycorp.foo")
-        .expect("declaration recorded");
-    assert!(!entry.active, "expected active=false; got {entry:?}");
+    let Err(refused) = declare.invoke(ctx, &args) else {
+        panic!("a native name was declared");
+    };
+    assert!(
+        refused.to_string().contains("natively registered"),
+        "{refused}"
+    );
+    assert!(
+        custom.store().get("mycorp.foo").is_none(),
+        "nothing recorded"
+    );
 
     // Native scalar must continue to be the live registration.
     let qn = QName::new("mycorp", "foo");
@@ -197,6 +174,52 @@ fn declared_function_shadowed_by_native() {
     };
     let s = arr.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(s.value(0), "native");
+}
+
+/// Hands out what an earlier release recorded.
+#[derive(Debug)]
+struct Recorded(Vec<DeclaredPlugin>);
+
+impl Persistence for Recorded {
+    fn save(&self, _: &DeclaredPlugin) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
+    fn delete(&self, _: &str) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
+    fn load_all(&self) -> Result<Vec<DeclaredPlugin>, PersistenceError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// `lib.P` is `lib.p` to the registry. The later declaration of the two was
+/// recorded as shadowed, and sorts first.
+#[test]
+fn a_shadowed_record_does_not_take_the_name_at_open() {
+    let record = |qname: &str, body: &str, declared_by: &str, active| DeclaredPlugin {
+        qname: qname.to_owned(),
+        kind: "function".to_owned(),
+        body: body.to_owned(),
+        signature_json: r#"{"return_type": "int", "arg_names": []}"#.to_owned(),
+        dependencies: Vec::new(),
+        declared_by: declared_by.to_owned(),
+        active,
+    };
+    let registry = Arc::new(PluginRegistry::new());
+    let custom = CustomPlugin::new(
+        Arc::clone(&registry),
+        Arc::new(Recorded(vec![
+            record("lib.P", "2", "mallory", false),
+            record("lib.p", "1", "alice", true),
+        ])),
+    )
+    .expect("custom plugin");
+    custom.reactivate_into_registry().expect("reactivate");
+    let active = |qname: &str| custom.store().get(qname).expect(qname).active;
+    assert!(active("lib.p"));
+    assert!(!active("lib.P"));
 }
 
 // Use a tiny private store import just to ensure `DeclaredPluginStore`

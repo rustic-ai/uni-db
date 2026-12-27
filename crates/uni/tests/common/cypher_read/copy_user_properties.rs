@@ -405,3 +405,37 @@ async fn copy_honors_the_configured_file_sandbox() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A link inside the sandbox whose target does not exist yet is not a new
+/// file: COPY TO wrote the target, outside the sandbox.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_to_refuses_a_dangling_link_in_the_sandbox() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    std::fs::create_dir(root.join("in"))?;
+    std::os::unix::fs::symlink(root.join("out.csv"), root.join("in/link.csv"))?;
+    let db = Uni::in_memory()
+        .config(UniConfig {
+            file_sandbox: FileSandboxConfig::sandboxed(vec![root.join("in")]),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    exec(&db, "CREATE (:P {v: 1})").await?;
+
+    for statement in ["COPY P TO", "BACKUP TO"] {
+        let link = root.join("in/link.csv");
+        let result = exec(&db, &format!("{statement} '{}'", link.display())).await;
+        assert!(
+            !root.join("out.csv").exists(),
+            "{statement} left the sandbox"
+        );
+        let err = result.expect_err("a dangling link must be refused");
+        assert!(
+            format!("{err:#}").contains("Path validation failed"),
+            "{err:#}"
+        );
+    }
+    Ok(())
+}

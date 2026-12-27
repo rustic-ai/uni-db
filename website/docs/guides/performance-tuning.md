@@ -208,15 +208,19 @@ When you genuinely need paths:
 
 ### Vector Index Configuration
 
-Cypher DDL lets you choose the vector index algorithm but uses cosine distance and default parameters:
+A vector index needs a declared `VECTOR(N)` property. Cypher DDL chooses the algorithm, the metric and the tuning parameters in `OPTIONS` (the defaults are IVF_PQ and cosine):
 
 ```cypher
+CREATE LABEL Paper (title STRING, venue STRING, year INT32, embedding VECTOR(768))
+
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
-OPTIONS { type: "hnsw" }  // hnsw | ivf_pq | flat
+OPTIONS { type: "hnsw_sq", metric: "cosine", m: 32, ef_construction: 200 }
 ```
 
-For metric selection or tuning, use the Rust schema builder:
+`OPTIONS` accepts `type` (`flat`, `ivf_flat`, `ivf_sq`, `ivf_pq`, `ivf_rq`, `hnsw_flat`, `hnsw_sq` or `hnsw`, `hnsw_pq`, `muvera`), `metric` (`cosine`, `l2`, `dot`, `l1`, `hamming`, `jaccard`), `m`, `ef_construction`, `partitions`, `sub_vectors`, `num_bits`, and the MUVERA keys `k_sim`, `reps`, `d_proj`, `seed`, `inner`.
+
+The Rust schema builder takes the same choices as typed values:
 
 ```rust
 use uni_db::{DataType, IndexType, VectorAlgo, VectorIndexCfg, VectorMetric};
@@ -233,16 +237,16 @@ db.schema()
     .await?;
 ```
 
-#### HNSW Parameters (Rust)
+#### HNSW Parameters
 
 | Parameter | Effect | Guidance |
 |-----------|--------|----------|
 | `m` | Graph degree / memory | Higher improves recall, increases memory |
 | `ef_construction` | Build-time search | Higher improves recall, slows build |
 
-`ef_search` is fixed internally and not user-configurable yet.
+`ef_search` is a query-time option, not an index parameter: pass it (or its alias `ef`) in the options map of `uni.vector.query`, beside `nprobes` and `refine_factor` for IVF indexes, for example `CALL uni.vector.query('Paper', 'embedding', $q, 10, null, null, {ef_search: 64})`.
 
-#### IVF_PQ Parameters (Rust)
+#### IVF_PQ Parameters
 
 | Parameter | Effect | Guidance |
 |-----------|--------|----------|
@@ -253,23 +257,25 @@ db.schema()
 
 ### Scalar Indexes
 
-Cypher creates BTree scalar indexes:
+Cypher `CREATE INDEX` creates a BTree scalar index:
 
 ```cypher
 CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 ```
 
-The storage layer currently builds BTree scalar indexes only.
+Bitmap and LabelList scalar indexes are built too, through the `uni.schema.createIndex` procedure (`{"type": "BITMAP"}`, `{"type": "LABEL_LIST"}`) or the schema builder's `ScalarType::Bitmap` / `ScalarType::LabelList`. A `Hash` scalar index is built as a BTree.
 
-### Composite Indexes
+### Indexes for Multi-Property Filters
 
-Create composite indexes for common filter combinations:
+A scalar index covers one property; a multi-property declaration is refused. For a common filter combination, index each property it tests:
 
 ```cypher
-// Composite index for common query pattern
-CREATE INDEX paper_venue_year FOR (p:Paper) ON (p.venue, p.year)
+CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue)
+CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
+```
 
-// Query uses the composite index
+```cypher
+// Both indexes serve this filter
 MATCH (p:Paper)
 WHERE p.venue = 'NeurIPS' AND p.year > 2020
 RETURN p.title
@@ -361,7 +367,7 @@ let config = UniConfig {
 
 ### Compaction
 
-Compaction is fully automatic. A background loop runs every `check_interval` (default 10s) and triggers compaction when any threshold is exceeded:
+Compaction is fully automatic. A background loop runs every `check_interval` (default 10s) and triggers compaction when any threshold is exceeded. The run-count trigger does not wait for the loop: the flush that brings the count to `max_l1_runs` starts a pass at once, because the write throttle (`throttle.soft_limit` / `hard_limit`, defaults 16 / 32 flush generations) holds writes until a pass folds the runs. Keep `max_l1_runs` below `throttle.soft_limit`, or writes are throttled before compaction is triggered.
 
 | Trigger | Condition | Default |
 |---------|-----------|---------|
@@ -391,10 +397,10 @@ config.compaction.check_interval = Duration::from_secs(10);// Check every 10s (d
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable background compaction |
-| `max_l1_runs` | `8` | Max uncompacted flush generations before triggering |
+| `max_l1_runs` | `8` | Max uncompacted flush generations before triggering; checked by every flush |
 | `max_l1_size_bytes` | `256 MB` | Max aggregate L1 size before triggering |
 | `max_l1_age` | `1 hour` | Max age of oldest L1 run before triggering |
-| `check_interval` | `10s` | How often the background loop checks |
+| `check_interval` | `10s` | How often the background loop checks the size and age triggers (the run-count trigger also fires from the flush that reaches it) |
 
 #### Manual Compaction (Optional)
 
@@ -439,10 +445,36 @@ let db = Uni::open("./graph")
     .await?;
 ```
 
+`cache_size` is a byte budget for the adjacency CSRs the cache *keeps*
+(one per relationship type and direction, about 24 bytes per edge plus 4 bytes
+per vertex id up to the largest one). One budget covers the database, its
+forks and its pinned views. When a query finishes and the cache is over budget,
+CSRs no running query is reading are evicted, least recently used first, and
+rebuilt from storage on the next traversal that needs them. A smaller cache
+therefore costs re-reads, never results.
+
+Two things can take memory above the budget, and both are reported:
+
+- **CSRs in use.** A CSR a running query reads is never evicted, so the
+  working set of the queries running right now can exceed the budget. A single
+  CSR larger than the whole budget is still built for the query that needs it
+  and evicted when that query finishes (`adjacency_cache_oversize_admissions`).
+- **Unfolded edges and deleted-edge history.** Edges committed since the last
+  overlay compaction, and the history pinned readers need, are not evictable
+  and are not charged to the budget (`adjacency_overlay_bytes`,
+  `adjacency_shadow_bytes`).
+
+The property cache has a separate budget of the same size: `cache_size` bytes
+of property values, shared by vertex and edge properties
+(`property_cache_bytes`).
+
 **Sizing Guidelines:**
-- Size for your "hot" working set
-- Monitor cache hit ratio
-- Increase if traversals are slow after warmup
+- Size for your "hot" working set: the relationship types your traversals read
+  repeatedly.
+- Watch `db.metrics()`: `adjacency_cache_bytes` against
+  `adjacency_cache_max_bytes`, and `adjacency_cache_warms`. Warms that keep
+  rising under a repeated workload mean the working set does not fit and CSRs
+  are being rebuilt; raise `cache_size`.
 
 ### Storage Engine (Lance) Caches
 
@@ -488,7 +520,7 @@ search: an ANN index evicted from it is re-read and re-decoded on every query.
 
 ### Property Cache
 
-Property cache sizing is currently fixed internally. If you need explicit control, use the low-level APIs and construct a `PropertyManager` directly.
+The property cache holds `UniConfig::cache_size / 1024` entries, so it grows and shrinks with `cache_size` (default 1 GiB, which gives about one million entries). There is no separate setting for it.
 
 ---
 
@@ -503,48 +535,53 @@ uni query "EXPLAIN MATCH (p:Paper) WHERE p.year > 2020 RETURN p.title" \
     --path ./storage
 ```
 
-Output:
+The CLI prints three parts, in this order (the plan text below is a placeholder; the real text is the planner's logical plan tree):
+
 ```
 Query Plan:
-├── Project [p.title]
-│   └── Scan [:Paper]
-│         ↳ Index: paper_year (year > 2020)
-│         ↳ Pushdown: year > 2020
+<logical plan tree>
 
-Estimated rows: 5,000
-Index usage: BTree (paper_year)
+Index Usage:
++------------+----------+------------+------+
+| Label/Type | Property | Index Type | Used |
++------------+----------+------------+------+
+| Paper      | year     | ...        | true |
++------------+----------+------------+------+
+
+Estimated Rows: <n>, Cost: <cost> (<elapsed>)
 ```
+
+The Index Usage table is printed only when the plan has a scan an index could serve.
 
 ### PROFILE
 
-Execute with timing breakdown:
+Execute the query and print its plan and totals:
 
 ```bash
 uni query "PROFILE MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)" \
     --path ./storage
 ```
 
-Output:
-```
-┌───────────┐
-│ COUNT(c)  │
-├───────────┤
-│ 45,231    │
-└───────────┘
+The CLI prints the result table, then the profile (values are placeholders):
 
-Execution Profile:
-  Parse:      0.8ms
-  Plan:       1.2ms
-  Execute:    42.3ms
-    ├── Scan:       12.1ms (28.6%)  [10,000 rows]
-    ├── Traverse:   24.5ms (57.9%)  [45,231 edges]
-    └── Aggregate:   5.7ms (13.5%)  [1 row]
-  Total:      44.3ms
 ```
++----------+
+| COUNT(c) |
++----------+
+| <count>  |
++----------+
+1 row in <elapsed>
+Execution Profile:
+<logical plan tree>
+
+Total Time: <ms> ms, Peak Memory: <bytes> bytes
+```
+
+`Peak Memory` is the memory the query reserved from its memory pool, not process RSS. The CLI does not print per-operator figures; for those, call `profile()` on a query builder (`session.query_with(cypher).profile().await?` in Rust) and read `ProfileOutput::runtime_stats`, one `OperatorStats` per operator with `actual_rows` and `time_ms` (both `None` where the operator was not measured).
 
 ### Identifying Bottlenecks
 
-| Profile Pattern | Likely Cause | Solution |
+| Profile Pattern (per-operator `time_ms` in `runtime_stats`) | Likely Cause | Solution |
 |-----------------|--------------|----------|
 | High Scan time | No index, large result set | Add index, add filters |
 | High Traverse time | Cold cache, many edges | Warm cache, bound the hops |
@@ -597,9 +634,8 @@ let db = Uni::open("./graph")
 ```
 
 **Guidelines:**
-- Set workers to CPU core count
-- Increase morsel size for simpler queries
-- Decrease morsel size for complex operators
+- `parallelism` defaults to the number of CPUs; lower it to leave cores for other work
+- `execution_batch_size` changes how work is chunked, never what a query returns; larger batches suit simple scans, smaller ones bound per-batch memory in heavy operators
 
 ---
 
@@ -810,16 +846,34 @@ cargo bench -- --baseline main
 
 ### Custom Benchmarks
 
+A Criterion bench drives the public API from a Tokio runtime. Build the graph once, outside the timed closure:
+
 ```rust
 use criterion::{criterion_group, criterion_main, Criterion};
+use tokio::runtime::Runtime;
+use uni_db::Uni;
 
 fn benchmark_traversal(c: &mut Criterion) {
-    let storage = setup_storage();
+    let rt = Runtime::new().unwrap();
+    let db = rt.block_on(async {
+        let db = Uni::temporary().build().await.unwrap();
+        let session = db.session();
+        let tx = session.tx().await.unwrap();
+        tx.execute(
+            "UNWIND range(1, 1000) AS i
+             CREATE (:Paper {id: i})-[:CITES]->(:Paper {id: i + 1000})",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        db
+    });
+    let session = db.session();
 
     c.bench_function("1-hop traversal", |b| {
         b.iter(|| {
-            let query = "MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)";
-            executor.execute(query).unwrap()
+            rt.block_on(session.query("MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)"))
+                .unwrap()
         })
     });
 }

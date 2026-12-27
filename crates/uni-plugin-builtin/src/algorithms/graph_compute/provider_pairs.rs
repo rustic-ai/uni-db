@@ -91,24 +91,28 @@ fn overlap_args() -> Vec<NamedArgType> {
     vec![
         NamedArgType {
             name: "metric".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: Some(ScalarValue::Utf8(Some(DEFAULT_METRIC.to_owned()))),
             doc: "count (default) | jaccard | overlap | cosine | adamic_adar.".to_owned(),
         },
         NamedArgType {
             name: "pairMode".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Utf8),
             default: Some(ScalarValue::Utf8(Some("adjacent".to_owned()))),
             doc: "adjacent (default, every adjacent pair) | topk.".to_owned(),
         },
         NamedArgType {
             name: "k".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Int64),
             default: Some(ScalarValue::Int64(Some(0))),
             doc: "For pairMode = topk: the number of highest-value pairs to keep.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: Some(ScalarValue::Null),
             doc: "Optional {nodeLabels, edgeTypes} projection filter.".to_owned(),
@@ -168,27 +172,10 @@ fn parse_config(config_json: &str) -> Result<OverlapArgs, FnError> {
         PairSpec::AdjacentPairs
     };
 
-    // First-party provider: keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut projection = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    if let Some(serde_json::Value::Object(cfg)) = args.get(3) {
-        GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcoverlap")?;
-        if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-            projection.node_labels = labels
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-            projection.edge_types = types
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-    }
+    let (projection, ()) =
+        crate::algorithms::bridge::read_provider_config("uni.algo.gcoverlap", args.get(3), |_| {
+            Ok(())
+        })?;
     Ok(OverlapArgs {
         metric,
         spec,
@@ -220,7 +207,7 @@ impl AlgorithmProvider for GraphComputeOverlapProvider {
         let stream = futures::stream::once(async move {
             let graph = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("gcoverlap: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("gcoverlap", e))?;
 
             // Install the native-work budget: an explicit grant is authoritative
             // and may raise the ceiling; otherwise the size-derived default (§9).
@@ -233,7 +220,7 @@ impl AlgorithmProvider for GraphComputeOverlapProvider {
             let deadline_at = deadline_ms
                 .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
             // srcId/dstId are real data columns, so no expected-columns contract.
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 super::next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("gcoverlap: {e}")))?,
                 budget,

@@ -90,19 +90,46 @@ def haversine(lat1, lon1, lat2, lon2):
 The decorator metadata is the manifest:
 
 - `args` — argument type names, drawn from `"float"`, `"int"`, `"string"`,
-  `"bool"`.
+  `"bool"`, `"date"`, `"localtime"`, `"time"`, `"localdatetime"`, `"datetime"` and
+  `"duration"`.
 - `returns` — the result type name in the same naming.
-- `determinism` — `"pure"`, `"session"`, or `"nondeterministic"`.
+- `determinism` — `"pure"`, `"session"`, or `"nondeterministic"`; anything else is
+  refused.
+- `null_handling` — what a null argument does. With `"propagate"`, the default for
+  functions and aggregates, a function's result is null and an aggregate skips the row,
+  without a call. With `"user_handled"`, the default for procedures, the callable gets
+  `None`. A procedure with `"propagate"` yields no rows for a null argument.
 - `vectorized` — defaults to `False` (one call per row). Set `vectorized=True`
   to receive each argument as a **PyArrow array** and return a PyArrow array,
-  running once per batch.
+  running once per batch. It takes no dates, times or durations.
 
-The function above is row-by-row: it takes scalar floats and handles `None`
-(SQL `NULL`) explicitly. A vectorized variant would instead accept and return
+The function above is row-by-row: it takes scalar floats. To see `None` it declares
+`null_handling="user_handled"`. A vectorized variant would instead accept and return
 PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
-`init` / `accumulate` / `merge` / `finalize` callables; procedures with
-`@db.procedure(...)` return an iterable of dicts. See
+`init` / `accumulate` / `merge` / `finalize` callables (an aggregate declared with
+`args=[]` has `accumulate(state)` called once per row); procedures with
+`@db.procedure(...)` return an iterable of dicts.
+A dict that leaves a yield out returns `NULL` for it; one that leaves a yield out and
+carries a key no yield declares is an error, since that is a misspelled yield. See
 [Authoring](../authoring.md) for the cross-loader contract.
+
+### Dates, times and durations
+
+They arrive as the [types a query returns](../../reference/python-api.md#dates-times-and-durations):
+a `datetime.date`, a `timedelta`, or a subclass that adds the nanoseconds.
+A `"duration"` may have months, and is then a `uni_db.CalendarDuration`. Nothing is
+converted between types: a string where a `"date"` is declared, or a `datetime`
+without a zone returned for a `"datetime"`, is a type error (that one is a
+`"localdatetime"`).
+
+```python
+@db.scalar_fn("due", args=["datetime", "duration"], returns="datetime")
+def due(at, by):
+    return by + at   # in this order, nanoseconds are kept
+```
+
+The state of an aggregate may hold them too. A Rust host whose interpreter has no
+`uni_db` package gets an error for a value that needs one of its types.
 
 ## Loading
 
@@ -115,6 +142,14 @@ PyArrow arrays. Aggregates are declared with `@db.aggregate_fn(...)` and supply
     surface finalized with `session.finalize_plugin(...)`, register
     **session-scoped**. The Rust host API exposes the same loader on the
     instance via `Uni::load_python_plugin`.
+
+    A session-scoped plugin is visible to everything that session runs:
+    `query`, `run`, `query_with` (rows, cursor, `explain`, `profile`), its
+    transactions (`session.tx()`, their statements, prepared statements and
+    Locy programs), its prepared statements, its Locy programs and rule
+    registrations. Each resolves a name in the session's registry first,
+    then the instance's, so a session plugin shadows an instance plugin of
+    the same name for that session. Other sessions do not see it.
 
 ### From Python
 
@@ -234,13 +269,25 @@ cargo run --release
       instance via `Uni::load_python_plugin`.
     - **Plugin kinds:** scalar, aggregate, procedure, and graph algorithm
       (`@db.algorithm(...)`; see [Graph Algorithms](../graph-algorithms.md)).
+    - **Limits.** A call, or the module body, that runs longer than 30 seconds
+      is interrupted with `KeyboardInterrupt` and fails its statement with
+      `UniPluginLimitError`; cancelling the statement interrupts it too. Set
+      another time with `limits={"call_timeout": 5.0}` on the load, and the bytes
+      a call may return with `max_output_bytes`. Fuel, memory and call depth
+      cannot be enforced for Python, so setting one fails the load. Code inside a
+      C function stops only when it returns. See
+      [Quotas](../trust-and-capabilities.md#quotas).
     - **GIL serialization.** Both vectorized and row-by-row modes hold the GIL
       across a batch, so concurrent partitions running a PyO3 UDF do not scale
       across cores. Sub-interpreter / free-threaded parallelism is deferred.
     - **Scope depends on the entry point.** The Python session methods register
       **session-scoped**; `Uni.load_python_plugin` / `AsyncUni.load_python_plugin`
-      and the Rust `Uni::load_python_plugin` register on the instance registry
-      (drop with `Uni::remove_plugin` for instance semantics).
+      and the Rust `Uni::load_python_plugin` register on the instance registry:
+      `Uni.plugins()` lists them and `Uni.remove_plugin(plugin_id)` unloads them
+      (Rust: `Uni::plugins()`, `Uni::remove_plugin`). Loading an id that is
+      already installed is refused (`UniPluginError`, reason
+      `already_installed`). Rust code can load a Python plugin for one session
+      with `Session::add_python_plugin`.
 
 ## See also
 

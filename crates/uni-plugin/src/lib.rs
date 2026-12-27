@@ -57,15 +57,21 @@
 
 pub mod adapter_common;
 pub mod adapters;
+pub mod allow;
+pub mod call;
 pub mod capability;
 pub mod circuit_breaker;
+pub mod convert;
 pub mod errors;
 pub mod fs_guard;
+pub mod handles;
 pub mod hex;
 pub mod host;
 pub mod host_services;
 pub mod lifecycle;
+pub mod limits;
 pub mod manifest;
+pub mod metered;
 pub mod observability;
 pub mod plugin;
 pub mod qname;
@@ -76,9 +82,13 @@ pub mod scheduler;
 pub mod secrets;
 pub mod surfaces;
 pub mod traits;
+pub mod url_pattern;
 pub mod verify;
+pub mod watchdog;
 pub mod wire_manifest;
 
+#[doc(inline)]
+pub use crate::allow::{AllowList, PatternError};
 #[doc(inline)]
 pub use crate::capability::{
     Capability, CapabilitySet, Determinism, GrantError, ManifestCapability, Scope, SideEffects,
@@ -90,9 +100,9 @@ pub use crate::fs_guard::normalize_capability_path;
 #[doc(inline)]
 pub use crate::host_services::{HttpEgress, HttpResponse, KmsProvider};
 #[doc(inline)]
-pub use crate::manifest::{AbiRange, PluginManifest, ProvidedSurfaces};
+pub use crate::manifest::{AbiRange, PluginDep, PluginManifest, ProvidedSurfaces};
 #[doc(inline)]
-pub use crate::plugin::{Plugin, PluginHandle, PluginId, PluginInitContext};
+pub use crate::plugin::{HOST_ABI_MAJORS, Plugin, PluginHandle, PluginId, PluginInitContext};
 #[doc(inline)]
 pub use crate::qname::{QName, RESERVED_PLUGIN_IDS, is_reserved_plugin_id};
 #[doc(inline)]
@@ -103,3 +113,5 @@ pub use crate::registry::{PluginRecordSnapshot, PluginRegistry};
 pub use crate::reload::{
     CdcHandoff, IndexHandoff, OldProviders, ReloadDispatcher, ReloadKindHandlers, ReloadOutcome,
 };
+#[doc(inline)]
+pub use crate::url_pattern::{PermittedUrl, UrlRefusal};

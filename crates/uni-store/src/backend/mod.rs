@@ -12,6 +12,7 @@ pub mod branching;
 pub mod capabilities;
 pub mod eval;
 #[cfg(feature = "lance-backend")]
+mod filter_text;
 pub mod fts_analyzer;
 pub mod fts_query;
 #[cfg(feature = "lance-backend")]
@@ -21,7 +22,11 @@ pub mod lance_branch;
 #[cfg(feature = "lance-backend")]
 pub mod lance_directory;
 #[cfg(feature = "lance-backend")]
+pub mod lance_fork_files;
+#[cfg(feature = "lance-backend")]
 pub(crate) mod lance_fts;
+#[cfg(feature = "lance-backend")]
+pub(crate) mod lance_refs;
 pub mod read_cut_view;
 #[cfg(feature = "lance-backend")]
 pub(crate) use lance_fts::score_documents;
@@ -31,17 +36,21 @@ pub(crate) use lance_fts::score_documents;
 pub(crate) async fn score_documents(
     _column: &str,
     _query: &str,
-    _docs: Vec<(u64, String)>,
+    docs: Vec<(u64, String)>,
+    _analyzer: Option<&uni_common::core::schema::TokenizerConfig>,
     check: impl Fn() -> anyhow::Result<()> + Clone + Send + Sync + 'static,
 ) -> anyhow::Result<Vec<(u64, f32)>> {
     check()?;
-    anyhow::bail!("Schemaless full-text scoring requires BM25 support")
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::bail!("Full-text scoring requires BM25 support")
 }
 pub mod table_names;
 pub mod traits;
 pub mod types;
 
-pub use branching::{BranchTag, ForkBranching};
+pub use branching::{BranchTag, ForkBranching, IndexBaseRepair, TablePins};
 pub use capabilities::{FullTextSearchCapability, ScalarIndexCapability, VectorSearchCapability};
 pub use traits::StorageBackend;
 pub use types::*;

@@ -22,10 +22,12 @@ use arrow::array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::logical_expr::ColumnarValue;
 use uni_plugin::QName;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::scalar::{FnSignature, ScalarPluginFn};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{call_guest, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batch, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -46,10 +48,11 @@ pub(crate) fn scalar_export_name(qname: &QName) -> String {
 /// Each adapter holds an `Arc<ExtismInstancePool<extism::Plugin>>`
 /// shared across all adapters bound to the same plugin manifest.
 /// `invoke()` acquires a `PooledInstance`, runs the call, and releases
-/// on drop — wait-free in steady state when `warm_count > 0`. The
-/// pool's `max_instances` config bounds peak wasmtime memory.
+/// on drop. The pool's `max_instances` config bounds peak wasmtime
+/// memory.
 pub struct ExtismScalarFn {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     export_name: String,
     sig: FnSignature,
@@ -75,11 +78,20 @@ impl ExtismScalarFn {
     ) -> Self {
         let export_name = scalar_export_name(&qname);
         Self {
+            limits: GuestLimits::defaults(GuestRuntime::Extism, qname.to_string()),
             pool,
             qname,
             export_name,
             sig,
         }
+    }
+
+    /// Holds the calls of this adapter to `limits`, instead of the defaults of
+    /// Extism plugins.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Arc<GuestLimits>) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Build the host-side `RecordBatch` we ship to the plugin.
@@ -104,7 +116,8 @@ impl ExtismScalarFn {
             .map(|(i, a)| Field::new(format!("arg{i}"), a.data_type().clone(), true))
             .collect();
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, arrays).map_err(|e| {
+        // `rows` rows even with no argument columns: a zero-argument call.
+        record_batch_with_rows(schema, arrays, rows).map_err(|e| {
             FnError::new(
                 FnError::CODE_TYPE_COERCION,
                 format!("RecordBatch assembly: {e}"),
@@ -122,19 +135,12 @@ impl ScalarPluginFn for ExtismScalarFn {
         let batch = self.args_to_batch(args, rows)?;
         let bytes = encode_batch(&batch).map_err(extism_err_to_fn_err)?;
 
-        let mut leased = acquire(&self.pool)?;
-        // Copy out of the plugin's borrow before releasing the lease.
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.export_name, bytes.as_slice())
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.export_name),
-                )
-            })?
-            .to_vec();
-        drop(leased);
+        let out_bytes = call_guest(
+            &self.pool,
+            &self.limits,
+            &self.export_name,
+            bytes.as_slice(),
+        )?;
 
         let out_batch = decode_batch(&out_bytes)
             .map_err(extism_err_to_fn_err)?

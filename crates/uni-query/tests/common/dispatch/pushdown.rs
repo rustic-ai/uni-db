@@ -26,7 +26,6 @@ impl SupportsFilterPushdown for AlwaysFullPushdown {
     fn push_filters(&self, filters: &[Expr]) -> FilterApplication {
         FilterApplication {
             fully_handled: (0..filters.len()).collect(),
-            partially_handled: Vec::new(),
         }
     }
 }

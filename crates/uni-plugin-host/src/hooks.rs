@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use uni_common::{Result, Value};
+use uni_plugin::traits::hook::StatementOutcome;
 use uni_query::QueryMetrics;
 
 use crate::commit_result::CommitResult;
@@ -58,7 +59,7 @@ pub struct CommitHookContext {
 /// # Failure Semantics
 ///
 /// - `before_query`: Returning `Err` aborts the query with `HookRejected`.
-/// - `after_query`: Infallible — panics are caught and logged.
+/// - `after_query`, `after_query_outcome`: Infallible — panics are caught and logged.
 /// - `before_commit`: Returning `Err` aborts the commit with `HookRejected`.
 /// - `after_commit`: Infallible — panics are caught and logged.
 pub trait SessionHook: Send + Sync {
@@ -67,8 +68,26 @@ pub trait SessionHook: Send + Sync {
         Ok(())
     }
 
-    /// Called after a query completes. Panics are caught and logged.
+    /// Called when a query ends, also by failing. Panics are caught and logged.
+    ///
+    /// It does not say how the query ended: see
+    /// [`after_query_outcome`](Self::after_query_outcome).
     fn after_query(&self, _ctx: &HookContext, _metrics: &QueryMetrics) {}
+
+    /// Called when a query ends, with how it ended. Panics are caught and logged.
+    ///
+    /// The host calls this method only; the default calls
+    /// [`after_query`](Self::after_query). A hook that implements both has to
+    /// call the other itself. For a query that failed or was cancelled,
+    /// `metrics` has its duration only.
+    fn after_query_outcome(
+        &self,
+        ctx: &HookContext,
+        metrics: &QueryMetrics,
+        _outcome: StatementOutcome,
+    ) {
+        self.after_query(ctx, metrics);
+    }
 
     /// Called before a transaction is committed. Return `Err` to reject the commit.
     fn before_commit(&self, _ctx: &CommitHookContext) -> Result<()> {
@@ -83,9 +102,9 @@ pub trait SessionHook: Send + Sync {
 // M5e — Phased-hook bridge.
 //
 // The plugin framework ships a richer, Postgres-style phased SessionHook
-// (`uni_plugin::traits::hook::SessionHook`) with on_parse / on_analyze /
-// on_plan / on_execute_start / on_execute_end / before_commit /
-// after_commit / on_abort. [`LegacyHookAdapter`] wraps a legacy
+// (`uni_plugin::traits::hook::SessionHook`) with on_parse /
+// on_execute_start / on_execute_end / before_commit / after_commit /
+// on_abort (plus the deprecated, never-called on_analyze / on_plan). [`LegacyHookAdapter`] wraps a legacy
 // 4-method [`SessionHook`] into the phased trait so existing hooks can
 // be registered through `PluginRegistrar::hook()` without being
 // rewritten.
@@ -93,7 +112,8 @@ pub trait SessionHook: Send + Sync {
 // Routing chosen to match the legacy semantics:
 // - legacy `before_query` → phased `on_parse` (earliest pre-execution
 //   phase that can reject).
-// - legacy `after_query`  → phased `on_execute_end`.
+// - legacy `after_query_outcome` (and through it `after_query`) → phased
+//   `on_execute_end`.
 // - legacy `before_commit`→ phased `before_commit`.
 // - legacy `after_commit` → phased `after_commit`.
 //
@@ -112,8 +132,8 @@ use std::sync::Arc;
 use datafusion::scalar::ScalarValue;
 use uni_plugin::errors::HookOutcome;
 use uni_plugin::traits::hook::{
-    AbortContext, AnalyzeContext, CommitContext as PluginCommitContext, ExecuteContext,
-    ParseContext, PlanContext, QueryMetrics as PluginQueryMetrics, QueryType as PluginQueryType,
+    AbortContext, CommitContext as PluginCommitContext, ExecuteContext, ParseContext,
+    QueryMetrics as PluginQueryMetrics, QueryType as PluginQueryType,
     SessionHook as PluginSessionHook,
 };
 
@@ -163,11 +183,19 @@ impl PluginSessionHook for LegacyHookAdapter {
         // phase. v1.1 fields on `ParseContext` (query_type, params) now
         // flow through; hosts that leave them at default still see the
         // pre-v1.1 behavior (Cypher / empty params).
+        let params = match params_to_legacy(ctx.params) {
+            Ok(params) => params,
+            Err(e) => {
+                return HookOutcome::Reject {
+                    reason: format!("hook `{}`: {e}", self.name),
+                };
+            }
+        };
         let legacy_ctx = HookContext {
             session_id: ctx.session_id.to_owned(),
             query_text: ctx.source.to_owned(),
             query_type: plugin_query_type_to_legacy(ctx.query_type),
-            params: params_to_legacy(ctx.params),
+            params,
         };
         match self.inner.before_query(&legacy_ctx) {
             Ok(()) => HookOutcome::Continue,
@@ -184,8 +212,8 @@ impl PluginSessionHook for LegacyHookAdapter {
         // instance so the legacy hook still observes timing data.
         let legacy_ctx = HookContext {
             session_id: ctx.session_id.to_owned(),
-            query_text: String::new(),
-            query_type: QueryType::Cypher,
+            query_text: ctx.source.to_owned(),
+            query_type: plugin_query_type_to_legacy(ctx.query_type),
             params: HashMap::new(),
         };
         let legacy_metrics = uni_query::QueryMetrics {
@@ -194,7 +222,14 @@ impl PluginSessionHook for LegacyHookAdapter {
             bytes_read: metrics.bytes_read as usize,
             ..Default::default()
         };
-        self.inner.after_query(&legacy_ctx, &legacy_metrics);
+        match ctx.outcome {
+            Some(outcome) => {
+                self.inner
+                    .after_query_outcome(&legacy_ctx, &legacy_metrics, outcome);
+            }
+            // A host that does not say how the statement ended.
+            None => self.inner.after_query(&legacy_ctx, &legacy_metrics),
+        }
     }
 
     fn before_commit(&self, ctx: &PluginCommitContext<'_>) -> HookOutcome {
@@ -236,12 +271,6 @@ impl PluginSessionHook for LegacyHookAdapter {
 
     // Phases not modeled by the legacy trait pass through with no-op
     // defaults; `#[non_exhaustive]` context types are tolerated.
-    fn on_analyze(&self, _ctx: &AnalyzeContext<'_>) -> HookOutcome {
-        HookOutcome::Continue
-    }
-    fn on_plan(&self, _ctx: &PlanContext<'_>) -> HookOutcome {
-        HookOutcome::Continue
-    }
     fn on_execute_start(&self, _ctx: &ExecuteContext<'_>) -> HookOutcome {
         HookOutcome::Continue
     }
@@ -260,18 +289,22 @@ fn plugin_query_type_to_legacy(t: PluginQueryType) -> QueryType {
     }
 }
 
-/// Best-effort conversion from the Arrow-shaped phased
-/// `&[(SmolStr, ScalarValue)]` params slice to the legacy
-/// `HashMap<String, Value>` shape. Primitive types (bool, int, float,
-/// string, bytes) map directly; everything else (lists, structs, …)
-/// is surfaced as [`Value::Null`] with a tracing warning so the legacy
-/// hook still sees the key.
+/// The parameters of a query as the legacy hook takes them.
+///
+/// # Errors
+///
+/// A parameter that has no value: the hook decides on what it is shown, so it
+/// is not shown a null in its place.
 fn params_to_legacy<S: AsRef<str>>(
     params: &[(S, ScalarValue)],
-) -> HashMap<String, uni_common::Value> {
+) -> std::result::Result<HashMap<String, uni_common::Value>, uni_plugin::FnError> {
     params
         .iter()
-        .map(|(k, v)| (k.as_ref().to_owned(), scalar_to_value(v)))
+        .map(|(k, v)| {
+            let argument = datafusion::logical_expr::ColumnarValue::Scalar(v.clone());
+            let value = uni_plugin::convert::argument_value(&argument)?;
+            Ok((k.as_ref().to_owned(), value))
+        })
         .collect()
 }
 
@@ -345,55 +378,5 @@ impl Plugin for BuiltinHookPlugin {
     fn register(&self, r: &mut PluginRegistrar<'_>) -> std::result::Result<(), PluginError> {
         r.hook(Arc::clone(&self.adapter) as Arc<dyn PluginSessionHook>)?;
         Ok(())
-    }
-}
-
-fn scalar_to_value(v: &ScalarValue) -> uni_common::Value {
-    use uni_common::Value;
-    match v {
-        ScalarValue::Null => Value::Null,
-        ScalarValue::Boolean(Some(b)) => Value::Bool(*b),
-        ScalarValue::Int8(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int16(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int32(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::Int64(Some(i)) => Value::Int(*i),
-        ScalarValue::UInt8(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt16(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt32(Some(i)) => Value::Int(i64::from(*i)),
-        ScalarValue::UInt64(Some(i)) => {
-            // #233 Tier 1: this saturated to `i64::MAX`, handing the legacy
-            // hook a plausible-looking number that is not the parameter the
-            // caller passed. This module already surfaces every other
-            // unrepresentable value as `Null` with a warning (see the
-            // `params_to_legacy` doc), so follow that convention instead of
-            // fabricating a value.
-            i64::try_from(*i).map_or_else(
-                |_| {
-                    tracing::warn!(
-                        value = *i,
-                        "UInt64 parameter exceeds i64::MAX; surfacing as Null to the legacy hook \
-                         rather than saturating",
-                    );
-                    Value::Null
-                },
-                Value::Int,
-            )
-        }
-        ScalarValue::Float32(Some(f)) => Value::Float(f64::from(*f)),
-        ScalarValue::Float64(Some(f)) => Value::Float(*f),
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Value::String(s.clone()),
-        ScalarValue::Binary(Some(b))
-        | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b)) => Value::Bytes(b.clone()),
-        other => {
-            tracing::warn!(
-                "LegacyHookAdapter::params_to_legacy: unsupported ScalarValue \
-                 variant {other:?}; surfacing as Value::Null. Hooks needing \
-                 typed access should register against the phased trait."
-            );
-            Value::Null
-        }
     }
 }

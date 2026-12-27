@@ -787,7 +787,7 @@ fn emit_validates_against_declared_columns() {
     );
 
     // Repeating a column ACROSS calls -> 0x869. Accumulation makes this newly
-    // reachable, and it must not be silent: `build_batch` resolves each declared
+    // reachable, and it must not be silent: `output::vertex_batch` resolves each declared
     // field by the first matching entry, so an appended duplicate would quietly
     // discard the second value.
     let (mut s, m) = mk_session(vec!["score".to_string()]);
@@ -4672,4 +4672,27 @@ fn output_kernels_reject_or_relabel_by_the_values_own_graph() {
         "the error must name the mismatch, got: {}",
         err.message
     );
+}
+
+/// A sum over no elements is `+0.0`: `Iterator::sum` over `f64` starts from
+/// `-0.0`, which a guest would see (and print) as a negative zero.
+#[test]
+fn an_empty_masked_sum_is_positive_zero() {
+    use super::session::{GraphCompute, ReduceOp};
+
+    let nodes = vec![0, 1, 2];
+    let edges = vec![(0, 1, 1.0)];
+    let (mut s, g) = session_with(build_projection(&nodes, &edges, false, false));
+    let values = s.zero_map(g, DType::F64).unwrap();
+    let empty = s.frontier(g, &[]).unwrap();
+    for op in [ReduceOp::Sum, ReduceOp::NormL1, ReduceOp::NormL2] {
+        match s.reduce(values, op, Some(empty)).unwrap() {
+            Scalar::F64(v) => assert_eq!(
+                v.to_bits(),
+                0.0f64.to_bits(),
+                "{op:?} over an empty mask returned {v:?}, not +0.0"
+            ),
+            other => panic!("{op:?} must return F64, got {other:?}"),
+        }
+    }
 }

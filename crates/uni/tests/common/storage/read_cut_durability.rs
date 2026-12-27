@@ -717,6 +717,61 @@ async fn a_cancelled_flush_does_not_wedge_later_publishes() -> Result<()> {
     Ok(())
 }
 
+/// The edges of a flush whose future was dropped stay readable: its buffer is
+/// still pending, though the manifests of later flushes carry a version above
+/// its rows'. Compaction of the adjacency overlay took that version alone as
+/// proof that storage holds them, and dropped the only readable copy.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edges_of_a_cancelled_flush_stay_readable() -> Result<()> {
+    let mut wrong = Vec::new();
+    // Dropped before its tables are committed, and after.
+    for seam in ["flush::stream-async-stall", "flush::after-stream-stall"] {
+        let dir = tempfile::tempdir()?;
+        let db = seeded(dir.path()).await?;
+        db.schema()
+            .edge_type("KNOWS", &["Person"], &["Person"])
+            .property_nullable("n", DataType::Int64)
+            .done()
+            .apply()
+            .await?;
+        let add = |n: i64| {
+            format!("MATCH (p:Person {{name: 'Alice'}}) CREATE (p)-[:KNOWS {{n: {n}}}]->(p)")
+        };
+        create(&db, &add(0)).await?;
+        fail::cfg(seam, "1*return").unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), db.flush()).await;
+        fail::cfg(seam, "off").unwrap();
+        assert!(
+            cancelled.is_err(),
+            "premise: the flush stalled and was dropped"
+        );
+        // The type is not read until the end: a read would warm its adjacency,
+        // and compaction drops only the overlay of a type without one.
+        for n in 1..=4 {
+            create(&db, &add(n)).await?;
+            db.flush().await?;
+            // The overlay is compacted on the blocking pool after the flush.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let rows = db
+            .session()
+            .query("MATCH (:Person)-[r:KNOWS]->() RETURN r.n AS n ORDER BY n")
+            .await?;
+        let found: Vec<i64> = rows
+            .rows()
+            .iter()
+            .map(|r| r.get::<i64>("n"))
+            .collect::<std::result::Result<_, _>>()?;
+        if found != [0, 1, 2, 3, 4] {
+            wrong.push(format!("{seam}: {found:?}"));
+        }
+        db.shutdown().await?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// Of two async flushes in flight, the second reads what the first wrote
 /// though the first has not published yet: a relabel in the second keeps
 /// the vertex the first created.

@@ -238,7 +238,7 @@ async fn joined_rows(session: &Session, predicate: &str) -> Result<usize> {
         .flat_map(|r| &r.iterations)
         .flat_map(|i| &i.operators)
         .filter(|o| o.operator.starts_with("HashJoinExec"))
-        .map(|o| o.actual_rows)
+        .map(|o| o.actual_rows.expect("HashJoinExec rows measured"))
         .sum())
 }
 

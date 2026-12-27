@@ -92,6 +92,7 @@ pub(crate) async fn replay_wal(
     storage: &Arc<StorageManager>,
     properties: &PropertyManager,
     registry: &PluginRegistry,
+    custom_functions: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
     wal_high_water_mark: u64,
     announce: bool,
 ) -> Result<(usize, Vec<RecoveredCommit>), UniError> {
@@ -104,7 +105,26 @@ pub(crate) async fn replay_wal(
     };
     // The consumers the events are built for: those registered now, which are
     // the ones the open reactivates (declared triggers) before this runs.
-    let router = TriggerRouter::from_registry(registry).or_else(|e| {
+    // A trigger whose predicate does not compile here (one calling a function
+    // registered only after the open) is left out, not the whole router:
+    // `deliver_recovered_commits` records it, and the other triggers fire.
+    let router = {
+        let custom = custom_functions.read().map_err(|_| {
+            UniError::Internal(anyhow::anyhow!("custom function registry poisoned"))
+        })?;
+        TriggerRouter::for_recovered_commits(
+            registry,
+            &custom,
+            None,
+            uni_plugin_host::triggers::EcQueue::new(
+                None,
+                std::time::Duration::from_secs(1),
+                10_000,
+            ),
+        )
+        .map(|(router, _skipped)| router)
+    }
+    .or_else(|e| {
         tracing::error!(
             error = %e,
             "WAL recovery: the trigger registry could not be read; no trigger fires for the \
@@ -175,7 +195,10 @@ pub(crate) async fn replay_wal(
             unannounced_commits = recovered.len(),
             "WAL recovery: replayed mutations above the snapshot's mark",
         );
-        writer.finish_wal_replay();
+        writer
+            .finish_wal_replay()
+            .await
+            .map_err(UniError::Internal)?;
     }
     Ok((count, recovered))
 }
@@ -215,7 +238,7 @@ async fn recover_commit(
                 router,
                 cdc_active,
             )
-            .await,
+            .await?,
         )
     } else {
         None
@@ -248,12 +271,15 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
     if commits.is_empty() {
         return;
     }
-    let triggers = inner.writer.as_ref().and_then(|writer| {
-        match crate::api::bulk_events::router(inner) {
-            Ok(router) if !router.is_empty() => {
-                Some((router, crate::api::bulk_events::trigger_host(inner, writer)))
+    let triggers = inner
+        .writer
+        .as_ref()
+        .and_then(|writer| match recovery_router(inner) {
+            Ok((router, skipped)) => {
+                record_skipped_triggers(inner, skipped, commits.len());
+                (!router.is_empty())
+                    .then(|| (router, crate::api::bulk_events::trigger_host(inner, writer)))
             }
-            Ok(_) => None,
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -262,8 +288,7 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
                 );
                 None
             }
-        }
-    });
+        });
     let runtime = tokio::runtime::Handle::current();
     for commit in commits {
         let RecoveredCommit {
@@ -317,6 +342,7 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
             cdc_active,
             mutation_stream: None,
             dropped_before: 0,
+            redacted: false,
         });
         let commit_tx = inner.commit_tx.clone();
         ticket.publish(move || {
@@ -328,6 +354,75 @@ pub(crate) fn deliver_recovered_commits(inner: &Arc<UniInner>, commits: Vec<Reco
             router.dispatch_after(ctx, events, &runtime);
         }
     }
+}
+
+/// The after-trigger router for commits (or bulk loads) already durable, and
+/// the triggers left out of it ([`TriggerRouter::for_recovered_commits`]).
+pub(crate) fn recovery_router(
+    inner: &UniInner,
+) -> Result<
+    (
+        TriggerRouter,
+        Vec<uni_plugin_host::triggers::SkippedTrigger>,
+    ),
+    UniError,
+> {
+    let custom = inner.custom_functions.read().map_err(|_| {
+        UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+    })?;
+    let (router, skipped) = TriggerRouter::for_recovered_commits(
+        &inner.plugin_registry,
+        &custom,
+        Some(Arc::clone(&inner.defer_queue)),
+        Arc::clone(&inner.ec_queue),
+    )?;
+    Ok((
+        router.with_task_tracker(crate::shutdown::ShutdownHandle::clone(
+            &inner.shutdown_handle,
+        )),
+        skipped,
+    ))
+}
+
+/// Log and record each trigger that does not fire for the `commits`
+/// recovered commits (a recovered bulk load counts as one) because its predicate does not compile at open.
+pub(crate) fn record_skipped_triggers(
+    inner: &UniInner,
+    skipped: Vec<uni_plugin_host::triggers::SkippedTrigger>,
+    commits: usize,
+) {
+    if skipped.is_empty() {
+        return;
+    }
+    let mut record = inner.recovery_trigger_skips.lock();
+    for skip in skipped {
+        tracing::error!(
+            trigger = %skip.trigger,
+            reason = %skip.reason,
+            recovered_commits = commits,
+            "recovery: this trigger does not fire for the commits recovered at open, \
+             because its predicate does not compile before the open completes. Register the \
+             functions it calls on the builder (`UniBuilder::function`) so they exist during \
+             recovery; `Uni::recovery_trigger_skips` lists every trigger skipped",
+        );
+        record.push(RecoveryTriggerSkip {
+            trigger: skip.trigger,
+            reason: skip.reason,
+            recovered_commits: commits,
+        });
+    }
+}
+
+/// A trigger that did not fire for the commits recovered from the WAL at open
+/// (see [`crate::api::Uni::recovery_trigger_skips`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTriggerSkip {
+    /// The trigger's name.
+    pub trigger: String,
+    /// Why it could not be routed: its predicate's compile error.
+    pub reason: String,
+    /// How many recovered commits it did not see.
+    pub recovered_commits: usize,
 }
 
 // Rust guideline compliant

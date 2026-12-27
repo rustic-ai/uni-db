@@ -132,6 +132,24 @@ impl PregelIncomplete {
     }
 }
 
+/// Why [`run_pregel`] has no result.
+#[derive(Debug)]
+pub enum PregelStopped {
+    /// A convergence-style program used up its supersteps.
+    Incomplete(PregelIncomplete),
+    /// The statement had to stop: its deadline or a cancellation.
+    Interrupted(uni_common::UniError),
+}
+
+impl PregelStopped {
+    fn into_df_error(self, algorithm: &str) -> DataFusionError {
+        match self {
+            Self::Incomplete(e) => DataFusionError::Execution(e.to_tagged_message(algorithm)),
+            Self::Interrupted(e) => DataFusionError::External(Box::new(e)),
+        }
+    }
+}
+
 /// Deliver `msg` into `inbox`, folding via the program's combiner when present.
 fn deliver<P: VertexProgram>(program: &P, inbox: &mut Vec<P::Message>, msg: P::Message) {
     // With a combiner an inbox holds at most one (folded) message.
@@ -152,17 +170,18 @@ fn deliver<P: VertexProgram>(program: &P, inbox: &mut Vec<P::Message>, msg: P::M
 /// [`VertexProgram::output`] value indexed by slot.
 ///
 /// # Errors
-/// Returns [`PregelIncomplete`] when a convergence-style program (one whose
+/// Returns [`PregelStopped::Interrupted`] when the statement has to stop, and
+/// [`PregelStopped::Incomplete`] when a convergence-style program (one whose
 /// [`VertexProgram::converges_by_quiescence`] is `true`) exhausts
 /// `max_supersteps` without every vertex halting. This surfaces
 /// non-convergence as a hard error rather than silently returning a truncated,
 /// unconverged result (GraphCompute proposal §5.2). Fixed-schedule programs
-/// (`converges_by_quiescence() == false`) always return `Ok`.
+/// (`converges_by_quiescence() == false`) never return the latter.
 pub fn run_pregel<P: VertexProgram>(
     program: &P,
     view: &dyn GraphView,
     max_supersteps: usize,
-) -> Result<Vec<f64>, PregelIncomplete> {
+) -> Result<Vec<f64>, PregelStopped> {
     let n = view.vertex_count();
     let mut states: Vec<P::State> = (0..n as u32).map(|s| program.init(s, view)).collect();
     let mut active = vec![true; n];
@@ -174,6 +193,7 @@ pub fn run_pregel<P: VertexProgram>(
     // convergence-style program.
     let mut quiesced = false;
     for superstep in 0..max_supersteps {
+        uni_common::statement_limits::check().map_err(PregelStopped::Interrupted)?;
         let mut next_inboxes: Vec<Vec<P::Message>> = (0..n).map(|_| Vec::new()).collect();
         let mut any_work = false;
 
@@ -211,9 +231,9 @@ pub fn run_pregel<P: VertexProgram>(
     // schedules (PageRank) opt out via `converges_by_quiescence() == false`, for
     // which reaching `max_supersteps` is the intended stopping point.
     if program.converges_by_quiescence() && !quiesced {
-        return Err(PregelIncomplete {
+        return Err(PregelStopped::Incomplete(PregelIncomplete {
             supersteps: max_supersteps,
-        });
+        }));
     }
 
     Ok((0..n).map(|s| program.output(&states[s])).collect())
@@ -246,11 +266,11 @@ fn run_program_to_stream<P: VertexProgram + 'static>(
     let stream = futures::stream::once(async move {
         let view = projection
             .await
-            .map_err(|e| DataFusionError::Execution(format!("pregel: {e}")))?;
+            .map_err(|e| crate::algorithms::bridge::projection_error("pregel", e))?;
         // Non-convergence surfaces as a typed incomplete outcome (§5.2), not a
         // plain execution error, so a caller can tell "did not converge" apart.
         let values = run_pregel(&program, view.as_ref(), max_supersteps)
-            .map_err(|e| DataFusionError::Execution(e.to_tagged_message(algorithm)))?;
+            .map_err(|e| e.into_df_error(algorithm))?;
 
         let mut node_ids: Vec<i64> = Vec::with_capacity(values.len());
         #[allow(
@@ -271,39 +291,6 @@ fn run_program_to_stream<P: VertexProgram + 'static>(
     });
 
     Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
-}
-
-/// Parse the leading projection config shared by Pregel providers from a
-/// positional-JSON object at `args[obj_index]`.
-fn parse_spec(obj: Option<&serde_json::Map<String, serde_json::Value>>) -> GraphProjectionSpec {
-    // First-party providers keep the ergonomic whole-graph default (G9 opt-in);
-    // a named nodeLabels/edgeTypes below still scopes it.
-    let mut spec = GraphProjectionSpec {
-        project_all: true,
-        ..GraphProjectionSpec::default()
-    };
-    let Some(cfg) = obj else {
-        return spec;
-    };
-    if let Some(labels) = cfg.get("nodeLabels").and_then(serde_json::Value::as_array) {
-        spec.node_labels = labels
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-    }
-    if let Some(types) = cfg.get("edgeTypes").and_then(serde_json::Value::as_array) {
-        spec.edge_types = types
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-    }
-    if let Some(w) = cfg
-        .get("weightProperty")
-        .and_then(serde_json::Value::as_str)
-    {
-        spec.weight_property = Some(w.to_owned());
-    }
-    spec
 }
 
 fn parse_args(config_json: &str) -> Result<Vec<serde_json::Value>, FnError> {
@@ -432,16 +419,21 @@ impl AlgorithmProvider for PageRankProvider {
             .ok_or_else(|| FnError::new(0x820, "pagerank: host unbound"))?;
 
         let args = parse_args(ctx.config_json)?;
-        let cfg = args.first().and_then(serde_json::Value::as_object);
-        let spec = parse_spec(cfg);
-        let damping = cfg
-            .and_then(|c| c.get("damping"))
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(PAGERANK_DAMPING);
-        let iters = cfg
-            .and_then(|c| c.get("maxIterations"))
-            .and_then(serde_json::Value::as_u64)
-            .map_or(PAGERANK_ITERS, |v| v as usize);
+        // PageRank here is unweighted: `weightProperty` is not read, so it is
+        // refused as unknown rather than accepted and dropped.
+        let (spec, (damping, iters)) = crate::algorithms::bridge::read_provider_config(
+            "uni.algo.pagerank",
+            args.first(),
+            |o| {
+                let damping = o
+                    .take_in::<f64, _>("damping", 0.0..=1.0)?
+                    .unwrap_or(PAGERANK_DAMPING);
+                let iters = o
+                    .take_in::<usize, _>("maxIterations", 1..)?
+                    .unwrap_or(PAGERANK_ITERS);
+                Ok((damping, iters))
+            },
+        )?;
 
         // vertex_count is not known until projection; defer program build into
         // the stream by projecting first. We build the program with the view's
@@ -454,7 +446,7 @@ impl AlgorithmProvider for PageRankProvider {
         let stream = futures::stream::once(async move {
             let view = projection
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("pagerank: {e}")))?;
+                .map_err(|e| crate::algorithms::bridge::projection_error("pagerank", e))?;
             let program = PageRankProgram {
                 damping,
                 vertex_count: view.vertex_count().max(1),
@@ -462,9 +454,8 @@ impl AlgorithmProvider for PageRankProvider {
             // PageRank is a fixed-schedule program, so this never errors, but
             // handle the `Result` explicitly rather than unwrapping. Tag it for
             // uniformity with the convergence-style providers (§5.2).
-            let values = run_pregel(&program, view.as_ref(), iters).map_err(|e| {
-                DataFusionError::Execution(e.to_tagged_message("uni.algo.pagerank"))
-            })?;
+            let values = run_pregel(&program, view.as_ref(), iters)
+                .map_err(|e| e.into_df_error("uni.algo.pagerank"))?;
             let mut node_ids: Vec<i64> = Vec::with_capacity(values.len());
             #[allow(
                 clippy::cast_possible_wrap,
@@ -612,7 +603,11 @@ impl AlgorithmProvider for SsspProvider {
             .ok_or_else(|| {
                 FnError::new(0x823, "sssp: first argument must be an integer source vid")
             })?;
-        let spec = parse_spec(args.get(1).and_then(serde_json::Value::as_object));
+        let (mut spec, weight_property) =
+            crate::algorithms::bridge::read_provider_config("uni.algo.sssp", args.get(1), |o| {
+                o.take::<String>("weightProperty")
+            })?;
+        spec.weight_property = weight_property;
 
         #[allow(
             clippy::cast_sign_loss,

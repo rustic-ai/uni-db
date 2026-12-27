@@ -25,7 +25,7 @@ async fn test_inline_property_pushdown_logic() -> anyhow::Result<()> {
     schema_manager.save().await?;
     let schema_manager = Arc::new(schema_manager);
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Case 1: Simple inline property
     let sql = "MATCH (n:Person {name: 'Alice'}) RETURN n";
@@ -126,8 +126,8 @@ async fn test_pushdown_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -153,7 +153,7 @@ async fn test_pushdown_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -185,8 +185,8 @@ async fn test_or_pushdown_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -219,7 +219,7 @@ async fn test_or_pushdown_execution() -> anyhow::Result<()> {
     let plan = planner.plan(query)?;
 
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);
@@ -253,8 +253,8 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -282,7 +282,7 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -296,7 +296,7 @@ async fn test_is_null_execution() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -334,8 +334,8 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data: v1 (source) -> v2 (age 25), v1 -> v3 (age 35)
@@ -431,7 +431,7 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
     }
 
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -440,7 +440,7 @@ async fn test_traverse_target_pushdown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test that outer predicates are pushed into Apply node's input_filter
+/// Test that outer predicates filter the rows entering a subquery
 /// to reduce subquery executions (using CALL {} syntax which creates Apply nodes).
 #[tokio::test]
 async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
@@ -467,8 +467,8 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data: active and inactive people with scores
@@ -527,7 +527,7 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Verify plan structure: The predicate should be pushed down
     // It can be pushed either to:
-    // 1. Apply.input_filter (for residual predicates), OR
+    // 1. A Filter on the subquery's input (for residual predicates), OR
     // 2. Scan.filter (more optimal - all the way to storage)
     fn find_scan_filter(plan: &LogicalPlan) -> Option<&Expr> {
         match plan {
@@ -553,7 +553,7 @@ async fn test_apply_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Execute and verify results
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     // Only active people: Alice and Charlie
@@ -591,8 +591,8 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     // Seed data
@@ -639,7 +639,7 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    // Query with outer predicate that should be pushed to input_filter
+    // Query with outer predicate that filters the subquery's input
     // p.age > 30 should filter to Bob and Charlie before CALL subquery runs
     let sql = "MATCH (p:Person) WHERE p.age > 30 CALL { WITH p RETURN p.age * 2 AS doubled } RETURN p.name, doubled ORDER BY p.name";
     let query = uni_cypher::parse(sql)?;
@@ -647,7 +647,7 @@ async fn test_call_subquery_input_filter_pushdown() -> anyhow::Result<()> {
 
     // Execute and verify results
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     // Bob (35) and Charlie (45) have age > 30

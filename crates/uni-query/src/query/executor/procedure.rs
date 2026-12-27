@@ -6,8 +6,11 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::semantics::equivalence_key;
 use uni_cypher::ast::Expr;
-use uni_plugin::traits::procedure::ProcedureMode;
+use uni_plugin::traits::procedure::{ArgNames, ProcedureMode};
+
+use crate::query::executor::procedure_host::{judge_call, judge_for};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
@@ -19,7 +22,8 @@ fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
 }
 
 /// Mode of every procedure the executor dispatches by name rather than
-/// through the plugin registry.
+/// through the plugin registry, and what its arguments name in the catalog
+/// (for the policies that keep a principal from a label).
 ///
 /// This table is the single source of truth for what those procedures may do.
 /// The read-only oracle ([`crate::validate_read_only_with`]) and the
@@ -30,26 +34,61 @@ fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
 /// a name listed here, so a built-in added without a mode is not callable
 /// rather than silently read-only.
 ///
-/// Modes follow uni's `ProcedureMode` contract, which Neo4j's procedure modes
-/// inspired: `Schema` issues DDL, `Dbms` acts on the database as a whole
+/// Modes follow uni's `ProcedureMode` contract: `Schema` issues DDL, `Dbms` acts on the database as a whole
 /// (storage files, snapshots, the catalog's conformance records) rather than
 /// on graph rows. Any mode but `Read` is refused in a read-only context.
-pub const BUILTIN_PROCEDURE_MODES: &[(&str, ProcedureMode)] = &[
-    ("uni.admin.compact", ProcedureMode::Dbms),
-    ("uni.admin.verifyEdgeEndpoints", ProcedureMode::Dbms),
-    ("uni.admin.compactionStatus", ProcedureMode::Read),
-    ("uni.admin.snapshot.create", ProcedureMode::Dbms),
-    ("uni.admin.snapshot.list", ProcedureMode::Read),
-    ("uni.admin.snapshot.restore", ProcedureMode::Dbms),
-    ("uni.admin.snapshot.delete", ProcedureMode::Dbms),
-    ("uni.schema.createLabel", ProcedureMode::Schema),
-    ("uni.schema.createEdgeType", ProcedureMode::Schema),
-    ("uni.schema.createIndex", ProcedureMode::Schema),
-    ("uni.schema.createConstraint", ProcedureMode::Schema),
-    ("uni.schema.dropLabel", ProcedureMode::Schema),
-    ("uni.schema.dropEdgeType", ProcedureMode::Schema),
-    ("uni.schema.dropIndex", ProcedureMode::Schema),
-    ("uni.schema.dropConstraint", ProcedureMode::Schema),
+pub const BUILTIN_PROCEDURES: &[(&str, ProcedureMode, &[ArgNames])] = &[
+    ("uni.admin.compact", ProcedureMode::Dbms, &[]),
+    (
+        "uni.admin.verifyEdgeEndpoints",
+        ProcedureMode::Dbms,
+        &[ArgNames::EdgeTypes],
+    ),
+    ("uni.admin.compactionStatus", ProcedureMode::Read, &[]),
+    ("uni.admin.snapshot.create", ProcedureMode::Dbms, &[]),
+    ("uni.admin.snapshot.list", ProcedureMode::Read, &[]),
+    ("uni.admin.snapshot.restore", ProcedureMode::Dbms, &[]),
+    ("uni.admin.snapshot.delete", ProcedureMode::Dbms, &[]),
+    (
+        "uni.schema.createLabel",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createEdgeType",
+        ProcedureMode::Schema,
+        &[ArgNames::EdgeTypes, ArgNames::Labels, ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createIndex",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.createConstraint",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.dropLabel",
+        ProcedureMode::Schema,
+        &[ArgNames::Labels],
+    ),
+    (
+        "uni.schema.dropEdgeType",
+        ProcedureMode::Schema,
+        &[ArgNames::EdgeTypes],
+    ),
+    (
+        "uni.schema.dropIndex",
+        ProcedureMode::Schema,
+        &[ArgNames::Index],
+    ),
+    (
+        "uni.schema.dropConstraint",
+        ProcedureMode::Schema,
+        &[ArgNames::Constraint],
+    ),
 ];
 
 /// Mode of the executor built-in procedure `name`, or `None` when `name` is
@@ -59,10 +98,69 @@ pub const BUILTIN_PROCEDURE_MODES: &[(&str, ProcedureMode)] = &[
 /// built-in and does not run it.
 #[must_use]
 pub fn builtin_procedure_mode(name: &str) -> Option<ProcedureMode> {
-    BUILTIN_PROCEDURE_MODES
+    BUILTIN_PROCEDURES
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, mode)| *mode)
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, mode, _)| *mode)
+}
+
+/// What each argument of the executor built-in `name` names, or `None` when
+/// `name` is not one.
+#[must_use]
+pub fn builtin_procedure_args(name: &str) -> Option<&'static [ArgNames]> {
+    BUILTIN_PROCEDURES
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, _, args)| *args)
+}
+
+/// The arguments of each executor built-in, by position. One in brackets may
+/// be left out.
+const BUILTIN_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("uni.admin.compact", &[]),
+    ("uni.admin.verifyEdgeEndpoints", &["[edgeType]"]),
+    ("uni.admin.compactionStatus", &[]),
+    ("uni.admin.snapshot.create", &["[name]"]),
+    ("uni.admin.snapshot.list", &[]),
+    ("uni.admin.snapshot.restore", &["snapshotId"]),
+    ("uni.admin.snapshot.delete", &["snapshotId"]),
+    ("uni.schema.createLabel", &["name", "config"]),
+    (
+        "uni.schema.createEdgeType",
+        &["name", "sourceLabels", "targetLabels", "config"],
+    ),
+    ("uni.schema.createIndex", &["label", "property", "config"]),
+    (
+        "uni.schema.createConstraint",
+        &["label", "type", "properties"],
+    ),
+    ("uni.schema.dropLabel", &["name"]),
+    ("uni.schema.dropEdgeType", &["name"]),
+    ("uni.schema.dropIndex", &["name"]),
+    ("uni.schema.dropConstraint", &["name"]),
+];
+
+/// Refuses a call of the executor built-in `name` with a number of arguments
+/// it does not take; any other name passes.
+///
+/// # Errors
+///
+/// `SyntaxError: InvalidNumberOfArguments`
+/// ([`uni_plugin::call::check_count`]).
+pub(crate) fn check_builtin_procedure_count(
+    name: &str,
+    given: usize,
+) -> std::result::Result<(), uni_common::UniError> {
+    let Some((_, arguments)) = BUILTIN_ARGUMENTS.iter().find(|(n, _)| *n == name) else {
+        return Ok(());
+    };
+    let arity = uni_plugin::call::Arity {
+        least: arguments.iter().filter(|a| !a.starts_with('[')).count(),
+        most: Some(arguments.len()),
+    };
+    let callee = uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Procedure, name);
+    let signature = || format!("{name}({})", arguments.join(", "));
+    uni_plugin::call::check_count(&callee, arity, signature, given)
 }
 
 /// Value type for procedure parameters and outputs.
@@ -189,26 +287,20 @@ impl ProcedureRegistry {
 
     /// Look up a procedure through the attached `PluginRegistry`, if any.
     ///
-    /// Dual-consult (M8.6): checks the per-task session-local plugin
-    /// registry first (set by host crates via
-    /// [`crate::scoped_with_session_plugin_registry`]) and falls back
-    /// to the executor's instance-attached plugin registry. Returns
-    /// `None` if neither has `qname`.
+    /// Resolved by [`crate::resolve_plugin_in_scope`]: the session registry
+    /// the statement's entry point installed, then the executor's
+    /// instance-attached plugin registry. Returns `None` if neither has
+    /// `qname`.
     pub fn get_plugin(
         &self,
         qname: &uni_plugin::QName,
     ) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
-        // Session-local first.
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.procedure(qname)
-        {
-            return Some(entry);
-        }
-        self.plugin_registry
+        let instance = self
+            .plugin_registry
             .read()
             .expect("ProcedureRegistry plugin-registry lock poisoned")
-            .as_ref()
-            .and_then(|pr| pr.procedure(qname))
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| r.procedure(qname))
     }
 
     /// Resolve a user-facing procedure name (as written in `CALL X.Y.Z(...)`)
@@ -230,46 +322,30 @@ impl ProcedureRegistry {
         &self,
         user_qname: &str,
     ) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
-        // Exact namespace.local match first, trying every split point
-        // (first-dot → last-dot) so plugin ids that themselves contain dots
-        // (e.g. `ai.example`) resolve alongside single-segment ids and the
-        // first-dot M9/builtin convention. See `QName::candidate_splits`.
-        for q in uni_plugin::QName::candidate_splits(user_qname) {
-            if let Some(p) = self.get_plugin(&q) {
-                return Some(p);
-            }
-        }
-        // Strip `uni.` prefix and try each known built-in plugin namespace.
-        // The `uni` namespace itself is reserved for host-coupled procedures
-        // registered from `uni-query::procedures_plugin` (M4).
-        let stripped = user_qname.strip_prefix("uni.").unwrap_or(user_qname);
-        for plugin_id in ["uni", "builtin", "apoc-core", "custom"] {
-            if let Some(p) = self.get_plugin(&uni_plugin::QName::new(plugin_id, stripped)) {
-                return Some(p);
-            }
-        }
-        None
+        let instance = self
+            .plugin_registry
+            .read()
+            .expect("ProcedureRegistry plugin-registry lock poisoned")
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| {
+            crate::user_procedure_in(r, user_qname)
+        })
     }
 
     /// Look up an algorithm entry through the attached `PluginRegistry`.
     ///
-    /// Dual-consult, mirroring [`Self::get_plugin`]: the per-task
-    /// session-local plugin registry first, then the executor's
-    /// instance-attached registry. Returns `None` if neither has `qname`.
+    /// Resolved as [`Self::get_plugin`] resolves a procedure. Returns `None`
+    /// if neither registry has `qname`.
     pub fn get_plugin_algorithm(
         &self,
         qname: &uni_plugin::QName,
     ) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.algorithm_entry(qname)
-        {
-            return Some(entry);
-        }
-        self.plugin_registry
+        let instance = self
+            .plugin_registry
             .read()
             .expect("ProcedureRegistry plugin-registry lock poisoned")
-            .as_ref()
-            .and_then(|pr| pr.algorithm_entry(qname))
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| r.algorithm_entry(qname))
     }
 
     /// Resolve a user-facing `CALL` name to a registered
@@ -284,130 +360,34 @@ impl ProcedureRegistry {
         &self,
         user_qname: &str,
     ) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
-        for q in uni_plugin::QName::candidate_splits(user_qname) {
-            if let Some(p) = self.get_plugin_algorithm(&q) {
-                return Some(p);
-            }
-        }
-        let stripped = user_qname.strip_prefix("uni.").unwrap_or(user_qname);
-        for plugin_id in ["uni", "builtin", "apoc-core", "custom"] {
-            if let Some(p) = self.get_plugin_algorithm(&uni_plugin::QName::new(plugin_id, stripped))
-            {
-                return Some(p);
-            }
-        }
-        None
+        let instance = self
+            .plugin_registry
+            .read()
+            .expect("ProcedureRegistry plugin-registry lock poisoned")
+            .clone();
+        crate::resolve_plugin_in_scope(instance.as_ref(), |r| {
+            crate::user_algorithm_in(r, user_qname)
+        })
     }
 }
 
-use crate::query::df_graph::procedure_call::value_to_columnar;
-
-/// Convert one row of an Arrow array column into a [`uni_common::Value`].
-/// Used when draining a plugin's output `RecordBatch` back to the legacy
-/// row-shaped `Vec<HashMap<String, Value>>` the Executor returns.
+/// The value in `row_idx` of the column `field` of a plugin's output.
 ///
-/// This intentionally does **not** delegate to
-/// `uni_store::storage::arrow_convert::arrow_to_value`: that helper is
-/// driven by uni's logical `DataType` (which the plugin output schema
-/// does not carry here) and degrades to `Value::Null` with a `log::warn!`
-/// for shapes it cannot decode. The plugin-output contract instead
-/// requires a hard error on any unexpected Arrow type so the failure
-/// surfaces to the `CALL` site rather than silently producing nulls.
+/// # Errors
 ///
-/// `field` supplies the column's Arrow metadata, which is what distinguishes a
-/// `LargeBinary` carrying an encoded `CypherValue` from one carrying opaque
-/// bytes — see the `LargeBinary` arm.
+/// As [`output_value`](uni_plugin::convert::output_value).
 fn arrow_scalar_to_value(
+    procedure: &str,
     arr: &dyn arrow_array::Array,
     row_idx: usize,
     field: &arrow_schema::Field,
-) -> std::result::Result<Value, String> {
-    use arrow_array::cast::AsArray;
-    use arrow_schema::DataType as Dt;
+) -> std::result::Result<Value, uni_common::UniError> {
+    use uni_plugin::convert::{Callee, CalleeKind, Slot};
 
-    if arr.is_null(row_idx) {
-        return Ok(Value::Null);
-    }
-    match arr.data_type() {
-        Dt::Boolean => Ok(Value::Bool(arr.as_boolean().value(row_idx))),
-        Dt::Int64 => Ok(Value::Int(
-            arr.as_primitive::<arrow_array::types::Int64Type>()
-                .value(row_idx),
-        )),
-        Dt::Int32 => Ok(Value::Int(
-            arr.as_primitive::<arrow_array::types::Int32Type>()
-                .value(row_idx) as i64,
-        )),
-        // A plugin's `UInt64` yield is a value: past i64::MAX the float it
-        // is, not a wrapped negative integer. An entity's id column is an
-        // identity and keeps its bits (`Value::from_id_bits`).
-        Dt::UInt64 => {
-            let v = arr
-                .as_primitive::<arrow_array::types::UInt64Type>()
-                .value(row_idx);
-            Ok(
-                if crate::query::df_graph::procedure_call::is_identity_field(field) {
-                    Value::from_id_bits(v)
-                } else {
-                    Value::from(v)
-                },
-            )
-        }
-        Dt::Float64 => Ok(Value::Float(
-            arr.as_primitive::<arrow_array::types::Float64Type>()
-                .value(row_idx),
-        )),
-        Dt::Float32 => Ok(Value::Float(
-            arr.as_primitive::<arrow_array::types::Float32Type>()
-                .value(row_idx) as f64,
-        )),
-        Dt::Utf8 => Ok(Value::String(
-            arr.as_string::<i32>().value(row_idx).to_string(),
-        )),
-        Dt::LargeUtf8 => Ok(Value::String(
-            arr.as_string::<i64>().value(row_idx).to_string(),
-        )),
-        Dt::Binary => Ok(Value::Bytes(arr.as_binary::<i32>().value(row_idx).to_vec())),
-        // `LargeBinary` is the framework's CypherValue transport:
-        // `argtype_to_arrow` collapses `ArgType::CypherValue` onto it, the
-        // plugin *input* side decodes it (`plugin_adapter.rs`), and so does the
-        // DataFusion CALL path (`read.rs`). This drain did not, so a plugin
-        // yielding a CypherValue handed the caller its wire bytes.
-        //
-        // The default is inverted relative to `read.rs`: decode unless the
-        // column is marked raw. That is deliberate — `uni_raw_bytes` is stamped
-        // only on storage/scan paths and *no* plugin loader stamps it on a yield
-        // field, so gating on the marker being present would fix nothing.
-        //
-        // Decode failure degrades to the bytes rather than erroring. An unmarked
-        // column is currently the only shape a plugin yielding opaque bytes can
-        // produce, so hard-erroring would break every such plugin at the CALL
-        // site. The residual hazard is a raw payload whose first byte happens to
-        // be a valid tag *and* whose remainder is valid msgpack: that decodes
-        // silently and wrongly, and `uni_raw_bytes` on the yield field is the
-        // escape hatch for it.
-        Dt::LargeBinary => {
-            let bytes = arr.as_binary::<i64>().value(row_idx);
-            if field
-                .metadata()
-                .get("uni_raw_bytes")
-                .is_some_and(|v| v == "true")
-            {
-                return Ok(Value::Bytes(bytes.to_vec()));
-            }
-            // Budgeted against the decode-default rule, not a violation of it:
-            // no plugin loader stamps `uni_raw_bytes` on a yield field, so an
-            // unmarked column is the only shape a plugin yielding opaque bytes
-            // can produce. Erroring here breaks every such plugin at the CALL
-            // site — see `undecodable_bytes_fall_back_instead_of_erroring`,
-            // which pins this contract.
-            Ok(uni_common::cypher_value_codec::decode(bytes)
-                .unwrap_or_else(|_| Value::Bytes(bytes.to_vec())))
-        }
-        other => Err(format!(
-            "unsupported Arrow type in plugin procedure output: {other:?}"
-        )),
-    }
+    let identity = crate::query::df_graph::procedure_call::is_identity_field(field);
+    let callee = Callee::new(CalleeKind::Procedure, procedure);
+    let slot = Slot::Output(field.name());
+    uni_plugin::convert::output_value(arr, row_idx, field, identity, &callee, slot)
 }
 
 /// Filters a full result map to only the requested yield items.
@@ -477,9 +457,12 @@ impl Executor {
         let sm = self.storage.schema_manager_arc();
         let schema = sm.schema();
         if let Some(name) = only
-            && !schema.edge_types.contains_key(name)
+            && schema.resolve_edge_type(name).is_none()
         {
-            return Err(anyhow!("Edge type '{}' not found", name));
+            return Err(anyhow!(
+                "Edge type '{name}' not found{}",
+                schema.edge_type_hint(name)
+            ));
         }
         let mut names: Vec<&String> = schema
             .edge_types
@@ -613,7 +596,7 @@ impl Executor {
         arg: &Expr,
         description: &str,
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<String> {
         let empty_row = HashMap::new();
@@ -627,19 +610,77 @@ impl Executor {
     pub(crate) async fn execute_procedure<'a>(
         &'a self,
         name: &str,
-        args: &[Expr],
+        (args, judged): (&[Expr], &crate::authz::CallJudged),
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
+        // With a policy to ask, the arguments are evaluated once, judged, and
+        // passed on by value: evaluating them again could give the procedure
+        // another label than the one judged (`rand()`).
+        let policies = judge_for(self.procedure_registry.as_ref(), &self.storage).is_active();
+        let mut judged_params;
+        let judged_args: Vec<Expr>;
+        let (args, params) = if policies && !args.is_empty() {
+            let empty_row = HashMap::new();
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(
+                    self.evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
+                        .await?,
+                );
+            }
+            judge_call(
+                self.procedure_registry.as_ref(),
+                &self.storage,
+                name,
+                judged,
+                &values,
+            )?;
+            // A name no statement can write.
+            let key = |i: usize| format!("\0procedure argument {i}");
+            judged_args = (0..values.len()).map(|i| Expr::Parameter(key(i))).collect();
+            judged_params = params.clone();
+            judged_params.extend(values.into_iter().enumerate().map(|(i, v)| (key(i), v)));
+            (judged_args.as_slice(), &judged_params)
+        } else {
+            judge_call(
+                self.procedure_registry.as_ref(),
+                &self.storage,
+                name,
+                judged,
+                &[],
+            )?;
+            (args, params)
+        };
+        self.execute_judged_procedure(name, args, yield_items, prop_manager, params, ctx)
+            .await
+    }
+
+    /// Runs a procedure whose call was authorized.
+    async fn execute_judged_procedure(
+        &self,
+        name: &str,
+        args: &[Expr],
+        yield_items: &[String],
+        prop_manager: &PropertyManager,
+        params: &uni_common::Params,
+        ctx: Option<&QueryContext>,
+    ) -> Result<Vec<HashMap<String, Value>>> {
         // Only a classified built-in reaches the arms below; see
-        // `BUILTIN_PROCEDURE_MODES`.
+        // `BUILTIN_PROCEDURES`.
         if builtin_procedure_mode(name).is_none() {
             return self
                 .execute_non_builtin_procedure(name, args, yield_items, prop_manager, params, ctx)
                 .await;
         }
+        check_builtin_procedure_count(name, args.len())?;
+        let _change = if builtin_procedure_mode(name) == Some(ProcedureMode::Schema) {
+            Some(self.begin_schema_change().await?)
+        } else {
+            None
+        };
         match name {
             "uni.admin.compact" => {
                 let stats = self.storage.compact().await?;
@@ -699,10 +740,12 @@ impl Executor {
                     .collect())
             }
             "uni.admin.compactionStatus" => {
-                let status = self
-                    .storage
-                    .compaction_status()
-                    .map_err(|e| anyhow::anyhow!("Failed to get compaction status: {}", e))?;
+                let status = self.storage.compaction_status().map_err(|e| {
+                    crate::typed_error::anyhow_with(
+                        format!("Failed to get compaction status: {}", e),
+                        e,
+                    )
+                })?;
                 let full_result = HashMap::from([
                     ("l1_runs".to_string(), Value::Int(status.l1_runs as i64)),
                     ("l1_rows".to_string(), Value::Int(status.l1_rows as i64)),
@@ -761,7 +804,9 @@ impl Executor {
                 let ids = sm.list_snapshots().await?;
                 let mut results = Vec::new();
                 for id in ids {
-                    if let Ok(m) = sm.load_snapshot(&id).await {
+                    // A snapshot deleted since the listing is gone; one that
+                    // cannot be read is an error, not a missing row.
+                    if let Some(m) = sm.load_snapshot_if_present(&id).await? {
                         results.push(HashMap::from([
                             ("snapshot_id".to_string(), Value::String(m.snapshot_id)),
                             (
@@ -798,6 +843,9 @@ impl Executor {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
                 writer.restore_snapshot(&id).await?;
+                if let Some(seen) = &self.state_seen {
+                    seen.catch_up();
+                }
                 Ok(vec![HashMap::from([(
                     "status".to_string(),
                     Value::String("Restored".to_string()),
@@ -834,7 +882,7 @@ impl Executor {
                     .await?;
 
                 let success = super::ddl_procedures::create_label(
-                    &self.storage,
+                    self,
                     self.writer.as_deref(),
                     &name,
                     &config,
@@ -880,7 +928,7 @@ impl Executor {
                     .collect::<Result<Vec<_>>>()?;
 
                 let success = super::ddl_procedures::create_edge_type(
-                    &self.storage,
+                    self,
                     self.writer.as_deref(),
                     &name,
                     src_labels,
@@ -930,13 +978,9 @@ impl Executor {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let success = super::ddl_procedures::create_constraint(
-                    &self.storage,
-                    &label,
-                    &c_type,
-                    properties,
-                )
-                .await?;
+                let success =
+                    super::ddl_procedures::create_constraint(self, &label, &c_type, properties)
+                        .await?;
                 success_result(success)
             }
             // The four `drop*` procedures share one shape: evaluate the
@@ -976,12 +1020,15 @@ impl Executor {
                     "uni.schema.dropIndex" => {
                         super::ddl_procedures::drop_index(&self.storage, &target).await?
                     }
-                    _ => super::ddl_procedures::drop_constraint(&self.storage, &target).await?,
+                    _ => {
+                        self.refuse_constraint_ddl_on_fork()?;
+                        super::ddl_procedures::drop_constraint(&self.storage, &target).await?
+                    }
                 };
                 success_result(success)
             }
             _ => Err(anyhow!(
-                "built-in procedure '{name}' is classified in BUILTIN_PROCEDURE_MODES \
+                "built-in procedure '{name}' is classified in BUILTIN_PROCEDURES \
                  but has no dispatch arm"
             )),
         }
@@ -995,7 +1042,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // M4: Plugin path — consult the framework PluginRegistry
@@ -1070,7 +1117,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use datafusion::logical_expr::ColumnarValue;
@@ -1079,55 +1126,36 @@ impl Executor {
         // Evaluate each arg expression to a Value, then map to a
         // ColumnarValue scalar for the plugin's invoke signature.
         let empty_row: HashMap<String, Value> = HashMap::new();
-        let mut columnar_args: Vec<ColumnarValue> = Vec::with_capacity(args.len());
+        let mut values: Vec<Value> = Vec::with_capacity(args.len());
         for arg in args {
-            let v = self
-                .evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
-                .await?;
-            columnar_args.push(
-                value_to_columnar(&v)
-                    .map_err(|e| anyhow!("Procedure '{name}': argument conversion failed: {e}"))?,
+            values.push(
+                self.evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
+                    .await?,
             );
         }
+        // The same arguments, null policy and outputs as on the vectorized
+        // engine.
+        let columnar_args: Vec<ColumnarValue> =
+            crate::query::df_graph::procedure_call::procedure_call_args(entry, &values, name)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+        if crate::query::df_graph::procedure_call::skipped_for_null(entry, &columnar_args).is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let outputs = crate::query::df_graph::procedure_call::DeclaredOutputs::new(
+            name,
+            &entry.signature.yields,
+            yield_items,
+        );
 
-        // The version-pinned storage inside a transaction, as the outer
-        // query's own scans use: the live manager let a declared procedure's
-        // body read rows another session committed and flushed after the
-        // transaction began.
-        let mut host = crate::query::executor::procedure_host::QueryProcedureHost::from_components(
-            self.effective_storage(),
-            Some(Arc::clone(&self.algo_registry)),
-            self.procedure_registry.clone(),
-        );
-        // FU-1 / M11 #6: attach the outer executor's writer handle so
-        // declared `WRITE`-mode procedures synthesized by
-        // `CypherProcedureSynthesizer` can mutate via the write-enabled
-        // inner-query host. The simple-Executor path
-        // (`from_components`) is what the procedure_call -> stream
-        // pipeline lands on for top-level `CALL <declared.qname>()`
-        // invocations.
-        if let Some(writer) = &self.writer {
-            host = host.with_writer(Arc::clone(writer));
-        }
-        host = host.with_property_manager(self.live_property_manager());
-        host = host.with_statement_resources(
-            Arc::clone(&self.counters),
-            Arc::clone(&self.query_runtime()?.memory_pool),
-        );
-        // A declared procedure runs its body as an inner query, inside this
-        // poll and under `block_in_place`, where the caller's timeout and
-        // cancellation cannot reach it. Without the budget the body ran to
-        // completion on a fresh `query_timeout` and ignored the token.
-        let (deadline, token) = self.procedure_budget(ctx);
-        host = host.with_budget(deadline, token);
-        // Same reasoning as the graphRef resolver below: every row-path plugin
-        // procedure (including `uni.graph.project`'s Cypher mode and every
-        // `CypherProcedureSynthesizer`-declared procedure) runs its inner Cypher
-        // through this host, so it needs the outer query's L0 visibility or it
-        // reads committed storage only.
-        if let Some(qc) = ctx {
-            host = host.with_l0_context(crate::query::df_graph::L0Context::from_query_context(qc));
-        }
+        // The body reads the version-pinned storage inside a transaction, as
+        // the outer query's own scans do, sees its L0 view, writes through its
+        // writer (a declared `WRITE` procedure) and spends its budget: it runs
+        // inside this poll, where the caller's timeout and cancellation cannot
+        // reach it between two waits.
+        let host =
+            crate::query::executor::procedure_host::QueryProcedureHost::from_executor(self, ctx)?;
+        let caller_deadline = self.procedure_budget(ctx).0.effective();
         // FU-1: propagate the in-flight principal so capability gates
         // (e.g., `Capability::ProcedureWrites` on
         // `uni.plugin.declareProcedure WRITE`) see the session's
@@ -1135,25 +1163,43 @@ impl Executor {
         // host + principal -> ProcedureContext construction is
         // consolidated in `uni_plugin::host::build_procedure_context`.
         let principal = crate::current_principal();
-        let pctx = uni_plugin::host::build_procedure_context(&host, principal.as_deref());
+        let pctx = crate::query::df_graph::procedure_call::caller_procedure_context(
+            uni_plugin::host::build_procedure_context(&host, principal.as_deref()),
+            caller_deadline,
+        );
         let mut stream = entry
             .procedure
             .invoke(pctx, &columnar_args)
-            .map_err(|e| anyhow!("Procedure '{name}': {e}"))?;
+            .map_err(|e| crate::typed_error::anyhow_with(format!("Procedure '{name}': {e}"), e))?;
 
         // Collect every batch the plugin yields and convert to row-shaped
         // Value maps. Schema comes from the plugin signature's yields.
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         while let Some(item) = stream.next().await {
-            let batch = item.map_err(|e| anyhow!("Procedure '{name}' stream error: {e}"))?;
+            let batch = item.map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Procedure '{name}' stream error: {e}"), e)
+            })?;
+            let batch = outputs
+                .convert(batch)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
+                    // Not read, as on the vectorized engine: a value it
+                    // cannot give would fail the call.
+                    if !yield_items.is_empty() && !yield_items.contains(field.name()) {
+                        continue;
+                    }
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field)
-                        .map_err(|e| anyhow!("Procedure '{name}': output decode: {e}"))?;
+                    let v =
+                        arrow_scalar_to_value(name, arr.as_ref(), row_idx, field).map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("Procedure '{name}': output decode: {e}"),
+                                e,
+                            )
+                        })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));
@@ -1183,7 +1229,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         use futures::StreamExt;
@@ -1196,7 +1242,9 @@ impl Executor {
             let v = self
                 .evaluate_expr(arg, &empty_row, prop_manager, params, ctx)
                 .await?;
-            json_args.push(serde_json::Value::from(v));
+            json_args.push(uni_plugin::convert::value_json(v).map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Algorithm '{name}': {e}"), e)
+            })?);
         }
         let config_json = serde_json::Value::Array(json_args).to_string();
 
@@ -1209,34 +1257,12 @@ impl Executor {
             .and_then(|qc| crate::query::df_graph::L0Context::from_query_context(qc).read_view());
 
         // Guest Cypher/Named projections (issue #151 P3) resolve through a query
-        // host built from the executor's components (the simple-executor path has
-        // no GraphExecutionContext of its own, so the outer query's L0 snapshot
-        // is threaded in explicitly below).
-        let storage = self.effective_storage();
-        let mut resolver_host =
-            crate::query::executor::procedure_host::QueryProcedureHost::from_components(
-                Arc::clone(&storage),
-                Some(Arc::clone(&self.algo_registry)),
-                self.procedure_registry.clone(),
-            )
-            .with_property_manager(self.live_property_manager());
-        // The resolver's `nodeQuery` / `edgeQuery` must observe the same L0
-        // snapshot the outer projection does (`l0_manager`, above). Without this
-        // a guest Cypher/Named `graphRef` silently selects from flushed storage
-        // only, while a label-scoped projection on this very call sees L0 — a
-        // wrong answer that depends on which projection mode was used.
-        if let Some(qc) = ctx {
-            resolver_host = resolver_host
-                .with_l0_context(crate::query::df_graph::L0Context::from_query_context(qc));
-        }
-        // The resolver runs `nodeQuery` / `edgeQuery` as inner queries; they
+        // host with this statement's state: `nodeQuery` / `edgeQuery` observe
+        // the L0 snapshot the outer projection does (`l0_manager`, above) and
         // spend the caller's budget, as a declared procedure's body does.
-        let (deadline, token) = self.procedure_budget(ctx);
-        resolver_host = resolver_host.with_budget(deadline, token);
-        resolver_host = resolver_host.with_statement_resources(
-            Arc::clone(&self.counters),
-            Arc::clone(&self.query_runtime()?.memory_pool),
-        );
+        let storage = self.effective_storage();
+        let resolver_host =
+            crate::query::executor::procedure_host::QueryProcedureHost::from_executor(self, ctx)?;
         let resolver = crate::procedures_plugin::algo::guest_graph_resolver(resolver_host);
         let mut stream = crate::procedures_plugin::algo::run_algorithm_provider(
             entry,
@@ -1246,19 +1272,39 @@ impl Executor {
             &config_json,
             Some(resolver),
         )
-        .map_err(|e| anyhow!("Algorithm '{name}': {e}"))?;
+        .map_err(|e| crate::typed_error::anyhow_with(format!("Algorithm '{name}': {e}"), e))?;
+        let outputs = crate::query::df_graph::procedure_call::DeclaredOutputs::new(
+            name,
+            &entry.provider.signature().output_fields,
+            yield_items,
+        );
 
         let mut rows: Vec<HashMap<String, Value>> = Vec::new();
         while let Some(item) = stream.next().await {
-            let batch = item.map_err(|e| anyhow!("Algorithm '{name}' stream error: {e}"))?;
+            let batch = item.map_err(|e| {
+                crate::typed_error::anyhow_with(format!("Algorithm '{name}' stream error: {e}"), e)
+            })?;
+            let batch = outputs
+                .convert(batch)
+                .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
             for row_idx in 0..batch.num_rows() {
                 let mut row: HashMap<String, Value> = HashMap::new();
                 let schema = batch.schema();
                 for col_idx in 0..batch.num_columns() {
                     let field = schema.field(col_idx);
+                    // Not read, as on the vectorized engine: a value it
+                    // cannot give would fail the call.
+                    if !yield_items.is_empty() && !yield_items.contains(field.name()) {
+                        continue;
+                    }
                     let arr = batch.column(col_idx);
-                    let v = arrow_scalar_to_value(arr.as_ref(), row_idx, field)
-                        .map_err(|e| anyhow!("Algorithm '{name}': output decode: {e}"))?;
+                    let v =
+                        arrow_scalar_to_value(name, arr.as_ref(), row_idx, field).map_err(|e| {
+                            crate::typed_error::anyhow_with(
+                                format!("Algorithm '{name}': output decode: {e}"),
+                                e,
+                            )
+                        })?;
                     row.insert(field.name().clone(), v);
                 }
                 rows.push(filter_yield_items(row, yield_items));
@@ -1283,7 +1329,7 @@ impl Executor {
         args: &[Expr],
         yield_items: &[String],
         prop_manager: &'a PropertyManager,
-        params: &'a HashMap<String, Value>,
+        params: &'a uni_common::Params,
         ctx: Option<&'a QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         let empty_row = HashMap::new();
@@ -1399,16 +1445,38 @@ fn check_type_compatible(val: &Value, expected: &ProcedureValueType) -> bool {
     }
 }
 
-/// Checks whether two values match for input-column filtering.
-fn values_match(row_val: &Value, arg_val: &Value) -> bool {
-    if arg_val.is_null() || row_val.is_null() {
-        return arg_val.is_null() && row_val.is_null();
+/// Whether a table row's input column holds the argument given for it: the two
+/// are equivalent, so a null argument selects the rows without a value.
+pub(crate) fn values_match(row_val: &Value, arg_val: &Value) -> bool {
+    equivalence_key(row_val) == equivalence_key(arg_val)
+}
+
+#[cfg(test)]
+mod builtin_argument_tests {
+    use super::*;
+
+    /// A built-in without an entry would index arguments the call lacks.
+    #[test]
+    fn every_builtin_declares_its_arguments() {
+        for (name, _, names) in BUILTIN_PROCEDURES {
+            let entry = BUILTIN_ARGUMENTS.iter().find(|(n, _)| n == name);
+            let (_, arguments) = entry.unwrap_or_else(|| panic!("{name} declares no arguments"));
+            assert!(names.len() <= arguments.len(), "{name}");
+        }
+        assert_eq!(BUILTIN_ARGUMENTS.len(), BUILTIN_PROCEDURES.len());
     }
-    // Compare numbers by f64 to handle int/float cross-comparison
-    if let (Some(a), Some(b)) = (row_val.as_f64(), arg_val.as_f64()) {
-        return (a - b).abs() < f64::EPSILON;
+
+    #[test]
+    fn a_builtin_refuses_a_wrong_number_of_arguments() {
+        let create = "uni.schema.createLabel";
+        assert!(check_builtin_procedure_count(create, 2).is_ok());
+        let err = check_builtin_procedure_count(create, 1).unwrap_err();
+        assert!(matches!(err, uni_common::UniError::Parse { .. }));
+        assert!(err.to_string().contains("(name, config)"), "{err}");
+        assert!(check_builtin_procedure_count("uni.admin.snapshot.create", 0).is_ok());
+        assert!(check_builtin_procedure_count("uni.admin.compact", 1).is_err());
+        assert!(check_builtin_procedure_count("t.other", 9).is_ok());
     }
-    row_val == arg_val
 }
 
 #[cfg(test)]
@@ -1442,7 +1510,7 @@ mod arrow_scalar_to_value_tests {
     fn cypher_value_transport_is_decoded() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::Int(42));
         let arr = large_binary(&encoded);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
             .expect("decode succeeds");
         assert_eq!(
             got,
@@ -1456,8 +1524,8 @@ mod arrow_scalar_to_value_tests {
     fn cypher_value_string_is_decoded() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::String("hi".into()));
         let arr = large_binary(&encoded);
-        let got =
-            arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary)).expect("decode");
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect("decode");
         assert_eq!(got, Value::String("hi".into()));
     }
 
@@ -1472,7 +1540,7 @@ mod arrow_scalar_to_value_tests {
         // Deliberately valid CypherValue bytes: only the marker should decide.
         let encoded = uni_common::cypher_value_codec::encode(&Value::Int(42));
         let arr = large_binary(&encoded);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &raw_bytes_field(Dt::LargeBinary))
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &raw_bytes_field(Dt::LargeBinary))
             .expect("raw path succeeds");
         assert_eq!(
             got,
@@ -1481,50 +1549,97 @@ mod arrow_scalar_to_value_tests {
         );
     }
 
-    /// Bytes that are not a CypherValue fall back to `Value::Bytes`.
+    /// Bytes that are no encoded value are an error, naming no value.
     ///
-    /// No plugin loader stamps `uni_raw_bytes` on a yield field today, so an
-    /// unmarked column is the *only* shape a plugin yielding opaque bytes can
-    /// produce. Hard-erroring on decode failure would break every such plugin
-    /// at the CALL site; degrading to the bytes is the behaviour that keeps
-    /// both kinds of plugin working.
+    /// Whether they decode by chance must not decide what they are: a plugin
+    /// that yields bytes declares `Binary`, or marks the column.
     #[test]
-    fn undecodable_bytes_fall_back_instead_of_erroring() {
+    fn undecodable_bytes_are_an_error() {
         let junk = vec![0xFFu8, 0xFE, 0xFD, 0x00, 0x01];
         let arr = large_binary(&junk);
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
-            .expect("a non-CypherValue payload must not fail the CALL");
-        assert_eq!(got, Value::Bytes(junk));
+        arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect_err("not an encoded value");
+        let arr: ArrayRef =
+            std::sync::Arc::new(arrow_array::BinaryArray::from(vec![Some(junk.as_slice())]));
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::Binary));
+        assert_eq!(
+            got.expect("a Binary column holds bytes"),
+            Value::Bytes(junk)
+        );
     }
 
     /// Non-binary columns are untouched by any of this.
     #[test]
     fn other_types_are_unchanged() {
         let arr: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![Some(7i64)]));
-        let got = arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::Int64)).expect("int");
+        let got =
+            arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::Int64)).expect("int");
         assert_eq!(got, Value::Int(7));
+    }
+
+    /// The ids of an element a procedure makes up are past `i64::MAX`. They
+    /// are no numbers, alone or in a list; the same number elsewhere is one.
+    #[test]
+    fn an_elements_ids_are_no_numbers() {
+        use crate::query::df_graph::common::{edge_struct_fields, node_struct_fields};
+        use uni_common::arrow_value::{CrdtCodec, encode_column};
+        use uni_common::core::id::{Eid, Vid};
+
+        let edge = Value::Edge(uni_common::Edge {
+            eid: Eid::ephemeral(1),
+            edge_type: "T".into(),
+            src: Vid::ephemeral(2),
+            dst: Vid::new(3),
+            properties: StdHashMap::from([("x".to_owned(), Value::Int(4))]),
+        });
+        let node = Value::Node(uni_common::Node {
+            vid: Vid::ephemeral(2),
+            labels: vec!["L".into()],
+            properties: StdHashMap::new(),
+        });
+        let list = |t: Dt| Dt::List(std::sync::Arc::new(Field::new("item", t, true)));
+        let edges = Dt::Struct(edge_struct_fields());
+        for (data_type, value) in [
+            (edges.clone(), edge.clone()),
+            (Dt::Struct(node_struct_fields()), node),
+            (list(edges), Value::List(vec![edge])),
+        ] {
+            let field = plain_field(data_type);
+            let cells = encode_column(&[Some(&value)], &field, CrdtCodec::NONE).expect("column");
+            let got = arrow_scalar_to_value("p.q", cells.as_ref(), 0, &field).expect("element");
+            assert_eq!(format!("{got:?}"), format!("{value:?}"));
+        }
+
+        let number = std::sync::Arc::new(arrow_array::UInt64Array::from(vec![1u64 << 63]));
+        let record = arrow_array::StructArray::from(vec![(
+            std::sync::Arc::new(Field::new("_vid", Dt::UInt64, true)),
+            number as ArrayRef,
+        )]);
+        let field = plain_field(arrow_array::Array::data_type(&record).clone());
+        let refused = arrow_scalar_to_value("p.q", &record, 0, &field);
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     /// Nulls stay null regardless of the field's metadata.
     #[test]
     fn nulls_are_preserved() {
         let arr: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>]));
-        let got =
-            arrow_scalar_to_value(arr.as_ref(), 0, &plain_field(Dt::LargeBinary)).expect("null");
+        let got = arrow_scalar_to_value("p.q", arr.as_ref(), 0, &plain_field(Dt::LargeBinary))
+            .expect("null");
         assert_eq!(got, Value::Null);
     }
 }
 
 #[cfg(test)]
 mod builtin_mode_tests {
-    use super::{BUILTIN_PROCEDURE_MODES, ProcedureMode, builtin_procedure_mode};
+    use super::{BUILTIN_PROCEDURES, ProcedureMode, builtin_procedure_mode};
 
-    /// The dispatch `match` of `execute_procedure`, as source text.
+    /// The dispatch `match` of `execute_judged_procedure`, as source text.
     fn dispatch_source() -> &'static str {
         let src = include_str!("procedure.rs");
         let start = src
-            .find("pub(crate) async fn execute_procedure<")
-            .expect("execute_procedure");
+            .find("async fn execute_judged_procedure(")
+            .expect("execute_judged_procedure");
         let end = src[start..]
             .find("async fn execute_non_builtin_procedure<")
             .expect("execute_non_builtin_procedure")
@@ -1552,10 +1667,10 @@ mod builtin_mode_tests {
         for arm in &arms {
             assert!(
                 builtin_procedure_mode(arm).is_some(),
-                "built-in `{arm}` has no mode in BUILTIN_PROCEDURE_MODES"
+                "built-in `{arm}` has no mode in BUILTIN_PROCEDURES"
             );
         }
-        for (name, _) in BUILTIN_PROCEDURE_MODES {
+        for (name, _, _) in BUILTIN_PROCEDURES {
             assert!(
                 arms.contains(name),
                 "`{name}` is classified but not dispatched"

@@ -9,7 +9,10 @@
 
 mod copy;
 pub mod core;
+mod crdt_read_scope;
 pub mod ddl_procedures;
+mod evaluate;
+pub(crate) mod function_names;
 pub mod path_builder;
 mod peak_pool;
 pub mod plan_shape;

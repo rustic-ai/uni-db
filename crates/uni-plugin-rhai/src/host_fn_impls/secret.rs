@@ -21,7 +21,7 @@ use crate::loader::RhaiLoader;
 pub fn register(loader: &mut RhaiLoader) {
     let store = loader.secret_store();
     let placeholder = Capability::Secret {
-        ids: vec!["*".into()],
+        ids: uni_plugin::AllowList::everything(),
     };
     loader.host_fns_mut().register(RhaiHostFnSpec::gated(
         "uni.secret.acquire",

@@ -1,20 +1,17 @@
 //! Path normalization for filesystem capability matching.
 //!
-//! Capability allow-lists (`Capability::Filesystem { read, write }`) are globs
-//! matched by [`crate::capability`]'s path-opaque `wildcard_match`, where `*`
-//! and `**` both span `/`. That matcher is correct for opaque strings (URLs,
-//! key ids), but a filesystem path carries `.`/`..` semantics the matcher does
-//! not understand: a guest granted `read: ["/data/**"]` could pass
-//! `"/data/../../etc/passwd"`, which textually matches `/data/**` while the
-//! kernel resolves it to `/etc/passwd` — a sandbox escape.
+//! A `Capability::Filesystem` allow-list is matched segment by segment, but a
+//! path carries `.` / `..` semantics that matching text cannot see: a guest
+//! granted `read: ["/data/**"]` could pass `"/data/../../etc/passwd"`, whose
+//! segments match while the kernel opens `/etc/passwd`.
 //!
-//! The fix is to make the *checked* path identical to the *acted-upon* path.
+//! The *checked* path must be the *acted-upon* path.
 //! [`normalize_capability_path`] is the deterministic, IO-free first layer: it
-//! requires an absolute path and lexically resolves `.`/`..`, rejecting any path
-//! that would escape above the filesystem root. Loaders match the **normalized**
-//! path against the allow-list, and additionally canonicalize (resolving
-//! symlinks) before the syscall for defense in depth — see the loader fs host
-//! fns (e.g. `uni-plugin-rhai`'s `host_fn_impls::fs`).
+//! requires an absolute path and lexically resolves `.` / `..`, rejecting any
+//! path that would escape above the filesystem root. A loader matches that,
+//! resolves links and matches again, then opens the result without following
+//! any link: see `uni_common::confined` and `uni-plugin-rhai`'s
+//! `host_fn_impls::fs`.
 
 // Rust guideline compliant
 

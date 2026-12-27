@@ -101,7 +101,10 @@ def test_detect_metal_off_macos_returns_na():
         ("Linux", "x86_64", True, "uni-db-cuda"),
         ("Linux", "x86_64", False, "uni-db"),
         ("Linux", "aarch64", False, "uni-db"),
-        ("Windows", "x86_64", True, "uni-db-cuda"),
+        # CUDA wheels are published for Linux x86_64 only.
+        ("Linux", "aarch64", True, "uni-db"),
+        ("Windows", "x86_64", True, "uni-db"),
+        ("Windows", "AMD64", True, "uni-db"),
         ("Windows", "x86_64", False, "uni-db"),
     ],
 )

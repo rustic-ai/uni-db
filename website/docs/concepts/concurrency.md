@@ -81,8 +81,8 @@ flowchart TB
     C["3. On tx.commit():<br/>acquire writer lock (flush_lock)"]
     D["4. OCC validate under flush_lock:<br/>read-write or write-write conflict?"]
     E["5a. Conflict → ABORT<br/>(SerializationConflict /<br/>ConstraintConflict)"]
-    F["5b. No conflict → merge private<br/>buffer into shared storage"]
-    G["6. Append to WAL (durability)"]
+    F["5b. No conflict → append to WAL<br/>and flush it (the commit point)"]
+    G["6. Merge private buffer<br/>into shared L0"]
     H["7. Release writer lock,<br/>return CommitResult"]
     R["Caller retries via<br/>transact_with_retry"]
 
@@ -91,7 +91,7 @@ flowchart TB
     D -->|clean| F --> G --> H
 ```
 
-The commit (including the `flush_lock` acquisition and validation) is bounded by `UniConfig.commit_timeout` (default 5s); exceeding it returns `UniError::CommitTimeout`. Pure CRDT-mergeable property writes are excluded from the write-set (the CRDT carve-out), so they never cause a spurious conflict.
+`UniConfig.commit_timeout` (default 5s) bounds only the wait for `flush_lock`, that is, contention with another commit in progress; exceeding it returns `UniError::CommitTimeout` and the transaction stays active, so `commit()` can be retried. Once the lock is held, validation, the WAL flush and the L0 merge run to completion without a time bound, so a commit that is already durable is never reported as timed out. Pure CRDT-mergeable property writes are excluded from the write-set (the CRDT carve-out), so they never cause a spurious conflict.
 
 ### Why Optimistic Concurrency?
 
@@ -110,7 +110,7 @@ Transactions within one database handle are validated as above. Across handles, 
 
 ### Handling Conflicts: Abort and Retry
 
-With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, and `CommitTimeout`):
+With SSI enabled, a conflicting commit fails fast rather than silently overwriting. Callers should wrap contended read-modify-write logic in a retry helper, which re-runs the closure on a retriable conflict (`is_retriable()` classifies `SerializationConflict`, `ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, `LockTimeout`, and `StoreRestored`):
 
 ```rust
 // Retries the whole transaction body on a retriable conflict.
@@ -165,13 +165,27 @@ SET c.n = c.n + 1
 
 `FOR UPDATE` requires SSI; with `ssi_enabled = false` it is a no-op (a `tracing::warn!` is emitted when a query requests it).
 
+### Deleting a Vertex While It Gets a Relationship
+
+`DELETE` fails for a vertex that has relationships, and `DETACH DELETE` removes the relationships it finds. Both look at what their transaction can see. If another transaction commits a relationship to the vertex in the meantime, the one that commits second fails with `SerializationConflict` and stores nothing:
+
+| Commits first | Commits second | Retried, it |
+|---|---|---|
+| New relationship | `DELETE` | fails: the vertex has a relationship |
+| New relationship | `DETACH DELETE` | removes the vertex and the relationship |
+| `DELETE` or `DETACH DELETE` | New relationship | does not match the vertex |
+
+This holds with `ssi_enabled = false` too. A relationship that was removed again before the delete commits does not conflict, nor does one the deleting transaction removes itself.
+
+Uni keeps the new relationships and deleted vertices of recent commits for this, while other transactions are open. After about a million new relationships committed beside a transaction, a delete in that transaction is refused without a closer look; retry it.
+
 ### CRDT Carve-Out
 
 Pure CRDT-mergeable property writes (e.g. counters, LWW registers/maps, OR-sets — see [CRDT Types](crdt-types.md)) are excluded from a transaction's write-set. Because their merge semantics are commutative, concurrent CRDT writes can be combined deterministically and therefore never trigger a spurious `SerializationConflict`.
 
 ### Disabling SSI
 
-Setting `UniConfig.ssi_enabled = false` reverts to the legacy **last-writer-wins (LWW)** model: read-write transactions read the live L0 with no snapshot pinning, no read/write-set is tracked, and commits are not validated. This reproduces the pre-2.0 behavior and skips the (near-zero) validation overhead, but concurrent read-modify-write transactions can **silently lose updates** and concurrent `MERGE` can create duplicate unique keys. Use it only for single-writer workloads or when read-modify-write is guarded externally.
+Setting `UniConfig.ssi_enabled = false` reverts to the legacy **last-writer-wins (LWW)** model: read-write transactions read the live L0 with no snapshot pinning, no read/write-set is tracked, and commits are validated only for a [deleted vertex that gets a relationship](#deleting-a-vertex-while-it-gets-a-relationship) and against [bulk loads](../guides/data-ingestion.md). This reproduces the pre-2.0 behavior and skips the (near-zero) validation overhead, but concurrent read-modify-write transactions can **silently lose updates** and concurrent `MERGE` can create duplicate unique keys. Use it only for single-writer workloads or when read-modify-write is guarded externally.
 
 ---
 
@@ -277,11 +291,11 @@ flowchart TB
   "version_high_water_mark": 4211,
   "wal_high_water_mark": 98,
   "vertices": {
-    "Paper": { "version": 7, "count": 1000000, "lance_version": 0 },
-    "Author": { "version": 3, "count": 250000, "lance_version": 0 }
+    "Paper": { "version": 7, "count": 1000000 },
+    "Author": { "version": 3, "count": 250000 }
   },
   "edges": {
-    "CITES": { "version": 3, "count": 5000000, "lance_version": 0 }
+    "CITES": { "version": 3, "count": 5000000 }
   },
   "next_vid": 1310720,
   "next_eid": 5242880,
@@ -428,6 +442,10 @@ transaction once the writer is built.
 ### Write Optimization
 
 ```rust
+// The label must be declared: bulk_insert_vertices on an undeclared
+// label returns LabelNotFound.
+db.schema().label("Item").property("name", DataType::String).apply().await?;
+
 // Good: Batch many writes into one transaction
 let tx = session.tx().await?;
 let props: Vec<HashMap<String, Value>> = items.iter().map(to_props).collect();

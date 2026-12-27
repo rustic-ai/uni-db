@@ -220,9 +220,12 @@ world procedure-plugin {
 /// GraphCompute algorithm plugin world.
 ///
 /// Implements one or more guest graph algorithms. The guest drives the coarse
-/// kernels through the imported `host-graph` interface and emits its per-vertex
-/// result; `invoke-algorithm` receives a JSON `{session, graph, args}` blob and
-/// returns empty bytes (the host reads the emitted columns from the session).
+/// kernels through the imported `host-graph` interface; `invoke-algorithm`
+/// receives a JSON `{session, graph, args}` blob. An algorithm that yields
+/// `int` and `float` columns emits its per-vertex result and returns empty
+/// bytes (the host reads the emitted columns from the session). One whose
+/// yields are all `string` emits nothing and returns its one row as JSON: a
+/// string for one column, or an object keyed by the column names.
 world algorithm-plugin {
     use types.{fn-error};
 

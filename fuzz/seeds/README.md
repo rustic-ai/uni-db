@@ -59,3 +59,12 @@ in eight nights.
 - `{cypher_parse,locy_parse}/nested-paren-map-subtraction` — valid nested map
   projections followed by `- 1` (`RETURN (a {k: (a {k: ... 1}) - 1}) - 1`) at
   depth 40, exercising the `pattern_ahead` false-positive path on valid syntax.
+
+Structure seeds (valid inputs, so a short run starts past the syntax wall):
+
+- `crdt_decode_merge/*.json` — one payload per CRDT type in the `Crdt`
+  envelope (`{"t": ..., "d": ...}`), the v1 ORSet and VCRegister shapes, the v2
+  VCRegister antichain, and `orset_369_dot_beyond_vv.json`, the #369 payload
+  (a live dot beyond its version vector) that the decoder must refuse.
+- `schema_catalog_load/minimal.json`, `snapshot_manifest_decode/minimal.json`,
+  `fork_registry_decode/empty.json` — minimal catalog documents.

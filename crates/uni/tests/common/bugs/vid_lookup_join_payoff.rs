@@ -96,7 +96,10 @@ async fn measure_vid_lookup_join_payoff() {
     for st in &profile.runtime_stats {
         eprintln!(
             "[payoff]   {:<22} rows={:<8} {:.2}ms",
-            st.operator, st.actual_rows, st.time_ms
+            st.operator,
+            st.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            st.time_ms.unwrap_or(f64::NAN)
         );
     }
 
@@ -140,7 +143,10 @@ async fn measure_left_outer_payoff() {
     for st in &profile.runtime_stats {
         eprintln!(
             "[payoff-left]   {:<22} rows={:<8} {:.2}ms",
-            st.operator, st.actual_rows, st.time_ms
+            st.operator,
+            st.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            st.time_ms.unwrap_or(f64::NAN)
         );
     }
 
@@ -221,7 +227,7 @@ async fn the_probe_scan_is_visible_in_profile() {
     );
 
     assert!(
-        scans.iter().all(|st| st.actual_rows > 0),
+        scans.iter().all(|st| st.actual_rows.is_some_and(|r| r > 0)),
         "a scan entry reported zero rows, so its metrics are being collected but \
          never recorded: {:?}",
         scans.iter().map(|st| st.actual_rows).collect::<Vec<_>>()

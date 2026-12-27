@@ -19,13 +19,14 @@ use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::scalar::ScalarValue;
-use uni_plugin::FnError;
-use uni_plugin::adapter_common::batch_builder::batch_into_stream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::TryFutureExt;
 use uni_plugin::traits::procedure::{
     ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
+use uni_plugin::{FnError, PluginRegistry};
 use uni_plugin_custom::{DeclaredPlugin, ProcedureBodySynthesizer};
+use uni_query::query::executor::procedure_host::QueryProcedureHost;
 
 /// A procedure whose `invoke()` runs a stored Cypher body through the
 /// host's write-enabled `execute_inner_query`.
@@ -68,16 +69,14 @@ impl SyntheticProcedurePlugin {
                     .collect()
             })
             .unwrap_or_default();
-        let mode = match sig_meta
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .map(str::to_ascii_uppercase)
-            .as_deref()
-        {
-            Some("WRITE") => ProcedureMode::Write,
-            Some("SCHEMA") => ProcedureMode::Schema,
-            Some("DBMS") => ProcedureMode::Dbms,
-            _ => ProcedureMode::Read,
+        // An absent mode is READ; one this build does not know is refused,
+        // since the body would run with fewer rights than it was given.
+        let mode = match sig_meta.get("mode") {
+            None => ProcedureMode::Read,
+            Some(mode) => mode
+                .as_str()
+                .and_then(ProcedureMode::from_name)
+                .ok_or_else(|| format!("unknown procedure mode {mode}"))?,
         };
         let yields = vec![Field::new("row_json", DataType::Utf8, false)];
         let signature = ProcedureSignature {
@@ -85,19 +84,22 @@ impl SyntheticProcedurePlugin {
                 .iter()
                 .map(|n| uni_plugin::traits::procedure::NamedArgType {
                     name: smol_str::SmolStr::new(n),
-                    ty: uni_plugin::traits::scalar::ArgType::Primitive(DataType::Utf8),
+                    names: uni_plugin::traits::procedure::ArgNames::Nothing,
+                    // A declaration names its arguments and types none.
+                    ty: uni_plugin::traits::scalar::ArgType::CypherValue,
                     default: None,
                     doc: format!("Parameter `{n}`."),
                 })
                 .collect(),
             yields,
+            // What the body reads, which its declaration was judged for.
+            reads: uni_plugin::traits::procedure::GraphReads::Unlisted,
             mode,
             side_effects: match mode {
                 ProcedureMode::Read => uni_plugin::SideEffects::ReadOnly,
                 _ => uni_plugin::SideEffects::Writes,
             },
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: format!("Declared procedure `{}`.", decl.qname),
         };
         Ok(Self {
@@ -129,20 +131,19 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                 )
             })?
             .as_any();
-        let host: &uni_query::query::executor::procedure_host::QueryProcedureHost =
-            host_any.downcast_ref().ok_or_else(|| {
-                FnError::new(
-                    0xD01,
-                    format!(
-                        "declared procedure `{}`: host is not a QueryProcedureHost",
-                        self.qname
-                    ),
-                )
-            })?;
+        let host: &QueryProcedureHost = host_any.downcast_ref().ok_or_else(|| {
+            FnError::new(
+                0xD01,
+                format!(
+                    "declared procedure `{}`: host is not a QueryProcedureHost",
+                    self.qname
+                ),
+            )
+        })?;
 
-        // Build the params map from positional args by name.
-        let mut params: std::collections::HashMap<String, uni_common::Value> =
-            std::collections::HashMap::new();
+        // Build the params map from positional args by name; the host has
+        // checked their number against the signature.
+        let mut params = uni_common::Params::new();
         for (i, name) in self.param_names.iter().enumerate() {
             let arg = args.get(i).ok_or_else(|| {
                 FnError::new(
@@ -153,88 +154,81 @@ impl ProcedurePlugin for SyntheticProcedurePlugin {
                     ),
                 )
             })?;
-            params.insert(name.clone(), columnar_to_value(arg)?);
+            params.insert(name.clone(), uni_plugin::convert::argument_value(arg)?);
         }
 
         let body = self.body.clone();
-        let mode = self.mode;
-        let host_clone = host.clone();
-        let qname = self.qname.clone();
-
-        // Bridge the sync `invoke()` to async `execute_inner_query`
-        // via `block_in_place` + `Handle::current().block_on(...)`.
-        // Requires a multi-thread tokio runtime — which is `Uni`'s
-        // default. (`Uni::build_sync` constructs one explicitly.)
-        let rows: Vec<std::collections::HashMap<String, uni_common::Value>> =
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async move {
-                    host_clone.execute_inner_query(&body, &params, mode).await
-                })
-            })
-            .map_err(|e| {
-                FnError::new(
-                    0xD03,
-                    format!("declared procedure `{qname}` execution: {e}"),
-                )
-            })?;
-
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
             "row_json",
             DataType::Utf8,
             false,
         )]));
-        // #233 Tier 1: `unwrap_or_else(|_| "{}")` emitted a literal empty
-        // JSON object as a REAL row, indistinguishable from a procedure that
-        // genuinely yielded an empty object.
-        let row_jsons: Vec<String> = rows
-            .iter()
-            .map(|r| {
-                serde_json::to_string(r).map_err(|e| {
-                    FnError::new(
-                        0xD05,
-                        format!("declared procedure `{}`: encode row: {e}", self.qname),
-                    )
-                })
-            })
-            .collect::<Result<Vec<String>, FnError>>()?;
-        let arr = Arc::new(StringArray::from(row_jsons)) as Arc<dyn Array>;
-        let batch = RecordBatch::try_new(schema, vec![arr]).map_err(|e| {
-            FnError::new(
-                0xD04,
-                format!("declared procedure `{}`: build batch: {e}", self.qname),
-            )
-        })?;
-        Ok(batch_into_stream(batch))
+        // The body runs as the stream is polled, inside the caller's poll:
+        // nothing waits on a thread, so it runs on every runtime.
+        let batch = run_body(
+            host.clone(),
+            self.qname.clone(),
+            body,
+            params,
+            self.mode,
+            Arc::clone(&schema),
+        )
+        .map_err(uni_query::typed_error::df_error);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::once(batch),
+        )))
     }
 }
 
-fn columnar_to_value(arg: &ColumnarValue) -> Result<uni_common::Value, FnError> {
-    match arg {
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => {
-            Ok(uni_common::Value::String(s.clone()))
-        }
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(n))) => Ok(uni_common::Value::Int(*n)),
-        ColumnarValue::Scalar(ScalarValue::Float64(Some(f))) => Ok(uni_common::Value::Float(*f)),
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => Ok(uni_common::Value::Bool(*b)),
-        ColumnarValue::Array(arr) => {
-            if let Some(s) = arr.as_any().downcast_ref::<StringArray>() {
-                if s.is_empty() || s.is_null(0) {
-                    Ok(uni_common::Value::Null)
-                } else {
-                    Ok(uni_common::Value::String(s.value(0).to_owned()))
-                }
-            } else {
-                Err(FnError::new(
-                    FnError::CODE_TYPE_COERCION,
-                    "declared procedure: unsupported array arg type",
-                ))
-            }
-        }
-        _ => Err(FnError::new(
-            FnError::CODE_TYPE_COERCION,
-            "declared procedure: unsupported arg type",
-        )),
-    }
+/// Runs the body of the declared procedure `qname` and encodes each of its rows
+/// as one JSON text.
+///
+/// # Errors
+///
+/// `0xD03` for an error of the body, with its cause, and `0xD04` or `0xD05`
+/// for rows that cannot be encoded.
+async fn run_body(
+    host: QueryProcedureHost,
+    qname: String,
+    body: String,
+    params: uni_common::Params,
+    mode: ProcedureMode,
+    schema: SchemaRef,
+) -> Result<RecordBatch, FnError> {
+    let rows = host
+        .execute_inner_query(&body, &params, mode)
+        .await
+        .map_err(|e| {
+            // The body's typed error (a constraint violation, a policy
+            // denial) stays the cause, so the caller gets its variant.
+            uni_query::typed_error::fn_error_with(
+                0xD03,
+                format!("declared procedure `{qname}` execution: {e}"),
+                e,
+            )
+        })?;
+    // #233 Tier 1: `unwrap_or_else(|_| "{}")` emitted a literal empty
+    // JSON object as a REAL row, indistinguishable from a procedure that
+    // genuinely yielded an empty object.
+    let row_jsons: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            serde_json::to_string(r).map_err(|e| {
+                FnError::new(
+                    0xD05,
+                    format!("declared procedure `{qname}`: encode row: {e}"),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let column = Arc::new(StringArray::from(row_jsons)) as Arc<dyn Array>;
+    RecordBatch::try_new(schema, vec![column]).map_err(|e| {
+        FnError::new(
+            0xD04,
+            format!("declared procedure `{qname}`: build batch: {e}"),
+        )
+    })
 }
 
 /// Host-side [`ProcedureBodySynthesizer`] implementation.
@@ -259,6 +253,90 @@ impl ProcedureBodySynthesizer for CypherProcedureSynthesizer {
         let plugin = SyntheticProcedurePlugin::from_declaration(decl)?;
         Ok(Arc::new(plugin))
     }
+
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), FnError> {
+        let plugin = SyntheticProcedurePlugin::from_declaration(decl).map_err(|e| {
+            FnError::new(0xD06, format!("declared procedure `{}`: {e}", decl.qname))
+        })?;
+        // A call the text does not show in full is judged for whoever calls
+        // the procedure, when it runs.
+        admit_body(
+            decl,
+            plugin.mode,
+            &judge_of(ctx, registry),
+            uni_query::authz::Judge::statement,
+        )
+    }
+}
+
+/// The judge of the statement that declares something: over the catalog when
+/// the call has a query host, else over the policies of `registry` alone.
+pub(crate) fn judge_of(
+    ctx: &ProcedureContext<'_>,
+    registry: &Arc<PluginRegistry>,
+) -> uni_query::authz::Judge {
+    match ctx
+        .host
+        .and_then(|h| h.as_any().downcast_ref::<QueryProcedureHost>())
+    {
+        Some(host) => host.judge(),
+        None => uni_query::authz::Judge::new(
+            uni_query::PluginContext::current_or(Some(Arc::clone(registry))),
+            None,
+        ),
+    }
+}
+
+/// A refused declaration, with `cause` as its typed cause.
+pub(crate) fn refused(decl: &DeclaredPlugin, cause: uni_common::UniError) -> FnError {
+    FnError::new(
+        0xD07,
+        format!("declared {} `{}` refused: {cause}", decl.kind, decl.qname),
+    )
+    .with_cause(cause)
+}
+
+/// Checks the body of `decl` against `mode`, the most it may do, and
+/// authorizes it for the principal of `judge`, who declares it, by
+/// `authorize`: [`Judge::statement`] for a body whose calls are judged for
+/// whoever runs it, [`Judge::unattended_statement`] for one that runs for no
+/// one.
+///
+/// [`Judge::statement`]: uni_query::authz::Judge::statement
+/// [`Judge::unattended_statement`]: uni_query::authz::Judge::unattended_statement
+///
+/// # Errors
+///
+/// A body that does not parse, that does more than `mode` covers, or that a
+/// policy refuses the principal.
+pub(crate) fn admit_body(
+    decl: &DeclaredPlugin,
+    mode: ProcedureMode,
+    judge: &uni_query::authz::Judge,
+    authorize: impl Fn(
+        &uni_query::authz::Judge,
+        &str,
+        &uni_cypher::ast::Query,
+    ) -> Result<(), uni_common::UniError>,
+) -> Result<(), FnError> {
+    let refused = |e| refused(decl, e);
+    let body = uni_cypher::parse(&decl.body).map_err(|e| {
+        refused(uni_common::UniError::Parse {
+            message: format!("body: {e}"),
+            position: None,
+            line: None,
+            column: None,
+            context: Some(decl.body.clone()),
+        })
+    })?;
+    uni_query::authz::check_body_within_mode(&body, mode, &|name| judge.procedure_mode(name))
+        .map_err(refused)?;
+    authorize(judge, &decl.body, &body).map_err(refused)
 }
 
 #[cfg(test)]
@@ -309,6 +387,15 @@ mod tests {
         .to_string();
         let p = SyntheticProcedurePlugin::from_declaration(&decl).expect("synthesize");
         assert_eq!(p.mode, ProcedureMode::Write);
+    }
+
+    #[test]
+    fn from_declaration_refuses_an_unknown_mode() {
+        for mode in [serde_json::json!("wirte"), serde_json::json!(1)] {
+            let mut decl = fixture_decl();
+            decl.signature_json = serde_json::json!({"mode": mode}).to_string();
+            assert!(SyntheticProcedurePlugin::from_declaration(&decl).is_err());
+        }
     }
 
     #[test]

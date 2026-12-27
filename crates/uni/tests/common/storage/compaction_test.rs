@@ -255,9 +255,9 @@ async fn test_compaction_procedures() -> anyhow::Result<()> {
             .await
             .unwrap(),
     );
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // 1. uni.admin.compactionStatus()
     {
@@ -265,7 +265,7 @@ async fn test_compaction_procedures() -> anyhow::Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
         assert_eq!(results.len(), 1);
 
@@ -287,7 +287,7 @@ async fn test_compaction_procedures() -> anyhow::Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
         assert_eq!(results.len(), 1);
 

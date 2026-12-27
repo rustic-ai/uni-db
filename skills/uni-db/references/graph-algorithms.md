@@ -1,6 +1,6 @@
 # Graph Algorithms Reference
 
-Uni includes **35+ graph algorithms** accessible via `CALL uni.algo.<name>(...)` procedures.
+Uni includes **37 built-in graph algorithms** plus 7 provider-based procedures (§1, "Provider-based procedures"), accessible via `CALL uni.algo.<name>(...)` (and `uni.path.expand`).
 
 ---
 
@@ -10,14 +10,14 @@ Uni includes **35+ graph algorithms** accessible via `CALL uni.algo.<name>(...)`
 
 | Procedure | Description | Use Case | Execution Mode |
 |---|---|---|---|
-| `uni.algo.shortestPath` | Single-source shortest path (unweighted BFS) | Routing, navigation | DirectTraversal |
+| `uni.algo.shortestPath` | Point-to-point shortest path (unweighted BFS) | Routing, navigation | DirectTraversal |
 | `uni.algo.dijkstra` | Single-source shortest paths (weighted Dijkstra) | Routing, reachability cost | GraphProjection |
 | `uni.algo.bidirectionalDijkstra` | Bidirectional shortest path (weighted) | Faster point-to-point | GraphProjection |
 | `uni.algo.bellmanFord` | Shortest path with negative weights | Financial arbitrage | GraphProjection |
 | `uni.algo.astar` | A* with heuristic guidance | Spatial routing | GraphProjection |
 | `uni.algo.kShortestPaths` | K distinct shortest paths | Alternative routes | GraphProjection |
 | `uni.algo.allSimplePaths` | All simple paths between two nodes | Dependency analysis | GraphProjection (positional args) |
-| `uni.algo.allPairsShortestPath` | Floyd-Warshall all pairs | Network diameter | GraphProjection |
+| `uni.algo.allPairsShortestPath` | All pairs: one BFS per source (hop counts), or Dijkstra per source with `weightProperty` | Network diameter | GraphProjection |
 
 ### Centrality (7 algorithms)
 
@@ -37,7 +37,7 @@ Uni includes **35+ graph algorithms** accessible via `CALL uni.algo.<name>(...)`
 |---|---|---|
 | `uni.algo.wcc` | Weakly Connected Components (union-find) | Cluster identification |
 | `uni.algo.scc` | Strongly Connected Components (Tarjan) | Cycle groups |
-| `uni.algo.louvain` | Louvain modularity optimization | Community structure |
+| `uni.algo.louvain` | Louvain modularity optimization (disjoint communities) | Community structure |
 | `uni.algo.labelPropagation` | Label propagation (semi-synchronous) | Fast community detection |
 
 ### Similarity (1 algorithm)
@@ -83,6 +83,29 @@ Uni includes **35+ graph algorithms** accessible via `CALL uni.algo.<name>(...)`
 | `uni.algo.metrics` | Global metrics (diameter, radius, center) | Graph summary |
 | `uni.algo.diameter` | Graph diameter | Network diameter |
 
+### Provider-based procedures (7)
+
+Registered as algorithm providers rather than in the static catalog above. They take a source vertex id and/or a trailing config map instead of the leading `nodeLabels` / `relationshipTypes` lists.
+
+| Procedure | Args | Yields |
+|---|---|---|
+| `uni.algo.reachability` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, reverse}` | `nodeId`, `distance` (Int hops; source at 0) |
+| `uni.algo.sssp` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, weightProperty}` | `nodeId`, `distance` (Float) |
+| `uni.algo.pagerank` | optional `{nodeLabels, edgeTypes, weightProperty, damping, maxIterations}` | `nodeId`, `rank` |
+| `uni.path.expand` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, direction: 'out'\|'in'\|'both', minLevel, maxLevel}` | `nodeId`, `level` |
+| `uni.algo.gcpagerank` | `sourceVid`, optional `alpha`, `config` | `nodeId`, `score` (personalized PageRank) |
+| `uni.algo.gcwalks` | `sourceVids`, optional `walkLength` (10), `walksPerNode` (1), `p` (1.0), `q` (1.0), `seed` (0), `config` | `walk_id`, `step`, `nodeId` (node2vec / DeepWalk walks) |
+| `uni.algo.gcoverlap` | optional `metric` (`'count'`\|`'jaccard'`\|`'overlap'`\|`'cosine'`\|`'adamic_adar'`), `pairMode` (`'adjacent'`\|`'topk'`), `k`, `config` | `srcId`, `dstId`, `value` (neighbourhood overlap of adjacent pairs) |
+
+`uni.algo.pagerank` (lowercase, vertex-centric program, yields `rank`) is a different procedure from `uni.algo.pageRank` (§4, positional args, yields `score`). Without `nodeLabels` / `edgeTypes` the provider procedures project the whole graph.
+
+```cypher
+CALL uni.algo.reachability($startVid, {edgeTypes: ['KNOWS']})
+YIELD nodeId, distance
+RETURN nodeId, distance
+ORDER BY distance
+```
+
 ---
 
 ## 2. General Execution Pattern
@@ -91,6 +114,7 @@ Uni includes **35+ graph algorithms** accessible via `CALL uni.algo.<name>(...)`
 
 All projection-based algorithms share a common first two arguments:
 
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.algo.<name>(
     ['NodeLabel1', 'NodeLabel2'],   // nodeLabels: List (required)
@@ -101,7 +125,21 @@ YIELD col1, col2, ...
 RETURN col1, col2
 ```
 
-shortestPath and allSimplePaths take positional arguments (start, end, relationship types) instead of leading nodeLabels/relationshipTypes. Built-in algorithms require declared labels and edge types.
+shortestPath and allSimplePaths take positional arguments (start, end, relationship types) and astar takes (start, end, edge type, heuristic property) instead of leading nodeLabels/relationshipTypes. Built-in algorithms require declared labels and edge types.
+
+The same algorithms also take a `(graphRef, config)` pair of maps, where `graphRef` picks the graph and `config` names each algorithm-specific argument:
+
+```cypher
+CALL uni.algo.pageRank({nodeLabels: ['Person'], edgeTypes: ['KNOWS']}, {dampingFactor: 0.9})
+YIELD nodeId, score
+RETURN nodeId, score
+```
+
+- `graphRef` is Native (`nodeLabels`, `edgeTypes`, `weightProperty`, `includeReverse`), Cypher (`nodeQuery`, `edgeQuery`, `weightColumn`, `includeReverse`) or Named (`name`, from `uni.graph.project`).
+- Both maps are validated: an unknown key, a key of another `graphRef` variant, a mistyped value or a negative integer option raises `InvalidArgument` naming the key and listing the accepted ones. `null` means "not given".
+- A `graphRef` weight (`weightProperty` / `weightColumn`) is the algorithm's weight argument (`capacityProperty` for fordFulkerson / maxFlow). It is refused on an algorithm that reads no edge weights, and when the config gives the weight argument another value. With a Cypher graphRef the weight comes only from `weightColumn`; with a Named one, from the projection.
+- `includeReverse` may only repeat what the algorithm reads (see "Directed vs. Undirected"); a named projection built with `includeReverse: false` is refused by an algorithm that reads in-edges.
+- shortestPath, allSimplePaths and astar refuse a `graphRef` map.
 
 ### Execution Modes
 
@@ -142,6 +180,14 @@ Note:     Without endNode, yields every reachable node (path is empty).
 CALL uni.algo.dijkstra(['City'], ['ROUTE'], $sourceId, $targetId, 'cost')
 YIELD nodeId, distance, path
 RETURN nodeId, distance, path
+```
+
+### uni.algo.bidirectionalDijkstra
+
+```
+Args:     nodeLabels (List), relationshipTypes (List), startNode (Node), endNode (Node)
+Optional: weightProperty (String, default: null)
+Yields:   distance (Float)
 ```
 
 ### uni.algo.bellmanFord
@@ -188,7 +234,10 @@ Note:     Builds a projection over relationshipTypes; returns at most 1000 paths
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
-Yields:   sourceNodeId (Int), targetNodeId (Int), distance (Int)
+Optional: weightProperty (String, default: null -- hop counts)
+Yields:   sourceNodeId (Int), targetNodeId (Int), distance (Float)
+Note:     One BFS (or, with weights, one Dijkstra) per source: O(V·(V+E)) time
+          and O(V^2) result rows.
 ```
 
 ---
@@ -266,6 +315,7 @@ Yields:   nodeId (Int), score (Float)
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
+Optional: weightProperty (String, default: null -- hop distances)
 Yields:   nodeId (Int), centrality (Float)
 ```
 
@@ -307,10 +357,12 @@ ORDER BY size DESC
 
 ```
 Args:     nodeLabels (List), relationshipTypes (List)
-Optional: maxIterations (Int, default: 10), write (Bool, default: false),
-          writeProperty (String, default: 'community'),
+Optional: maxIterations (Int, default: 10),
           seed (Int, default: null -- fixed default seed)
 Yields:   nodeId (Int), communityId (Int)
+Note:     Algorithms are read-only. `write` / `writeProperty` are refused
+          (InvalidArgument); persist communityId with
+          YIELD nodeId, communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId.
 ```
 
 ### uni.algo.scc
@@ -411,6 +463,35 @@ RETURN nodeId, coreNumber
 ORDER BY coreNumber DESC
 ```
 
+### uni.algo.diameter / uni.algo.metrics
+
+```
+uni.algo.diameter(nodeLabels, relationshipTypes[, weightProperty])
+Yields:   diameter (Float), path (Path)
+
+uni.algo.metrics(nodeLabels, relationshipTypes[, weightProperty])
+Yields:   diameter (Float), radius (Float), center (List), periphery (List)
+```
+
+### uni.algo.randomWalk
+
+```
+Args:     nodeLabels (List), relationshipTypes (List)
+Optional: walkLength (Int, default: 5), walksPerNode (Int, default: 1),
+          startNodes (List, default: null -- all nodes), returnFactor (Float, default: 1.0),
+          inOutFactor (Float, default: 1.0), seed (Int, default: null),
+          weightProperty (String, default: null -- uniform steps)
+Yields:   path (List)
+```
+
+### uni.algo.elementaryCircuits / maximalCliques / graphColoring
+
+```
+uni.algo.elementaryCircuits(nodeLabels, relationshipTypes[, limit = 1000])  YIELD cycle (List)
+uni.algo.maximalCliques(nodeLabels, relationshipTypes[, minSize = 2])       YIELD clique (List)
+uni.algo.graphColoring(nodeLabels, relationshipTypes)                       YIELD nodeId, color
+```
+
 ---
 
 ## 8. Flow & Matching
@@ -458,13 +539,13 @@ Projection-based algorithms automatically build a CSR from the specified labels 
 |---|---|
 | `nodeLabels` | Filter to nodes with these labels only |
 | `relationshipTypes` | Filter to edges of these types only |
-| `weightProperty` | Edge property to use as weight (bellmanFord, kShortestPaths, mst, eigenvector, katz) |
+| `weightProperty` | Edge property to use as weight (dijkstra, bidirectionalDijkstra, bellmanFord, kShortestPaths, allPairsShortestPath, mst, eigenvectorCentrality, katzCentrality, harmonicCentrality, randomWalk, diameter, metrics; `uni.algo.sssp` / `uni.algo.pagerank` take it in their config map) |
 | `capacityProperty` | Edge property for flow capacity (fordFulkerson, maxFlow) |
 | `heuristicProperty` | Node property for A* heuristic |
 
 ### Directed vs. Undirected
 
-Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijkstra, kShortestPaths, mst, eigenvectorCentrality, katzCentrality, fordFulkerson, maxFlow, diameter and metrics skip it. Each algorithm defines its own direction semantics: scc, topoSort and hasCycle follow edge direction. `degreeCentrality` direction is controlled via the `direction` parameter.
+Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijkstra, kShortestPaths, mst, eigenvectorCentrality, katzCentrality, fordFulkerson, maxFlow, diameter and metrics skip it. Each algorithm defines its own direction semantics: scc, topoSort and hasCycle follow edge direction. `degreeCentrality` direction is controlled via the `direction` parameter. The algorithm decides whether its projection carries the reverse adjacency, so a `graphRef` `includeReverse` that contradicts it is refused rather than honoured (PageRank without in-edges would score every node alike).
 
 ---
 
@@ -479,7 +560,7 @@ Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijks
 | Important nodes globally | `pageRank` | Iterative, captures transitive importance |
 | Important nodes locally | `betweenness` | Identifies bottlenecks and bridges |
 | Cluster membership | `wcc` | Fast, no parameters to tune |
-| Community structure | `louvain` | Modularity-optimized, handles overlap |
+| Community structure | `louvain` | Modularity-optimized; each node gets exactly one community |
 | Fast community labels | `labelPropagation` | Linear time, good for large graphs |
 | Network vulnerabilities | `bridges` + `articulationPoints` | Find single points of failure |
 | Dense subgroups | `kCore` or `maximalCliques` | kCore for hierarchy, cliques for exact groups |
@@ -500,7 +581,7 @@ Projections build in-neighbor (reverse) adjacency by default; bellmanFord, dijks
 | Full projection for a single path | Wastes memory materializing entire graph | Use `shortestPath` (DirectTraversal) |
 | No convergence params on iterative algo | May not converge, wasted compute | Set `maxIterations` and `tolerance` |
 | Running on unprojected graph | Processes irrelevant vertices/edges | Always specify `nodeLabels` and `edgeTypes` |
-| Using allPairsShortestPath on large graphs | O(V^3) memory and time | Use single-source algorithms instead |
+| Using allPairsShortestPath on large graphs | O(V·(V+E)) time and O(V^2) result rows | Use single-source algorithms instead |
 
 ---
 
@@ -576,7 +657,13 @@ ORDER BY `order` ASC
 
 ---
 
-## 12. Guest-Authorable Graph Algorithms (GraphCompute)
+## 12. Native Rust Algorithms
+
+A Rust plugin can add its own `CALL` procedure by implementing `uni_plugin::traits::algorithm::AlgorithmProvider` (`signature()` declares args and output columns; `run()` returns a record-batch stream). Inside `run`, topology comes only from `AlgorithmHost::project`, which returns a frozen `GraphView` (`vertex_count`, `out_neighbors`, `in_neighbors`, `out_weight`, `to_vid` / `to_slot`, ...). Register it with `PluginRegistrar::algorithm(qname, provider)` from a `uni_plugin::Plugin` and install that with `Uni::add_plugin`. `uni.algo.reachability` (`crates/uni-plugin-builtin/src/algorithms/reachability.rs`) is a first-party provider written this way and is the reference example.
+
+---
+
+## 13. Guest-Authorable Graph Algorithms (GraphCompute)
 
 Beyond the built-in `uni.algo.*` catalog, third-party algorithms can be authored in a guest language (Rhai, Python/PyO3, WASM, Extism) and run inside the engine as a *conductor* that issues coarse **native kernels** over opaque graph handles. The guest never touches raw storage; it orchestrates O(V+E) native primitives (projection, SpMV, expand, arena / tree-search ops) and reads back only small result tensors. First-party guest algorithms ship under `uni.algo.gc*` (e.g. `uni.algo.gcpagerank`).
 
@@ -703,7 +790,7 @@ A guest declaring `args: ["value"]` can be called with a Cypher list directly �
 CALL p.spread([1, 2, 3], {nodeLabels: ['N'], edgeTypes: ['E']})
 ```
 
-The trailing projection-config object (`{nodeLabels, edgeTypes, includeReverse, projectAll, ...}`) is an implicit optional last argument on every guest algorithm — it need not be declared in `args`.
+The trailing projection-config object (`{nodeLabels, edgeTypes, includeReverse, projectAll, ...}`) is an implicit optional last argument on every guest algorithm — it need not be declared in `args`. Its graph-reference keys are read as strictly as a `uni.algo.*` `graphRef`: a mistyped value (`nodeLabels: 7`, a non-string list element, `includeReverse: 'no'`), both `edgeTypes` and its alias `relationshipTypes`, keys of two modes (Native `nodeLabels`/`edgeTypes` beside Cypher `nodeQuery`/`edgeQuery`/`weightColumn` or Named `name`), or a Native-only knob (`nodeProperties`, `edgeProperties`, `projectAll`, `weightProperty`) on a Cypher or Named projection is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`). Keys that are not projection keys belong to the algorithm and are checked by its own signature.
 
 ### Projection scoping is fail-loud (breaking change)
 

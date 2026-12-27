@@ -1,32 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-use crate::query::df_expr::VariableKind;
+use crate::query::df_expr::{VariableKind, split_column};
 use crate::query::df_graph::common::is_simple_evaluable;
+use crate::query::df_graph::expr_compiler::PatternReads;
 use crate::query::pushdown::{
     PredicateAnalyzer, orient_property_comparisons, try_label_or_to_union, try_type_or_to_union,
+};
+use crate::query::scope::{
+    add_var_to_scope, edge_binding_type, find_var_in_scope, infer_unwind_output_type,
+    is_var_in_scope, projected_name, refuse_projected_shared_columns,
+    refuse_write_to_shared_column,
 };
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use parking_lot::RwLock;
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use uni_common::Value;
+use uni_common::core::name_claims::{FreeNames, refuse_claimed};
+use uni_common::core::names::{NameKind, as_written, plan_as_written};
 use uni_common::core::schema::{
     AnalyzerConfig, BaseTokenizer, EdgeTypeMeta, EmbeddingConfig, FtsLanguage, FullTextIndexConfig,
-    IndexDefinition, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig, ScalarIndexType,
-    Schema, SparseVectorIndexConfig, TokenizerConfig, VectorIndexConfig,
+    IndexDefinition, IndexStatus, InvertedIndexConfig, JsonFtsIndexConfig, ScalarIndexConfig,
+    ScalarIndexType, Schema, SparseVectorIndexConfig, TokenizerConfig, VectorIndexConfig,
 };
 use uni_cypher::ast::{
     AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
-    CreateLabel, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
-    MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement, Query,
-    RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause, SetItem,
-    ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WindowSpec, WithClause,
+    CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CreateScalarIndex,
+    CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
+    MapProjectionItem, MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement,
+    Query, RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause,
+    SetItem, ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WithClause,
     WithRecursiveClause,
 };
+use uni_cypher::visit::{Mentions, may_read};
+use uni_query_functions::row_eval::node;
+
+#[doc(inline)]
+pub use crate::query::scope::{VariableInfo, VariableType};
+
+mod pushdown;
+mod renamed_parameters;
+mod required;
+mod windows;
+
+#[doc(inline)]
+pub use required::UnreadColumns;
+pub(crate) use required::{
+    calls_unrepeatable_function, count_unread_column_drop, drop_unread_columns,
+};
+#[doc(hidden)]
+pub use required::{set_unread_column_dropping, unread_column_drops};
+
+use pushdown::{Edit, Reader, bound_by};
+use windows::{ClauseWindows, contains_window, grouped_aggregates};
 
 /// Sentinel column name inserted into a variable's property set to request
 /// that the planner build the bare struct column (`add_structural_projection`)
@@ -81,81 +110,6 @@ pub(crate) const SUBQUERY_WILDCARD_KEY: &str = "__subquery_wildcard__";
 
 /// reaches scan planning.
 pub(crate) const ALIAS_OF_PREFIX: &str = "__alias_of__";
-
-/// Matches a `variable.property` reference so `strip_variable_prefix` can
-/// rewrite it to the bare property name. Compiled once — the index-DDL /
-/// EXPLAIN path would otherwise recompile it on every call.
-static VAR_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\.(\w+)").unwrap());
-
-/// Type of variable in scope for semantic validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VariableType {
-    /// Node variable (from MATCH (n), CREATE (n), etc.)
-    Node,
-    /// Edge/relationship variable (from `MATCH ()-[r]->()`, etc.)
-    Edge,
-    /// Path variable (from `MATCH p = (a)-[*]->(b)`, etc.)
-    Path,
-    /// A list of nodes: a GQL group variable bound by a quantified path
-    /// pattern, or the result of `nodes(p)`.
-    ///
-    /// Deliberately a distinct variant rather than a `List(Box<VariableType>)`
-    /// payload: `VariableType` is `Copy` and is compared by equality at ~90
-    /// sites, so every one of those comparisons excludes a list *by
-    /// construction* — using a group variable where a node is expected fails
-    /// without a bespoke check at each site.
-    NodeList,
-    /// A list of relationships: a group variable bound by a quantified path
-    /// pattern, a variable-length pattern's step variable, `shortestPath`'s
-    /// bound relationship, or the result of `relationships(p)`.
-    EdgeList,
-    /// Scalar variable (from WITH expr AS x, UNWIND list AS item, etc.)
-    /// Could hold a map or dynamic value — property access is allowed.
-    Scalar,
-    /// Scalar from a known non-graph literal (int, float, bool, string, list).
-    /// Property access is NOT allowed on these at compile time.
-    ScalarLiteral,
-    /// Imported from outer scope with unknown type (from plan_with_scope string vars).
-    /// Compatible with any concrete type — allows subqueries to re-bind the variable.
-    Imported,
-}
-
-impl VariableType {
-    /// Returns true if this type is compatible with the expected type.
-    ///
-    /// `Imported` is always compatible because the actual type is unknown at plan time.
-    fn is_compatible_with(self, expected: VariableType) -> bool {
-        self == expected
-            || self == VariableType::Imported
-            // ScalarLiteral behaves like Scalar for compatibility checks
-            || (self == VariableType::ScalarLiteral && expected == VariableType::Scalar)
-    }
-}
-
-/// Information about a variable in scope during planning.
-#[derive(Debug, Clone)]
-pub struct VariableInfo {
-    /// Variable name as written in the query.
-    pub name: String,
-    /// Semantic type of the variable.
-    pub var_type: VariableType,
-}
-
-impl VariableInfo {
-    pub fn new(name: String, var_type: VariableType) -> Self {
-        Self { name, var_type }
-    }
-}
-
-/// Find a variable in scope by name.
-fn find_var_in_scope<'a>(vars: &'a [VariableInfo], name: &str) -> Option<&'a VariableInfo> {
-    vars.iter().find(|v| v.name == name)
-}
-
-/// Check if a variable is in scope.
-pub(crate) fn is_var_in_scope(vars: &[VariableInfo], name: &str) -> bool {
-    find_var_in_scope(vars, name).is_some()
-}
 
 /// Check if an expression contains a pattern predicate.
 fn contains_pattern_predicate(expr: &Expr) -> bool {
@@ -247,45 +201,6 @@ fn pattern_predicate_in_non_boolean_position(expr: &Expr) -> bool {
     walk(expr, false)
 }
 
-/// Add a variable to scope with type conflict validation.
-/// Returns an error if the variable already exists with a different type.
-fn add_var_to_scope(
-    vars: &mut Vec<VariableInfo>,
-    name: &str,
-    var_type: VariableType,
-) -> Result<()> {
-    if name.is_empty() {
-        return Ok(());
-    }
-
-    if let Some(existing) = vars.iter_mut().find(|v| v.name == name) {
-        if existing.var_type == VariableType::Imported {
-            // Imported vars upgrade to the concrete type
-            existing.var_type = var_type;
-        } else if var_type == VariableType::Imported || existing.var_type == var_type {
-            // New type is Imported (keep existing) or same type — no conflict
-        } else if matches!(
-            existing.var_type,
-            VariableType::Scalar | VariableType::ScalarLiteral
-        ) && matches!(var_type, VariableType::Node | VariableType::Edge)
-        {
-            // Scalar can be used as Node/Edge in CREATE context — a scalar
-            // holding a node/edge reference is valid for pattern use
-            existing.var_type = var_type;
-        } else {
-            return Err(anyhow!(
-                "SyntaxError: VariableTypeConflict - Variable '{}' already defined as {:?}, cannot use as {:?}",
-                name,
-                existing.var_type,
-                var_type
-            ));
-        }
-    } else {
-        vars.push(VariableInfo::new(name.to_string(), var_type));
-    }
-    Ok(())
-}
-
 /// The element noun for a list-typed binding, or `None` if not a list.
 ///
 /// Used by diagnostics to name what the variable actually holds.
@@ -297,177 +212,12 @@ fn list_element_noun(t: VariableType) -> Option<&'static str> {
     }
 }
 
-/// The binding type for a relationship variable: a single edge for a
-/// fixed-length pattern, a list of edges for a variable-length one.
-fn edge_binding_type(is_variable_length: bool) -> VariableType {
-    if is_variable_length {
-        VariableType::EdgeList
-    } else {
-        VariableType::Edge
-    }
-}
-
-/// Convert VariableInfo vec to String vec for backward compatibility
+/// The variables `expr` reads from its scope, as far as they can be listed.
 ///
-/// Lossy: the name survives, the type does not. Callers that round-trip scope
-/// through this re-import variables as `Imported`, which is compatible with
-/// everything — including, deliberately, the list types.
-fn vars_to_strings(vars: &[VariableInfo]) -> Vec<String> {
-    vars.iter().map(|v| v.name.clone()).collect()
-}
-
-fn infer_with_output_type(expr: &Expr, vars_in_scope: &[VariableInfo]) -> VariableType {
-    match expr {
-        Expr::Variable(v) => find_var_in_scope(vars_in_scope, v)
-            .map(|info| info.var_type)
-            .unwrap_or(VariableType::Scalar),
-        Expr::Literal(CypherLiteral::Null) => VariableType::Imported,
-        // Known non-graph literals: property access is NOT valid on these.
-        Expr::Literal(CypherLiteral::Integer(_))
-        | Expr::Literal(CypherLiteral::Float(_))
-        | Expr::Literal(CypherLiteral::String(_))
-        | Expr::Literal(CypherLiteral::Bool(_))
-        | Expr::Literal(CypherLiteral::Bytes(_)) => VariableType::ScalarLiteral,
-        Expr::FunctionCall { name, args, .. } => {
-            let lower = name.to_lowercase();
-            if lower == "coalesce" {
-                infer_coalesce_type(args, vars_in_scope)
-            } else if lower == "nodes" {
-                VariableType::NodeList
-            } else if lower == "relationships" {
-                VariableType::EdgeList
-            } else if lower == "collect" && !args.is_empty() {
-                let collected = infer_with_output_type(&args[0], vars_in_scope);
-                match collected {
-                    // `collect` aggregates *into a list*, so collecting nodes
-                    // yields a node list, exactly as `nodes()` does above.
-                    // Returning the element type unchanged made
-                    // `WITH collect(n) AS ns` look like a single node, which
-                    // rejected `size(ns)` as "size() requires a string, list, or
-                    // path argument" and would equally have let `MATCH (ns)-->()`
-                    // through. `unwrap_list_type` maps these back for `UNWIND`,
-                    // so consuming the list one element at a time is unaffected.
-                    VariableType::Node => VariableType::NodeList,
-                    VariableType::Edge => VariableType::EdgeList,
-                    // `Path` has no list counterpart to map to, and `Imported`
-                    // is deliberately opaque; both are carried through as before
-                    // rather than collapsed to `Scalar`.
-                    VariableType::Path | VariableType::Imported => collected,
-                    _ => VariableType::Scalar,
-                }
-            } else {
-                VariableType::Scalar
-            }
-        }
-        // WITH list literals/expressions produce scalar list values. Preserving
-        // entity typing here causes invalid node/edge reuse in later MATCH clauses
-        // (e.g. WITH [n] AS users; MATCH (users)-->() should fail at compile time).
-        // Lists are ScalarLiteral since property access is not valid on them.
-        Expr::List(_) => VariableType::ScalarLiteral,
-        _ => VariableType::Scalar,
-    }
-}
-
-fn infer_coalesce_type(args: &[Expr], vars_in_scope: &[VariableInfo]) -> VariableType {
-    let mut resolved: Option<VariableType> = None;
-    let mut saw_imported = false;
-    for arg in args {
-        let t = infer_with_output_type(arg, vars_in_scope);
-        match t {
-            VariableType::Node
-            | VariableType::Edge
-            | VariableType::Path
-            | VariableType::NodeList
-            | VariableType::EdgeList => {
-                if let Some(existing) = resolved {
-                    if existing != t {
-                        return VariableType::Scalar;
-                    }
-                } else {
-                    resolved = Some(t);
-                }
-            }
-            VariableType::Imported => saw_imported = true,
-            VariableType::Scalar | VariableType::ScalarLiteral => {}
-        }
-    }
-    if let Some(t) = resolved {
-        t
-    } else if saw_imported {
-        VariableType::Imported
-    } else {
-        VariableType::Scalar
-    }
-}
-
-/// The element type produced by unwrapping one level of list-ness.
-///
-/// `UNWIND` over a list of graph elements yields the elements themselves — this
-/// is the inverse of the list binding and the supported way to consume a group
-/// variable as individual nodes or relationships.
-fn unwrap_list_type(t: VariableType) -> VariableType {
-    match t {
-        VariableType::NodeList => VariableType::Node,
-        VariableType::EdgeList => VariableType::Edge,
-        other => other,
-    }
-}
-
-fn infer_unwind_output_type(expr: &Expr, vars_in_scope: &[VariableInfo]) -> VariableType {
-    match expr {
-        Expr::Variable(v) => find_var_in_scope(vars_in_scope, v)
-            .map(|info| unwrap_list_type(info.var_type))
-            .unwrap_or(VariableType::Scalar),
-        Expr::FunctionCall { name, args, .. }
-            if name.eq_ignore_ascii_case("collect") && !args.is_empty() =>
-        {
-            infer_with_output_type(&args[0], vars_in_scope)
-        }
-        // `nodes(p)` / `relationships(p)` yield nodes / relationships one at a
-        // time. Typing the element `Scalar` rejected `UNWIND nodes(p) AS m
-        // RETURN labels(m)` as "labels() requires a node argument".
-        Expr::FunctionCall { .. } => match infer_with_output_type(expr, vars_in_scope) {
-            t @ (VariableType::NodeList | VariableType::EdgeList) => unwrap_list_type(t),
-            _ => VariableType::Scalar,
-        },
-        Expr::List(items) => {
-            let mut inferred: Option<VariableType> = None;
-            for item in items {
-                let t = infer_with_output_type(item, vars_in_scope);
-                if !matches!(
-                    t,
-                    VariableType::Node
-                        | VariableType::Edge
-                        | VariableType::Path
-                        | VariableType::Imported
-                ) {
-                    return VariableType::Scalar;
-                }
-                if let Some(existing) = inferred {
-                    if existing != t
-                        && t != VariableType::Imported
-                        && existing != VariableType::Imported
-                    {
-                        return VariableType::Scalar;
-                    }
-                    if existing == VariableType::Imported && t != VariableType::Imported {
-                        inferred = Some(t);
-                    }
-                } else {
-                    inferred = Some(t);
-                }
-            }
-            inferred.unwrap_or(VariableType::Scalar)
-        }
-        _ => VariableType::Scalar,
-    }
-}
-
-/// Collect all variable names referenced in an expression
+/// Those of a subquery or pattern comprehension are not listed; a caller that
+/// must know whether there are any asks [`Expr::free_variables`].
 pub(crate) fn collect_expr_variables(expr: &Expr) -> Vec<String> {
-    let mut vars = Vec::new();
-    collect_expr_variables_inner(expr, &mut vars);
-    vars
+    expr.free_variables().names
 }
 
 /// Collect the names of `$param` references in a constant-foldable expression.
@@ -497,160 +247,93 @@ fn collect_expr_parameters(expr: &Expr, names: &mut Vec<String>) {
     }
 }
 
-fn collect_expr_variables_inner(expr: &Expr, vars: &mut Vec<String>) {
-    let mut add_var = |name: &String| {
-        if !vars.contains(name) {
-            vars.push(name.clone());
-        }
-    };
-
-    match expr {
-        Expr::Variable(name) => add_var(name),
-        Expr::Property(base, _) => collect_expr_variables_inner(base, vars),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_variables_inner(left, vars);
-            collect_expr_variables_inner(right, vars);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsUnique(e) => collect_expr_variables_inner(e, vars),
-        Expr::FunctionCall { args, .. } => {
-            for a in args {
-                collect_expr_variables_inner(a, vars);
-            }
-        }
-        Expr::List(items) => {
-            for item in items {
-                collect_expr_variables_inner(item, vars);
-            }
-        }
-        Expr::In { expr: e, list } => {
-            collect_expr_variables_inner(e, vars);
-            collect_expr_variables_inner(list, vars);
-        }
-        Expr::Case {
-            expr: case_expr,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(e) = case_expr {
-                collect_expr_variables_inner(e, vars);
-            }
-            for (w, t) in when_then {
-                collect_expr_variables_inner(w, vars);
-                collect_expr_variables_inner(t, vars);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_variables_inner(e, vars);
-            }
-        }
-        Expr::Map(entries) => {
-            for (_, v) in entries {
-                collect_expr_variables_inner(v, vars);
-            }
-        }
-        Expr::LabelCheck { expr, .. } => collect_expr_variables_inner(expr, vars),
-        Expr::ArrayIndex { array, index } => {
-            collect_expr_variables_inner(array, vars);
-            collect_expr_variables_inner(index, vars);
-        }
-        Expr::ArraySlice { array, start, end } => {
-            collect_expr_variables_inner(array, vars);
-            if let Some(s) = start {
-                collect_expr_variables_inner(s, vars);
-            }
-            if let Some(e) = end {
-                collect_expr_variables_inner(e, vars);
-            }
-        }
-        // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-        // they introduce local variable bindings not in outer scope.
-        _ => {}
-    }
-}
-
 /// Rewrite ORDER BY expressions to resolve projection aliases back to their source expressions.
 ///
 /// Example: `RETURN r AS rel ORDER BY rel.id` becomes `ORDER BY r.id` so Sort can run
 /// before the final RETURN projection without losing alias semantics.
+///
+/// `aliases` is keyed by [`Expr::column_name`], which for an alias is the alias.
+///
+/// A loop body is entered too. Where a loop variable takes over a name that the
+/// alias or its source reads, the part is left as written.
 fn rewrite_order_by_expr_with_aliases(expr: &Expr, aliases: &HashMap<String, Expr>) -> Expr {
-    let repr = expr.to_string_repr();
-    if let Some(rewritten) = aliases.get(&repr) {
-        return rewritten.clone();
-    }
-
-    match expr {
-        Expr::Variable(name) => aliases.get(name).cloned().unwrap_or_else(|| expr.clone()),
-        Expr::Property(base, prop) => Expr::Property(
-            Box::new(rewrite_order_by_expr_with_aliases(base, aliases)),
-            prop.clone(),
-        ),
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(rewrite_order_by_expr_with_aliases(left, aliases)),
-            op: *op,
-            right: Box::new(rewrite_order_by_expr_with_aliases(right, aliases)),
-        },
-        Expr::UnaryOp { op, expr: inner } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(rewrite_order_by_expr_with_aliases(inner, aliases)),
-        },
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct,
-            window_spec,
-        } => Expr::FunctionCall {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| rewrite_order_by_expr_with_aliases(a, aliases))
-                .collect(),
-            distinct: *distinct,
-            window_spec: window_spec.clone(),
-        },
-        Expr::List(items) => Expr::List(
-            items
-                .iter()
-                .map(|item| rewrite_order_by_expr_with_aliases(item, aliases))
-                .collect(),
-        ),
-        Expr::Map(entries) => Expr::Map(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), rewrite_order_by_expr_with_aliases(v, aliases)))
-                .collect(),
-        ),
-        Expr::Case {
-            expr: case_expr,
-            when_then,
-            else_expr,
-        } => Expr::Case {
-            expr: case_expr
-                .as_ref()
-                .map(|e| Box::new(rewrite_order_by_expr_with_aliases(e, aliases))),
-            when_then: when_then
-                .iter()
-                .map(|(w, t)| {
-                    (
-                        rewrite_order_by_expr_with_aliases(w, aliases),
-                        rewrite_order_by_expr_with_aliases(t, aliases),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|e| Box::new(rewrite_order_by_expr_with_aliases(e, aliases))),
-        },
-        // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-        // they introduce local variable bindings that could shadow aliases.
-        _ => expr.clone(),
-    }
+    windows::rewrite_with_bound(expr.clone(), &[], &|part, bound| {
+        let named = aliases
+            .get(&part.column_name())
+            .filter(|source| !may_read(part, bound) && !may_read(source, bound))
+            .cloned();
+        // A window that is no column itself is computed below the projection,
+        // so its aliases are resolved where it is planned (`ClauseWindows`).
+        named.or_else(|| windows::is_window(part).then(|| part.clone()))
+    })
 }
 
-/// Validate function call argument types.
+/// What an `ORDER BY` after a projection may call each output column: its alias,
+/// or the projected expression.
+///
+/// An expression is not such a name when another projection gives a variable it
+/// reads a new meaning. After `WITH b AS a, a.uid AS x`, `ORDER BY a.uid` is the
+/// `uid` of what is now `a`, not `x`.
+fn order_by_columns(
+    projected: &[(Expr, Option<String>)],
+    output_names: &[String],
+) -> HashMap<String, Expr> {
+    let rebound_by_another = |at: usize, expr: &Expr| {
+        let reads = expr.free_variables().names;
+        projected.iter().enumerate().any(|(i, (source, alias))| {
+            i != at
+                && alias.as_ref().is_some_and(|a| {
+                    reads.contains(a) && !matches!(source, Expr::Variable(v) if v == a)
+                })
+        })
+    };
+    let mut columns = HashMap::new();
+    for (i, ((expr, _), out)) in projected.iter().zip(output_names).enumerate() {
+        if !rebound_by_another(i, expr) {
+            columns.insert(expr.column_name(), Expr::Variable(out.clone()));
+        }
+    }
+    // An alias names its column even where it spells another projection's
+    // expression, so aliases are entered last.
+    for ((_, alias), out) in projected.iter().zip(output_names) {
+        if let Some(a) = alias {
+            columns.insert(a.clone(), Expr::Variable(out.clone()));
+        }
+    }
+    columns
+}
+
+/// Rewrites `ORDER BY` items to read the output columns of a projection.
+///
+/// `projected` holds each projection's source expression and alias, and
+/// `output_names` the column each one produces, index for index. An item (or a
+/// sub-expression of it) that names an alias or repeats a projected expression
+/// becomes a reference to that projection's output column; anything else is
+/// left as written.
+///
+/// This is how a sort is planned *above* a `DISTINCT`: the deduplication is a
+/// hash aggregate, which emits groups in no promised order (a spilling one
+/// re-sorts them by group key), so the sort must run on its output, where only
+/// the projected columns exist.
+fn order_by_over_projection_output(
+    order_by: &[SortItem],
+    projected: &[(Expr, Option<String>)],
+    output_names: &[String],
+) -> Vec<SortItem> {
+    let columns = order_by_columns(projected, output_names);
+    order_by
+        .iter()
+        .map(|item| SortItem {
+            expr: rewrite_order_by_expr_with_aliases(&item.expr, &columns),
+            ascending: item.ascending,
+        })
+        .collect()
+}
+
+/// Validate function call argument count and types.
 /// Returns error if type constraints are violated.
 fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableInfo]) -> Result<()> {
+    super::functions::check_call(name, args)?;
     let name_lower = name.to_lowercase();
 
     // labels() requires Node
@@ -724,7 +407,7 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
         && info.var_type == VariableType::Path
     {
         return Err(anyhow!(
-            "SyntaxError: InvalidArgumentType - size() requires a string, list, or map argument"
+            "SyntaxError: InvalidArgumentType - size() requires a string or a list argument"
         ));
     }
 
@@ -746,20 +429,6 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
     Ok(())
 }
 
-/// Whether `expr` is a number, string, list or map literal, which openCypher
-/// rejects at compile time as an operand of `AND`/`OR`/`XOR`/`NOT` (TCK
-/// Boolean1-4).
-pub(crate) fn is_non_boolean_literal(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal(CypherLiteral::Integer(_))
-            | Expr::Literal(CypherLiteral::Float(_))
-            | Expr::Literal(CypherLiteral::String(_))
-            | Expr::List(_)
-            | Expr::Map(_)
-    )
-}
-
 /// Validate boolean expressions (AND/OR/NOT require boolean arguments).
 fn validate_boolean_expression(expr: &Expr) -> Result<()> {
     // Check AND/OR/XOR operands and NOT operand for non-boolean literals
@@ -768,7 +437,7 @@ fn validate_boolean_expression(expr: &Expr) -> Result<()> {
     {
         let op_name = format!("{op:?}").to_uppercase();
         for operand in [left.as_ref(), right.as_ref()] {
-            if is_non_boolean_literal(operand) {
+            if node::is_non_boolean_literal(operand) {
                 return Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - {} requires boolean arguments",
                     op_name
@@ -780,7 +449,7 @@ fn validate_boolean_expression(expr: &Expr) -> Result<()> {
         op: uni_cypher::ast::UnaryOp::Not,
         expr: inner,
     } = expr
-        && is_non_boolean_literal(inner)
+        && node::is_non_boolean_literal(inner)
     {
         return Err(anyhow!(
             "SyntaxError: InvalidArgumentType - NOT requires a boolean argument"
@@ -809,189 +478,26 @@ fn validate_expression_variables(expr: &Expr, vars_in_scope: &[VariableInfo]) ->
     Ok(())
 }
 
-/// Check if a function name (lowercase) is an aggregate function.
+/// Whether `name`, in any case, is an aggregate of the statement being planned.
 fn is_aggregate_function_name(name: &str) -> bool {
-    matches!(
-        name.to_lowercase().as_str(),
-        "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "collect"
-            | "stdev"
-            | "stddev"
-            | "stdevp"
-            | "stddevp"
-            | "variance"
-            | "variancep"
-            | "percentiledisc"
-            | "percentilecont"
-            | "btic_min"
-            | "btic_max"
-            | "btic_span_agg"
-            | "btic_count_at"
-    ) || uni_cypher::is_known_plugin_aggregate(name)
+    super::functions::is_aggregate(name) || is_plugin_aggregate(name)
 }
 
-/// Returns true if the expression is a window function (FunctionCall with window_spec).
-/// Whether `expr` is or contains a window function (`f(...) OVER (...)`).
-fn contains_window_function(expr: &Expr) -> bool {
-    let mut found = Vec::new();
-    QueryPlanner::collect_window_functions(expr, &mut found);
-    !found.is_empty()
+/// Whether a call to `name` is a plugin aggregate for the statement being
+/// planned: resolved in the session registry in scope, then the instance
+/// registry (installed for planning by
+/// [`crate::query::df_udfs_plugin::with_planning_instance`] when the
+/// entry point did not).
+fn is_plugin_aggregate(name: &str) -> bool {
+    crate::query::df_udfs_plugin::is_plugin_aggregate(None, name)
 }
 
-/// Apply `f` to every expression a window function reads: its arguments and
-/// its PARTITION BY and ORDER BY expressions. Other expressions are unchanged.
-fn map_window_parts(expr: &Expr, f: &dyn Fn(&Expr) -> Expr) -> Expr {
-    let Expr::FunctionCall {
-        name,
-        args,
-        distinct,
-        window_spec: Some(spec),
-    } = expr
-    else {
-        return expr.clone();
-    };
-    Expr::FunctionCall {
-        name: name.clone(),
-        args: args.iter().map(f).collect(),
-        distinct: *distinct,
-        window_spec: Some(WindowSpec {
-            partition_by: spec.partition_by.iter().map(f).collect(),
-            order_by: spec
-                .order_by
-                .iter()
-                .map(|item| SortItem {
-                    expr: f(&item.expr),
-                    ascending: item.ascending,
-                })
-                .collect(),
-        }),
-    }
-}
-
-/// The aggregates the window functions in `expr` read (`count(*)` in
-/// `sum(count(*)) OVER ()`), which a grouping below the window computes.
-fn window_inner_aggregates(expr: &Expr) -> Vec<Expr> {
-    let mut windows = Vec::new();
-    QueryPlanner::collect_window_functions(expr, &mut windows);
-    let mut out: Vec<Expr> = Vec::new();
-    for window in &windows {
-        let Expr::FunctionCall {
-            args,
-            window_spec: Some(spec),
-            ..
-        } = window
-        else {
-            continue;
-        };
-        let parts = args
-            .iter()
-            .chain(&spec.partition_by)
-            .chain(spec.order_by.iter().map(|item| &item.expr));
-        for part in parts {
-            for agg in extract_inner_aggregates(part) {
-                if !out
-                    .iter()
-                    .any(|e| e.to_string_repr() == agg.to_string_repr())
-                {
-                    out.push(agg);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// `expr` with every sub-expression equal to a grouping key replaced by the
-/// key's output column, as the Aggregate node names it.
-fn replace_group_keys_with_columns(expr: &Expr, keys: &HashSet<String>) -> Expr {
-    let repr = expr.to_string_repr();
-    if keys.contains(&repr) {
-        return Expr::Variable(repr);
-    }
-    expr.clone()
-        .map_children_in_scope(&mut |child| replace_group_keys_with_columns(&child, keys))
-}
-
-/// The window functions of one WITH clause, as a Window node computes them and
-/// as the projection above it reads them back.
-struct WithWindows {
-    /// `(original repr, expression the Window node evaluates)`.
-    windows: Vec<(String, Expr)>,
-}
-
-impl WithWindows {
-    /// `group_by` is the clause's grouping keys when it aggregates: the window
-    /// then runs over the grouped rows, so its aggregates and keys are read
-    /// as the Aggregate node's output columns.
-    fn new(window_exprs: &[Expr], group_by: Option<&Vec<Expr>>) -> Self {
-        let keys: Option<HashSet<String>> =
-            group_by.map(|keys| keys.iter().map(|k| k.to_string_repr()).collect());
-        let windows = window_exprs
-            .iter()
-            .map(|w| {
-                let planned = match &keys {
-                    Some(keys) => map_window_parts(w, &|part| {
-                        replace_group_keys_with_columns(
-                            &replace_aggregates_with_columns(part),
-                            keys,
-                        )
-                    }),
-                    None => w.clone(),
-                };
-                (
-                    w.to_string_repr(),
-                    QueryPlanner::transform_window_expr_properties(planned),
-                )
-            })
-            .collect();
-        Self { windows }
-    }
-
-    /// The Window node's expressions, or `None` when there are no windows.
-    fn plan_exprs(&self) -> Option<Vec<Expr>> {
-        (!self.windows.is_empty()).then(|| self.windows.iter().map(|(_, e)| e.clone()).collect())
-    }
-
-    /// The output column names of the windows, in order.
-    fn columns(&self) -> impl Iterator<Item = String> + '_ {
-        self.windows.iter().map(|(_, e)| e.to_string_repr())
-    }
-
-    /// `expr` with each window function replaced by a reference to its column.
-    fn replace(&self, expr: &Expr) -> Expr {
-        if self.windows.is_empty() {
-            return expr.clone();
-        }
-        if is_window_function(expr) {
-            let repr = expr.to_string_repr();
-            if let Some((_, planned)) = self.windows.iter().find(|(r, _)| *r == repr) {
-                return Expr::Variable(planned.to_string_repr());
-            }
-        }
-        expr.clone().map_children(&mut |child| self.replace(&child))
-    }
-}
-
-fn is_window_function(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::FunctionCall {
-            window_spec: Some(_),
-            ..
-        }
-    )
-}
-
-/// Returns true when `expr` reports `is_aggregate()` but is NOT itself a bare
-/// aggregate FunctionCall (or CountSubquery/CollectSubquery). In other words,
+/// Returns true when `expr` reports `is_aggregate(..)` but is NOT itself a bare
+/// aggregate FunctionCall. In other words,
 /// the aggregate lives *inside* a wrapper expression (e.g. a ListComprehension,
 /// size() call, BinaryOp, etc.).
 fn is_compound_aggregate(expr: &Expr) -> bool {
-    if !expr.is_aggregate() {
+    if !expr.is_aggregate(&is_plugin_aggregate) {
         return false;
     }
     match expr {
@@ -1033,9 +539,7 @@ fn extract_inner_aggregates_rec(expr: &Expr, out: &mut Vec<Expr>) {
         } if window_spec.is_none() && is_aggregate_function_name(name) => {
             out.push(expr.clone());
         }
-        // Subquery aggregates count as aggregates at this node. `for_each_child`
-        // never descends into them, so they must be collected here or not at all.
-        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => out.push(expr.clone()),
+        // `COUNT { .. }` is no aggregate: it is evaluated for each group.
         other => other.for_each_child_in_scope(&mut |child| {
             extract_inner_aggregates_rec(child, out);
         }),
@@ -1043,7 +547,7 @@ fn extract_inner_aggregates_rec(expr: &Expr, out: &mut Vec<Expr>) {
 }
 
 /// Return a copy of `expr` with every inner aggregate FunctionCall replaced by
-/// `Expr::Variable(aggregate_column_name(agg))`.
+/// `Expr::Variable(agg.column_name())`.
 ///
 /// For `ListComprehension`/`Quantifier`/`Reduce`, only the `list` field is
 /// rewritten (the body references the loop variable, not outer-scope columns).
@@ -1054,12 +558,7 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
         Expr::FunctionCall {
             name, window_spec, ..
         } if window_spec.is_none() && is_aggregate_function_name(name) => {
-            Expr::Variable(aggregate_column_name(expr))
-        }
-        // Subquery aggregates likewise. `map_children` never descends into
-        // them, so they must be rewritten here or not at all.
-        Expr::CountSubquery(_) | Expr::CollectSubquery(_) => {
-            Expr::Variable(aggregate_column_name(expr))
+            Expr::Variable(expr.column_name())
         }
         // Everything else rewrites its in-scope children. The scoped map leaves
         // comprehension bodies alone — they reference the loop variable, not a
@@ -1070,9 +569,48 @@ fn replace_aggregates_with_columns(expr: &Expr) -> Expr {
     }
 }
 
+/// `expr` over the output of an `Aggregate` grouped by `keys`.
+///
+/// Its grouping keys and its aggregates are read from their columns. A variable
+/// and its property are left, as they have the name their column has, and so is
+/// a constant.
+fn over_groups(expr: &Expr, keys: &[Expr]) -> Expr {
+    let over_keys = windows::rewrite_with_bound(expr.clone(), &[], &|part, bound| {
+        let is_constant = matches!(part, Expr::Literal(_) | Expr::Parameter(_));
+        // The arguments of an aggregate are read below the grouping.
+        let is_aggregate = matches!(
+            part,
+            Expr::FunctionCall { name, window_spec: None, .. } if is_aggregate_function_name(name)
+        );
+        if part.is_named_column() || is_constant || is_aggregate {
+            return Some(part.clone());
+        }
+        let is_key = keys.iter().any(|key| key.is_same(part));
+        (is_key && !may_read(part, bound)).then(|| Expr::Variable(part.column_name()))
+    });
+    replace_aggregates_with_columns(&over_keys)
+}
+
+/// `expr` with each property that is one of `keys` read from its column.
+///
+/// The rows of a grouping hold the column `n.g` and no `n`: a sort that took it
+/// for a property of a map looked for the map.
+fn property_keys_as_columns(expr: Expr, keys: &[Expr]) -> Expr {
+    windows::rewrite_with_bound(expr, &[], &|part, bound| {
+        (matches!(part, Expr::Property(..))
+            && part.is_named_column()
+            && keys.iter().any(|key| key.is_same(part))
+            && !may_read(part, bound))
+        .then(|| Expr::Variable(part.column_name()))
+    })
+}
+
 /// Check if an expression contains any aggregate function (recursively).
 fn contains_aggregate_recursive(expr: &Expr) -> bool {
-    if matches!(expr, Expr::FunctionCall { name, .. } if is_aggregate_function_name(name)) {
+    if matches!(
+        expr,
+        Expr::FunctionCall { name, window_spec: None, .. } if is_aggregate_function_name(name)
+    ) {
         return true;
     }
     // `for_each_child_in_scope`, not `for_each_child`: an aggregate inside a
@@ -1088,6 +626,26 @@ fn contains_aggregate_recursive(expr: &Expr) -> bool {
         }
     });
     found
+}
+
+/// Whether the built-in `name` answers differently for the same arguments.
+fn is_unrepeatable_builtin(name: &str) -> bool {
+    ["rand", "random", "randomuuid", "timestamp"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether every function `expr` calls is a built-in that is a function of its
+/// arguments. A dotted name is a plugin's or a temporal one, which may not be.
+fn is_repeatable(expr: &Expr) -> bool {
+    if let Expr::FunctionCall { name, .. } = expr
+        && (name.contains('.') || is_unrepeatable_builtin(name))
+    {
+        return false;
+    }
+    let mut all = true;
+    expr.for_each_child(&mut |child| all = all && is_repeatable(child));
+    all
 }
 
 /// Check if an expression contains a non-deterministic function (e.g. rand()).
@@ -1108,7 +666,7 @@ fn collect_aggregate_reprs(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
         // An aggregate contributes its own repr; its arguments are grouped over.
         Expr::FunctionCall { name, .. } if is_aggregate_function_name(name) => {
-            out.insert(expr.to_string_repr());
+            out.insert(expr.column_name());
         }
         other => other.for_each_child_in_scope(&mut |child| {
             collect_aggregate_reprs(child, out);
@@ -1125,19 +683,31 @@ enum NonAggregateRef {
     },
 }
 
-fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
+/// Collects the variables and properties `expr` reads outside its aggregates.
+///
+/// `keys` holds the column names of the grouping keys. A property of a computed
+/// value, `reduce(..).g`, is a reference only when it is a key: otherwise what
+/// the value itself reads counts.
+fn collect_non_aggregate_refs(expr: &Expr, keys: &HashSet<String>, out: &mut Vec<NonAggregateRef>) {
+    fn is_of_variable(expr: &Expr) -> bool {
+        match expr {
+            Expr::Variable(_) => true,
+            Expr::Property(base, _) => is_of_variable(base),
+            _ => false,
+        }
+    }
     match expr {
         // An aggregate's arguments are grouped over — they are not group keys.
         Expr::FunctionCall { name, .. } if is_aggregate_function_name(name) => {}
         Expr::Variable(v) => out.push(NonAggregateRef::Var(v.clone())),
         // A property reference is itself a key; do not descend into its base.
-        Expr::Property(base, _) => {
+        Expr::Property(base, _) if is_of_variable(base) || keys.contains(&expr.column_name()) => {
             let base_var = match base.as_ref() {
                 Expr::Variable(v) => Some(v.clone()),
                 _ => None,
             };
             out.push(NonAggregateRef::Property {
-                repr: expr.to_string_repr(),
+                repr: expr.column_name(),
                 base_var,
             });
         }
@@ -1147,18 +717,24 @@ fn collect_non_aggregate_refs(expr: &Expr, out: &mut Vec<NonAggregateRef>) {
         // yielded group keys — which is why `RETURN n{.name, c: count(*)}`
         // planned without `n.name` in the grouping and failed on its schema.
         other => other.for_each_child_in_scope(&mut |child| {
-            collect_non_aggregate_refs(child, out);
+            collect_non_aggregate_refs(child, keys, out);
         }),
     }
 }
 
 /// Validate compound aggregate expressions: non-aggregate refs must be
 /// individually present in the group_by as simple variables or properties.
-fn validate_compound_aggregates(compound_agg_exprs: &[Expr], group_by: &[Expr]) -> Result<()> {
-    let group_by_reprs: HashSet<String> = group_by.iter().map(|e| e.to_string_repr()).collect();
+///
+/// `scope` holds the variables bound before the clause.
+fn validate_compound_aggregates(
+    compound_agg_exprs: &[Expr],
+    group_by: &[Expr],
+    scope: &[VariableInfo],
+) -> Result<()> {
+    let group_by_reprs: HashSet<String> = group_by.iter().map(Expr::column_name).collect();
     for expr in compound_agg_exprs {
         let mut refs = Vec::new();
-        collect_non_aggregate_refs(expr, &mut refs);
+        collect_non_aggregate_refs(expr, &group_by_reprs, &mut refs);
         for r in &refs {
             let is_covered = match r {
                 NonAggregateRef::Var(v) => group_by_reprs.contains(v),
@@ -1170,8 +746,172 @@ fn validate_compound_aggregates(compound_agg_exprs: &[Expr], group_by: &[Expr]) 
                 ));
             }
         }
+        refuse_ungrouped_reads(expr, &group_by_reprs, scope)?;
     }
     Ok(())
+}
+
+/// Refuses an expression that aggregates when a part of it that has names of its
+/// own reads a name from outside which a group has no single value of.
+///
+/// # Errors
+///
+/// A `SyntaxError: AmbiguousAggregationExpression`; see [`ungrouped_read`].
+fn refuse_ungrouped_reads(
+    expr: &Expr,
+    readable: &HashSet<String>,
+    scope: &[VariableInfo],
+) -> Result<()> {
+    match ungrouped_read(expr, &[], false, readable, scope) {
+        None => Ok(()),
+        Some(name) => Err(anyhow!(
+            "SyntaxError: AmbiguousAggregationExpression - an expression with an aggregate reads \
+             `{name}` in a loop body, subquery or pattern comprehension, but it is not a grouping \
+             key; compute what depends on it in a WITH before"
+        )),
+    }
+}
+
+/// The first name that a loop body, a subquery or a pattern comprehension of
+/// `expr` reads and that is neither in `readable` nor bound around it.
+///
+/// `readable` holds the column names of the grouping keys and, in an `ORDER BY`,
+/// the aliases, and `bound` the loop and pattern variables around `expr`. Unless
+/// `in_body` is set, what `expr` reads outside of those parts is left to
+/// [`collect_non_aggregate_refs`]. The arguments of an aggregate
+/// are read below the grouping.
+///
+/// A subquery must have the variable itself: the column of `n.g` does not tell
+/// it which `n` it is about.
+fn ungrouped_read(
+    expr: &Expr,
+    bound: &[&str],
+    in_body: bool,
+    readable: &HashSet<String>,
+    scope: &[VariableInfo],
+) -> Option<String> {
+    let is_known = |name: &str| bound.contains(&name) || readable.contains(name);
+    let here = |part: &Expr| ungrouped_read(part, bound, in_body, readable, scope);
+    let within = |names: &[&str], parts: &[&Expr]| {
+        let bound = [bound, names].concat();
+        parts
+            .iter()
+            .find_map(|part| ungrouped_read(part, &bound, true, readable, scope))
+    };
+    // A pattern binds a name that is not in scope.
+    let first_unknown = |names: &HashSet<String>| {
+        names
+            .iter()
+            .filter(|name| is_var_in_scope(scope, name) && !is_known(name))
+            .min()
+            .cloned()
+    };
+    match expr {
+        Expr::Variable(name) => return (in_body && !is_known(name)).then(|| name.clone()),
+        // `ClauseWindows` judges what a window reads.
+        Expr::FunctionCall {
+            name, window_spec, ..
+        } if window_spec.is_some() || is_aggregate_function_name(name) => return None,
+        // A grouping key is read from its column.
+        _ if readable.contains(&expr.column_name()) && !may_read(expr, bound) => return None,
+        _ => {}
+    }
+    match expr {
+        Expr::ListComprehension {
+            variable,
+            list,
+            where_clause,
+            map_expr,
+        } => here(list).or_else(|| {
+            let parts: Vec<&Expr> = where_clause
+                .iter()
+                .chain([map_expr])
+                .map(|part| &**part)
+                .collect();
+            within(&[variable], &parts)
+        }),
+        Expr::Quantifier {
+            variable,
+            list,
+            predicate,
+            ..
+        } => here(list).or_else(|| within(&[variable], &[predicate])),
+        Expr::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            expr,
+        } => here(init)
+            .or_else(|| here(list))
+            .or_else(|| within(&[accumulator, variable], &[expr])),
+        Expr::Exists { query, .. } | Expr::CountSubquery(query) | Expr::CollectSubquery(query) => {
+            first_unknown(Mentions::of_query(query).names())
+        }
+        Expr::PatternComprehension {
+            path_variable,
+            pattern,
+            where_clause,
+            map_expr,
+        } => {
+            let reads = PatternReads::of(pattern);
+            first_unknown(&reads.variables).or_else(|| {
+                let names: Vec<&str> = reads
+                    .variables
+                    .iter()
+                    .chain(path_variable)
+                    .map(String::as_str)
+                    .collect();
+                let parts: Vec<&Expr> = reads
+                    .expressions
+                    .iter()
+                    .chain(where_clause.as_deref())
+                    .chain([&**map_expr])
+                    .collect();
+                within(&names, &parts)
+            })
+        }
+        other => {
+            let mut found = None;
+            if let Expr::MapProjection { items, .. } = other {
+                found = items.iter().find_map(|item| match item {
+                    MapProjectionItem::Variable(name) if !is_known(name) => Some(name.clone()),
+                    _ => None,
+                });
+            }
+            other.for_each_child(&mut |child| {
+                if found.is_none() {
+                    found = here(child);
+                }
+            });
+            found
+        }
+    }
+}
+
+/// Refuses an `ORDER BY` item of a clause that aggregates when it reads anything
+/// but the clause's aliases, its grouping keys and aggregates.
+///
+/// The item sorts the groups, and `keys` holds the expressions they are formed
+/// by. `scope` holds the variables bound before the clause.
+///
+/// # Errors
+///
+/// A `SyntaxError: UndefinedVariable` naming what the groups do not have.
+fn validate_order_by_over_groups(
+    expr: &Expr,
+    projected_aliases: &HashSet<String>,
+    keys: &[Expr],
+    scope: &[VariableInfo],
+) -> Result<()> {
+    let mut readable = projected_aliases.clone();
+    readable.extend(keys.iter().map(Expr::column_name));
+    match ungrouped_read(expr, &[], true, &readable, scope) {
+        None => Ok(()),
+        Some(name) => Err(anyhow!(
+            "SyntaxError: UndefinedVariable - Variable '{name}' not defined"
+        )),
+    }
 }
 
 fn validate_with_order_by_aggregate_item(
@@ -1179,6 +919,8 @@ fn validate_with_order_by_aggregate_item(
     projected_aggregate_reprs: &HashSet<String>,
     projected_simple_reprs: &HashSet<String>,
     projected_aliases: &HashSet<String>,
+    keys: &[Expr],
+    scope: &[VariableInfo],
 ) -> Result<()> {
     let mut aggregate_reprs = HashSet::new();
     collect_aggregate_reprs(expr, &mut aggregate_reprs);
@@ -1192,10 +934,19 @@ fn validate_with_order_by_aggregate_item(
     }
 
     let mut refs = Vec::new();
-    collect_non_aggregate_refs(expr, &mut refs);
+    collect_non_aggregate_refs(expr, projected_simple_reprs, &mut refs);
     refs.retain(|r| match r {
         NonAggregateRef::Var(v) => !projected_aliases.contains(v),
-        NonAggregateRef::Property { repr, .. } => !projected_simple_reprs.contains(repr),
+        // A property of a variable that the groups have is known too.
+        NonAggregateRef::Property { repr, base_var } => {
+            !projected_simple_reprs.contains(repr)
+                && !base_var.as_ref().is_some_and(|base| {
+                    projected_aliases.contains(base)
+                        || keys
+                            .iter()
+                            .any(|key| matches!(key, Expr::Variable(name) if name == base))
+                })
+        }
     });
 
     let mut dedup = HashSet::new();
@@ -1228,7 +979,9 @@ fn validate_with_order_by_aggregate_item(
         };
     }
 
-    Ok(())
+    let mut readable = projected_aliases.clone();
+    readable.extend(keys.iter().map(Expr::column_name));
+    refuse_ungrouped_reads(expr, &readable, scope)
 }
 
 /// Validate that no aggregation functions appear in WHERE clause.
@@ -1238,7 +991,38 @@ fn validate_no_aggregation_in_where(predicate: &Expr) -> Result<()> {
             "SyntaxError: InvalidAggregation - Aggregation functions not allowed in WHERE"
         ));
     }
-    Ok(())
+    reject_distinct_on_scalar_functions(predicate)
+}
+
+/// Refuses `f(DISTINCT x)` anywhere in `expr` when `f` is not an aggregate.
+///
+/// DISTINCT selects the distinct values an aggregate folds; a scalar function
+/// sees one row and has nothing to deduplicate, so openCypher allows it on
+/// aggregates only. It used to be accepted and ignored. Aggregates are judged
+/// by name (built-in, BTIC and registered plugin aggregates), so an aggregate
+/// used as a window function keeps DISTINCT. Locy FOLD aggregates are not
+/// planned through here.
+fn reject_distinct_on_scalar_functions(expr: &Expr) -> Result<()> {
+    if let Expr::FunctionCall {
+        name,
+        distinct: true,
+        ..
+    } = expr
+        && !is_aggregate_function_name(name)
+    {
+        return Err(anyhow!(
+            "SyntaxError: InvalidArgument - DISTINCT applies to aggregate functions only, and \
+             `{name}` is not one; remove DISTINCT, or aggregate first (for example \
+             `{name}(x)` over `collect(DISTINCT x)`)"
+        ));
+    }
+    let mut found = Ok(());
+    expr.for_each_child(&mut |child| {
+        if found.is_ok() {
+            found = reject_distinct_on_scalar_functions(child);
+        }
+    });
+    found
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1247,19 +1031,27 @@ enum ConstNumber {
     Float(f64),
 }
 
-impl ConstNumber {
-    fn to_f64(self) -> f64 {
-        match self {
-            Self::Int(v) => v as f64,
-            Self::Float(v) => v,
+impl From<ConstNumber> for uni_common::Value {
+    fn from(number: ConstNumber) -> Self {
+        match number {
+            ConstNumber::Int(v) => Self::Int(v),
+            ConstNumber::Float(v) => Self::Float(v),
         }
     }
 }
 
-fn eval_const_numeric_expr(
-    expr: &Expr,
-    params: &HashMap<String, uni_common::Value>,
-) -> Result<ConstNumber> {
+/// The number an operator or function answers for constant operands.
+fn const_number(value: uni_common::Value) -> Result<ConstNumber> {
+    match value {
+        uni_common::Value::Int(v) => Ok(ConstNumber::Int(v)),
+        uni_common::Value::Float(v) => Ok(ConstNumber::Float(v)),
+        other => Err(anyhow!(
+            "SyntaxError: InvalidArgumentType - expected a number, got {other:?}"
+        )),
+    }
+}
+
+fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<ConstNumber> {
     match expr {
         Expr::Literal(CypherLiteral::Integer(n)) => Ok(ConstNumber::Int(*n)),
         Expr::Literal(CypherLiteral::Float(f)) => Ok(ConstNumber::Float(*f)),
@@ -1275,39 +1067,33 @@ fn eval_const_numeric_expr(
                 name,
                 other
             )),
-            None => Err(anyhow!(
-                "SyntaxError: InvalidArgumentType - expression is not a constant integer expression"
-            )),
+            // A parameter the caller did not supply is a missing parameter,
+            // not a malformed expression: openCypher's `ParameterMissing`.
+            None => Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![name.to_string()],
+            })),
         },
         Expr::UnaryOp {
             op: uni_cypher::ast::UnaryOp::Neg,
             expr,
-        } => match eval_const_numeric_expr(expr, params)? {
-            ConstNumber::Int(v) => Ok(ConstNumber::Int(-v)),
-            ConstNumber::Float(v) => Ok(ConstNumber::Float(-v)),
-        },
+        } => const_number(crate::query::expr_eval::eval_unary_op(
+            &uni_cypher::ast::UnaryOp::Neg,
+            &eval_const_numeric_expr(expr, params)?.into(),
+        )?),
         Expr::BinaryOp { left, op, right } => {
             let l = eval_const_numeric_expr(left, params)?;
             let r = eval_const_numeric_expr(right, params)?;
             match op {
-                BinaryOp::Add => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a + b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() + r.to_f64())),
-                },
-                BinaryOp::Sub => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a - b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() - r.to_f64())),
-                },
-                BinaryOp::Mul => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a * b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() * r.to_f64())),
-                },
-                BinaryOp::Div => Ok(ConstNumber::Float(l.to_f64() / r.to_f64())),
-                BinaryOp::Mod => match (l, r) {
-                    (ConstNumber::Int(a), ConstNumber::Int(b)) => Ok(ConstNumber::Int(a % b)),
-                    _ => Ok(ConstNumber::Float(l.to_f64() % r.to_f64())),
-                },
-                BinaryOp::Pow => Ok(ConstNumber::Float(l.to_f64().powf(r.to_f64()))),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::Pow => const_number(crate::query::expr_eval::eval_binary_op(
+                    &l.into(),
+                    op,
+                    &r.into(),
+                )?),
                 _ => Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - unsupported operator in constant expression"
                 )),
@@ -1327,16 +1113,14 @@ fn eval_const_numeric_expr(
                         ConstNumber::Float(v) => Ok(ConstNumber::Int(v.trunc() as i64)),
                     }
                 }
-                "ceil" if args.len() == 1 => Ok(ConstNumber::Float(
-                    eval_const_numeric_expr(&args[0], params)?.to_f64().ceil(),
-                )),
-                "floor" if args.len() == 1 => Ok(ConstNumber::Float(
-                    eval_const_numeric_expr(&args[0], params)?.to_f64().floor(),
-                )),
-                "abs" if args.len() == 1 => match eval_const_numeric_expr(&args[0], params)? {
-                    ConstNumber::Int(v) => Ok(ConstNumber::Int(v.abs())),
-                    ConstNumber::Float(v) => Ok(ConstNumber::Float(v.abs())),
-                },
+                "ceil" | "floor" | "abs" if args.len() == 1 => {
+                    let arg = eval_const_numeric_expr(&args[0], params)?.into();
+                    const_number(crate::query::expr_eval::eval_scalar_function(
+                        name,
+                        &[arg],
+                        None,
+                    )?)
+                }
                 _ => Err(anyhow!(
                     "SyntaxError: InvalidArgumentType - expression is not a constant integer expression"
                 )),
@@ -1353,7 +1137,7 @@ fn eval_const_numeric_expr(
 fn parse_non_negative_integer(
     expr: &Expr,
     clause_name: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
 ) -> Result<Option<usize>> {
     let referenced_vars = collect_expr_variables(expr);
     if !referenced_vars.is_empty() {
@@ -1630,6 +1414,19 @@ fn collect_pattern_labels(pattern: &uni_cypher::ast::Pattern) -> Vec<String> {
     out
 }
 
+/// Every relationship type `pattern` names.
+fn collect_pattern_types(pattern: &Pattern) -> impl Iterator<Item = &String> {
+    pattern
+        .paths
+        .iter()
+        .flat_map(|path| &path.elements)
+        .filter_map(|element| match element {
+            PatternElement::Relationship(r) => Some(&r.types),
+            PatternElement::Node(_) | PatternElement::Parenthesized { .. } => None,
+        })
+        .flatten()
+}
+
 /// Refuse a MERGE pattern whose literal property map uses a reserved name.
 ///
 /// The writer refuses such a property when MERGE creates, but MERGE first
@@ -1737,31 +1534,53 @@ fn validate_merge_clause(merge_clause: &MergeClause, vars_in_scope: &[VariableIn
 
 /// Recursively validate an expression for type errors, undefined variables, etc.
 fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()> {
-    // Validate boolean operators and nested aggregation first
+    // Each of these walks the whole expression, so they run once, here, and
+    // not at every level of `validate_names_and_types`: that took a step per
+    // pair of terms of a long AND, OR or sum.
     validate_boolean_expression(expr)?;
     validate_no_nested_aggregation(expr)?;
+    reject_distinct_on_scalar_functions(expr)?;
+    validate_names_and_types(expr, vars_in_scope)
+}
+
+/// The part of [`validate_expression`] that needs the variables in scope.
+fn validate_names_and_types(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()> {
+    uni_common::statement_limits::check()?;
 
     // Helper to validate multiple expressions
     fn validate_all(exprs: &[Expr], vars: &[VariableInfo]) -> Result<()> {
         for e in exprs {
-            validate_expression(e, vars)?;
+            validate_names_and_types(e, vars)?;
         }
         Ok(())
     }
 
     match expr {
-        Expr::FunctionCall { name, args, .. } => {
+        Expr::FunctionCall {
+            name,
+            args,
+            window_spec,
+            ..
+        } => {
             validate_function_call(name, args, vars_in_scope)?;
-            validate_all(args, vars_in_scope)
+            validate_all(args, vars_in_scope)?;
+            let Some(window) = window_spec else {
+                return Ok(());
+            };
+            validate_all(&window.partition_by, vars_in_scope)?;
+            for item in &window.order_by {
+                validate_names_and_types(&item.expr, vars_in_scope)?;
+            }
+            Ok(())
         }
         Expr::BinaryOp { left, right, .. } => {
-            validate_expression(left, vars_in_scope)?;
-            validate_expression(right, vars_in_scope)
+            validate_names_and_types(left, vars_in_scope)?;
+            validate_names_and_types(right, vars_in_scope)
         }
         Expr::UnaryOp { expr: e, .. }
         | Expr::IsNull(e)
         | Expr::IsNotNull(e)
-        | Expr::IsUnique(e) => validate_expression(e, vars_in_scope),
+        | Expr::IsUnique(e) => validate_names_and_types(e, vars_in_scope),
         Expr::Property(base, prop) => {
             if let Expr::Variable(var_name) = base.as_ref()
                 && let Some(var_info) = find_var_in_scope(vars_in_scope, var_name)
@@ -1801,7 +1620,7 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
                     ));
                 }
             }
-            validate_expression(base, vars_in_scope)
+            validate_names_and_types(base, vars_in_scope)
         }
         Expr::List(items) => validate_all(items, vars_in_scope),
         Expr::Case {
@@ -1810,20 +1629,20 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
             else_expr,
         } => {
             if let Some(e) = case_expr {
-                validate_expression(e, vars_in_scope)?;
+                validate_names_and_types(e, vars_in_scope)?;
             }
             for (w, t) in when_then {
-                validate_expression(w, vars_in_scope)?;
-                validate_expression(t, vars_in_scope)?;
+                validate_names_and_types(w, vars_in_scope)?;
+                validate_names_and_types(t, vars_in_scope)?;
             }
             if let Some(e) = else_expr {
-                validate_expression(e, vars_in_scope)?;
+                validate_names_and_types(e, vars_in_scope)?;
             }
             Ok(())
         }
         Expr::In { expr: e, list } => {
-            validate_expression(e, vars_in_scope)?;
-            validate_expression(list, vars_in_scope)
+            validate_names_and_types(e, vars_in_scope)?;
+            validate_names_and_types(list, vars_in_scope)
         }
         Expr::Exists {
             query,
@@ -2016,18 +1835,17 @@ fn bind_outer_row_in_place(plan: &mut LogicalPlan, outer: &arrow_schema::Schema)
                 v.kind = outer_import_kind(&v.name, outer);
             }
         }
-        LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
-            bind_outer_row_in_place(left, outer);
-            bind_outer_row_in_place(right, outer);
-        }
-        // The input side only: see the function documentation.
+        // The input side only: a nested subquery imports from *its* input
+        // row and is bound by its own operator (see `bind_outer_row`).
         LogicalPlan::Apply { input, .. } | LogicalPlan::SubqueryCall { input, .. } => {
             bind_outer_row_in_place(input, outer);
         }
+        // The input side only: the iteration sub-plan runs against each
+        // iteration's frontier, never against the outer row.
         LogicalPlan::QuantifiedPattern { input, .. } => bind_outer_row_in_place(input, outer),
         other => {
-            if let Some(input) = other.input_mut() {
-                bind_outer_row_in_place(input, outer);
+            for child in other.children_mut() {
+                bind_outer_row_in_place(child, outer);
             }
         }
     }
@@ -2081,6 +1899,19 @@ fn hoist_procedure_arguments(
         projections,
     };
     (projected, rewritten)
+}
+
+/// The `ON MATCH` / `ON CREATE` action of a planned MERGE: `None` when the
+/// clause has none.
+///
+/// An empty list is `None`, never `Some` with no items. The executor gates
+/// work on presence (the pre-`SET` property read of a matched node, the
+/// relationship fast paths), and an always-`Some` action made a plain MERGE
+/// pay for an `ON MATCH SET` it does not have (#367).
+fn merge_set_clause(items: &[SetItem]) -> Option<SetClause> {
+    (!items.is_empty()).then(|| SetClause {
+        items: items.to_vec(),
+    })
 }
 
 /// Logical query plan produced by [`QueryPlanner`].
@@ -2154,6 +1985,16 @@ pub enum LogicalPlan {
     /// set and adds no operator of its own.
     MultiplicityInsensitive {
         input: Box<LogicalPlan>,
+    },
+    /// Removes columns nothing above reads from the rows of `input`.
+    ///
+    /// Put around the operators that multiply rows by `drop_unread_columns`
+    /// when a statement is planned physically; no planner of clauses makes one.
+    /// Changes no row, only what each carries.
+    DropColumns {
+        input: Box<LogicalPlan>,
+        /// What goes.
+        unread: UnreadColumns,
     },
     /// Lookup vertices by ext_id using the main vertices table.
     /// Used when a query references ext_id without specifying a label.
@@ -2321,8 +2162,11 @@ pub enum LogicalPlan {
     },
     Limit {
         input: Box<LogicalPlan>,
-        skip: Option<usize>,
-        fetch: Option<usize>,
+        /// Rows to skip. A [`CountExpr::Param`] only under
+        /// [`ParamBinding::Deferred`]; resolved when the physical plan is built.
+        skip: Option<CountExpr>,
+        /// Rows to keep, resolved like `skip`.
+        fetch: Option<CountExpr>,
     },
     Aggregate {
         input: Box<LogicalPlan>,
@@ -2347,7 +2191,6 @@ pub enum LogicalPlan {
     Apply {
         input: Box<LogicalPlan>,
         subquery: Box<LogicalPlan>,
-        input_filter: Option<Expr>,
     },
     RecursiveCTE {
         cte_name: String,
@@ -2357,11 +2200,27 @@ pub enum LogicalPlan {
     ProcedureCall {
         procedure_name: String,
         arguments: Vec<Expr>,
+        /// What of the call was authorized with the statement. The rest is
+        /// authorized when the call runs ([`crate::authz::Judge::call`]).
+        /// Taken from the AST: an argument may be hoisted or folded later.
+        judged: crate::authz::CallJudged,
         yield_items: Vec<(String, Option<String>)>,
     },
     SubqueryCall {
         input: Box<LogicalPlan>,
         subquery: Box<LogicalPlan>,
+        /// The body as written, for the decorrelation pass
+        /// (`crate::query::decorrelate`), which plans an accepted body once
+        /// as a [`Self::SubqueryJoin`]. `None` where no AST is at hand.
+        source: Option<Box<Query>>,
+    },
+    /// A correlated subquery planned once and joined to its outer rows on
+    /// equality keys, appending one column per output to every outer row.
+    /// Produced by the decorrelation pass, never by the planner directly; see
+    /// [`crate::query::decorrelate`].
+    SubqueryJoin {
+        input: Box<LogicalPlan>,
+        spec: Box<crate::query::decorrelate::SubqueryJoinSpec>,
     },
     /// Top-K nearest neighbours of `query` on `label.property`, from the
     /// vector index. Produced only for `n.property ~= query`.
@@ -2591,14 +2450,11 @@ pub enum LogicalPlan {
         /// Phase B Slice 3: per-evaluation registry of neural classifiers
         /// keyed by model name. Empty for programs without `CREATE MODEL`.
         classifier_registry: Arc<uni_locy::ClassifierRegistry>,
-        /// Phase B follow-up: optional memoization cache. `None` →
-        /// runtime creates a fresh per-query cache; `Some` → shared
-        /// across queries (caller-managed).
-        classifier_cache: Option<Arc<uni_locy::ModelInvocationCache>>,
         /// Phase C B1-B3 follow-up: per-query side-channel store
         /// for per-invocation (raw, calibrated, confidence_band)
-        /// records. Flows alongside `classifier_cache` into
-        /// `LocyProgramExec`.
+        /// records, which EXPLAIN reads. Flows into `LocyProgramExec`.
+        /// (The memoization cache is the model invocations' own, on
+        /// `LocyModelInvoke`.)
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     },
     /// FOLD operator: lattice-join non-key columns per KEY group.
@@ -2686,78 +2542,62 @@ pub enum LogicalPlan {
     },
 }
 
-impl LogicalPlan {
-    /// Mutable access to this node's single child input, when it has one.
-    ///
-    /// `..` works in a *pattern* even though enum struct-variants have no
-    /// functional-update syntax for *construction* — which is what makes this
-    /// one line per variant while rebuilding a node by hand is not.
-    fn input_mut(&mut self) -> Option<&mut LogicalPlan> {
-        match self {
-            LogicalPlan::Unwind { input, .. }
-            | LogicalPlan::Traverse { input, .. }
-            | LogicalPlan::TraverseMainByType { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Create { input, .. }
-            | LogicalPlan::CreateBatch { input, .. }
-            | LogicalPlan::Merge { input, .. }
-            | LogicalPlan::Set { input, .. }
-            | LogicalPlan::Remove { input, .. }
-            | LogicalPlan::Delete { input, .. }
-            | LogicalPlan::Foreach { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Distinct { input, .. }
-            | LogicalPlan::Window { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Apply { input, .. }
-            | LogicalPlan::SubqueryCall { input, .. }
-            | LogicalPlan::ShortestPath { input, .. }
-            | LogicalPlan::AllShortestPaths { input, .. }
-            | LogicalPlan::QuantifiedPattern { input, .. }
-            | LogicalPlan::BindZeroLengthPath { input, .. }
-            | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::LocyFold { input, .. }
-            | LogicalPlan::LocyBestBy { input, .. }
-            | LogicalPlan::LocyPriority { input, .. }
-            | LogicalPlan::LocyProject { input, .. }
-            | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. }
-            | LogicalPlan::MultiplicityInsensitive { input } => Some(input),
-            _ => None,
-        }
-    }
-
-    /// This node's child plans, in evaluation order.
-    ///
-    /// The immutable counterpart to [`Self::input_mut`], widened to the
-    /// multi-child variants so a read-only survey can reach every node. A
-    /// missing arm here silently hides a subtree from any analysis built on it,
-    /// so the single-input list is kept identical to `input_mut`'s.
-    pub(crate) fn children(&self) -> Vec<&LogicalPlan> {
-        match self {
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right, .. } => {
-                vec![left, right]
+/// The one variant-to-children map behind [`LogicalPlan::children`] and
+/// [`LogicalPlan::children_mut`].
+///
+/// Written once and expanded twice, so the two can never disagree about which
+/// fields are children: match ergonomics bind `&` in one expansion and
+/// `&mut` in the other. Every variant has an explicit arm and there is no
+/// wildcard, so a new variant fails to compile here until it is classified.
+macro_rules! logical_plan_children {
+    ($plan:expr, $iter:ident $(, $mutkw:tt)?) => {
+        match $plan {
+            // ── Two or more children ─────────────────────────────────────
+            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
+                vec![& $($mutkw)? **left, & $($mutkw)? **right]
             }
             LogicalPlan::Apply {
                 input, subquery, ..
             }
-            | LogicalPlan::SubqueryCall { input, subquery } => vec![input, subquery],
+            | LogicalPlan::SubqueryCall { input, subquery, .. } => vec![& $($mutkw)? **input, & $($mutkw)? **subquery],
+            // The per-row fallback of a decorrelated `CALL {}` is a child:
+            // physical planning runs it when the join is declined.
+            LogicalPlan::SubqueryJoin { input, spec } => {
+                let mut kids = vec![& $($mutkw)? **input];
+                if let crate::query::decorrelate::SubqueryFallback::Call(body) = & $($mutkw)? spec.fallback {
+                    kids.push(& $($mutkw)? **body);
+                }
+                kids
+            }
             LogicalPlan::RecursiveCTE {
                 initial, recursive, ..
-            } => vec![initial, recursive],
-            LogicalPlan::Explain { plan } => vec![plan],
+            } => vec![& $($mutkw)? **initial, & $($mutkw)? **recursive],
+            // One iteration's sub-plan is a child: it is planned and run.
             LogicalPlan::QuantifiedPattern {
                 input,
                 pattern_plan,
                 ..
-            } => vec![input, pattern_plan],
+            } => vec![& $($mutkw)? **input, & $($mutkw)? **pattern_plan],
+            // The body clauses follow the input, in body order. Each body
+            // plan is a standalone node over `Empty` (see
+            // `plan_foreach_body_clause`).
             LogicalPlan::Foreach { input, body, .. } => {
-                let mut kids = vec![&**input];
-                kids.extend(body.iter());
+                let mut kids = vec![& $($mutkw)? **input];
+                kids.extend(body.$iter());
                 kids
             }
+            // Every clause body of every rule of every stratum, in stratum
+            // order. A walker that must not enter Locy rule bodies (the
+            // fallback executor's routing, for one) says so with an explicit
+            // arm of its own.
+            LogicalPlan::LocyProgram { strata, .. } => strata
+                .$iter()
+                .flat_map(|stratum| stratum.rules.$iter())
+                .flat_map(|rule| rule.clauses.$iter())
+                .map(|clause| & $($mutkw)? clause.body)
+                .collect(),
+
+            // ── One child ────────────────────────────────────────────────
             LogicalPlan::Unwind { input, .. }
             | LogicalPlan::Traverse { input, .. }
             | LogicalPlan::TraverseMainByType { input, .. }
@@ -2771,43 +2611,172 @@ impl LogicalPlan {
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Distinct { input, .. }
+            | LogicalPlan::Distinct { input }
             | LogicalPlan::Window { input, .. }
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::ShortestPath { input, .. }
             | LogicalPlan::AllShortestPaths { input, .. }
             | LogicalPlan::BindZeroLengthPath { input, .. }
             | LogicalPlan::BindPath { input, .. }
-            | LogicalPlan::FusedIndexScanWrapped { inner: input, .. }
             | LogicalPlan::MultiplicityInsensitive { input }
+            | LogicalPlan::DropColumns { input, .. }
             | LogicalPlan::LocyFold { input, .. }
             | LogicalPlan::LocyBestBy { input, .. }
             | LogicalPlan::LocyPriority { input, .. }
             | LogicalPlan::LocyProject { input, .. }
             | LogicalPlan::LocyModelInvoke { input, .. }
-            | LogicalPlan::LocyGenerate { input, .. } => vec![input],
-            _ => Vec::new(),
+            | LogicalPlan::LocyGenerate { input, .. } => vec![& $($mutkw)? **input],
+            // Observability wrapper: runtime behaviour is the inner node's.
+            LogicalPlan::FusedIndexScanWrapped { inner, .. } => vec![& $($mutkw)? **inner],
+            LogicalPlan::Explain { plan } => vec![& $($mutkw)? **plan],
+
+            // ── Leaves ───────────────────────────────────────────────────
+            LogicalPlan::Scan { .. }
+            | LogicalPlan::FusedIndexScan { .. }
+            | LogicalPlan::ExtIdLookup { .. }
+            | LogicalPlan::ScanAll { .. }
+            | LogicalPlan::ScanMainByLabels { .. }
+            | LogicalPlan::Empty
+            | LogicalPlan::OuterRow { .. }
+            | LogicalPlan::ProcedureCall { .. }
+            | LogicalPlan::VectorKnn { .. }
+            | LogicalPlan::LocyDerivedScan { .. }
+            | LogicalPlan::CreateVectorIndex { .. }
+            | LogicalPlan::CreateSparseIndex { .. }
+            | LogicalPlan::CreateFullTextIndex { .. }
+            | LogicalPlan::CreateInvertedIndex { .. }
+            | LogicalPlan::CreateScalarIndex { .. }
+            | LogicalPlan::CreateJsonFtsIndex { .. }
+            | LogicalPlan::DropIndex { .. }
+            | LogicalPlan::ShowIndexes { .. }
+            | LogicalPlan::Backup { .. }
+            | LogicalPlan::ShowDatabase
+            | LogicalPlan::ShowConfig
+            | LogicalPlan::ShowStatistics
+            | LogicalPlan::Vacuum
+            | LogicalPlan::Checkpoint
+            | LogicalPlan::CopyTo { .. }
+            | LogicalPlan::CopyFrom { .. }
+            | LogicalPlan::CreateLabel(_)
+            | LogicalPlan::CreateEdgeType(_)
+            | LogicalPlan::AlterLabel(_)
+            | LogicalPlan::AlterEdgeType(_)
+            | LogicalPlan::DropLabel(_)
+            | LogicalPlan::DropEdgeType(_)
+            | LogicalPlan::CreateConstraint(_)
+            | LogicalPlan::DropConstraint(_)
+            | LogicalPlan::ShowConstraints(_) => Vec::new(),
         }
+    };
+}
+
+impl LogicalPlan {
+    /// This node's child plans, in evaluation order.
+    ///
+    /// Exhaustive: every variant is classified, with no wildcard arm, so a
+    /// plan walker built on this reaches every subtree, including a
+    /// `FOREACH` body, both sides of an `Apply` / `SubqueryCall`, a quantified
+    /// pattern's iteration plan, the inner node of `FusedIndexScanWrapped` and
+    /// every Locy clause body under `LocyProgram`. Walkers that matched a few
+    /// variants and ended in `_ => {}` are what RFC 2026-12-19 calls class K2
+    /// (EXPLAIN index usage lost under `DISTINCT` / `SET`, #362; a `CALL {}`
+    /// write served from the read cache).
+    ///
+    /// A walker that must stop at some node says so with an explicit arm and
+    /// a comment before falling back to this.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[must_use]
+    pub fn children(&self) -> Vec<&LogicalPlan> {
+        logical_plan_children!(self, iter)
     }
 
-    /// Replace this node's single child input, leaving every other field intact.
+    /// Mutable access to this node's child plans, in the order of
+    /// [`Self::children`].
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn children_mut(&mut self) -> Vec<&mut LogicalPlan> {
+        logical_plan_children!(self, iter_mut, mut)
+    }
+
+    /// Replaces every child plan with `f(child)`, leaving every other field
+    /// intact, and returns the rebuilt node.
     ///
     /// Rust has no functional update (`..rest`) for enum struct-variants, so
     /// swapping one field of a 19-field variant like `Traverse` otherwise means
-    /// destructuring and rebuilding all nineteen at the call site — and
-    /// silently dropping whichever one you forget. The plan rewriters carried
-    /// that 38-line dance once each.
+    /// destructuring and rebuilding all of them at the call site, and silently
+    /// dropping whichever one is forgotten.
     ///
-    /// Nodes with no single input are returned unchanged, matching the
-    /// `other => other` arm those rewriters already had.
+    /// Every child is mapped, in [`Self::children`] order, through the same
+    /// exhaustive variant map, so no subtree is skipped. A rewriter that
+    /// threads state where the children are separate scopes (the two arms of
+    /// a `UNION`, a subquery body) handles those variants with arms of its
+    /// own first.
     #[must_use]
-    pub fn map_input(mut self, f: impl FnOnce(LogicalPlan) -> LogicalPlan) -> Self {
-        if let Some(input) = self.input_mut() {
-            let taken = std::mem::replace(input, LogicalPlan::Empty);
-            *input = f(taken);
+    pub fn map_children(mut self, mut f: impl FnMut(LogicalPlan) -> LogicalPlan) -> Self {
+        for child in self.children_mut() {
+            let taken = std::mem::replace(child, LogicalPlan::Empty);
+            *child = f(taken);
         }
         self
     }
+
+    /// Whether this plan writes anywhere in its tree: a `CREATE`, `MERGE`,
+    /// `SET`, `REMOVE`, `DELETE` or `FOREACH` at any depth, below a
+    /// `UNION`, a traversal, a subquery or any other node.
+    ///
+    /// A procedure call is not counted: its mode is not in the plan, and the
+    /// callers that care (the `CALL {}` read cache) classify it themselves.
+    #[must_use]
+    pub fn contains_writes(&self) -> bool {
+        match self {
+            LogicalPlan::Create { .. }
+            | LogicalPlan::CreateBatch { .. }
+            | LogicalPlan::Merge { .. }
+            | LogicalPlan::Set { .. }
+            | LogicalPlan::Remove { .. }
+            | LogicalPlan::Delete { .. }
+            | LogicalPlan::Foreach { .. } => true,
+            other => other
+                .children()
+                .into_iter()
+                .any(LogicalPlan::contains_writes),
+        }
+    }
+
+    /// Whether this plan can change the labels of a node, at any depth.
+    ///
+    /// Like [`Self::contains_writes`], but for the clauses that set or remove
+    /// labels, and with the procedures it calls: `writes` says which of them
+    /// may write, since any that does may relabel.
+    #[must_use]
+    pub(crate) fn may_change_labels(&self, writes: &dyn Fn(&str) -> bool) -> bool {
+        let own = match self {
+            LogicalPlan::Set { items, .. } => sets_labels(items),
+            LogicalPlan::Remove { items, .. } => items
+                .iter()
+                .any(|item| matches!(item, RemoveItem::Labels { .. })),
+            LogicalPlan::Merge {
+                on_match,
+                on_create,
+                ..
+            } => [on_match, on_create]
+                .into_iter()
+                .flatten()
+                .any(|clause| sets_labels(&clause.items)),
+            LogicalPlan::ProcedureCall { procedure_name, .. } => writes(procedure_name),
+            _ => false,
+        };
+        own || self
+            .children()
+            .into_iter()
+            .any(|child| child.may_change_labels(writes))
+    }
+}
+
+/// Whether one of `items` gives a node a label.
+pub(crate) fn sets_labels(items: &[SetItem]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, SetItem::Labels { .. }))
 }
 
 /// The inline `WHERE` predicates of a pattern's nodes and relationships.
@@ -2969,66 +2938,6 @@ struct KnnPredicate {
     query: Expr,
 }
 
-/// A [`KnnPredicate`] split out of a `WHERE` conjunction.
-struct KnnExtraction {
-    /// The extracted `~=` predicate.
-    predicate: KnnPredicate,
-    /// The remaining conjuncts, if any.
-    residual: Option<Expr>,
-}
-
-/// Extracts a `n.prop ~= query` conjunct from a predicate.
-///
-/// Only `~=` qualifies: it is defined as the top-K index scan, so replacing
-/// the scan with `VectorKnn` *is* its meaning. A comparison over
-/// `vector_similarity(...)` never qualifies, even with a vector index on the
-/// property. That predicate keeps exactly the rows whose cosine similarity
-/// passes the threshold, and an index cannot answer it exactly: an ANN index
-/// (IVF, HNSW, quantized) misses rows, every index scores with its own metric
-/// (`(1 + cos) / 2`, `1 / (1 + d)`, the raw dot product) rather than the
-/// cosine, and any top-K bound truncates a threshold answer. It stays a
-/// per-row filter.
-///
-/// The query vector must be a constant the KNN operator can evaluate once
-/// ([`is_simple_evaluable`]); a `~=` against a row-dependent expression stays
-/// in the predicate.
-fn extract_knn_predicate(expr: &Expr) -> Option<KnnExtraction> {
-    let Expr::BinaryOp { left, op, right } = expr else {
-        return None;
-    };
-    if !matches!(op, BinaryOp::And) {
-        return extract_approx_eq(expr).map(|predicate| KnnExtraction {
-            predicate,
-            residual: None,
-        });
-    }
-    if let Some(predicate) = extract_approx_eq(left) {
-        return Some(KnnExtraction {
-            predicate,
-            residual: Some(right.as_ref().clone()),
-        });
-    }
-    if let Some(predicate) = extract_approx_eq(right) {
-        return Some(KnnExtraction {
-            predicate,
-            residual: Some(left.as_ref().clone()),
-        });
-    }
-    // Nested conjunctions.
-    if let Some(mut extraction) = extract_knn_predicate(left) {
-        extraction.residual = Some(combine_with_and(
-            extraction.residual,
-            right.as_ref().clone(),
-        ));
-        return Some(extraction);
-    }
-    if let Some(mut extraction) = extract_knn_predicate(right) {
-        extraction.residual = Some(combine_with_and(extraction.residual, left.as_ref().clone()));
-        return Some(extraction);
-    }
-    None
-}
-
 /// Refuses a `~=` that `plan_where_clause` could not plan as a vector scan.
 ///
 /// `n.prop ~= q` means "`n` is among the top-K neighbors of `q` in `n`'s
@@ -3071,19 +2980,21 @@ fn reject_unplanned_approx_eq(predicate: &Expr) -> Result<()> {
     Ok(())
 }
 
-/// Helper to combine an optional expression with another using AND
-fn combine_with_and(opt_expr: Option<Expr>, other: Expr) -> Expr {
-    match opt_expr {
-        Some(e) => Expr::BinaryOp {
-            left: Box::new(e),
-            op: BinaryOp::And,
-            right: Box::new(other),
-        },
-        None => other,
-    }
-}
-
-/// Matches `var.prop ~= query` with a constant `query` (no AND).
+/// Matches `var.prop ~= query` with a constant `query`.
+///
+/// Only `~=` qualifies: it is defined as the top-K index scan, so replacing
+/// the scan with `VectorKnn` *is* its meaning. A comparison over
+/// `vector_similarity(...)` never qualifies, even with a vector index on the
+/// property. That predicate keeps exactly the rows whose cosine similarity
+/// passes the threshold, and an index cannot answer it exactly: an ANN index
+/// (IVF, HNSW, quantized) misses rows, every index scores with its own metric
+/// (`(1 + cos) / 2`, `1 / (1 + d)`, the raw dot product) rather than the
+/// cosine, and any top-K bound truncates a threshold answer. It stays a
+/// per-row filter.
+///
+/// The query vector must be a constant the KNN operator can evaluate once
+/// ([`is_simple_evaluable`]); a `~=` against a row-dependent expression stays
+/// in the predicate.
 fn extract_approx_eq(expr: &Expr) -> Option<KnnPredicate> {
     if let Expr::BinaryOp {
         left,
@@ -3103,42 +3014,269 @@ fn extract_approx_eq(expr: &Expr) -> Option<KnnPredicate> {
     None
 }
 
+/// A `SKIP` or `LIMIT` count in a [`LogicalPlan::Limit`].
+///
+/// Planning with bound parameters folds every count to [`CountExpr::Const`].
+/// Only a statement planned under [`ParamBinding::Deferred`] (a prepared
+/// statement, planned before its parameters exist) keeps a
+/// [`CountExpr::Param`], which the physical planner resolves against the
+/// execution's parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CountExpr {
+    /// A count known at plan time.
+    Const(usize),
+    /// A count computed from parameters at execution time: `$k`, or an
+    /// expression over parameters and literals only (`$page * $size`).
+    ///
+    /// An expression rather than a parameter name because bound planning
+    /// accepts the compound forms; a name-only variant would make `prepare`
+    /// refuse statements that `query` runs.
+    Param(Expr),
+}
+
+impl CountExpr {
+    /// The count, when it is known at plan time.
+    #[must_use]
+    pub fn as_const(&self) -> Option<usize> {
+        match self {
+            Self::Const(n) => Some(*n),
+            Self::Param(_) => None,
+        }
+    }
+
+    /// The count for an execution with `params`.
+    ///
+    /// `clause` is `"SKIP"` or `"LIMIT"`, for the error message.
+    ///
+    /// # Errors
+    ///
+    /// A missing parameter (`ParameterMissing`), or a value that is not a
+    /// non-negative integer, exactly as bound planning reports them.
+    pub fn resolve(&self, clause: &str, params: &uni_common::Params) -> Result<usize> {
+        match self {
+            Self::Const(n) => Ok(*n),
+            Self::Param(expr) => {
+                parse_non_negative_integer(expr, clause, params).map(|n| n.unwrap_or(0))
+            }
+        }
+    }
+}
+
+/// Resolve an optional `SKIP`/`LIMIT` count for an execution.
+///
+/// # Errors
+///
+/// See [`CountExpr::resolve`].
+pub(crate) fn resolve_count(
+    count: Option<&CountExpr>,
+    clause: &str,
+    params: &uni_common::Params,
+) -> Result<Option<usize>> {
+    count.map(|c| c.resolve(clause, params)).transpose()
+}
+
+/// How a planner treats the statement's parameters.
+#[derive(Debug, Clone)]
+pub enum ParamBinding {
+    /// The parameters are known: `LIMIT $k` folds to a constant, and the
+    /// fold is recorded (`QueryPlanner::folded_limit_skip_params`) so a plan
+    /// cache keys on the folded value.
+    Bound(uni_common::Params),
+    /// The parameters arrive at execution (`prepare`): a parameter in
+    /// `SKIP`/`LIMIT` is kept as [`CountExpr::Param`].
+    Deferred,
+}
+
+impl ParamBinding {
+    /// Bind `params`.
+    #[must_use]
+    pub fn bound(params: impl Into<uni_common::Params>) -> Self {
+        Self::Bound(params.into())
+    }
+
+    /// The bound parameters, or an empty map under [`Self::Deferred`].
+    fn values(&self) -> &uni_common::Params {
+        static EMPTY: LazyLock<uni_common::Params> = LazyLock::new(uni_common::Params::new);
+        match self {
+            Self::Bound(params) => params,
+            Self::Deferred => &EMPTY,
+        }
+    }
+}
+
+/// Everything planning depends on, chosen once per statement.
+///
+/// The only way to obtain a [`QueryPlanner`] is [`PlannerEnv::planner`] or
+/// [`QueryPlanner::child`], so a planner built for a subquery, a profile, a
+/// prepared statement or a Locy rule body sees the same catalog providers,
+/// parameters and statistics as the statement's own planner. Before this
+/// type existed each of ~19 construction sites chose which settings to copy,
+/// and most copied only the schema: a `COUNT {}` over a catalog label counted
+/// 0, `prepare("… LIMIT $k")` failed, and PROFILE estimated 100 rows where
+/// EXPLAIN read 32 from the cardinality cache (#365).
+///
+/// There is deliberately no `Default`: an environment is built from a full
+/// struct literal, so adding a field breaks every construction site until
+/// it decides the field's value. [`PlannerEnv::detached`] is the one
+/// shorthand, for tests and tools that plan without a database.
+#[derive(Clone)]
+pub struct PlannerEnv {
+    /// The catalog labels, edge types and properties resolve against.
+    pub schema: Arc<Schema>,
+    /// Consulted when a label, edge type, procedure or function misses the
+    /// schema (catalog providers, replacement scans, virtual-label write
+    /// rejection).
+    pub plugin_registry: Arc<uni_plugin::PluginRegistry>,
+    /// The statement's parameters, or [`ParamBinding::Deferred`] for a
+    /// prepared statement.
+    pub params: ParamBinding,
+    /// Cached row counts for EXPLAIN's estimates (#260). Nothing chooses a
+    /// plan from them.
+    pub cardinality: Option<Arc<uni_store::storage::cardinality::CardinalityCache>>,
+    /// Whether the view planned for lets a keyed index bound its key, as the
+    /// physical planner decides it (`build_indexed_property_pushdown`): not on
+    /// a pinned snapshot or a fork. EXPLAIN reports a keyed index `used` only
+    /// when it is.
+    pub index_keys_vouched: bool,
+    /// Gate for replacement-scan dispatch on unknown identifiers (M5b),
+    /// a per-session setting.
+    pub replacement_scans: bool,
+    /// Where [`PlannerEnv::finish`]'s fusion rewrite looks up fork-local
+    /// indexes: the storage the statement reads. On primary it holds none,
+    /// and the rewrite then only labels index-backed procedure calls
+    /// (`uni.vector.query`, `uni.search`, …) for EXPLAIN. `None` skips the
+    /// rewrite, for a detached environment with no storage.
+    pub fork_indexes: Option<Arc<dyn ForkIndexLookup + Send + Sync>>,
+    /// The names this statement's writes were found free to use. Shared by
+    /// every environment made from this one, so that a plugin is asked about a
+    /// name once per statement; a new statement starts with none.
+    pub free_names: FreeNames,
+}
+
+impl std::fmt::Debug for PlannerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannerEnv")
+            .field("schema_version", &self.schema.schema_version)
+            .field("params", &self.params)
+            .field("has_cardinality", &self.cardinality.is_some())
+            .field("index_keys_vouched", &self.index_keys_vouched)
+            .field("replacement_scans", &self.replacement_scans)
+            .field("has_fork_indexes", &self.fork_indexes.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlannerEnv {
+    /// An environment with no database behind it: an empty plugin registry,
+    /// no parameters, no statistics, no fork.
+    ///
+    /// For tests and offline tools only. A query a database runs must plan
+    /// under the environment its API built (`scripts/ci/check_source_patterns.py`
+    /// refuses this constructor in non-test code outside an allowlist).
+    #[must_use]
+    pub fn detached(schema: Arc<Schema>) -> Self {
+        Self {
+            schema,
+            plugin_registry: Arc::new(uni_plugin::PluginRegistry::new()),
+            params: ParamBinding::Bound(uni_common::Params::new()),
+            cardinality: None,
+            index_keys_vouched: true,
+            replacement_scans: false,
+            fork_indexes: None,
+            free_names: FreeNames::default(),
+        }
+    }
+
+    /// A planner for this environment: the statement's root planner.
+    #[must_use]
+    pub fn planner(&self) -> QueryPlanner {
+        QueryPlanner::new(Arc::new(self.clone()))
+    }
+
+    /// This environment with `params` bound in place of its own.
+    #[must_use]
+    pub fn with_params(&self, params: ParamBinding) -> Self {
+        Self {
+            params,
+            ..self.clone()
+        }
+    }
+
+    /// This environment over `schema`.
+    ///
+    /// For a planner built while a statement executes (a per-row subquery, a
+    /// MERGE match, a DDL's populated-label check): the statement may have
+    /// changed the catalog it runs against, so such planners read the
+    /// executor's current schema and inherit every other setting.
+    #[must_use]
+    pub fn with_schema(&self, schema: Arc<Schema>) -> Self {
+        Self {
+            schema,
+            ..self.clone()
+        }
+    }
+
+    /// The rewrites every statement-level plan gets before execution: fork
+    /// index fusion (Phase 5a), then CREATE/SET fusion.
+    ///
+    /// Not cached with the plan: fusion must reflect the fork's live
+    /// fork-local indexes, so callers holding a cached plan finish it per
+    /// execution.
+    #[must_use]
+    pub fn finish(&self, plan: LogicalPlan) -> LogicalPlan {
+        let plan = match &self.fork_indexes {
+            Some(lookup) => rewrite_for_fork_fusion(plan, &DynForkLookup(&**lookup)),
+            None => plan,
+        };
+        fuse_create_set(plan)
+    }
+}
+
+/// A [`ForkIndexLookup`] trait object as a sized lookup, for the generic
+/// rewrite.
+struct DynForkLookup<'a>(&'a (dyn ForkIndexLookup + Send + Sync));
+
+impl ForkIndexLookup for DynForkLookup<'_> {
+    fn fork_index_has(
+        &self,
+        label: &str,
+        column: &str,
+        kind: uni_store::fork::ForkLocalIndexKind,
+    ) -> bool {
+        self.0.fork_index_has(label, column, kind)
+    }
+
+    fn fork_index_has_label_id(
+        &self,
+        label_id: u16,
+        column: &str,
+        kind: uni_store::fork::ForkLocalIndexKind,
+    ) -> bool {
+        self.0.fork_index_has_label_id(label_id, column, kind)
+    }
+}
+
 /// Translates a parsed Cypher AST into a [`LogicalPlan`].
 ///
 /// `QueryPlanner` applies semantic validation (variable scoping, label
 /// resolution, type checking) and produces a plan tree that the executor
-/// can run against storage.
+/// can run against storage. Obtain one from [`PlannerEnv::planner`], or from
+/// [`QueryPlanner::child`] for a nested plan.
 #[derive(Debug)]
 pub struct QueryPlanner {
-    schema: Arc<Schema>,
+    /// The configuration this planner and every child of it plan under.
+    env: Arc<PlannerEnv>,
     /// Cache of parsed generation expressions, keyed by (label_name, gen_col_name).
-    gen_expr_cache: HashMap<(String, String), Expr>,
+    /// Shared with child planners: it depends on the schema only.
+    gen_expr_cache: Arc<HashMap<(String, String), Expr>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: std::sync::atomic::AtomicUsize,
-    /// Optional query parameters for resolving $param in SKIP/LIMIT.
-    params: HashMap<String, uni_common::Value>,
-    /// Optional plugin registry consulted when label / edge-type / identifier
-    /// resolution misses the local schema (M5b — Catalog / ReplacementScan).
-    plugin_registry: Option<Arc<uni_plugin::PluginRegistry>>,
-    /// Gate for replacement-scan dispatch on unknown identifiers (M5b).
-    replacement_scans_enabled: bool,
-    /// Cached row counts, when the caller wired them in (#260).
-    ///
-    /// Optional because most planner construction sites — tests, the Locy
-    /// front-end — have no storage to read from, and a planner without
-    /// statistics must still work exactly as it did.
-    cardinality: Option<Arc<uni_store::storage::cardinality::CardinalityCache>>,
     /// Names of parameters folded into a `LIMIT`/`SKIP` position during the
     /// plan. The resulting `LogicalPlan::Limit` bakes the concrete values in, so
     /// a plan cache keyed on query text must additionally key on these
     /// parameters' values (see `folded_limit_skip_params`). Interior-mutable
     /// because `plan` takes `&self`.
     folded_limit_skip_params: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// Whether the view planned for lets a keyed index bound its key, as the
-    /// physical planner decides it (`build_indexed_property_pushdown`): not on
-    /// a pinned snapshot or a fork. EXPLAIN reports a keyed index `used` only
-    /// when it is.
-    index_keys_vouched: bool,
 }
 
 struct TraverseParams<'a> {
@@ -3149,6 +3287,55 @@ struct TraverseParams<'a> {
     /// All variables from this OPTIONAL MATCH pattern.
     /// Used to ensure multi-hop patterns correctly NULL all vars when any hop fails.
     optional_pattern_vars: HashSet<String>,
+}
+
+/// What planning one path of a pattern needs to know of the clause it is in.
+#[derive(Clone, Copy)]
+struct PatternClause<'a> {
+    /// How many variables were in scope before the clause.
+    vars_before: usize,
+    /// Nodes the clause's `WHERE` anchors by an equality, by variable.
+    where_anchored: &'a HashMap<String, String>,
+    /// The relationships an earlier clause bound that this one matches again,
+    /// in any of its paths. Every other step must keep off their edges.
+    bound_relationships: &'a HashSet<String>,
+    /// Under `OPTIONAL MATCH`, see [`walked_names`]; else empty.
+    walked_names: &'a HashSet<String>,
+}
+
+/// The temporary names under which steps of `pattern` walk to a node or
+/// relationship among `bound`, before comparing the two.
+///
+/// They are an `OPTIONAL MATCH`'s own: nulled when it fails, and NULL evidence
+/// that it did. A path of bound names alone has no other
+/// (`OPTIONAL MATCH (b)-[r]->(a), (c)` kept `c` where the first path failed).
+fn walked_names(pattern: &Pattern, bound: &[VariableInfo]) -> HashSet<String> {
+    pattern
+        .paths
+        .iter()
+        .flat_map(|path| &path.elements)
+        .filter_map(|element| match element {
+            PatternElement::Node(n) => n.variable.as_ref(),
+            PatternElement::Relationship(r) => r.variable.as_ref(),
+            PatternElement::Parenthesized { .. } => None,
+        })
+        .filter(|name| bound.iter().any(|v| v.name == **name))
+        .map(|name| format!("__rebound_{name}"))
+        .collect()
+}
+
+/// The names of `pattern`'s relationships that are among `bound`.
+fn bound_relationships(pattern: &Pattern, bound: &[VariableInfo]) -> HashSet<String> {
+    pattern
+        .paths
+        .iter()
+        .flat_map(|path| &path.elements)
+        .filter_map(|element| match element {
+            PatternElement::Relationship(r) => r.variable.clone(),
+            PatternElement::Node(_) | PatternElement::Parenthesized { .. } => None,
+        })
+        .filter(|name| bound.iter().any(|v| v.name == *name))
+        .collect()
 }
 
 /// The clause a `WHERE` belongs to, which decides where its conjuncts may go.
@@ -3167,36 +3354,18 @@ pub(crate) enum WhereScope {
     },
 }
 
-/// Which `plan_where_clause` rewriter a reachability check is standing in for.
-///
-/// Each predicate/label/KNN rewriter recurses through a fixed set of
-/// "transparent" plan nodes and its own base node, falling through
-/// `other => other` for everything else. [`QueryPlanner::rewrite_target_reachable`]
-/// mirrors exactly that per-rewriter descent so consumption of a predicate can be
-/// gated on whether the rewriter can actually apply it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewriteTarget {
-    /// `replace_scan_with_knn`: base `Scan(var)`; descends Filter/Project/CrossJoin.
-    /// Never `Limit`: a top-K scan below a `LIMIT` its `WHERE` sits above would
-    /// choose the rows that `LIMIT` keeps.
-    Knn,
-    /// `push_predicate_to_scan`: base `Scan|ScanAll(var)`; descends Filter/Project/CrossJoin/Traverse.
-    Scan,
-    /// `replace_scan_all_with_label_union`: base `ScanAll(var)`; descends Filter/Project/CrossJoin/Traverse.
-    LabelUnion,
-    /// `push_predicate_to_traverse`: base `Traverse(target==var)`; descends Filter/Project/CrossJoin/Traverse.
-    TraverseTarget,
-}
-
 impl QueryPlanner {
-    /// Create a new planner for the given schema.
+    /// Create a root planner for `env`.
+    ///
+    /// Private: [`PlannerEnv::planner`] and [`Self::child`] are the only
+    /// constructors, so no planner exists without a full environment.
     ///
     /// Pre-parses all generation expressions defined in the schema so that
     /// repeated plan calls avoid redundant parsing.
-    pub fn new(schema: Arc<Schema>) -> Self {
+    fn new(env: Arc<PlannerEnv>) -> Self {
         // Pre-parse all generation expressions for caching
         let mut gen_expr_cache = HashMap::new();
-        for (label, props) in &schema.properties {
+        for (label, props) in &env.schema.properties {
             for (gen_col, meta) in props {
                 if let Some(expr_str) = &meta.generation_expression
                     && let Ok(parsed_expr) = uni_cypher::parse_expression(expr_str)
@@ -3206,40 +3375,34 @@ impl QueryPlanner {
             }
         }
         Self {
-            schema,
-            gen_expr_cache,
+            env,
+            gen_expr_cache: Arc::new(gen_expr_cache),
             anon_counter: std::sync::atomic::AtomicUsize::new(0),
-            params: HashMap::new(),
-            plugin_registry: None,
-            replacement_scans_enabled: false,
-            cardinality: None,
             folded_limit_skip_params: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-            index_keys_vouched: true,
         }
     }
 
-    /// Give the planner access to cached row counts (#260).
+    /// A planner for a plan nested in this one's statement (a subquery body,
+    /// a Locy clause), inheriting this planner's whole environment.
     #[must_use]
-    pub fn with_cardinality(
-        mut self,
-        cardinality: Arc<uni_store::storage::cardinality::CardinalityCache>,
-    ) -> Self {
-        self.cardinality = Some(cardinality);
-        self
+    pub fn child(&self) -> Self {
+        Self {
+            env: Arc::clone(&self.env),
+            gen_expr_cache: Arc::clone(&self.gen_expr_cache),
+            anon_counter: std::sync::atomic::AtomicUsize::new(0),
+            folded_limit_skip_params: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        }
     }
 
-    /// Say whether the view planned for lets a keyed index bound its key
-    /// (not a pinned snapshot, not a fork), so that EXPLAIN reports what the
-    /// physical planner will do.
+    /// The environment this planner plans under.
     #[must_use]
-    pub fn with_index_keys_vouched(mut self, vouched: bool) -> Self {
-        self.index_keys_vouched = vouched;
-        self
+    pub fn env(&self) -> &PlannerEnv {
+        &self.env
     }
 
     /// Graph schema this planner resolves labels and property types against.
     pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
+        &self.env.schema
     }
 
     /// Record the parameters referenced by a successfully-folded `LIMIT`/`SKIP`
@@ -3254,43 +3417,51 @@ impl QueryPlanner {
         }
     }
 
+    /// Plan a `SKIP`/`LIMIT` expression into a count.
+    ///
+    /// Under bound parameters the count is folded and the fold recorded for
+    /// the plan cache. Under [`ParamBinding::Deferred`] a count that reads a
+    /// parameter is kept as [`CountExpr::Param`], after the checks that do not
+    /// need its value (no row variables).
+    fn plan_count(&self, expr: &Expr, clause: &str) -> Result<CountExpr> {
+        match &self.env.params {
+            ParamBinding::Bound(params) => {
+                self.note_folded_limit_skip(expr);
+                parse_non_negative_integer(expr, clause, params)
+                    .map(|n| CountExpr::Const(n.unwrap_or(0)))
+            }
+            ParamBinding::Deferred => {
+                let mut names = Vec::new();
+                collect_expr_parameters(expr, &mut names);
+                if names.is_empty() {
+                    return parse_non_negative_integer(expr, clause, &uni_common::Params::new())
+                        .map(|n| CountExpr::Const(n.unwrap_or(0)));
+                }
+                if !collect_expr_variables(expr).is_empty() {
+                    return Err(anyhow!(
+                        "SyntaxError: NonConstantExpression - {} requires expression independent of row variables",
+                        clause
+                    ));
+                }
+                Ok(CountExpr::Param(expr.clone()))
+            }
+        }
+    }
+
     /// Parameter names folded into `LIMIT`/`SKIP` positions during the last
     /// [`plan`](Self::plan).
     ///
     /// The cached plan bakes these values in, so a text-keyed plan cache must
     /// fold their current values into its key — otherwise two calls differing
     /// only in a LIMIT/SKIP parameter would wrongly share one cached plan.
-    /// Returns an empty vector when no parameter was folded.
+    /// Returns an empty vector when no parameter was folded (always, under
+    /// [`ParamBinding::Deferred`], which folds none).
     #[must_use]
     pub fn folded_limit_skip_params(&self) -> Vec<String> {
         self.folded_limit_skip_params
             .lock()
             .map(|acc| acc.iter().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// Set query parameters for resolving `$param` references in SKIP/LIMIT.
-    pub fn with_params(mut self, params: HashMap<String, uni_common::Value>) -> Self {
-        self.params = params;
-        self
-    }
-
-    /// Attach a plugin registry for catalog / replacement-scan fallbacks
-    /// (M5b). When absent, label / edge-type resolution behaves exactly as
-    /// before; when present, an unknown label is offered to each
-    /// `CatalogProvider` before erroring.
-    #[must_use]
-    pub fn with_plugin_registry(mut self, registry: Arc<uni_plugin::PluginRegistry>) -> Self {
-        self.plugin_registry = Some(registry);
-        self
-    }
-
-    /// Enable replacement-scan dispatch on unknown identifiers (M5b §4.23).
-    /// Default off; opt-in only.
-    #[must_use]
-    pub fn with_replacement_scans(mut self, enabled: bool) -> Self {
-        self.replacement_scans_enabled = enabled;
-        self
     }
 
     /// Allocate (or look up) a virtual label ID for `name` by consulting
@@ -3309,9 +3480,7 @@ impl QueryPlanner {
         &self,
         name: &str,
     ) -> Result<Option<(u16, Arc<dyn uni_plugin::traits::catalog::CatalogTable>)>> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(None);
-        };
+        let registry = &self.env.plugin_registry;
         // 1. CatalogProvider (always consulted, no gate — Batch 2 semantics).
         let mut claimed: Option<Arc<dyn uni_plugin::traits::catalog::CatalogTable>> = None;
         for cat in registry.catalogs() {
@@ -3335,30 +3504,71 @@ impl QueryPlanner {
         };
         let id = registry
             .register_virtual_label(name, Arc::clone(&table))
-            .map_err(|e| anyhow!("virtual label registration failed for `{name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("virtual label registration failed for `{name}`: {e}"),
+                    e,
+                )
+            })?;
         Ok(Some((id, table)))
     }
 
-    /// Reject any write operation that names a label currently allocated
-    /// as a virtual (catalog-backed) label. Catalog tables are read-only
-    /// in this milestone — there is no write-back path through
-    /// `CatalogTable::scan` to the originating provider, so silently
-    /// allowing the write would produce ghosted state on the host side
-    /// without affecting the external catalog. Errors with a clear,
-    /// actionable message.
-    fn reject_virtual_label_writes(&self, labels: &[String], op: &str) -> Result<()> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(());
-        };
-        for label in labels {
-            if registry.virtual_label_by_name(label).is_some() {
-                return Err(anyhow!(
-                    "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
-                     labels are read-only; write back via the originating catalog \
-                     instead"
-                ));
-            }
-        }
+    /// Refuses a `CREATE` or `MERGE` pattern that names a catalog table.
+    ///
+    /// A catalog is read-only: reads of its label or edge type go to its
+    /// table, so what the clause stored would never be read.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refuse_claimed`].
+    fn reject_catalog_pattern(&self, pattern: &Pattern, op: &str) -> Result<()> {
+        let labels = collect_pattern_labels(pattern);
+        let labels = labels.iter().map(|l| (NameKind::Label, l.as_str()));
+        let types = collect_pattern_types(pattern).map(|t| (NameKind::EdgeType, t.as_str()));
+        self.refuse_claimed(labels.chain(types), op)
+    }
+
+    /// Refuses a `SET` that gives a node a label of a catalog table.
+    ///
+    /// Reads of the label go to that table, so the node would not be among
+    /// them. Refused here, not when a row is written: the names are fixed, and
+    /// a provider is asked once, not once per row.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refuse_claimed`].
+    fn reject_catalog_set(&self, items: &[SetItem]) -> Result<()> {
+        let labels = items
+            .iter()
+            .filter_map(|item| match item {
+                SetItem::Labels { labels, .. } => Some(labels),
+                SetItem::Property { .. }
+                | SetItem::Variable { .. }
+                | SetItem::VariablePlus { .. } => None,
+            })
+            .flatten()
+            .map(|label| (NameKind::Label, label.as_str()));
+        self.refuse_claimed(labels, "SET on")
+    }
+
+    /// Refuses `names` that a plugin serves, asking once per statement.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`uni_common::core::name_claims::refuse_claimed`].
+    fn refuse_claimed<'n>(
+        &self,
+        names: impl IntoIterator<Item = (NameKind, &'n str)>,
+        op: &str,
+    ) -> Result<()> {
+        let env = &self.env;
+        refuse_claimed(
+            &env.schema,
+            &*env.plugin_registry,
+            names,
+            op,
+            &env.free_names,
+        )?;
         Ok(())
     }
 
@@ -3367,9 +3577,7 @@ impl QueryPlanner {
         &self,
         name: &str,
     ) -> Result<Option<(u32, Arc<dyn uni_plugin::traits::catalog::CatalogTable>)>> {
-        let Some(registry) = self.plugin_registry.as_ref() else {
-            return Ok(None);
-        };
+        let registry = &self.env.plugin_registry;
         let mut claimed: Option<Arc<dyn uni_plugin::traits::catalog::CatalogTable>> = None;
         for cat in registry.catalogs() {
             if let Some(t) = cat.resolve_edge_type(name) {
@@ -3382,7 +3590,12 @@ impl QueryPlanner {
         };
         let id = registry
             .register_virtual_edge_type(name, Arc::clone(&table))
-            .map_err(|e| anyhow!("virtual edge-type registration failed for `{name}`: {e}"))?;
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("virtual edge-type registration failed for `{name}`: {e}"),
+                    e,
+                )
+            })?;
         Ok(Some((id, table)))
     }
 
@@ -3395,10 +3608,10 @@ impl QueryPlanner {
         &self,
         request: uni_plugin::traits::catalog::ReplacementRequest<'_>,
     ) -> Option<uni_plugin::traits::catalog::Replacement> {
-        if !self.replacement_scans_enabled {
+        if !self.env.replacement_scans {
             return None;
         }
-        let registry = self.plugin_registry.as_ref()?;
+        let registry = &self.env.plugin_registry;
         for r in registry.replacement_scans().iter() {
             if let Some(replacement) = r.replace(&request) {
                 tracing::debug!(
@@ -3418,9 +3631,24 @@ impl QueryPlanner {
     /// `ProcedureRegistry::resolve_user_procedure` (host-coupled
     /// procedure dispatch). Returns `true` if any namespace claims the
     /// name. Used by the procedure-call replacement-scan gate to decide
-    /// whether to consult before substituting.
+    /// whether to consult before substituting: an algorithm and an executor
+    /// built-in are known names too, and are never replaced.
     fn procedure_resolves(&self, user_name: &str) -> bool {
         self.resolve_plugin_procedure(user_name).is_some()
+            || self.resolve_plugin_algorithm(user_name).is_some()
+            || crate::query::executor::procedure::builtin_procedure_mode(user_name).is_some()
+    }
+
+    /// Authorizes a call rerouted to `name`, for the caller this statement is
+    /// planned for ([`crate::authz::Judge::rerouted`]).
+    fn authorize_rerouted(&self, name: &str, arguments: &[Expr]) -> Result<()> {
+        let instance = Some(Arc::clone(&self.env.plugin_registry));
+        crate::authz::Judge::new(
+            crate::PluginContext::current_or(instance),
+            Some(Arc::clone(&self.env.schema)),
+        )
+        .rerouted(name, arguments)?;
+        Ok(())
     }
 
     /// The plugin registry's entry for a user-typed procedure name, under the
@@ -3430,19 +3658,182 @@ impl QueryPlanner {
         &self,
         user_name: &str,
     ) -> Option<Arc<uni_plugin::registry::ProcedureEntry>> {
-        let registry = self.plugin_registry.as_ref()?;
-        // Try every namespace/local split (first-dot → last-dot) so dotted
-        // plugin ids resolve alongside the first-dot M9/builtin convention.
-        // Mirrors `ProcedureRegistry::resolve_user_procedure`.
-        if let Some(entry) =
-            uni_plugin::QName::candidate_splits(user_name).find_map(|q| registry.procedure(&q))
-        {
-            return Some(entry);
+        // The session registry in scope first, then the instance one, as
+        // dispatch resolves it.
+        crate::resolve_plugin_in_scope(Some(&self.env.plugin_registry), |r| {
+            crate::user_procedure_in(r, user_name)
+        })
+    }
+
+    /// Refuses a call with a number of arguments the procedure or algorithm
+    /// does not declare, showing its signature.
+    ///
+    /// An algorithm that declares no arguments takes any, and reads them by
+    /// itself, as does a procedure that says so
+    /// ([`ProcedurePlugin::checks_argument_count`]). A procedure the plugin
+    /// registry does not know is resolved, and its arguments counted, when it
+    /// runs.
+    ///
+    /// [`ProcedurePlugin::checks_argument_count`]: uni_plugin::traits::procedure::ProcedurePlugin::checks_argument_count
+    fn check_procedure_arity(&self, procedure: &str, given: usize) -> Result<()> {
+        use uni_plugin::convert::{Callee, CalleeKind};
+
+        if crate::builtin_procedure_mode(procedure).is_some() {
+            crate::query::executor::procedure::check_builtin_procedure_count(procedure, given)?;
+            return Ok(());
         }
-        let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
-        ["uni", "builtin", "apoc-core", "custom"]
-            .into_iter()
-            .find_map(|plugin_id| registry.procedure(&uni_plugin::QName::new(plugin_id, stripped)))
+        let callee = Callee::new(CalleeKind::Procedure, procedure);
+        if let Some(entry) = self.resolve_plugin_procedure(procedure) {
+            if !entry.procedure.checks_argument_count() {
+                uni_plugin::call::check_named_count(&callee, &entry.signature.args, given)?;
+            }
+        } else if let Some(entry) = self.resolve_plugin_algorithm(procedure) {
+            let declared = &entry.provider.signature().args;
+            if !declared.is_empty() {
+                uni_plugin::call::check_named_count(&callee, declared, given)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses, at planning, a literal procedure argument whose type never
+    /// converts to the type the procedure declares for it (a string literal
+    /// where an integer is declared, a list where a float is), naming the
+    /// procedure, the argument and both types.
+    ///
+    /// The plugin-boundary contract ([`uni_plugin::convert`]) converts every
+    /// argument at execution; a literal's type is known here, so a refusal
+    /// that is certain is reported before the statement runs. Arguments of
+    /// other shapes are converted (or refused) when their value arrives.
+    fn check_procedure_argument_literals(&self, procedure: &str, arguments: &[Expr]) -> Result<()> {
+        use uni_plugin::convert::{Callee, CalleeKind, Conversion, Slot, conversion};
+        use uni_plugin::traits::scalar::ArgType;
+
+        let Some(entry) = self.resolve_plugin_procedure(procedure) else {
+            return Ok(());
+        };
+        let callee = Callee::new(CalleeKind::Procedure, procedure);
+        for (i, arg) in arguments.iter().enumerate() {
+            let Some(declared) = entry.signature.args.get(i) else {
+                continue;
+            };
+            let ArgType::Primitive(target) = &declared.ty else {
+                continue;
+            };
+            let actual: Option<(String, Option<DataType>)> = match arg {
+                Expr::Literal(CypherLiteral::Bool(_)) => {
+                    Some(("Boolean".into(), Some(DataType::Boolean)))
+                }
+                Expr::Literal(CypherLiteral::Integer(_)) => {
+                    Some(("Int64".into(), Some(DataType::Int64)))
+                }
+                Expr::Literal(CypherLiteral::Float(_)) => {
+                    Some(("Float64".into(), Some(DataType::Float64)))
+                }
+                Expr::Literal(CypherLiteral::String(_)) => {
+                    Some(("Utf8".into(), Some(DataType::Utf8)))
+                }
+                Expr::List(_) => Some(("a list".into(), None)),
+                Expr::Map(_) => Some(("a map".into(), None)),
+                _ => None,
+            };
+            let Some((shown, ty)) = actual else {
+                continue;
+            };
+            let refused = match &ty {
+                Some(t) => conversion(target, t) == Conversion::Refused,
+                None => true,
+            };
+            if refused {
+                let message = match &ty {
+                    Some(t) => uni_plugin::convert::inconvertible_arg_message(
+                        &callee,
+                        Slot::NamedArg(i, declared.name.as_str()),
+                        target,
+                        t,
+                    ),
+                    None => format!(
+                        "SyntaxError: InvalidArgumentType - {callee}: {} declares {target} but \
+                         receives {shown}, which does not convert to it; pass a value of the \
+                         declared type",
+                        Slot::NamedArg(i, declared.name.as_str())
+                    ),
+                };
+                return Err(anyhow::Error::new(uni_plugin::convert::refusal(message)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a `YIELD` name the procedure does not declare.
+    ///
+    /// openCypher: YIELD selects fields of the procedure's declared output, so
+    /// an unknown one is a compile-time error. It used to produce a column of
+    /// NULLs. Checked against the plugin procedure's or algorithm's declared
+    /// outputs; a procedure whose signature tags a node-shaped yield
+    /// (`_yield_kind = node_vid_source`, the search procedures) maps any other
+    /// name to the node or a canonical score column, so it accepts every name.
+    /// A procedure the plugin registry does not know is resolved, and its
+    /// outputs checked, when it runs.
+    fn check_yield_names(
+        &self,
+        procedure: &str,
+        yields: &[(String, Option<String>)],
+    ) -> Result<()> {
+        if yields.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<String> = if let Some(entry) = self.resolve_plugin_procedure(procedure) {
+            let node_yield = entry.signature.yields.iter().any(|f| {
+                f.metadata()
+                    .get("_yield_kind")
+                    .is_some_and(|v| v == "node_vid_source")
+            });
+            if node_yield {
+                return Ok(());
+            }
+            entry
+                .signature
+                .yields
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect()
+        } else if let Some(entry) = self.resolve_plugin_algorithm(procedure) {
+            entry
+                .provider
+                .signature()
+                .output_fields
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect()
+        } else {
+            return Ok(());
+        };
+        for (name, _) in yields {
+            if !declared.iter().any(|d| d == name) {
+                let listed = if declared.is_empty() {
+                    "it declares no outputs".to_string()
+                } else {
+                    format!("its outputs are: {}", declared.join(", "))
+                };
+                return Err(anyhow!(
+                    "SyntaxError: UndefinedVariable - procedure `{procedure}` has no output \
+                     `{name}` to YIELD; {listed}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The plugin registry's algorithm entry for a user-typed name, under the
+    /// namespace rules of [`Self::resolve_plugin_procedure`].
+    fn resolve_plugin_algorithm(
+        &self,
+        user_name: &str,
+    ) -> Option<Arc<uni_plugin::registry::AlgorithmEntry>> {
+        crate::resolve_plugin_in_scope(Some(&self.env.plugin_registry), |r| {
+            crate::user_algorithm_in(r, user_name)
+        })
     }
 
     /// Construct a [`uni_plugin::QName`] from a user-typed identifier for
@@ -3470,7 +3861,7 @@ impl QueryPlanner {
         &self,
         query: uni_cypher::ast::Query,
     ) -> Result<uni_cypher::ast::Query> {
-        if !self.replacement_scans_enabled || self.plugin_registry.is_none() {
+        if !self.env.replacement_scans {
             return Ok(query);
         }
         let mut rename = |name: &str| -> Result<Option<String>> {
@@ -3551,6 +3942,18 @@ impl QueryPlanner {
         query: Query,
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
+        crate::query::scope::refuse_misused(&query, &vars)?;
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_with_typed_scope_in_scope(query, vars)
+        })
+    }
+
+    /// The body of [`Self::plan_with_typed_scope`], run with the instance registry in scope.
+    fn plan_with_typed_scope_in_scope(
+        &self,
+        query: Query,
+        vars: Vec<VariableInfo>,
+    ) -> Result<LogicalPlan> {
         Ok(resolve_traversal_endpoints(
             self.plan_with_scope_unresolved(query, vars)?,
         ))
@@ -3561,6 +3964,8 @@ impl QueryPlanner {
         query: Query,
         vars: Vec<VariableInfo>,
     ) -> Result<LogicalPlan> {
+        uni_common::statement_limits::check()?;
+        windows::refuse_misplaced(&query)?;
         // Apply query rewrites before planning
         let rewritten_query = crate::query::rewrite::rewrite_query(query)?;
         // M5 follow-up #5: function-call rewrite via ReplacementScanProvider.
@@ -3662,6 +4067,9 @@ impl QueryPlanner {
         let mut projected_aggregate_reprs: HashSet<String> = HashSet::new();
         let mut projected_simple_reprs: HashSet<String> = HashSet::new();
         let mut projected_aliases: HashSet<String> = HashSet::new();
+        // The columns by the names the caller sees, and whether the statement
+        // gave the name (an alias or a variable) or it is the expression's text.
+        let mut columns: HashMap<String, bool> = HashMap::new();
 
         for item in &return_clause.items {
             match item {
@@ -3683,6 +4091,7 @@ impl QueryPlanner {
                             group_by.push(Expr::Variable(v.name.clone()));
                         }
                         projected_aliases.insert(v.name.clone());
+                        columns.insert(as_written(&v.name).into_owned(), true);
                         projected_simple_reprs.insert(v.name.clone());
                     }
                 }
@@ -3699,6 +4108,7 @@ impl QueryPlanner {
                                 group_by.push(Expr::Variable(v.name.clone()));
                             }
                             projected_aliases.insert(v.name.clone());
+                            columns.insert(as_written(&v.name).into_owned(), true);
                             projected_simple_reprs.insert(v.name.clone());
                         }
                     } else {
@@ -3716,60 +4126,71 @@ impl QueryPlanner {
                         }
 
                         // Use source text as column name when no explicit alias
-                        let effective_alias = alias.clone().or_else(|| source_text.clone());
+                        // (a variable's name, without the backticks it may be written in)
+                        let effective_alias = alias.clone().or_else(|| match expr {
+                            Expr::Variable(name) => Some(name.clone()),
+                            _ => source_text.clone().or_else(|| Some(expr.to_string_repr())),
+                        });
                         projections.push((expr.clone(), effective_alias));
-                        if contains_window_function(expr) {
+                        if contains_window(expr) {
                             // Computed by a Window node, not grouped on; any
                             // aggregates it reads are computed by the grouping.
-                            for inner in window_inner_aggregates(expr) {
+                            for inner in grouped_aggregates(expr) {
                                 has_agg = true;
-                                let repr = inner.to_string_repr();
-                                if projected_aggregate_reprs.insert(repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
                                 }
                             }
-                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(expr)
+                        {
                             // Bare aggregate — push directly
                             has_agg = true;
-                            aggregates.push(expr.clone());
-                            projected_aggregate_reprs.insert(expr.to_string_repr());
-                        } else if !is_window_function(expr)
-                            && (expr.is_aggregate() || contains_aggregate_recursive(expr))
+                            if projected_aggregate_reprs.insert(expr.column_name()) {
+                                aggregates.push(expr.clone());
+                            }
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            || contains_aggregate_recursive(expr)
                         {
                             // Compound aggregate or expression containing aggregates —
                             // extract the inner bare aggregates for the Aggregate node
                             has_agg = true;
                             compound_agg_exprs.push(expr.clone());
                             for inner in extract_inner_aggregates(expr) {
-                                let repr = inner.to_string_repr();
-                                if !projected_aggregate_reprs.contains(&repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
-                                    projected_aggregate_reprs.insert(repr);
                                 }
                             }
-                        } else if !group_by.contains(expr) {
+                        } else if !group_by.iter().any(|key| key.is_same(expr)) {
                             group_by.push(expr.clone());
                             if matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
-                                projected_simple_reprs.insert(expr.to_string_repr());
+                                projected_simple_reprs.insert(expr.column_name());
                             }
                         }
 
-                        if let Some(a) = alias {
-                            if projected_aliases.contains(a) {
-                                return Err(anyhow!(
-                                    "SyntaxError: ColumnNameConflict - Duplicate column name '{}' in RETURN",
-                                    a
-                                ));
-                            }
-                            projected_aliases.insert(a.clone());
-                        } else if let Expr::Variable(v) = expr {
-                            if projected_aliases.contains(v) {
-                                return Err(anyhow!(
-                                    "SyntaxError: ColumnNameConflict - Duplicate column name '{}' in RETURN",
-                                    v
-                                ));
-                            }
-                            projected_aliases.insert(v.clone());
+                        // Compared as the caller sees them: `a.id` and
+                        // `` `a.id` `` are one name for two columns.
+                        let given = match expr {
+                            _ if alias.is_some() => alias.as_deref(),
+                            Expr::Variable(v) => Some(v.as_str()),
+                            _ => None,
+                        };
+                        let name = match (given, source_text) {
+                            (Some(name), _) => as_written(name).into_owned(),
+                            (None, Some(text)) => text.clone(),
+                            (None, None) => expr.to_string_repr(),
+                        };
+                        if let Some(given) = given {
+                            projected_aliases.insert(given.to_owned());
+                        }
+                        // The same expression twice is the same column twice.
+                        let taken = columns
+                            .insert(name.clone(), given.is_some())
+                            .is_some_and(|before| before || given.is_some());
+                        if taken {
+                            return Err(anyhow!(
+                                "SyntaxError: ColumnNameConflict - Duplicate column name '{name}' in RETURN"
+                            ));
                         }
                     }
                 }
@@ -3777,138 +4198,63 @@ impl QueryPlanner {
         }
 
         if has_agg {
-            validate_compound_aggregates(&compound_agg_exprs, &group_by)?;
+            validate_compound_aggregates(&compound_agg_exprs, &group_by, vars_in_scope)?;
         }
 
-        let mut window_exprs = Vec::new();
-        for (expr, _) in &projections {
-            Self::collect_window_functions(expr, &mut window_exprs);
-        }
-
-        if let Some(order_by) = &return_clause.order_by {
-            for item in order_by {
-                Self::collect_window_functions(&item.expr, &mut window_exprs);
-            }
-        }
-
-        // Windows in an aggregating RETURN run over the grouped rows, as in
-        // WITH: after the Aggregate, reading its output columns. The rest of
-        // the clause then reads each window as a column.
-        let grouped_windows = (has_agg && !window_exprs.is_empty())
-            .then(|| WithWindows::new(&window_exprs, Some(&group_by)));
-
+        // `RETURN DISTINCT … ORDER BY` sorts the projected columns, a window
+        // of the projection among them, and has no other rows to run one over.
+        let sorted_below: &[SortItem] = match &return_clause.order_by {
+            Some(order_by) if !return_clause.distinct => order_by,
+            _ => &[],
+        };
+        let windows = ClauseWindows::new(
+            &projections,
+            sorted_below,
+            has_agg.then_some((group_by.as_slice(), aggregates.as_slice())),
+            vars_in_scope,
+        )?;
+        let keys = group_by.clone();
         if has_agg {
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
                 group_by,
                 aggregates,
             };
-            if let Some(windows) = &grouped_windows
-                && let Some(window_plan_exprs) = windows.plan_exprs()
-            {
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
         }
-        if let Some(windows) = &grouped_windows {
-            window_exprs.clear();
-            for (expr, _) in projections.iter_mut() {
-                *expr = windows.replace(expr);
+        // The projection as written, for what `ORDER BY` names.
+        let written = projections.clone();
+        // Which projections read a window, whose column is then in its place.
+        let mut reads_window = Vec::with_capacity(projections.len());
+        for (expr, _) in &mut projections {
+            let reads = contains_window(expr);
+            if reads {
+                *expr = windows.output(expr)?;
             }
+            reads_window.push(reads);
         }
-
-        let has_window_exprs = !window_exprs.is_empty();
-
-        if has_window_exprs {
-            // Before creating the Window node, we need to ensure all properties
-            // referenced by window functions are available. Create a Project node
-            // that loads these properties.
-            let mut props_needed_for_window: Vec<Expr> = Vec::new();
-            for window_expr in &window_exprs {
-                Self::collect_properties_from_expr(window_expr, &mut props_needed_for_window);
-            }
-
-            // Also include non-window expressions from projections that might be needed
-            // Preserve qualified names (e.g., "e.salary") as aliases for properties
-            let non_window_projections: Vec<_> = projections
+        plan = windows.plan(
+            plan,
+            projections
                 .iter()
-                .filter_map(|(expr, alias)| {
-                    // Keep expressions that don't have window_spec
-                    let keep = if let Expr::FunctionCall { window_spec, .. } = expr {
-                        window_spec.is_none()
-                    } else {
-                        true
-                    };
+                .map(|(expr, _)| expr)
+                .chain(sorted_below.iter().map(|item| &item.expr)),
+            vars_in_scope,
+        );
 
-                    if keep {
-                        // For property references, use the qualified name as alias
-                        let new_alias = if matches!(expr, Expr::Property(..)) {
-                            Some(expr.to_string_repr())
-                        } else {
-                            alias.clone()
-                        };
-                        Some((expr.clone(), new_alias))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if !non_window_projections.is_empty() || !props_needed_for_window.is_empty() {
-                let mut intermediate_projections = non_window_projections;
-                // Add any additional property references needed by window functions
-                // IMPORTANT: Preserve qualified names (e.g., "e.salary") as aliases so window functions can reference them
-                for prop in &props_needed_for_window {
-                    if !intermediate_projections
-                        .iter()
-                        .any(|(e, _)| e.to_string_repr() == prop.to_string_repr())
-                    {
-                        let qualified_name = prop.to_string_repr();
-                        intermediate_projections.push((prop.clone(), Some(qualified_name)));
-                    }
-                }
-
-                if !intermediate_projections.is_empty() {
-                    plan = LogicalPlan::Project {
-                        input: Box::new(plan),
-                        projections: intermediate_projections,
-                    };
-                }
-            }
-
-            // Transform property expressions in window functions to use qualified variable names
-            // so that e.dept becomes "e.dept" variable that can be looked up from the row HashMap
-            let transformed_window_exprs: Vec<Expr> = window_exprs
-                .into_iter()
-                .map(Self::transform_window_expr_properties)
-                .collect();
-
-            plan = LogicalPlan::Window {
-                input: Box::new(plan),
-                window_exprs: transformed_window_exprs,
-            };
-        }
-
+        // `RETURN DISTINCT … ORDER BY` sorts the deduplicated rows: the sort is
+        // added above the `Distinct` below (see `order_by_over_projection_output`).
+        let mut order_after_distinct: Option<&[SortItem]> = None;
         if let Some(order_by) = &return_clause.order_by {
             let alias_exprs: HashMap<String, Expr> = projections
                 .iter()
-                .filter_map(|(expr, alias)| {
+                .zip(&reads_window)
+                .filter_map(|((expr, alias), reads_window)| {
                     alias.as_ref().map(|a| {
                         // ORDER BY is planned before the final RETURN projection.
                         // In aggregate contexts, aliases must resolve to the
                         // post-aggregate output columns, not raw aggregate calls.
-                        let rewritten = if has_agg && !has_window_exprs {
-                            if expr.is_aggregate() && !is_compound_aggregate(expr) {
-                                Expr::Variable(aggregate_column_name(expr))
-                            } else if is_compound_aggregate(expr)
-                                || (!expr.is_aggregate() && contains_aggregate_recursive(expr))
-                            {
-                                replace_aggregates_with_columns(expr)
-                            } else {
-                                Expr::Variable(expr.to_string_repr())
-                            }
+                        let rewritten = if has_agg && !reads_window {
+                            property_keys_as_columns(over_groups(expr, &keys), &keys)
                         } else {
                             expr.clone()
                         };
@@ -3923,7 +4269,7 @@ impl QueryPlanner {
                 // DISTINCT in RETURN narrows ORDER BY visibility to returned columns.
                 // Keep aliases and directly returned variables in scope.
                 let mut scope = Vec::new();
-                for (expr, alias) in &projections {
+                for (expr, alias) in &written {
                     if let Some(a) = alias
                         && !is_var_in_scope(&scope, a)
                     {
@@ -3938,7 +4284,7 @@ impl QueryPlanner {
                 scope
             } else {
                 let mut scope = vars_in_scope.to_vec();
-                for (expr, alias) in &projections {
+                for (expr, alias) in &written {
                     if let Some(a) = alias
                         && !is_var_in_scope(&scope, a)
                     {
@@ -3956,9 +4302,7 @@ impl QueryPlanner {
                 // DISTINCT allows ORDER BY on the same projected expression
                 // even when underlying variables are not otherwise visible.
                 let matches_projected_expr = return_clause.distinct
-                    && projections
-                        .iter()
-                        .any(|(expr, _)| expr.to_string_repr() == item.expr.to_string_repr());
+                    && written.iter().any(|(expr, _)| expr.is_same(&item.expr));
                 if !matches_projected_expr {
                     validate_expression_variables(&item.expr, &order_by_scope)?;
                     validate_expression(&item.expr, &order_by_scope)?;
@@ -3969,36 +4313,49 @@ impl QueryPlanner {
                         "SyntaxError: InvalidAggregation - Aggregation functions not allowed in ORDER BY after RETURN"
                     ));
                 }
-                if has_agg && has_aggregate_in_item {
+                // `ClauseWindows` judges the aggregates beside a window.
+                if has_agg && has_aggregate_in_item && !contains_window(&item.expr) {
                     validate_with_order_by_aggregate_item(
                         &item.expr,
                         &projected_aggregate_reprs,
                         &projected_simple_reprs,
                         &projected_aliases,
+                        &keys,
+                        vars_in_scope,
+                    )?;
+                } else if has_agg {
+                    validate_order_by_over_groups(
+                        &item.expr,
+                        &projected_aliases,
+                        &keys,
+                        vars_in_scope,
                     )?;
                 }
             }
-            let rewritten_order_by: Vec<SortItem> = order_by
-                .iter()
-                .map(|item| SortItem {
-                    expr: {
-                        let mut rewritten =
-                            rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
-                        if let Some(windows) = &grouped_windows {
-                            rewritten = windows.replace(&rewritten);
+            if return_clause.distinct {
+                order_after_distinct = Some(order_by.as_slice());
+            } else {
+                let rewritten_order_by = order_by
+                    .iter()
+                    .map(|item| {
+                        let mut expr = rewrite_order_by_expr_with_aliases(&item.expr, &alias_exprs);
+                        if contains_window(&expr) {
+                            expr = windows.output(&expr)?;
                         }
-                        if has_agg && !has_window_exprs {
-                            rewritten = replace_aggregates_with_columns(&rewritten);
+                        if has_agg {
+                            expr = property_keys_as_columns(over_groups(&expr, &keys), &keys);
                         }
-                        rewritten
-                    },
-                    ascending: item.ascending,
-                })
-                .collect();
-            plan = LogicalPlan::Sort {
-                input: Box::new(plan),
-                order_by: rewritten_order_by,
-            };
+                        Ok(SortItem {
+                            expr,
+                            ascending: item.ascending,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    order_by: rewritten_order_by,
+                };
+            }
         }
 
         // SKIP/LIMIT are parsed here (so a bad expression errors early and the
@@ -4010,75 +4367,40 @@ impl QueryPlanner {
             let skip = return_clause
                 .skip
                 .as_ref()
-                .map(|e| {
-                    self.note_folded_limit_skip(e);
-                    parse_non_negative_integer(e, "SKIP", &self.params)
-                })
-                .transpose()?
-                .flatten();
+                .map(|e| self.plan_count(e, "SKIP"))
+                .transpose()?;
             let fetch = return_clause
                 .limit
                 .as_ref()
-                .map(|e| {
-                    self.note_folded_limit_skip(e);
-                    parse_non_negative_integer(e, "LIMIT", &self.params)
-                })
-                .transpose()?
-                .flatten();
+                .map(|e| self.plan_count(e, "LIMIT"))
+                .transpose()?;
             Some((skip, fetch))
         } else {
             None
         };
 
+        let mut output_names: Vec<String> = Vec::new();
+
         if !projections.is_empty() {
-            // If we created an Aggregate or Window node, we need to adjust the final projections
-            // to reference aggregate/window function results as columns instead of re-evaluating them
-            let final_projections = if has_agg || has_window_exprs {
-                projections
-                    .into_iter()
-                    .map(|(expr, alias)| {
-                        // Check if this expression is an aggregate function
-                        if expr.is_aggregate() && !is_compound_aggregate(&expr) && !has_window_exprs
-                        {
-                            // Bare aggregate — replace with column reference
-                            let col_name = aggregate_column_name(&expr);
-                            (Expr::Variable(col_name), alias)
-                        } else if !has_window_exprs
-                            && (is_compound_aggregate(&expr)
-                                || (!expr.is_aggregate() && contains_aggregate_recursive(&expr)))
-                        {
-                            // Compound aggregate — replace inner aggregates with
-                            // column references, keep outer expression for Project
-                            (replace_aggregates_with_columns(&expr), alias)
-                        }
-                        // For grouped RETURN projections, reference the pre-computed
-                        // group-by output column instead of re-evaluating the expression
-                        // against the aggregate schema (which no longer has original vars).
-                        else if has_agg
-                            && !has_window_exprs
-                            && !matches!(expr, Expr::Variable(_) | Expr::Property(_, _))
-                        {
-                            (Expr::Variable(expr.to_string_repr()), alias)
-                        }
-                        // Check if this expression is a window function
-                        else if let Expr::FunctionCall {
-                            window_spec: Some(_),
-                            ..
-                        } = &expr
-                        {
-                            // Replace window function with a column reference to its result
-                            // The column name in the Window output is the full expression string
-                            let window_col_name = expr.to_string_repr();
-                            // Keep the original alias for the final output
-                            (Expr::Variable(window_col_name), alias)
-                        } else {
-                            (expr, alias)
-                        }
-                    })
-                    .collect()
-            } else {
-                projections
-            };
+            // Above an Aggregate node, a projection reads the columns it put
+            // out rather than evaluating its expression again.
+            let final_projections: Vec<(Expr, Option<String>)> = projections
+                .into_iter()
+                .zip(reads_window)
+                .map(|((expr, alias), reads_window)| {
+                    if has_agg && !reads_window {
+                        (over_groups(&expr, &keys), alias)
+                    } else {
+                        (expr, alias)
+                    }
+                })
+                .collect();
+
+            // Each column is named as `plan_project_from_input` names it.
+            output_names = final_projections
+                .iter()
+                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.column_name()))
+                .collect();
 
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
@@ -4092,10 +4414,26 @@ impl QueryPlanner {
             };
         }
 
+        // ORDER BY after DISTINCT sorts the deduplicated rows. Below the
+        // `Distinct` it would rely on the hash aggregate emitting groups in
+        // input order, which it does not promise and a spilling one breaks.
+        if let Some(order_by) = order_after_distinct {
+            let order_by = order_by_over_projection_output(order_by, &written, &output_names);
+            windows::refuse_after_distinct(&order_by)?;
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                order_by,
+            };
+        }
+
         // SKIP/LIMIT last — applied to the projected, deduplicated rows.
         if let Some((skip, fetch)) = skip_limit {
             plan = LogicalPlan::Limit {
-                input: Box::new(Self::size_knn_from_limit(plan, skip, fetch)),
+                input: Box::new(Self::size_knn_from_counts(
+                    plan,
+                    skip.as_ref(),
+                    fetch.as_ref(),
+                )),
                 skip,
                 fetch,
             };
@@ -4117,7 +4455,10 @@ impl QueryPlanner {
         let rewritten = crate::query::rewrite::rewrite_query(query)?;
         match rewritten {
             Query::Single(stmt) => self.plan_single_typed(stmt, typed_vars.to_vec()),
-            other => self.plan_with_scope(other, vars_to_strings(typed_vars)),
+            // Typed too: planned as bare imports, `(c:S)<-[a]-(c)` in an arm of a
+            // `UNION` walked to the outer `c` under its own name, twice in one
+            // schema.
+            other => self.plan_with_typed_scope(other, typed_vars.to_vec()),
         }
     }
 
@@ -4154,6 +4495,8 @@ impl QueryPlanner {
 
         let clause_count = query.clauses.len();
         for (clause_idx, clause) in query.clauses.into_iter().enumerate() {
+            uni_common::statement_limits::check()?;
+            refuse_write_to_shared_column(&clause, &vars_in_scope)?;
             match clause {
                 Clause::Match(match_clause) => {
                     plan = self.plan_match_clause(&match_clause, plan, &mut vars_in_scope)?;
@@ -4182,7 +4525,7 @@ impl QueryPlanner {
                     let body = foreach
                         .body
                         .iter()
-                        .map(|c| Self::plan_foreach_body_clause(c, &body_scope))
+                        .map(|c| self.plan_foreach_body_clause(c, &body_scope))
                         .collect::<Result<Vec<_>>>()?;
                     plan = LogicalPlan::Foreach {
                         input: Box::new(plan),
@@ -4266,7 +4609,8 @@ impl QueryPlanner {
                             // plan; the rewritten name must itself resolve or
                             // we error immediately (no second-tier consult — caps
                             // rewrite depth at one).
-                            let procedure_name = if self.replacement_scans_enabled
+                            let mut judged = crate::authz::CallJudged::with_statement(arguments);
+                            let procedure_name = if self.env.replacement_scans
                                 && !self.procedure_resolves(procedure)
                             {
                                 use uni_plugin::traits::catalog::{
@@ -4278,12 +4622,31 @@ impl QueryPlanner {
                                 {
                                     Some(Replacement::Procedure(new_qname)) => {
                                         let rewritten = new_qname.to_string();
-                                        if !self.procedure_resolves(&rewritten) {
+                                        let Some(target) =
+                                            self.resolve_plugin_procedure(&rewritten)
+                                        else {
                                             return Err(anyhow!(
                                                 "ReplacementScanProvider rerouted procedure \
                                                  `{}` to `{}`, which also did not resolve",
                                                 procedure,
                                                 rewritten
+                                            ));
+                                        };
+                                        // The statement was judged, and admitted to the
+                                        // read-only path, by the name as written. A
+                                        // cached plan can outlive this mode, so it is
+                                        // checked again when the call runs.
+                                        let mode = target.signature.mode;
+                                        if mode
+                                            != uni_plugin::traits::procedure::ProcedureMode::Read
+                                        {
+                                            return Err(anyhow!(
+                                                "ReplacementScanProvider rerouted procedure \
+                                                 `{}` to `{}`, whose mode is {:?}; only a \
+                                                 `Read` procedure can replace an unknown name",
+                                                procedure,
+                                                rewritten,
+                                                mode
                                             ));
                                         }
                                         tracing::debug!(
@@ -4292,6 +4655,8 @@ impl QueryPlanner {
                                             to = %rewritten,
                                             "procedure rerouted via ReplacementScanProvider"
                                         );
+                                        self.authorize_rerouted(&rewritten, arguments)?;
+                                        judged = crate::authz::CallJudged::Rerouted;
                                         rewritten
                                     }
                                     Some(other) => {
@@ -4308,17 +4673,21 @@ impl QueryPlanner {
                             } else {
                                 procedure.clone()
                             };
+                            self.check_yield_names(&procedure_name, &yields)?;
+                            self.check_procedure_argument_literals(&procedure_name, arguments)?;
+                            self.check_procedure_arity(&procedure_name, arguments.len())?;
                             if matches!(plan, LogicalPlan::Empty) {
                                 // Standalone CALL (first clause) — use directly
                                 plan = LogicalPlan::ProcedureCall {
                                     procedure_name,
                                     arguments: arguments.clone(),
+                                    judged,
                                     yield_items: yields.clone(),
                                 };
                             } else if yields.is_empty() {
                                 // In-query CALL with no YIELD. Only a procedure
                                 // without results may be called this way
-                                // (openCypher; Neo4j rejects it too): naming
+                                // (openCypher): naming
                                 // none of its results would leave the row
                                 // count to the procedure. A void procedure
                                 // still runs once per input row — its effect
@@ -4352,9 +4721,9 @@ impl QueryPlanner {
                                     subquery: Box::new(LogicalPlan::ProcedureCall {
                                         procedure_name,
                                         arguments,
+                                        judged,
                                         yield_items: Vec::new(),
                                     }),
-                                    input_filter: None,
                                 };
                             } else {
                                 // In-query CALL with YIELD: cross-join input × procedure output.
@@ -4372,9 +4741,9 @@ impl QueryPlanner {
                                     subquery: Box::new(LogicalPlan::ProcedureCall {
                                         procedure_name,
                                         arguments,
+                                        judged,
                                         yield_items: yields.clone(),
                                     }),
-                                    input_filter: None,
                                 };
                             }
 
@@ -4398,12 +4767,14 @@ impl QueryPlanner {
                             let subquery_plan =
                                 self.rewrite_and_plan_typed(*query.clone(), &vars_in_scope)?;
 
-                            // Extract variables from subquery RETURN clause
-                            let subquery_vars = Self::collect_plan_variables(&subquery_plan);
-
-                            // Add new variables to scope (as Scalar since they come from subquery projection)
+                            // Only what the body returns leaves it. As scalars,
+                            // since they come from its projection.
+                            let subquery_vars =
+                                projection_columns(&subquery_plan).unwrap_or_default();
                             for var in subquery_vars {
-                                if !is_var_in_scope(&vars_in_scope, &var) {
+                                if !is_var_in_scope(&vars_in_scope, &var)
+                                    && !returns_outer_property(query, &var, &vars_in_scope)
+                                {
                                     add_var_to_scope(
                                         &mut vars_in_scope,
                                         &var,
@@ -4415,6 +4786,7 @@ impl QueryPlanner {
                             plan = LogicalPlan::SubqueryCall {
                                 input: Box::new(plan),
                                 subquery: Box::new(subquery_plan),
+                                source: Some(query.clone()),
                             };
                         }
                     }
@@ -4423,18 +4795,15 @@ impl QueryPlanner {
                     validate_merge_clause(&merge_clause, &vars_in_scope)?;
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject MERGE that names one.
-                    let merge_labels = collect_pattern_labels(&merge_clause.pattern);
-                    self.reject_virtual_label_writes(&merge_labels, "MERGE")?;
+                    self.reject_catalog_pattern(&merge_clause.pattern, "MERGE on")?;
+                    self.reject_catalog_set(&merge_clause.on_match)?;
+                    self.reject_catalog_set(&merge_clause.on_create)?;
 
                     plan = LogicalPlan::Merge {
                         input: Box::new(plan),
                         pattern: merge_clause.pattern.clone(),
-                        on_match: Some(SetClause {
-                            items: merge_clause.on_match.clone(),
-                        }),
-                        on_create: Some(SetClause {
-                            items: merge_clause.on_create.clone(),
-                        }),
+                        on_match: merge_set_clause(&merge_clause.on_match),
+                        on_create: merge_set_clause(&merge_clause.on_create),
                     };
 
                     for path in &merge_clause.pattern.paths {
@@ -4463,8 +4832,7 @@ impl QueryPlanner {
                 Clause::Create(create_clause) => {
                     // M5 follow-up #6: virtual (catalog-resolved) labels are
                     // read-only — reject CREATE that names one.
-                    let create_labels = collect_pattern_labels(&create_clause.pattern);
-                    self.reject_virtual_label_writes(&create_labels, "CREATE")?;
+                    self.reject_catalog_pattern(&create_clause.pattern, "CREATE on")?;
                     // Validate CREATE patterns:
                     // - Nodes with labels/properties are "creations" - can't rebind existing variables
                     // - Bare nodes (v) are "references" if bound, "creations" if not
@@ -4645,6 +5013,7 @@ impl QueryPlanner {
                             SetItem::Labels { .. } => {}
                         }
                     }
+                    self.reject_catalog_set(&set_clause.items)?;
                     plan = LogicalPlan::Set {
                         input: Box::new(plan),
                         items: set_clause.items.clone(),
@@ -4758,248 +5127,34 @@ impl QueryPlanner {
             | LogicalPlan::Foreach { .. } => LogicalPlan::Limit {
                 input: Box::new(plan),
                 skip: None,
-                fetch: Some(0),
+                fetch: Some(CountExpr::Const(0)),
             },
+            // A unit subquery (`CALL { … }` with no RETURN, which must write)
+            // also ends a statement: `MATCH (n) CALL { WITH n SET n.v = 1 }`
+            // returns no rows. Its body is the `LIMIT 0` built here for the
+            // inner statement. Without this arm the rows of the MATCH that
+            // fed the call reach the top and the result namer refuses their
+            // internal columns.
+            LogicalPlan::SubqueryCall { subquery, .. }
+                if matches!(
+                    subquery.as_ref(),
+                    LogicalPlan::Limit {
+                        skip: None,
+                        fetch: Some(CountExpr::Const(0)),
+                        ..
+                    }
+                ) =>
+            {
+                LogicalPlan::Limit {
+                    input: Box::new(plan),
+                    skip: None,
+                    fetch: Some(CountExpr::Const(0)),
+                }
+            }
             _ => plan,
         };
 
         Ok(plan)
-    }
-
-    fn collect_properties_from_expr(expr: &Expr, collected: &mut Vec<Expr>) {
-        match expr {
-            Expr::Property(_, _)
-                if !collected
-                    .iter()
-                    .any(|e| e.to_string_repr() == expr.to_string_repr()) =>
-            {
-                collected.push(expr.clone());
-            }
-            Expr::Property(_, _) => {}
-            Expr::Variable(_) => {
-                // Variables are already available, don't need to project them
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                Self::collect_properties_from_expr(left, collected);
-                Self::collect_properties_from_expr(right, collected);
-            }
-            Expr::FunctionCall {
-                args, window_spec, ..
-            } => {
-                for arg in args {
-                    Self::collect_properties_from_expr(arg, collected);
-                }
-                if let Some(spec) = window_spec {
-                    for partition_expr in &spec.partition_by {
-                        Self::collect_properties_from_expr(partition_expr, collected);
-                    }
-                    for sort_item in &spec.order_by {
-                        Self::collect_properties_from_expr(&sort_item.expr, collected);
-                    }
-                }
-            }
-            Expr::List(items) => {
-                for item in items {
-                    Self::collect_properties_from_expr(item, collected);
-                }
-            }
-            Expr::UnaryOp { expr: e, .. }
-            | Expr::IsNull(e)
-            | Expr::IsNotNull(e)
-            | Expr::IsUnique(e) => {
-                Self::collect_properties_from_expr(e, collected);
-            }
-            Expr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(e) = expr {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-                for (w, t) in when_then {
-                    Self::collect_properties_from_expr(w, collected);
-                    Self::collect_properties_from_expr(t, collected);
-                }
-                if let Some(e) = else_expr {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-            }
-            Expr::In { expr, list } => {
-                Self::collect_properties_from_expr(expr, collected);
-                Self::collect_properties_from_expr(list, collected);
-            }
-            Expr::ArrayIndex { array, index } => {
-                Self::collect_properties_from_expr(array, collected);
-                Self::collect_properties_from_expr(index, collected);
-            }
-            Expr::ArraySlice { array, start, end } => {
-                Self::collect_properties_from_expr(array, collected);
-                if let Some(s) = start {
-                    Self::collect_properties_from_expr(s, collected);
-                }
-                if let Some(e) = end {
-                    Self::collect_properties_from_expr(e, collected);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_window_functions(expr: &Expr, collected: &mut Vec<Expr>) {
-        if let Expr::FunctionCall { window_spec, .. } = expr {
-            // Collect any function with a window spec (OVER clause)
-            if window_spec.is_some() {
-                if !collected
-                    .iter()
-                    .any(|e| e.to_string_repr() == expr.to_string_repr())
-                {
-                    collected.push(expr.clone());
-                }
-                return;
-            }
-        }
-
-        match expr {
-            Expr::BinaryOp { left, right, .. } => {
-                Self::collect_window_functions(left, collected);
-                Self::collect_window_functions(right, collected);
-            }
-            Expr::FunctionCall { args, .. } => {
-                for arg in args {
-                    Self::collect_window_functions(arg, collected);
-                }
-            }
-            Expr::List(items) => {
-                for i in items {
-                    Self::collect_window_functions(i, collected);
-                }
-            }
-            Expr::Map(items) => {
-                for (_, i) in items {
-                    Self::collect_window_functions(i, collected);
-                }
-            }
-            Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::UnaryOp { expr: e, .. } => {
-                Self::collect_window_functions(e, collected);
-            }
-            Expr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(e) = expr {
-                    Self::collect_window_functions(e, collected);
-                }
-                for (w, t) in when_then {
-                    Self::collect_window_functions(w, collected);
-                    Self::collect_window_functions(t, collected);
-                }
-                if let Some(e) = else_expr {
-                    Self::collect_window_functions(e, collected);
-                }
-            }
-            Expr::Reduce {
-                init, list, expr, ..
-            } => {
-                Self::collect_window_functions(init, collected);
-                Self::collect_window_functions(list, collected);
-                Self::collect_window_functions(expr, collected);
-            }
-            Expr::Quantifier {
-                list, predicate, ..
-            } => {
-                Self::collect_window_functions(list, collected);
-                Self::collect_window_functions(predicate, collected);
-            }
-            Expr::In { expr, list } => {
-                Self::collect_window_functions(expr, collected);
-                Self::collect_window_functions(list, collected);
-            }
-            Expr::ArrayIndex { array, index } => {
-                Self::collect_window_functions(array, collected);
-                Self::collect_window_functions(index, collected);
-            }
-            Expr::ArraySlice { array, start, end } => {
-                Self::collect_window_functions(array, collected);
-                if let Some(s) = start {
-                    Self::collect_window_functions(s, collected);
-                }
-                if let Some(e) = end {
-                    Self::collect_window_functions(e, collected);
-                }
-            }
-            Expr::Property(e, _) => Self::collect_window_functions(e, collected),
-            Expr::CountSubquery(_) | Expr::Exists { .. } => {}
-            _ => {}
-        }
-    }
-
-    /// Transform property expressions in manual window functions to use qualified variable names.
-    ///
-    /// Converts `Expr::Property(Expr::Variable("e"), "dept")` to `Expr::Variable("e.dept")`
-    /// so the executor can look up values directly from the row HashMap after the
-    /// intermediate projection has materialized these properties with qualified names.
-    ///
-    /// Transforms ALL window functions (both manual and aggregate).
-    /// Properties like `e.dept` become variables like `Expr::Variable("e.dept")`.
-    fn transform_window_expr_properties(expr: Expr) -> Expr {
-        let Expr::FunctionCall {
-            name,
-            args,
-            window_spec: Some(spec),
-            distinct,
-        } = expr
-        else {
-            return expr;
-        };
-
-        // Transform arguments for ALL window functions
-        // Both manual (ROW_NUMBER, etc.) and aggregate (SUM, AVG, etc.) need this
-        let transformed_args = args
-            .into_iter()
-            .map(Self::transform_property_to_variable)
-            .collect();
-
-        // CRITICAL: ALL window functions (manual and aggregate) need partition_by/order_by transformed
-        let transformed_partition_by = spec
-            .partition_by
-            .into_iter()
-            .map(Self::transform_property_to_variable)
-            .collect();
-
-        let transformed_order_by = spec
-            .order_by
-            .into_iter()
-            .map(|item| SortItem {
-                expr: Self::transform_property_to_variable(item.expr),
-                ascending: item.ascending,
-            })
-            .collect();
-
-        Expr::FunctionCall {
-            name,
-            args: transformed_args,
-            window_spec: Some(WindowSpec {
-                partition_by: transformed_partition_by,
-                order_by: transformed_order_by,
-            }),
-            distinct,
-        }
-    }
-
-    /// Transform a property expression to a variable expression with qualified name.
-    ///
-    /// `Expr::Property(Expr::Variable("e"), "dept")` becomes `Expr::Variable("e.dept")`
-    fn transform_property_to_variable(expr: Expr) -> Expr {
-        let Expr::Property(base, prop) = expr else {
-            return expr;
-        };
-
-        match *base {
-            Expr::Variable(var) => Expr::Variable(format!("{}.{}", var, prop)),
-            other => Expr::Property(Box::new(Self::transform_property_to_variable(other)), prop),
-        }
     }
 
     /// Transform VALID_AT macro into function call
@@ -5184,18 +5339,20 @@ impl QueryPlanner {
     /// Plan a MATCH clause, handling both shortestPath and regular patterns.
     /// Plan one clause of a `FOREACH` body into the node `ForeachExec` expects.
     ///
-    /// The body is not a pipeline: `Executor::execute_foreach_body_plan`
-    /// matches each plan by shape (`Set { items, .. }`, `Create`, `Merge`,
-    /// `Delete`, `Remove`, or a nested `Foreach`) and evaluates it against a
-    /// per-item scope, ignoring `input` entirely. So each body clause becomes a
-    /// standalone node over [`LogicalPlan::Empty`] rather than being chained
-    /// onto the clause before it.
+    /// `Executor::execute_foreach_body` runs the body clauses in order over
+    /// a per-item scope, matching each plan by shape (`Set { items, .. }`,
+    /// `Create`, `Merge`, `Delete`, `Remove`, or a nested `Foreach`) and
+    /// ignoring `input` entirely; a `Merge` goes through the MERGE executor
+    /// and may yield several rows for the clauses after it. So each body
+    /// clause becomes a standalone node over [`LogicalPlan::Empty`] rather
+    /// than being chained onto the clause before it.
     ///
     /// The grammar already restricts the body to update clauses, so the final
     /// arm is defensive rather than reachable; it exists because `Clause` is a
     /// wider type than `foreach_body_clause`, and a clause added to the enum
     /// later should fail loudly here rather than be dropped from the body.
     fn plan_foreach_body_clause(
+        &self,
         clause: &Clause,
         vars_in_scope: &[VariableInfo],
     ) -> Result<LogicalPlan> {
@@ -5212,6 +5369,7 @@ impl QueryPlanner {
                         SetItem::Labels { .. } => {}
                     }
                 }
+                self.reject_catalog_set(&c.items)?;
                 LogicalPlan::Set {
                     input: Box::new(LogicalPlan::Empty),
                     items: c.items.clone(),
@@ -5226,21 +5384,23 @@ impl QueryPlanner {
                 items: c.items.clone(),
                 detach: c.detach,
             },
-            Clause::Create(c) => LogicalPlan::Create {
-                input: Box::new(LogicalPlan::Empty),
-                pattern: c.pattern.clone(),
-            },
+            Clause::Create(c) => {
+                self.reject_catalog_pattern(&c.pattern, "CREATE on")?;
+                LogicalPlan::Create {
+                    input: Box::new(LogicalPlan::Empty),
+                    pattern: c.pattern.clone(),
+                }
+            }
             Clause::Merge(c) => {
+                self.reject_catalog_pattern(&c.pattern, "MERGE on")?;
+                self.reject_catalog_set(&c.on_match)?;
+                self.reject_catalog_set(&c.on_create)?;
                 reject_reserved_merge_keys(&c.pattern)?;
                 LogicalPlan::Merge {
                     input: Box::new(LogicalPlan::Empty),
                     pattern: c.pattern.clone(),
-                    on_match: Some(SetClause {
-                        items: c.on_match.clone(),
-                    }),
-                    on_create: Some(SetClause {
-                        items: c.on_create.clone(),
-                    }),
+                    on_match: merge_set_clause(&c.on_match),
+                    on_create: merge_set_clause(&c.on_create),
                 }
             }
             Clause::Foreach(c) => {
@@ -5257,7 +5417,7 @@ impl QueryPlanner {
                     body: c
                         .body
                         .iter()
-                        .map(|inner| Self::plan_foreach_body_clause(inner, &inner_scope))
+                        .map(|inner| self.plan_foreach_body_clause(inner, &inner_scope))
                         .collect::<Result<Vec<_>>>()?,
                 }
             }
@@ -5335,16 +5495,17 @@ impl QueryPlanner {
         // none, and without it the engine silently let a later hop reuse an
         // edge the variable-length hop had already walked.
         let named;
-        let match_clause = match self.name_anonymous_variable_length(&match_clause.pattern) {
-            Some(pattern) => {
-                named = MatchClause {
-                    pattern,
-                    ..match_clause.clone()
-                };
-                &named
-            }
-            None => match_clause,
-        };
+        let match_clause =
+            match self.name_anonymous_relationships(&match_clause.pattern, vars_in_scope) {
+                Some(pattern) => {
+                    named = MatchClause {
+                        pattern,
+                        ..match_clause.clone()
+                    };
+                    &named
+                }
+                None => match_clause,
+            };
 
         // An OPTIONAL MATCH between nodes that are all bound already can still
         // match an entering row more than once — once per relationship — and
@@ -5366,6 +5527,7 @@ impl QueryPlanner {
 
         // Track variables introduced by this OPTIONAL MATCH
         let vars_before_pattern = vars_in_scope.len();
+        let entering = match_clause.optional.then(|| plan.clone());
 
         // Plan a path that anchors before one that has to scan, where the
         // pattern allows it; see `ordered_path_indices`. Declined for OPTIONAL
@@ -5393,6 +5555,45 @@ impl QueryPlanner {
             .map(Self::equality_anchored_properties)
             .unwrap_or_default();
 
+        let bound_relationships =
+            bound_relationships(&match_clause.pattern, &vars_in_scope[..vars_before_pattern]);
+        let walked_names = if match_clause.optional {
+            walked_names(&match_clause.pattern, &vars_in_scope[..vars_before_pattern])
+        } else {
+            HashSet::new()
+        };
+        // An earlier clause may have left columns of these names below. They end
+        // here. A relationship matched a third time was compared with the edge
+        // the second match walked, which is always the bound one, so it matched
+        // every edge; and an OPTIONAL MATCH took entering rows for its own. A
+        // bound target needs no such care in a mandatory clause: the step aims at
+        // it and does not rely on the comparison.
+        let left_below = || crate::query::df_planner::collect_plan_variables(&plan);
+        let leftover = if match_clause.optional {
+            !walked_names.is_disjoint(&left_below())
+        } else {
+            !bound_relationships.is_empty() && {
+                let below = left_below();
+                bound_relationships
+                    .iter()
+                    .any(|r| below.contains(&format!("__rebound_{r}")))
+            }
+        };
+        if leftover {
+            plan = LogicalPlan::Project {
+                input: Box::new(plan),
+                projections: vars_in_scope
+                    .iter()
+                    .map(|v| (Expr::Variable(v.name.clone()), Some(v.name.clone())))
+                    .collect(),
+            };
+        }
+        let clause = PatternClause {
+            vars_before: vars_before_pattern,
+            where_anchored: &where_anchored,
+            bound_relationships: &bound_relationships,
+            walked_names: &walked_names,
+        };
         for &path in &paths {
             if let Some(mode) = &path.shortest_path_mode {
                 plan = self.plan_shortest_path(
@@ -5403,22 +5604,18 @@ impl QueryPlanner {
                     match_clause.optional,
                 )?;
             } else {
-                plan = self.plan_path(
-                    path,
-                    plan,
-                    vars_in_scope,
-                    match_clause.optional,
-                    vars_before_pattern,
-                    &where_anchored,
-                )?;
+                plan = self.plan_path(path, plan, vars_in_scope, match_clause.optional, clause)?;
             }
         }
 
-        // Collect variables introduced by this OPTIONAL MATCH pattern
-        let optional_vars: HashSet<String> = if match_clause.optional {
+        // Collect variables introduced by this OPTIONAL MATCH pattern, and the
+        // temporary names its steps walk to a bound node or relationship under.
+        let binds_nothing = vars_in_scope.len() == vars_before_pattern;
+        let optional_vars: HashSet<String> = if match_clause.optional && !binds_nothing {
             vars_in_scope[vars_before_pattern..]
                 .iter()
                 .map(|v| v.name.clone())
+                .chain(walked_names.iter().cloned())
                 .collect()
         } else {
             HashSet::new()
@@ -5434,6 +5631,13 @@ impl QueryPlanner {
                 WhereScope::Mandatory
             };
             plan = self.plan_where_clause(predicate, plan, vars_in_scope, scope)?;
+        }
+
+        // A clause that binds nothing has every node and relationship bound, so
+        // it matches an entering row at most once and returns it unchanged
+        // either way. It is planned for its errors only.
+        if let Some(entering) = entering.filter(|_| binds_nothing) {
+            return Ok(entering);
         }
 
         // Close the clause. Each traversal inside it decides "this row found no
@@ -5626,8 +5830,11 @@ impl QueryPlanner {
         })
     }
 
-    /// `clause` with the labels and property map of every node an earlier
-    /// clause bound moved into its `WHERE`; `None` when no node has any.
+    /// `clause` with the labels and property map of every node already bound
+    /// moved into its `WHERE`; `None` when no node has any.
+    ///
+    /// Bound by an earlier clause, or earlier in this one: `(b:S)-->(), (b:P)`
+    /// plans the second `b` as a check on the first.
     ///
     /// For a bound node the two spellings are the same constraint, but only
     /// the `WHERE` is applied by the null-preserving filter that closes an
@@ -5640,17 +5847,17 @@ impl QueryPlanner {
     ) -> Option<MatchClause> {
         let mut constraints = Vec::new();
         let mut pattern = clause.pattern.clone();
+        let mut seen: HashSet<String> = HashSet::new();
         for element in pattern.paths.iter_mut().flat_map(|p| p.elements.iter_mut()) {
             let PatternElement::Node(node) = element else {
                 continue;
             };
-            let Some(variable) = node
-                .variable
-                .clone()
-                .filter(|v| !v.is_empty() && is_var_in_scope(bound, v))
-            else {
+            let Some(variable) = node.variable.clone().filter(|v| !v.is_empty()) else {
                 continue;
             };
+            if seen.insert(variable.clone()) && !is_var_in_scope(bound, &variable) {
+                continue;
+            }
             let label_check = |labels: Vec<String>| Expr::LabelCheck {
                 expr: Box::new(Expr::Variable(variable.clone())),
                 labels,
@@ -5677,6 +5884,15 @@ impl QueryPlanner {
                 node.properties = None;
             }
         }
+        // A path that is a bound node alone has no step to fail on a NULL one.
+        for path in &clause.pattern.paths {
+            if let [PatternElement::Node(node)] = path.elements.as_slice()
+                && let Some(variable) = node.variable.as_ref()
+                && is_var_in_scope(bound, variable)
+            {
+                constraints.push(Expr::IsNotNull(Box::new(Expr::Variable(variable.clone()))));
+            }
+        }
         if constraints.is_empty() {
             return None;
         }
@@ -5689,57 +5905,66 @@ impl QueryPlanner {
         })
     }
 
-    /// `pattern` with a hidden step variable on every anonymous
-    /// variable-length relationship, when the clause has another relationship
-    /// that relationship uniqueness must keep off its edges; `None` when
-    /// nothing needs one.
+    /// `pattern` with a hidden step variable on every anonymous relationship a
+    /// later one could not otherwise see, when the clause has another
+    /// relationship that relationship uniqueness must keep off its edges;
+    /// `None` when nothing needs one.
+    ///
+    /// Those are the variable-length ones, and those that end at a node named
+    /// elsewhere, by an earlier clause (`bound`) or again in this one. Such a
+    /// hop's edge column is named after the target it walks to, which is then a
+    /// temporary of its own or no variable of this clause, so a later hop did
+    /// not find it: `(d)-->(d)--(a)` walked a self-loop twice.
     ///
     /// The name comes from [`Self::next_anon_var`], so it is as hidden as any
     /// other generated variable. Shortest-path patterns enumerate no edge list
     /// and are left alone.
-    fn name_anonymous_variable_length(&self, pattern: &Pattern) -> Option<Pattern> {
-        let relationships: usize = pattern
-            .paths
-            .iter()
-            .flat_map(|path| &path.elements)
+    fn name_anonymous_relationships(
+        &self,
+        pattern: &Pattern,
+        bound: &[VariableInfo],
+    ) -> Option<Pattern> {
+        let elements = || pattern.paths.iter().flat_map(|path| &path.elements);
+        let relationships: usize = elements()
             .map(|element| match element {
                 PatternElement::Node(_) => 0,
                 PatternElement::Relationship(_) => 1,
                 PatternElement::Parenthesized { .. } => 2,
             })
             .sum();
-        let needs_name = |element: &PatternElement| {
-            matches!(
-                element,
-                PatternElement::Relationship(r)
-                    if r.range.is_some() && r.variable.as_deref().is_none_or(str::is_empty)
-            )
-        };
-        if relationships < 2
-            || !pattern
-                .paths
-                .iter()
-                .filter(|path| path.shortest_path_mode.is_none())
-                .flat_map(|path| &path.elements)
-                .any(needs_name)
-        {
+        if relationships < 2 {
             return None;
         }
-        let mut pattern = pattern.clone();
-        for path in pattern
-            .paths
-            .iter_mut()
-            .filter(|path| path.shortest_path_mode.is_none())
-        {
-            for element in &mut path.elements {
-                if needs_name(element)
-                    && let PatternElement::Relationship(r) = element
+        let name_of = |element: Option<&PatternElement>| match element {
+            Some(PatternElement::Node(n)) => n.variable.clone().filter(|v| !v.is_empty()),
+            _ => None,
+        };
+        let rebinds = |target: Option<&PatternElement>| {
+            name_of(target).is_some_and(|v| {
+                is_var_in_scope(bound, &v)
+                    || elements()
+                        .filter(|e| name_of(Some(e)).as_ref() == Some(&v))
+                        .count()
+                        > 1
+            })
+        };
+        let mut named = pattern.clone();
+        let mut any = false;
+        for (path, written) in named.paths.iter_mut().zip(&pattern.paths) {
+            if path.shortest_path_mode.is_some() {
+                continue;
+            }
+            for (i, element) in path.elements.iter_mut().enumerate() {
+                if let PatternElement::Relationship(r) = element
+                    && r.variable.as_deref().is_none_or(str::is_empty)
+                    && (r.range.is_some() || rebinds(written.elements.get(i + 1)))
                 {
                     r.variable = Some(self.next_anon_var());
+                    any = true;
                 }
             }
         }
-        Some(pattern)
+        any.then_some(named)
     }
 
     /// Whether an OPTIONAL MATCH takes more than one step from the rows
@@ -5757,6 +5982,14 @@ impl QueryPlanner {
             return true;
         }
         let elements = &paths[0].elements;
+        // `(n:A|B)` is one optional scan per label, and each label without nodes
+        // emits a NULL row of its own.
+        if elements
+            .iter()
+            .any(|e| matches!(e, PatternElement::Node(n) if n.labels.is_proper_disjunction()))
+        {
+            return true;
+        }
         let steps: usize = elements
             .iter()
             .map(|element| match element {
@@ -5812,7 +6045,7 @@ impl QueryPlanner {
         // planner reads elements[0..3] and ignores any further hops. Reject a
         // multi-hop shortestPath rather than SILENTLY dropping the extra
         // relationship/node constraints (which would return wrong matches). This
-        // mirrors Neo4j, which rejects a multi-relationship shortestPath pattern.
+        // a multi-relationship shortestPath pattern is rejected.
         if elements.len() > 3 {
             return Err(anyhow!(
                 "shortestPath supports a single relationship pattern \
@@ -5905,7 +6138,7 @@ impl QueryPlanner {
             // (M5b follow-up #6). Virtual ids dispatch to
             // `CatalogVertexScanExec` at physical-plan time.
             let target_label_id =
-                if let Some(meta) = self.schema.get_label_case_insensitive(target_label_name) {
+                if let Some(meta) = self.env.schema.resolve_label(target_label_name) {
                     Some(meta.id)
                 } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
                     Some(vid)
@@ -5960,7 +6193,7 @@ impl QueryPlanner {
         // Add ShortestPath operator
         let edge_type_ids = if rel.types.is_empty() {
             // If no type specified, fetch all edge types (both schema and schemaless)
-            self.schema.all_edge_type_ids()
+            self.env.schema.all_edge_type_ids()
         } else {
             let mut ids = Vec::new();
             for type_name in &rel.types {
@@ -5969,11 +6202,11 @@ impl QueryPlanner {
                 // schemaless id, as an untyped pattern does. A type with neither
                 // has no edges, so it contributes nothing to walk — the answer
                 // an ordinary `-[:T]->` gives for it, not an error.
-                if let Some(meta) = self.schema.edge_types.get(type_name) {
+                if let Some(meta) = self.env.schema.resolve_edge_type(type_name) {
                     ids.push(meta.id);
                 } else if let Some((vid, _)) = self.allocate_virtual_edge_type(type_name)? {
                     ids.push(vid);
-                } else if let Some(id) = self.schema.edge_type_id_unified(type_name) {
+                } else if let Some(id) = self.env.schema.edge_type_id_unified(type_name) {
                     ids.push(id);
                 }
             }
@@ -6109,6 +6342,19 @@ impl QueryPlanner {
         vars_in_scope: &mut Vec<VariableInfo>,
         where_anchored: &HashMap<String, String>,
     ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_pattern_scoped_in_scope(pattern, initial_vars, vars_in_scope, where_anchored)
+        })
+    }
+
+    /// The body of [`Self::plan_pattern_scoped`], run with the instance registry in scope.
+    fn plan_pattern_scoped_in_scope(
+        &self,
+        pattern: &Pattern,
+        initial_vars: &[VariableInfo],
+        vars_in_scope: &mut Vec<VariableInfo>,
+        where_anchored: &HashMap<String, String>,
+    ) -> Result<LogicalPlan> {
         vars_in_scope.clear();
         vars_in_scope.extend_from_slice(initial_vars);
         let vars_before_pattern = vars_in_scope.len();
@@ -6142,6 +6388,28 @@ impl QueryPlanner {
     /// When `anchor` is not a plain node element of a path of `pattern`, or
     /// when planning the pattern fails.
     pub(crate) fn plan_pattern_from_anchor(
+        &self,
+        pattern: &Pattern,
+        anchor: &str,
+        source: LogicalPlan,
+        vid_column: &str,
+        vars_in_scope: &mut Vec<VariableInfo>,
+        where_anchored: &HashMap<String, String>,
+    ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_pattern_from_anchor_in_scope(
+                pattern,
+                anchor,
+                source,
+                vid_column,
+                vars_in_scope,
+                where_anchored,
+            )
+        })
+    }
+
+    /// The body of [`Self::plan_pattern_from_anchor`], run with the instance registry in scope.
+    fn plan_pattern_from_anchor_in_scope(
         &self,
         pattern: &Pattern,
         anchor: &str,
@@ -6200,22 +6468,23 @@ impl QueryPlanner {
         // reused them — a Locy rule body `(a)-[*1..2]->()-[]->(b)` derived
         // pairs only an edge-reusing walk reaches.
         let named;
-        let pattern = match self.name_anonymous_variable_length(pattern) {
+        let pattern = match self.name_anonymous_relationships(pattern, vars_in_scope) {
             Some(p) => {
                 named = p;
                 &named
             }
             None => pattern,
         };
+        let bound_relationships =
+            bound_relationships(pattern, &vars_in_scope[..vars_before_pattern]);
+        let clause = PatternClause {
+            vars_before: vars_before_pattern,
+            where_anchored,
+            bound_relationships: &bound_relationships,
+            walked_names: &HashSet::new(),
+        };
         for path in &pattern.paths {
-            plan = self.plan_path(
-                path,
-                plan,
-                vars_in_scope,
-                false,
-                vars_before_pattern,
-                where_anchored,
-            )?;
+            plan = self.plan_path(path, plan, vars_in_scope, false, clause)?;
         }
         // Inline element predicates, as in `plan_match_clause`.
         if let Some(predicate) = and_predicates(inline_element_predicates(pattern)?) {
@@ -6430,6 +6699,7 @@ impl QueryPlanner {
             match node.labels.names() {
                 [label]
                     if self
+                        .env
                         .schema
                         .scalar_index_for_property(label, &property)
                         .is_some() =>
@@ -6669,31 +6939,22 @@ impl QueryPlanner {
         plan: LogicalPlan,
         vars_in_scope: &mut Vec<VariableInfo>,
         optional: bool,
-        vars_before_pattern: usize,
-        where_anchored: &HashMap<String, String>,
+        clause: PatternClause<'_>,
     ) -> Result<LogicalPlan> {
+        let PatternClause {
+            vars_before: vars_before_pattern,
+            where_anchored,
+            bound_relationships,
+            walked_names,
+        } = clause;
         // A bound node in the middle becomes two walks out of it, neither of
         // which begins with an unbound scan; see `split_at_bound_anchor`.
         //
         // Each half starts at the anchor, which is in scope, so neither half
         // splits or reverses again and the recursion is one level deep.
         if let Some((toward_start, toward_end)) = Self::split_at_bound_anchor(path, vars_in_scope) {
-            let plan = self.plan_path(
-                &toward_start,
-                plan,
-                vars_in_scope,
-                optional,
-                vars_before_pattern,
-                where_anchored,
-            )?;
-            return self.plan_path(
-                &toward_end,
-                plan,
-                vars_in_scope,
-                optional,
-                vars_before_pattern,
-                where_anchored,
-            );
+            let plan = self.plan_path(&toward_start, plan, vars_in_scope, optional, clause)?;
+            return self.plan_path(&toward_end, plan, vars_in_scope, optional, clause);
         }
 
         // Start the walk at the bound end when the pattern was written from the
@@ -6776,6 +7037,7 @@ impl QueryPlanner {
             let mut vars: HashSet<String> = vars_in_scope[vars_before_pattern..]
                 .iter()
                 .map(|v| v.name.clone())
+                .chain(walked_names.iter().cloned())
                 .collect();
             for element in elements {
                 match element {
@@ -6832,26 +7094,6 @@ impl QueryPlanner {
             HashSet::new()
         };
 
-        // Pre-scan path elements for bound edge variables from previous MATCH clauses.
-        // These must participate in Trail mode (relationship uniqueness) enforcement
-        // across ALL segments in this path, so that VLP segments like [*0..1] don't
-        // traverse through edges already claimed by a bound relationship [r].
-        let path_bound_edge_vars: HashSet<String> = {
-            let mut bound = HashSet::new();
-            for element in elements {
-                if let PatternElement::Relationship(rel) = element
-                    && let Some(ref var_name) = rel.variable
-                    && !var_name.is_empty()
-                    && vars_in_scope[..vars_before_pattern]
-                        .iter()
-                        .any(|v| v.name == *var_name)
-                {
-                    bound.insert(var_name.clone());
-                }
-            }
-            bound
-        };
-
         // Track if any traverses were added (for zero-length path detection)
         let mut had_traverses = false;
         // Track the node variable for zero-length path binding
@@ -6895,9 +7137,30 @@ impl QueryPlanner {
                                 info.var_type
                             ));
                         }
-                        if let Some(node_filter) =
-                            self.node_filter_expr(&variable, &n.labels, &n.properties)
-                        {
+                        // A pattern that is this node alone still matches only
+                        // a node: `OPTIONAL MATCH (c) MATCH (c)` drops the row
+                        // whose `c` is NULL. With a relationship the walk does.
+                        let node_filter = self
+                            .node_filter_expr(&variable, &n.labels, &n.properties)
+                            .or_else(|| {
+                                let bound = Box::new(Expr::Variable(variable.clone()));
+                                // Of a value whose type is not known, asking
+                                // for its labels refuses all but a node.
+                                let bound = if find_var_in_scope(vars_in_scope, &variable)
+                                    .is_some_and(|info| info.var_type.is_open())
+                                {
+                                    Box::new(Expr::FunctionCall {
+                                        name: "labels".to_owned(),
+                                        args: vec![*bound],
+                                        distinct: false,
+                                        window_spec: None,
+                                    })
+                                } else {
+                                    bound
+                                };
+                                (elements.len() == 1 && !optional).then_some(Expr::IsNotNull(bound))
+                            });
+                        if let Some(node_filter) = node_filter {
                             plan = LogicalPlan::Filter {
                                 input: Box::new(plan),
                                 predicate: node_filter,
@@ -6974,7 +7237,7 @@ impl QueryPlanner {
                                             },
                                             &current_source_var,
                                             vars_before_pattern,
-                                            &path_bound_edge_vars,
+                                            bound_relationships,
                                         )?;
                                     plan = new_plan;
                                     if optional && !target_was_bound {
@@ -7250,7 +7513,7 @@ impl QueryPlanner {
                                 },
                                 &source_variable,
                                 vars_before_pattern,
-                                &path_bound_edge_vars,
+                                bound_relationships,
                             )?;
                         plan = new_plan;
                         if optional && !target_was_bound {
@@ -7264,10 +7527,12 @@ impl QueryPlanner {
                         for (rel, node) in &qpp_rels {
                             let mut step_edge_type_ids = Vec::new();
                             if rel.types.is_empty() {
-                                step_edge_type_ids = self.schema.all_edge_type_ids();
+                                step_edge_type_ids = self.env.schema.all_edge_type_ids();
                             } else {
                                 for type_name in &rel.types {
-                                    if let Some(edge_meta) = self.schema.edge_types.get(type_name) {
+                                    if let Some(edge_meta) =
+                                        self.env.schema.resolve_edge_type(type_name)
+                                    {
                                         step_edge_type_ids.push(edge_meta.id);
                                     }
                                 }
@@ -7453,7 +7718,7 @@ impl QueryPlanner {
                         let target_label_meta = target_node
                             .labels
                             .first()
-                            .and_then(|l| self.schema.get_label_case_insensitive(l));
+                            .and_then(|l| self.env.schema.resolve_label(l));
 
                         // Collect scope match variables
                         let mut scope_match_variables: HashSet<String> = vars_in_scope
@@ -7685,12 +7950,12 @@ impl QueryPlanner {
         if params.rel.types.is_empty() {
             // All types - include both schema and schemaless edge types
             // This ensures MATCH (a)-[r]->(b) finds edges even when no schema is defined
-            edge_type_ids = self.schema.all_edge_type_ids();
+            edge_type_ids = self.env.schema.all_edge_type_ids();
         } else {
             src_labels = Some(Vec::new());
             dst_labels = Some(Vec::new());
             for type_name in &params.rel.types {
-                if let Some(edge_meta) = self.schema.edge_types.get(type_name) {
+                if let Some(edge_meta) = self.env.schema.resolve_edge_type(type_name) {
                     // Known type - use standard Traverse with type_id
                     edge_type_ids.push(edge_meta.id);
                     Self::narrowing_side(&mut src_labels, edge_meta, &edge_meta.src_labels);
@@ -7757,7 +8022,7 @@ impl QueryPlanner {
                 // `Scan`.
                 let all_resolvable = labels
                     .iter()
-                    .all(|l| self.schema.get_label_case_insensitive(l).is_some());
+                    .all(|l| self.env.schema.resolve_label(l).is_some());
                 // Single label only, and measured rather than cautious: with
                 // one label the rewrite is a plain `Scan`, the plan the
                 // hand-written `(:Person)-[...]` form gets. With two or more it
@@ -7779,6 +8044,13 @@ impl QueryPlanner {
         }
         let target_is_bound =
             !target_variable.is_empty() && is_var_in_scope(vars_in_scope, &target_variable);
+        // The variables a failed match nulls, an unnamed target included: with
+        // nothing to key it on, the check of a relationship bound earlier
+        // (`OPTIONAL MATCH (d)-[r]->()`) dropped the row instead.
+        let mut optional_pattern_vars = params.optional_pattern_vars.clone();
+        if params.optional && !target_is_bound {
+            optional_pattern_vars.insert(target_variable.clone());
+        }
 
         // Check for VariableTypeConflict: relationship variable used as node
         // e.g., ()-[r]-(r) where r is both the edge and a node endpoint
@@ -7806,7 +8078,12 @@ impl QueryPlanner {
                 .iter()
                 .any(|v| v.name == *rel_var);
 
-            if info.var_type == VariableType::Edge {
+            // A name whose type is not known, or that is null, is bound all the
+            // same: the pattern matches what it holds, and nothing for a null.
+            // Taken for a fresh variable, `WITH null AS r MATCH ()-[r]->()`
+            // matched every relationship.
+            let is_open = info.var_type.is_open() && is_from_previous_clause;
+            if info.var_type == VariableType::Edge || (is_open && params.rel.range.is_none()) {
                 // Check if this edge variable comes from a previous clause (before this MATCH)
                 if is_from_previous_clause {
                     // Edge variable bound from previous clause - this is allowed
@@ -7821,10 +8098,11 @@ impl QueryPlanner {
                 }
             } else if params.rel.range.is_some()
                 && is_from_previous_clause
-                && matches!(
-                    info.var_type,
-                    VariableType::Scalar | VariableType::ScalarLiteral
-                )
+                && (is_open
+                    || matches!(
+                        info.var_type,
+                        VariableType::Scalar | VariableType::ScalarLiteral
+                    ))
             {
                 // Allow VLP rebound against a previously bound relationship list
                 // (e.g. WITH [r1, r2] AS rs ... MATCH ()-[rs*]->()).
@@ -7851,6 +8129,13 @@ impl QueryPlanner {
             ));
         }
 
+        // A bound target whose type is not known, as one a subquery imports by
+        // value: it has no identity column of its own to compare with, so it
+        // is walked under a temporary name and tied to its binding below.
+        let target_is_open = target_is_bound
+            && find_var_in_scope(vars_in_scope, &target_variable)
+                .is_some_and(|info| info.var_type.is_open());
+
         // If all requested types are unknown (schemaless), use TraverseMainByType
         // This allows queries like MATCH (a)-[:UnknownType]->(b) to work
         // Also supports OR relationship types like MATCH (a)-[:KNOWS|HATES]->(b)
@@ -7866,7 +8151,8 @@ impl QueryPlanner {
         if !unknown_types.is_empty() && !mixes_virtual {
             let mut type_names = unknown_types.clone();
             for type_name in &params.rel.types {
-                if self.schema.edge_types.contains_key(type_name) && !type_names.contains(type_name)
+                if self.env.schema.resolve_edge_type(type_name).is_some()
+                    && !type_names.contains(type_name)
                 {
                     type_names.push(type_name.clone());
                 }
@@ -7931,7 +8217,11 @@ impl QueryPlanner {
             if let Some(ref sv) = walk_step_var {
                 scope_match_variables.insert(sv.clone());
             }
-            scope_match_variables.insert(target_variable.clone());
+            // An unbound target only: one bound by an earlier clause names that
+            // clause's edge column too, whose edge this clause may walk again.
+            if !target_is_bound {
+                scope_match_variables.insert(target_variable.clone());
+            }
             // Include bound edge variables from this path for cross-segment Trail mode
             // enforcement. This ensures VLP segments like [*0..1] don't traverse through
             // edges already claimed by a bound relationship [r] in the same path.
@@ -7944,24 +8234,29 @@ impl QueryPlanner {
                     .cloned(),
             );
 
+            let walk_target = if target_is_open {
+                format!("__rebound_{target_variable}")
+            } else {
+                target_variable.clone()
+            };
             let mut plan = LogicalPlan::TraverseMainByType {
                 type_names,
                 input: Box::new(plan),
                 direction: params.rel.direction.clone(),
                 source_variable: source_variable.to_string(),
-                target_variable: target_variable.clone(),
+                target_variable: walk_target.clone(),
                 step_variable: walk_step_var.clone(),
                 min_hops,
                 max_hops,
                 optional: params.optional,
                 target_filter: self.traverse_target_filter(
-                    &target_variable,
+                    &walk_target,
                     &params.target_node.labels,
                     &params.target_node.properties,
                 ),
                 path_variable: path_var.clone(),
                 is_variable_length,
-                optional_pattern_vars: params.optional_pattern_vars.clone(),
+                optional_pattern_vars: optional_pattern_vars.clone(),
                 scope_match_variables,
                 edge_filter_expr: if is_variable_length {
                     let filter_var = walk_step_var
@@ -7977,10 +8272,10 @@ impl QueryPlanner {
             };
             plan = self.apply_traverse_target_residual(
                 plan,
-                &target_variable,
+                &walk_target,
                 &params.target_node.properties,
                 if params.optional {
-                    params.optional_pattern_vars.clone()
+                    optional_pattern_vars.clone()
                 } else {
                     HashSet::new()
                 },
@@ -7998,7 +8293,7 @@ impl QueryPlanner {
             {
                 let mut filter_optional_vars = HashSet::new();
                 if params.optional {
-                    filter_optional_vars.clone_from(&params.optional_pattern_vars);
+                    filter_optional_vars.clone_from(&optional_pattern_vars);
                     filter_optional_vars.insert(list_var.clone());
                 }
                 plan = LogicalPlan::Filter {
@@ -8008,14 +8303,13 @@ impl QueryPlanner {
                 };
             }
 
-            // Only apply bound target filter for Imported variables (from outer scope/subquery).
-            // For regular cycle patterns like (a)-[:T]->(b)-[:T]->(a), the bound check
-            // uses Parameter which requires the value to be in params (subquery context).
-            if target_is_bound
-                && let Some(info) = find_var_in_scope(vars_in_scope, &target_variable)
-                && info.var_type == VariableType::Imported
-            {
-                plan = Self::wrap_with_bound_target_filter(plan, &target_variable);
+            if target_is_open {
+                plan = Self::tie_to_bound_target(
+                    plan,
+                    &target_variable,
+                    &walk_target,
+                    params.optional.then(|| optional_pattern_vars.clone()),
+                );
             }
 
             // Apply relationship property predicates for fixed-length schemaless
@@ -8028,7 +8322,7 @@ impl QueryPlanner {
                     self.properties_to_expr(edge_var_name, &params.rel.properties)
             {
                 let filter_optional_vars = if params.optional {
-                    params.optional_pattern_vars.clone()
+                    optional_pattern_vars.clone()
                 } else {
                     HashSet::new()
                 };
@@ -8048,7 +8342,7 @@ impl QueryPlanner {
                 // keeps one null-extended row, not one per walked edge.
                 let mut optional_variables = HashSet::new();
                 if params.optional {
-                    optional_variables.clone_from(&params.optional_pattern_vars);
+                    optional_variables.clone_from(&optional_pattern_vars);
                     optional_variables.extend(walk_step_var.clone());
                 }
                 plan = LogicalPlan::Filter {
@@ -8074,7 +8368,7 @@ impl QueryPlanner {
                 add_var_to_scope(vars_in_scope, &target_variable, VariableType::Node)?;
             }
 
-            return Ok((plan, target_variable.clone(), target_variable));
+            return Ok((plan, target_variable, walk_target));
         }
 
         // Only a plugin-virtual type mixed with an undeclared one reaches here.
@@ -8100,7 +8394,7 @@ impl QueryPlanner {
         } else if let Some(label_name) = params.target_node.labels.first() {
             // Use first label for target_label_id
             // For schemaless support, allow unknown target labels
-            match self.schema.get_label_case_insensitive(label_name) {
+            match self.env.schema.resolve_label(label_name) {
                 Some(meta) => Some(meta),
                 None => {
                     if let Some((vid, _)) = self.allocate_virtual_label(label_name)? {
@@ -8109,7 +8403,7 @@ impl QueryPlanner {
                     None
                 }
             }
-        } else if !target_is_bound {
+        } else if !target_is_bound && params.rel.range.as_ref().is_none_or(|r| r.min != Some(0)) {
             // Infer the unlabelled target's label from the edge types, on the
             // side the traversal *lands on* -- under the same conformance
             // condition as the source narrowing above:
@@ -8117,6 +8411,8 @@ impl QueryPlanner {
             //   (a:A)-[:R]->(x)   x is on the destination side  -> dst_labels
             //   (a:A)<-[:R]-(x)   x is on the source side       -> src_labels
             //   (a:A)-[:R]-(x)    either side                   -> no constraint
+            //
+            // Not for `*0..`, whose zero-length match ends where it starts.
             //
             // Using `dst_labels` regardless of direction constrained an
             // incoming traversal to the label it started from, so
@@ -8135,7 +8431,7 @@ impl QueryPlanner {
                 .into_iter()
                 .collect();
             if unique.len() == 1 {
-                self.schema.get_label_case_insensitive(&unique[0])
+                self.env.schema.resolve_label(&unique[0])
             } else {
                 // Several (or no) labels: allow any target, as for
                 // `MATCH (a)-[:EDGE_TYPE]-(b) WHERE b:Label`.
@@ -8198,18 +8494,7 @@ impl QueryPlanner {
         // If we have a bound target variable from a previous clause (e.g. WITH),
         // use a temp variable for the Traverse step, then filter to match the bound
         // target — mirroring the bound edge pattern above.
-        let rebound_target_var = if target_is_bound && !target_variable.is_empty() {
-            let is_imported = find_var_in_scope(vars_in_scope, &target_variable)
-                .map(|info| info.var_type == VariableType::Imported)
-                .unwrap_or(false);
-            if !is_imported {
-                Some(target_variable.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let rebound_target_var = target_is_bound.then(|| target_variable.clone());
 
         let effective_target_var = if let Some(ref bv) = rebound_target_var {
             format!("__rebound_{}", bv)
@@ -8231,30 +8516,29 @@ impl QueryPlanner {
             scope_match_variables.insert(sv.clone());
         }
         // Include the target variable (not yet added to vars_in_scope)
-        scope_match_variables.insert(effective_target_var.clone());
+        // unless it is bound: the temporary name is every clause's, see above.
+        if !target_is_bound {
+            scope_match_variables.insert(effective_target_var.clone());
+        }
         // Include bound edge variables from this path for cross-segment Trail mode
         // enforcement (same as the schemaless path above).
         scope_match_variables.extend(path_bound_edge_vars.iter().cloned());
 
-        // Apply the source narrowing computed above. Gated on the rewriter
-        // actually being able to rebuild this plan -- the same gate the
-        // `WHERE n:A OR n:B` disjunction rewrite uses -- so a `ScanAll` under
-        // an operator the rewriter cannot descend is left alone rather than
-        // silently not narrowed. `replace_scan_all_with_label_union` is a
-        // no-op unless `source_variable` is bound to a `ScanAll`, so an
-        // already-labelled source keeps its `Scan`.
-        let plan = match source_narrowing {
-            Some(labels)
-                if Self::rewrite_target_reachable(
-                    &plan,
-                    source_variable,
-                    RewriteTarget::LabelUnion,
-                ) =>
-            {
-                self.replace_scan_all_with_label_union(plan, source_variable, &labels, false)
-            }
-            _ => plan,
-        };
+        // Apply the source narrowing computed above to the scan that binds the
+        // source, where it is reachable; an already-labelled source keeps its
+        // `Scan`. Under OPTIONAL MATCH only a source the clause scans itself:
+        // a node an earlier clause bound survives without a relationship.
+        let mut plan = plan;
+        // Not for `*0..`: its zero-length match needs no relationship, so it holds
+        // for a node of any label.
+        if let Some(labels) = source_narrowing.filter(|_| min_hops > 0) {
+            let reader = if params.optional {
+                Reader::OwnOptional(&optional_pattern_vars)
+            } else {
+                Reader::Mandatory
+            };
+            self.place(&mut plan, source_variable, reader, Edit::LabelUnion(labels));
+        }
 
         let mut plan = LogicalPlan::Traverse {
             input: Box::new(plan),
@@ -8278,7 +8562,7 @@ impl QueryPlanner {
             path_variable: path_var.clone(),
             edge_properties: HashSet::new(),
             is_variable_length,
-            optional_pattern_vars: params.optional_pattern_vars.clone(),
+            optional_pattern_vars: optional_pattern_vars.clone(),
             scope_match_variables,
             edge_filter_expr: if is_variable_length {
                 // Use the step variable name, or a fallback for anonymous edges.
@@ -8303,7 +8587,7 @@ impl QueryPlanner {
         // Pre-compute optional variables set for filter nodes in this traverse.
         // Used by relationship property filters and bound-edge filters below.
         let filter_optional_vars = if params.optional {
-            params.optional_pattern_vars.clone()
+            optional_pattern_vars.clone()
         } else {
             HashSet::new()
         };
@@ -8350,59 +8634,33 @@ impl QueryPlanner {
             };
         }
 
-        // Only apply bound target filter for Imported variables (from outer scope/subquery).
-        // For regular cycle patterns like (a)-[:T]->(b)-[:T]->(a), the bound check
-        // uses Parameter which requires the value to be in params (subquery context).
-        if target_is_bound
-            && let Some(info) = find_var_in_scope(vars_in_scope, &target_variable)
-            && info.var_type == VariableType::Imported
-        {
-            plan = Self::wrap_with_bound_target_filter(plan, &target_variable);
-        }
-
         // A relationship (or relationship list) bound by an earlier clause:
         // the walk binds `__rebound_{name}`, and this keeps the rows where it
         // is the bound one.
         if let Some(predicate) =
             rebound_relationship_check(bound_edge_var.as_deref(), bound_edge_list_var.as_deref())
         {
-            plan = LogicalPlan::Filter {
-                input: Box::new(plan),
-                predicate,
-                optional_variables: filter_optional_vars.clone(),
-            };
-        }
-
-        // If we have a bound target variable (non-imported), add a filter to constrain
-        // the traversal output to match the previously bound target node.
-        if let Some(ref bv) = rebound_target_var {
-            let temp_var = format!("__rebound_{}", bv);
-            let bound_check = Expr::BinaryOp {
-                left: Box::new(Expr::Property(
-                    Box::new(Expr::Variable(temp_var.clone())),
-                    "_vid".to_string(),
-                )),
-                op: BinaryOp::Eq,
-                right: Box::new(Expr::Property(
-                    Box::new(Expr::Variable(bv.clone())),
-                    "_vid".to_string(),
-                )),
-            };
-            // For OPTIONAL MATCH, include the rebound variable in optional_variables
-            // so that OptionalFilterExec excludes it from the grouping key and
-            // properly nullifies it in recovery rows when all matches are filtered out.
-            // Without this, each traverse result creates its own group (keyed by
-            // __rebound_c._vid), and null-row recovery emits a spurious null row
-            // for every non-matching target instead of one per source group.
-            let mut rebound_filter_vars = filter_optional_vars;
+            // As for the target below: the walked name is the clause's own, and
+            // may be the only one it has so far.
+            let mut optional_variables = filter_optional_vars.clone();
             if params.optional {
-                rebound_filter_vars.insert(temp_var);
+                optional_variables.extend(effective_step_var.clone());
             }
             plan = LogicalPlan::Filter {
                 input: Box::new(plan),
-                predicate: bound_check,
-                optional_variables: rebound_filter_vars,
+                predicate,
+                optional_variables,
             };
+        }
+
+        // Keep the rows whose walked target is the one bound earlier.
+        if let Some(ref bv) = rebound_target_var {
+            plan = Self::tie_to_bound_target(
+                plan,
+                bv,
+                &effective_target_var,
+                params.optional.then_some(filter_optional_vars),
+            );
         }
 
         // Add the bound variables to scope
@@ -8512,11 +8770,11 @@ impl QueryPlanner {
         }
         let mut iter = labels.iter();
         let first = iter.next().expect("len >= 2");
-        let Some(first_props) = self.schema.properties.get(first) else {
+        let Some(first_props) = self.env.schema.label_properties(first) else {
             return false;
         };
         for label in iter {
-            let Some(props) = self.schema.properties.get(label) else {
+            let Some(props) = self.env.schema.label_properties(label) else {
                 return false;
             };
             if props.len() != first_props.len() {
@@ -8644,8 +8902,9 @@ impl QueryPlanner {
                     }
                 } else {
                     let meta = self
+                        .env
                         .schema
-                        .get_label_case_insensitive(label_name)
+                        .resolve_label(label_name)
                         .expect("share_property_schema true implies all labels in schema");
                     LogicalPlan::Scan {
                         label_id: meta.id,
@@ -8678,7 +8937,7 @@ impl QueryPlanner {
         let label_name = &node.labels[0];
 
         // Check if label exists in schema
-        if let Some(label_meta) = self.schema.get_label_case_insensitive(label_name) {
+        if let Some(label_meta) = self.env.schema.resolve_label(label_name) {
             // Known label: use standard Scan
             let scan = LogicalPlan::Scan {
                 label_id: label_meta.id,
@@ -8709,13 +8968,14 @@ impl QueryPlanner {
                 let joined = Self::join_with_plan(plan, scan);
                 return Ok(apply_residual_filter(joined, node_residual_filter));
             }
-            if self.replacement_scans_enabled {
+            if self.env.replacement_scans {
                 return Err(anyhow!(
                     "Label `{}` is not defined in schema and no \
                      CatalogProvider or ReplacementScanProvider claimed it; \
                      strict-mode (replacement_scans=true) requires the label \
-                     to resolve",
-                    label_name
+                     to resolve{}",
+                    label_name,
+                    self.env.schema.label_hint(label_name)
                 ));
             }
 
@@ -8731,21 +8991,27 @@ impl QueryPlanner {
         }
     }
 
-    /// Plan a WHERE clause with vector_similarity extraction and predicate pushdown.
+    /// Plan a `WHERE`: each conjunct goes to the node that binds what it reads,
+    /// or into a `Filter` above the clause.
     ///
-    /// Under [`WhereScope::Optional`] the only pushdown is a conjunct over one
-    /// created variable into that variable's `optional` scan, which lies
-    /// inside the clause. Everything else lands in one null-preserving
-    /// `Filter` over the clause, keyed by the created variables. A conjunct
-    /// pushed into a producer below the clause — an earlier clause's scan, an
-    /// earlier OPTIONAL's traversal target, a correlated subquery's input
-    /// filter — drops the rows it rejects instead of null-extending them. The
-    /// KNN rewrite stays off: `VectorKnn` has no `optional` flag, so it would
-    /// lose the NULL row. So does the label-disjunction rewrite, whose union of
-    /// optional scans would emit a NULL row per empty branch. When the clause
-    /// creates no variable at all it cannot change a row, and the predicate is
-    /// only validated.
+    /// `pushdown` decides which node that is, and which nodes a conjunct may
+    /// not reach. Under [`WhereScope::Optional`] the filter preserves NULL rows
+    /// and is keyed by the variables the clause creates; when it creates none it
+    /// cannot change a row, and the predicate is only validated.
     pub(crate) fn plan_where_clause(
+        &self,
+        predicate: &Expr,
+        plan: LogicalPlan,
+        vars_in_scope: &[VariableInfo],
+        scope: WhereScope,
+    ) -> Result<LogicalPlan> {
+        crate::query::df_udfs_plugin::with_planning_instance(&self.env.plugin_registry, || {
+            self.plan_where_clause_in_scope(predicate, plan, vars_in_scope, scope)
+        })
+    }
+
+    /// The body of [`Self::plan_where_clause`], run with the instance registry in scope.
+    fn plan_where_clause_in_scope(
         &self,
         predicate: &Expr,
         plan: LogicalPlan,
@@ -8780,10 +9046,15 @@ impl QueryPlanner {
         // node and relationship bound (anonymous relationships between bound
         // nodes are named first), so it matches an entering row at most once
         // and returns it unchanged either way.
-        let (pushdown, optional_vars) = match scope {
-            WhereScope::Mandatory => (true, HashSet::new()),
+        let optional_vars = match scope {
+            WhereScope::Mandatory => HashSet::new(),
             WhereScope::Optional { created } if created.is_empty() => return Ok(plan),
-            WhereScope::Optional { created } => (false, created),
+            WhereScope::Optional { created } => created,
+        };
+        let reader = if optional_vars.is_empty() {
+            Reader::Mandatory
+        } else {
+            Reader::OwnOptional(&optional_vars)
         };
 
         let mut plan = plan;
@@ -8795,13 +9066,11 @@ impl QueryPlanner {
         // PredicateAnalyzer can push it down.
         let stored_ids = vars_in_scope
             .iter()
-            .filter(|var| {
-                Self::rewrite_target_reachable(&plan, &var.name, RewriteTarget::Scan)
-                    || Self::rewrite_target_reachable(
-                        &plan,
-                        &var.name,
-                        RewriteTarget::TraverseTarget,
-                    )
+            .filter(|var| match bound_by(&plan, &var.name) {
+                Some(LogicalPlan::Traverse {
+                    target_variable, ..
+                }) => *target_variable == var.name,
+                bound => bound.is_some(),
             })
             .map(|var| var.name.clone())
             .collect();
@@ -8817,158 +9086,46 @@ impl QueryPlanner {
         // left only, so a commuted `$p = n.uid` used to scan the whole label
         // (A9). This runs after the generated-column rewrite so a commuted
         // comparison against a generated column is oriented too.
-        let mut current_predicate = orient_property_comparisons(rewritten);
+        let mut conjuncts = Self::split_and_conjuncts(&orient_property_comparisons(rewritten));
+
+        // Each step below takes a conjunct out of the list only when it has
+        // edited the plan to apply it; what is left becomes the filter above.
+        // Under OPTIONAL MATCH they reach only the clause's own optional scans
+        // and steps, which null-extend as the clause does (`Reader`).
 
         // 1. `n.prop ~= q` is a top-K index scan by definition. A threshold on
-        //    `vector_similarity(...)` is not (see `extract_knn_predicate`).
-        //
-        //    Under OPTIONAL MATCH the scan must be the clause's own: a variable
-        //    the clause creates, bound by an `optional` scan. The KNN then
-        //    inherits the flag and emits the NULL row itself; the residual
-        //    stays in the clause's null-preserving filter.
-        if let Some(extraction) = extract_knn_predicate(&current_predicate) {
-            let vs = &extraction.predicate;
-            // Only consume the vector predicate if the KNN rewriter can actually
-            // reach the Scan. Otherwise it stays in `current_predicate`, and is
-            // refused below: `~=` has no per-row meaning to fall back on.
-            let reachable = Self::rewrite_target_reachable(&plan, &vs.variable, RewriteTarget::Knn)
-                && (pushdown
-                    || (optional_vars.contains(&vs.variable)
-                        && Self::optional_scan_reachable(&plan, &vs.variable)));
-            if reachable {
-                plan =
-                    Self::replace_scan_with_knn(plan, &vs.variable, &vs.property, vs.query.clone());
-                if let Some(residual) = extraction.residual {
-                    current_predicate = residual;
-                } else {
-                    current_predicate = Expr::TRUE;
-                }
-            }
-        }
-        reject_unplanned_approx_eq(&current_predicate)?;
+        //    `vector_similarity(...)` is not (see `extract_approx_eq`). Where it
+        //    cannot replace the scan of `n` it is refused: `~=` has no per-row
+        //    meaning to fall back on.
+        conjuncts.retain(|conjunct| {
+            !extract_approx_eq(conjunct).is_some_and(|knn| {
+                let edit = Edit::Knn {
+                    property: knn.property,
+                    query: knn.query,
+                };
+                self.place(&mut plan, &knn.variable, reader, edit)
+            })
+        });
+        conjuncts.iter().try_for_each(reject_unplanned_approx_eq)?;
 
-        // 2. Label/type disjunction → narrow-scan rewrite.
-        //
-        // `WHERE n:A OR n:B` and `WHERE type(r) = 'A' OR type(r) = 'B'`
-        // are functionally identical to the inline forms `(n:A|B)` and
-        // `[r:A|B]`, but a literal pattern lowering would route them
-        // through `Filter(LabelCheck OR LabelCheck)` over `ScanAll` —
-        // a full vertex/edge scan plus residual filter, missing the
-        // narrow-scan fast-path that the inline forms get for free.
-        // Detect those OR-chains here and rewrite the upstream
-        // `ScanAll` / `Traverse` accordingly.
-        let conjuncts = Self::split_and_conjuncts(&current_predicate);
-        let mut keep: Vec<Expr> = Vec::with_capacity(conjuncts.len());
-        let rewritable_vars: &[VariableInfo] = if pushdown { vars_in_scope } else { &[] };
-        for conj in conjuncts {
-            let mut consumed = false;
-            for var in rewritable_vars {
-                // Node label disjunction → Union of label-scoped Scans.
-                // Gate on reachability by the label-union rewriter (not the
-                // laxer `is_scan_all_for`), so a `ScanAll` sitting under a
-                // Sort/Limit/Aggregate/Apply/Union — which the rewriter can't
-                // rebuild — leaves the conjunct in `keep` as a residual Filter.
-                if Self::rewrite_target_reachable(&plan, &var.name, RewriteTarget::LabelUnion)
-                    && let Some(labels) = try_label_or_to_union(&conj, &var.name)
-                {
-                    plan = self.replace_scan_all_with_label_union(plan, &var.name, &labels, false);
-                    consumed = true;
-                    break;
-                }
-                // Edge type disjunction → merge into Traverse.edge_type_ids.
-                if let Some(types) = try_type_or_to_union(&conj, &var.name)
-                    && Self::merge_traverse_types_for(&plan, &var.name, &types).is_some()
-                {
-                    let mut ids: Vec<u32> = Vec::with_capacity(types.len());
-                    let mut all_known = true;
-                    for t in &types {
-                        match self.schema.edge_types.get(t) {
-                            Some(meta) => ids.push(meta.id),
-                            None => {
-                                all_known = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_known {
-                        plan = Self::set_traverse_edge_type_ids(plan, &var.name, ids);
-                        consumed = true;
-                        break;
-                    }
-                }
-            }
-            if !consumed {
-                keep.push(conj);
-            }
-        }
-        current_predicate = Self::combine_predicates(keep).unwrap_or(Expr::TRUE);
+        // 2. Label and type disjunctions narrow what is scanned. Before the
+        //    filters, which a union of scans does not take.
+        conjuncts.retain(|c| !self.place_disjunction(&mut plan, c, vars_in_scope, reader));
 
-        // 3. Push eligible predicates to Scan OR Traverse filters.
-        //
-        // Under OPTIONAL MATCH only a variable the clause itself creates
-        // qualifies, and only into a scan marked `optional`: that scan is the
-        // clause's own and emits a NULL row when nothing passes, exactly as
-        // the inline `(b:N {uid: 'u42'})` form already does. A conjunct naming
-        // an earlier variable is never single-variable on a created one, so
-        // it stays in the clause's filter. Traverse targets stay closed:
-        // `target_filter` drops a row instead of null-extending it.
-        let scan_vars: Vec<&VariableInfo> = vars_in_scope
-            .iter()
-            .filter(|v| pushdown || optional_vars.contains(&v.name))
-            .collect();
-        for var in scan_vars {
-            // Check if var is produced by a Scan the pushdown rewriter can reach.
-            // Gate on `rewrite_target_reachable` (not the laxer
-            // `find_scan_label_id`), so a scan under Sort/Limit/Aggregate/Apply —
-            // which `push_predicate_to_scan` can't rebuild — keeps its predicate
-            // in `current_predicate` as a residual Filter instead of dropping it.
-            // A scan under a shortest-path operator is reachable too (A8).
-            let scan_reachable = if pushdown {
-                Self::rewrite_target_reachable(&plan, &var.name, RewriteTarget::Scan)
-                    || Self::scan_reachable_through_shortest_path(&plan, &var.name)
-            } else {
-                Self::optional_scan_reachable(&plan, &var.name)
-            };
-            if scan_reachable {
-                let (pushable, residual) =
-                    Self::extract_variable_predicates(&current_predicate, &var.name);
+        // 3. A property against a constant goes to the scan or step that binds
+        //    its variable, where an index can serve it.
+        conjuncts.retain(|c| !self.place_filter(&mut plan, c, vars_in_scope, reader));
 
-                for pred in pushable {
-                    plan = Self::push_predicate_to_scan(plan, &var.name, pred);
-                }
-
-                if let Some(r) = residual {
-                    current_predicate = r;
-                } else {
-                    current_predicate = Expr::TRUE;
-                }
-            } else if pushdown
-                && Self::rewrite_target_reachable(&plan, &var.name, RewriteTarget::TraverseTarget)
-            {
-                // Push to Traverse (same reachability discipline).
-                let (pushable, residual) =
-                    Self::extract_variable_predicates(&current_predicate, &var.name);
-
-                for pred in pushable {
-                    plan = Self::push_predicate_to_traverse(plan, &var.name, pred);
-                }
-
-                if let Some(r) = residual {
-                    current_predicate = r;
-                } else {
-                    current_predicate = Expr::TRUE;
-                }
-            }
-        }
-
-        // 4. Push predicates to Apply.input_filter
-        // This filters input rows BEFORE executing correlated subqueries.
-        if pushdown {
-            plan = Self::push_predicates_to_apply(plan, &mut current_predicate);
+        // 4. A conjunct over the rows entering a procedure call filters them
+        //    before the call. Not under OPTIONAL MATCH: they are not the
+        //    clause's rows to drop.
+        if matches!(reader, Reader::Mandatory) {
+            conjuncts.retain(|c| !self.place_below_call(&mut plan, c, vars_in_scope));
         }
 
         // 5. Add Filter node for any remaining predicates
-        if !current_predicate.is_true_literal() {
+        let remaining = Self::combine_predicates(conjuncts).filter(|p| !p.is_true_literal());
+        if let Some(current_predicate) = remaining {
             // A subquery (`EXISTS { }`, `COUNT { }`, `COLLECT { }`) runs once
             // per row it is evaluated for, so it is evaluated last: only for
             // the rows every other conjunct keeps. One `AND` leaves that to
@@ -9032,12 +9189,16 @@ impl QueryPlanner {
         let mut rewritten = predicate.clone();
 
         for var in vars_in_scope {
-            if let Some(label_id) = Self::find_scan_label_id(plan, &var.name) {
+            if let Some(LogicalPlan::Scan { label_id, .. }) = bound_by(plan, &var.name) {
                 // Find label name
-                let label_name = self.schema.label_name_by_id(label_id).map(str::to_owned);
+                let label_name = self
+                    .env
+                    .schema
+                    .label_name_by_id(*label_id)
+                    .map(str::to_owned);
 
                 if let Some(label) = label_name
-                    && let Some(props) = self.schema.properties.get(&label)
+                    && let Some(props) = self.env.schema.label_properties(&label)
                 {
                     for (gen_col, meta) in props {
                         if meta.generation_expression.is_some() {
@@ -9266,410 +9427,6 @@ impl QueryPlanner {
         }
     }
 
-    /// Returns `true` iff `variable` is bound to a `ScanAll` operator
-    /// (somewhere under `plan`). Used to gate the
-    /// `WHERE n:A OR n:B` → `Union(Scan{A}, Scan{B})` rewrite — we only
-    /// fire it when the variable is currently doing a full vertex scan,
-    /// not when it's already bound to a labeled `Scan`.
-    fn is_scan_all_for(plan: &LogicalPlan, variable: &str) -> bool {
-        match plan {
-            LogicalPlan::ScanAll { variable: var, .. } => var == variable,
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Apply { input, .. }
-            | LogicalPlan::Traverse { input, .. } => Self::is_scan_all_for(input, variable),
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::is_scan_all_for(left, variable) || Self::is_scan_all_for(right, variable)
-            }
-            LogicalPlan::Union { left, right, .. } => {
-                Self::is_scan_all_for(left, variable) || Self::is_scan_all_for(right, variable)
-            }
-            _ => false,
-        }
-    }
-
-    /// Replace the `ScanAll` for `variable` in `plan` with a left-leaning
-    /// `Union` of label-scoped `Scan` (or `ScanMainByLabels` for unknown
-    /// labels) operators built from `labels`. Used by the
-    /// `WHERE n:A OR n:B` rewrite.
-    fn replace_scan_all_with_label_union(
-        &self,
-        plan: LogicalPlan,
-        variable: &str,
-        labels: &[String],
-        optional: bool,
-    ) -> LogicalPlan {
-        match plan {
-            LogicalPlan::ScanAll {
-                variable: var,
-                filter,
-                optional: scan_optional,
-            } if var == variable => {
-                // Heterogeneous (or any-schemaless) disjunction: route every
-                // branch through a single-label `ScanMainByLabels` so all
-                // branches emit a uniform schemaless schema. Avoids the
-                // DataFusion `union_schema` panic. See `plan_unbound_node`
-                // and issue rustic-ai/uni-db#62.
-                let use_main_table_branches = !self.label_branches_share_property_schema(labels);
-
-                let mut branches: Vec<LogicalPlan> = Vec::with_capacity(labels.len());
-                for label in labels {
-                    let branch = if use_main_table_branches {
-                        LogicalPlan::ScanMainByLabels {
-                            labels: vec![label.clone()],
-                            variable: variable.to_string(),
-                            filter: filter.clone(),
-                            optional: scan_optional || optional,
-                        }
-                    } else {
-                        let meta = self
-                            .schema
-                            .get_label_case_insensitive(label)
-                            .expect("share_property_schema true implies all labels in schema");
-                        LogicalPlan::Scan {
-                            label_id: meta.id,
-                            labels: vec![label.clone()],
-                            variable: variable.to_string(),
-                            filter: filter.clone(),
-                            optional: scan_optional || optional,
-                        }
-                    };
-                    branches.push(branch);
-                }
-                let mut iter = branches.into_iter();
-                let mut union_plan = iter.next().expect("at least one label");
-                for next in iter {
-                    union_plan = LogicalPlan::Union {
-                        left: Box::new(union_plan),
-                        right: Box::new(next),
-                        all: false,
-                    };
-                }
-                union_plan
-            }
-            LogicalPlan::Filter {
-                input,
-                predicate,
-                optional_variables,
-            } => LogicalPlan::Filter {
-                input: Box::new(
-                    self.replace_scan_all_with_label_union(*input, variable, labels, optional),
-                ),
-                predicate,
-                optional_variables,
-            },
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(
-                    self.replace_scan_all_with_label_union(*input, variable, labels, optional),
-                ),
-                projections,
-            },
-            LogicalPlan::CrossJoin { left, right } => {
-                if Self::is_scan_all_for(&left, variable) {
-                    LogicalPlan::CrossJoin {
-                        left: Box::new(
-                            self.replace_scan_all_with_label_union(
-                                *left, variable, labels, optional,
-                            ),
-                        ),
-                        right,
-                    }
-                } else {
-                    LogicalPlan::CrossJoin {
-                        left,
-                        right: Box::new(
-                            self.replace_scan_all_with_label_union(
-                                *right, variable, labels, optional,
-                            ),
-                        ),
-                    }
-                }
-            }
-            other @ LogicalPlan::Traverse { .. } => other.map_input(|child| {
-                self.replace_scan_all_with_label_union(child, variable, labels, optional)
-            }),
-            other => other,
-        }
-    }
-
-    /// Returns `Some(())` iff `variable` is the `step_variable` (i.e. the
-    /// edge variable) of some `Traverse` operator in `plan`. Used to gate
-    /// the `WHERE type(r) = 'A' OR type(r) = 'B'` rewrite — we need a
-    /// Traverse whose types we can merge into.
-    fn merge_traverse_types_for(
-        plan: &LogicalPlan,
-        edge_var: &str,
-        _types: &[String],
-    ) -> Option<()> {
-        match plan {
-            LogicalPlan::Traverse {
-                step_variable,
-                input,
-                ..
-            } => {
-                if step_variable.as_deref() == Some(edge_var) {
-                    Some(())
-                } else {
-                    Self::merge_traverse_types_for(input, edge_var, _types)
-                }
-            }
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Apply { input, .. } => {
-                Self::merge_traverse_types_for(input, edge_var, _types)
-            }
-            LogicalPlan::CrossJoin { left, right } | LogicalPlan::Union { left, right, .. } => {
-                Self::merge_traverse_types_for(left, edge_var, _types)
-                    .or_else(|| Self::merge_traverse_types_for(right, edge_var, _types))
-            }
-            _ => None,
-        }
-    }
-
-    /// Replace `edge_type_ids` on the Traverse whose `step_variable`
-    /// equals `edge_var`. Used by the type-OR rewrite.
-    fn set_traverse_edge_type_ids(
-        plan: LogicalPlan,
-        edge_var: &str,
-        new_ids: Vec<u32>,
-    ) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Traverse {
-                input,
-                edge_type_ids,
-                direction,
-                source_variable,
-                target_variable,
-                target_label_id,
-                step_variable,
-                min_hops,
-                max_hops,
-                optional,
-                target_filter,
-                path_variable,
-                edge_properties,
-                is_variable_length,
-                optional_pattern_vars,
-                scope_match_variables,
-                edge_filter_expr,
-                path_mode,
-                qpp_steps,
-                qpp_inner_source,
-            } => {
-                let matches_var = step_variable.as_deref() == Some(edge_var);
-                let recursed_input = if matches_var {
-                    input
-                } else {
-                    Box::new(Self::set_traverse_edge_type_ids(
-                        *input,
-                        edge_var,
-                        new_ids.clone(),
-                    ))
-                };
-                LogicalPlan::Traverse {
-                    input: recursed_input,
-                    edge_type_ids: if matches_var { new_ids } else { edge_type_ids },
-                    direction,
-                    source_variable,
-                    target_variable,
-                    target_label_id,
-                    step_variable,
-                    min_hops,
-                    max_hops,
-                    optional,
-                    target_filter,
-                    path_variable,
-                    edge_properties,
-                    is_variable_length,
-                    optional_pattern_vars,
-                    scope_match_variables,
-                    edge_filter_expr,
-                    path_mode,
-                    qpp_steps,
-                    qpp_inner_source,
-                }
-            }
-            LogicalPlan::Filter {
-                input,
-                predicate,
-                optional_variables,
-            } => LogicalPlan::Filter {
-                input: Box::new(Self::set_traverse_edge_type_ids(*input, edge_var, new_ids)),
-                predicate,
-                optional_variables,
-            },
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(Self::set_traverse_edge_type_ids(*input, edge_var, new_ids)),
-                projections,
-            },
-            LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-                left: Box::new(Self::set_traverse_edge_type_ids(
-                    *left,
-                    edge_var,
-                    new_ids.clone(),
-                )),
-                right: Box::new(Self::set_traverse_edge_type_ids(*right, edge_var, new_ids)),
-            },
-            other => other,
-        }
-    }
-
-    /// Check if the variable is the target of a Traverse node
-    fn is_traverse_target(plan: &LogicalPlan, variable: &str) -> bool {
-        match plan {
-            LogicalPlan::Traverse {
-                target_variable,
-                input,
-                ..
-            } => target_variable == variable || Self::is_traverse_target(input, variable),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Apply { input, .. } => Self::is_traverse_target(input, variable),
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::is_traverse_target(left, variable)
-                    || Self::is_traverse_target(right, variable)
-            }
-            _ => false,
-        }
-    }
-
-    /// Push a predicate into a Traverse's target_filter for the specified variable
-    fn push_predicate_to_traverse(
-        plan: LogicalPlan,
-        variable: &str,
-        predicate: Expr,
-    ) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Traverse {
-                input,
-                edge_type_ids,
-                direction,
-                source_variable,
-                target_variable,
-                target_label_id,
-                step_variable,
-                min_hops,
-                max_hops,
-                optional,
-                target_filter,
-                path_variable,
-                edge_properties,
-                is_variable_length,
-                optional_pattern_vars,
-                scope_match_variables,
-                edge_filter_expr,
-                path_mode,
-                qpp_steps,
-                qpp_inner_source,
-            } => {
-                if target_variable == variable {
-                    // Found the traverse producing this variable
-                    let new_filter = match target_filter {
-                        Some(existing) => Some(Expr::BinaryOp {
-                            left: Box::new(existing),
-                            op: BinaryOp::And,
-                            right: Box::new(predicate),
-                        }),
-                        None => Some(predicate),
-                    };
-                    LogicalPlan::Traverse {
-                        input,
-                        edge_type_ids,
-                        direction,
-                        source_variable,
-                        target_variable,
-                        target_label_id,
-                        step_variable,
-                        min_hops,
-                        max_hops,
-                        optional,
-                        target_filter: new_filter,
-                        path_variable,
-                        edge_properties,
-                        is_variable_length,
-                        optional_pattern_vars,
-                        scope_match_variables,
-                        edge_filter_expr,
-                        path_mode,
-                        qpp_steps,
-                        qpp_inner_source,
-                    }
-                } else {
-                    // Recurse into input
-                    LogicalPlan::Traverse {
-                        input: Box::new(Self::push_predicate_to_traverse(
-                            *input, variable, predicate,
-                        )),
-                        edge_type_ids,
-                        direction,
-                        source_variable,
-                        target_variable,
-                        target_label_id,
-                        step_variable,
-                        min_hops,
-                        max_hops,
-                        optional,
-                        target_filter,
-                        path_variable,
-                        edge_properties,
-                        is_variable_length,
-                        optional_pattern_vars,
-                        scope_match_variables,
-                        edge_filter_expr,
-                        path_mode,
-                        qpp_steps,
-                        qpp_inner_source,
-                    }
-                }
-            }
-            LogicalPlan::Filter {
-                input,
-                predicate: p,
-                optional_variables: opt_vars,
-            } => LogicalPlan::Filter {
-                input: Box::new(Self::push_predicate_to_traverse(
-                    *input, variable, predicate,
-                )),
-                predicate: p,
-                optional_variables: opt_vars,
-            },
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(Self::push_predicate_to_traverse(
-                    *input, variable, predicate,
-                )),
-                projections,
-            },
-            LogicalPlan::CrossJoin { left, right } => {
-                // Check which side has the variable
-                if Self::is_traverse_target(&left, variable) {
-                    LogicalPlan::CrossJoin {
-                        left: Box::new(Self::push_predicate_to_traverse(
-                            *left, variable, predicate,
-                        )),
-                        right,
-                    }
-                } else {
-                    LogicalPlan::CrossJoin {
-                        left,
-                        right: Box::new(Self::push_predicate_to_traverse(
-                            *right, variable, predicate,
-                        )),
-                    }
-                }
-            }
-            other => other,
-        }
-    }
-
     /// Plan a WITH clause, handling aggregations and projections.
     fn plan_with_clause(
         &self,
@@ -9721,40 +9478,40 @@ impl QueryPlanner {
                         }
 
                         projections.push((expr.clone(), alias.clone()));
-                        if contains_window_function(expr) {
+                        if contains_window(expr) {
                             // Evaluated by a Window node, after any grouping:
                             // neither a grouping key nor an aggregate itself,
                             // but the aggregates inside it (`sum(count(*))
                             // OVER ()`) are computed by the grouping.
-                            for inner in window_inner_aggregates(expr) {
+                            for inner in grouped_aggregates(expr) {
                                 has_agg = true;
-                                let repr = inner.to_string_repr();
-                                if projected_aggregate_reprs.insert(repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
                                 }
                             }
-                        } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            && !is_compound_aggregate(expr)
+                        {
                             // Bare aggregate — push directly
                             has_agg = true;
-                            aggregates.push(expr.clone());
-                            projected_aggregate_reprs.insert(expr.to_string_repr());
-                        } else if !is_window_function(expr)
-                            && (expr.is_aggregate() || contains_aggregate_recursive(expr))
+                            if projected_aggregate_reprs.insert(expr.column_name()) {
+                                aggregates.push(expr.clone());
+                            }
+                        } else if expr.is_aggregate(&is_plugin_aggregate)
+                            || contains_aggregate_recursive(expr)
                         {
                             // Compound aggregate or expression containing aggregates
                             has_agg = true;
                             compound_agg_exprs.push(expr.clone());
                             for inner in extract_inner_aggregates(expr) {
-                                let repr = inner.to_string_repr();
-                                if !projected_aggregate_reprs.contains(&repr) {
+                                if projected_aggregate_reprs.insert(inner.column_name()) {
                                     aggregates.push(inner);
-                                    projected_aggregate_reprs.insert(repr);
                                 }
                             }
-                        } else if !group_by.contains(expr) {
+                        } else if !group_by.iter().any(|key| key.is_same(expr)) {
                             group_by.push(expr.clone());
                             if matches!(expr, Expr::Variable(_) | Expr::Property(_, _)) {
-                                projected_simple_reprs.insert(expr.to_string_repr());
+                                projected_simple_reprs.insert(expr.column_name());
                             }
                         }
 
@@ -9767,8 +9524,6 @@ impl QueryPlanner {
                                     a
                                 ));
                             }
-                            let inferred = infer_with_output_type(expr, vars_in_scope);
-                            new_vars.push(VariableInfo::new(a.clone(), inferred));
                             projected_aliases.insert(a.clone());
                         } else if let Expr::Variable(v) = expr {
                             if projected_aliases.contains(v) {
@@ -9777,20 +9532,17 @@ impl QueryPlanner {
                                     v
                                 ));
                             }
-                            // Preserve the original type if the variable is just passed through
-                            if let Some(existing) = find_var_in_scope(vars_in_scope, v) {
-                                new_vars.push(existing.clone());
-                            } else {
-                                new_vars.push(VariableInfo::new(v.clone(), VariableType::Scalar));
-                            }
                             projected_aliases.insert(v.clone());
                         } else {
                             has_unaliased_non_variable_expr = true;
                         }
+                        new_vars.extend(projected_name(expr, alias.as_deref(), vars_in_scope));
                     }
                 }
             }
         }
+
+        refuse_projected_shared_columns(&with_clause.items, &new_vars)?;
 
         // Collect extra variables that need to survive the projection stage
         // for later WHERE / ORDER BY evaluation, then strip them afterwards.
@@ -9811,7 +9563,12 @@ impl QueryPlanner {
 
         // Non-aggregating WITH allows ORDER BY to reference incoming variables.
         // Carry those variables through the projection so Sort can resolve them.
-        if !has_agg && let Some(order_by) = &with_clause.order_by {
+        // Not under DISTINCT: its sort runs on the deduplicated rows, which hold
+        // only the projected columns.
+        if !has_agg
+            && !with_clause.distinct
+            && let Some(order_by) = &with_clause.order_by
+        {
             for item in order_by {
                 for name in collect_expr_variables(&item.expr) {
                     if !projected_names.contains(name.as_str())
@@ -9826,20 +9583,19 @@ impl QueryPlanner {
 
         // Window functions, from the projection and from ORDER BY. Each is
         // computed by a Window node below the projection, which then reads it
-        // as a column (see `WithWindows`).
-        let mut window_exprs = Vec::new();
-        for (expr, _) in &projections {
-            Self::collect_window_functions(expr, &mut window_exprs);
-        }
-        let projected_window_count = window_exprs.len();
-        if let Some(order_by) = &with_clause.order_by {
-            for item in order_by {
-                Self::collect_window_functions(&item.expr, &mut window_exprs);
-            }
-        }
-        let windows = WithWindows::new(&window_exprs, has_agg.then_some(&group_by));
+        // as a column. A sort after DISTINCT has only the projected columns.
+        let sorted_below: &[SortItem] = match &with_clause.order_by {
+            Some(order_by) if !with_clause.distinct => order_by,
+            _ => &[],
+        };
+        let windows = ClauseWindows::new(
+            &projections,
+            sorted_below,
+            has_agg.then_some((group_by.as_slice(), aggregates.as_slice())),
+            vars_in_scope,
+        )?;
         // A window only ORDER BY names must survive the projection to be sorted on.
-        for column in windows.columns().skip(projected_window_count) {
+        for column in windows.order_by_columns() {
             if seen_passthrough.insert(column.clone()) {
                 passthrough_extras.push(column);
             }
@@ -9851,82 +9607,40 @@ impl QueryPlanner {
         }
 
         if has_agg {
-            validate_compound_aggregates(&compound_agg_exprs, &group_by)?;
+            validate_compound_aggregates(&compound_agg_exprs, &group_by, vars_in_scope)?;
         }
 
+        let keys = group_by.clone();
         if has_agg {
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
                 group_by,
                 aggregates,
             };
-            // Windows run over the grouped rows: their aggregates and grouping
-            // keys are already columns of the Aggregate output.
-            if let Some(window_plan_exprs) = windows.plan_exprs() {
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
+            // Windows run over the grouped rows.
+            plan = windows.plan(plan, [], vars_in_scope);
 
             // Insert a renaming Project so downstream clauses (WHERE, RETURN)
             // can reference the WITH aliases instead of raw column names.
             let rename_projections: Vec<(Expr, Option<String>)> = projections
                 .iter()
                 .map(|(expr, alias)| {
-                    if contains_window_function(expr) {
-                        (windows.replace(expr), alias.clone())
-                    } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
-                        // Bare aggregate — reference by column name
-                        (Expr::Variable(aggregate_column_name(expr)), alias.clone())
-                    } else if is_compound_aggregate(expr)
-                        || (!expr.is_aggregate() && contains_aggregate_recursive(expr))
-                    {
-                        // Compound aggregate — replace inner aggregates with
-                        // column references, keep outer expression
-                        (replace_aggregates_with_columns(expr), alias.clone())
-                    } else {
-                        (Expr::Variable(expr.to_string_repr()), alias.clone())
+                    if contains_window(expr) {
+                        return Ok((windows.output(expr)?, alias.clone()));
                     }
+                    Ok((over_groups(expr, &keys), alias.clone()))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
                 projections: rename_projections,
             };
         } else if !projections.is_empty() {
-            if let Some(window_plan_exprs) = windows.plan_exprs() {
-                // Materialize the properties the windows read under their
-                // qualified names (`e.salary`), keeping every incoming
-                // variable for the projection above, as RETURN does.
-                let mut props_needed: Vec<Expr> = Vec::new();
-                for window_expr in &window_exprs {
-                    Self::collect_properties_from_expr(window_expr, &mut props_needed);
-                }
-                if !props_needed.is_empty() {
-                    let mut intermediate: Vec<(Expr, Option<String>)> = vars_in_scope
-                        .iter()
-                        .map(|v| (Expr::Variable(v.name.clone()), Some(v.name.clone())))
-                        .collect();
-                    for prop in props_needed {
-                        let name = prop.to_string_repr();
-                        if !intermediate
-                            .iter()
-                            .any(|(_, a)| a.as_deref() == Some(name.as_str()))
-                        {
-                            intermediate.push((prop, Some(name)));
-                        }
-                    }
-                    plan = LogicalPlan::Project {
-                        input: Box::new(plan),
-                        projections: intermediate,
-                    };
-                }
-                plan = LogicalPlan::Window {
-                    input: Box::new(plan),
-                    window_exprs: window_plan_exprs,
-                };
-            }
+            plan = windows.plan(
+                plan,
+                projections.iter().map(|(expr, _)| expr),
+                vars_in_scope,
+            );
             plan = LogicalPlan::Project {
                 input: Box::new(plan),
                 projections: projections
@@ -9978,30 +9692,20 @@ impl QueryPlanner {
         // Validate and apply ORDER BY for WITH clause.
         // Keep pre-WITH vars in scope for parser compatibility, then apply
         // stricter checks for aggregate-containing ORDER BY items.
+        // `WITH DISTINCT … ORDER BY` sorts the deduplicated rows: the sort is
+        // added above the `Distinct` below.
+        let mut order_after_distinct: Option<Vec<SortItem>> = None;
         if let Some(order_by) = &with_clause.order_by {
             // Build a mapping from aliases and projected expression reprs to
             // output columns of the preceding Project/Aggregate pipeline.
-            let with_order_aliases: HashMap<String, Expr> = projections
+            let output_names: Vec<String> = projections
                 .iter()
-                .flat_map(|(expr, alias)| {
-                    let output_col = if let Some(a) = alias {
-                        a.clone()
-                    } else if expr.is_aggregate() && !is_compound_aggregate(expr) {
-                        aggregate_column_name(expr)
-                    } else {
-                        expr.to_string_repr()
-                    };
-
-                    let mut entries = Vec::new();
-                    // ORDER BY alias
-                    if let Some(a) = alias {
-                        entries.push((a.clone(), Expr::Variable(output_col.clone())));
-                    }
-                    // ORDER BY projected expression (e.g. me.age)
-                    entries.push((expr.to_string_repr(), Expr::Variable(output_col)));
-                    entries
+                .map(|(expr, alias)| match alias {
+                    Some(a) => a.clone(),
+                    None => expr.column_name(),
                 })
                 .collect();
+            let with_order_aliases = order_by_columns(&projections, &output_names);
 
             let order_by_scope: Vec<VariableInfo> = {
                 let mut scope = new_vars.clone();
@@ -10021,42 +9725,73 @@ impl QueryPlanner {
                         "SyntaxError: InvalidAggregation - Aggregation functions not allowed in ORDER BY of WITH"
                     ));
                 }
-                if has_agg && has_aggregate_in_item {
+                // `ClauseWindows` judges the aggregates beside a window.
+                if has_agg && has_aggregate_in_item && !contains_window(&item.expr) {
                     validate_with_order_by_aggregate_item(
                         &item.expr,
                         &projected_aggregate_reprs,
                         &projected_simple_reprs,
                         &projected_aliases,
+                        &keys,
+                        vars_in_scope,
+                    )?;
+                } else if has_agg {
+                    validate_order_by_over_groups(
+                        &item.expr,
+                        &projected_aliases,
+                        &keys,
+                        vars_in_scope,
                     )?;
                 }
             }
-            let rewritten_order_by: Vec<SortItem> = order_by
-                .iter()
-                .map(|item| {
-                    // A projected window sorts by its alias; any other reads
-                    // the column the Window node computed.
-                    let mut expr = windows.replace(&rewrite_order_by_expr_with_aliases(
-                        &item.expr,
-                        &with_order_aliases,
-                    ));
-                    if has_agg {
-                        // Rewrite any aggregate calls to the aggregate output
-                        // columns produced by Aggregate.
-                        expr = replace_aggregates_with_columns(&expr);
-                        // Then re-map projected property expressions to aliases
-                        // from the WITH projection.
-                        expr = rewrite_order_by_expr_with_aliases(&expr, &with_order_aliases);
+            if with_clause.distinct {
+                // Sorted above the `Distinct` below, on its output columns.
+                let source = &projections[..projections.len() - passthrough_extras.len()];
+                let rewritten = order_by_over_projection_output(
+                    order_by,
+                    source,
+                    &output_names[..source.len()],
+                );
+                // What is left after the rewrite must be a projected column:
+                // DISTINCT drops everything else (`ORDER BY a.age` after
+                // `WITH DISTINCT a.name AS name`), as in RETURN DISTINCT. An
+                // unaliased expression is refused below with its own error.
+                if !has_unaliased_non_variable_expr {
+                    for item in &rewritten {
+                        validate_expression_variables(&item.expr, &new_vars)?;
                     }
-                    SortItem {
-                        expr,
-                        ascending: item.ascending,
-                    }
-                })
-                .collect();
-            plan = LogicalPlan::Sort {
-                input: Box::new(plan),
-                order_by: rewritten_order_by,
-            };
+                }
+                windows::refuse_after_distinct(&rewritten)?;
+                order_after_distinct = Some(rewritten);
+            } else {
+                let rewritten_order_by: Vec<SortItem> = order_by
+                    .iter()
+                    .map(|item| {
+                        // A projected window sorts by its alias; any other reads
+                        // the column the Window node computed.
+                        let mut expr = windows.replace(&rewrite_order_by_expr_with_aliases(
+                            &item.expr,
+                            &with_order_aliases,
+                        ));
+                        if has_agg {
+                            // Rewrite any aggregate calls to the aggregate output
+                            // columns produced by Aggregate.
+                            expr = replace_aggregates_with_columns(&expr);
+                            // Then re-map projected property expressions to aliases
+                            // from the WITH projection.
+                            expr = rewrite_order_by_expr_with_aliases(&expr, &with_order_aliases);
+                        }
+                        SortItem {
+                            expr,
+                            ascending: item.ascending,
+                        }
+                    })
+                    .collect();
+                plan = LogicalPlan::Sort {
+                    input: Box::new(plan),
+                    order_by: rewritten_order_by,
+                };
+            }
         }
 
         // Non-variable expressions in WITH must be aliased.
@@ -10073,21 +9808,13 @@ impl QueryPlanner {
         let skip = with_clause
             .skip
             .as_ref()
-            .map(|e| {
-                self.note_folded_limit_skip(e);
-                parse_non_negative_integer(e, "SKIP", &self.params)
-            })
-            .transpose()?
-            .flatten();
+            .map(|e| self.plan_count(e, "SKIP"))
+            .transpose()?;
         let fetch = with_clause
             .limit
             .as_ref()
-            .map(|e| {
-                self.note_folded_limit_skip(e);
-                parse_non_negative_integer(e, "LIMIT", &self.params)
-            })
-            .transpose()?
-            .flatten();
+            .map(|e| self.plan_count(e, "LIMIT"))
+            .transpose()?;
 
         // SKIP/LIMIT applied to the DISTINCT result — the `Limit` node is added
         // AFTER the Distinct below, not here (openCypher applies it to the
@@ -10116,10 +9843,24 @@ impl QueryPlanner {
             };
         }
 
+        // ORDER BY after DISTINCT sorts the deduplicated rows. Below the
+        // `Distinct` it would rely on the hash aggregate emitting groups in
+        // input order, which it does not promise and a spilling one breaks.
+        if let Some(order_by) = order_after_distinct {
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                order_by,
+            };
+        }
+
         // SKIP/LIMIT last — applied to the projected, deduplicated rows.
         if let Some((skip, fetch)) = skip_limit {
             plan = LogicalPlan::Limit {
-                input: Box::new(Self::size_knn_from_limit(plan, skip, fetch)),
+                input: Box::new(Self::size_knn_from_counts(
+                    plan,
+                    skip.as_ref(),
+                    fetch.as_ref(),
+                )),
                 skip,
                 fetch,
             };
@@ -10380,124 +10121,37 @@ impl QueryPlanner {
         final_expr
     }
 
-    /// Create a filter plan that ensures traversed target matches a bound variable.
+    /// Keeps the rows of `plan` whose walked target, bound to `walked`, is the
+    /// node `bound` holds; none when that is null.
     ///
-    /// Used in EXISTS subquery patterns where the target is already bound.
-    /// Compares the target's VID against the bound variable's VID.
-    fn wrap_with_bound_target_filter(plan: LogicalPlan, target_variable: &str) -> LogicalPlan {
-        // Compare the traverse-discovered target's VID against the bound variable's VID.
-        // Left side: Property access on the variable from current scope.
-        // Right side: Variable column "{var}._vid" from traverse output (outer scope).
-        // We use Variable("{var}._vid") to access the VID column from the traverse output,
-        // not Property(Variable("{var}"), "_vid") because the column is already flattened.
-        let bound_check = Expr::BinaryOp {
-            left: Box::new(Expr::Property(
-                Box::new(Expr::Variable(target_variable.to_string())),
-                "_vid".to_string(),
-            )),
-            op: BinaryOp::Eq,
-            right: Box::new(Expr::Variable(format!("{}._vid", target_variable))),
+    /// `optional` holds the variables an `OPTIONAL MATCH` nulls. The walked
+    /// name joins them, so that the filter's null row recovery excludes it
+    /// from the grouping key: each walked target made a group of its own
+    /// otherwise, and a spurious null row.
+    fn tie_to_bound_target(
+        plan: LogicalPlan,
+        bound: &str,
+        walked: &str,
+        optional: Option<HashSet<String>>,
+    ) -> LogicalPlan {
+        let vid = |name: &str| {
+            Box::new(Expr::Property(
+                Box::new(Expr::Variable(name.to_owned())),
+                "_vid".to_owned(),
+            ))
         };
+        let optional_variables = optional.map_or_else(HashSet::new, |mut names| {
+            names.insert(walked.to_owned());
+            names
+        });
         LogicalPlan::Filter {
             input: Box::new(plan),
-            predicate: bound_check,
-            optional_variables: HashSet::new(),
-        }
-    }
-
-    /// Replaces the `Scan` of `variable` with a top-K `VectorKnn` (`~=` only).
-    ///
-    /// `K` is left unset (the configured default); a `LIMIT` planned later
-    /// may size it, see [`Self::size_knn_from_limit`]. An `optional` scan
-    /// becomes an optional `VectorKnn`, which emits one NULL row when nothing
-    /// qualifies.
-    ///
-    /// Descends `Filter`, `Project` and `CrossJoin` only — in lockstep with
-    /// [`Self::rewrite_target_reachable`] for [`RewriteTarget::Knn`]. Never
-    /// `Limit`: a `WHERE` above a `LIMIT` filters the rows the `LIMIT` kept,
-    /// and a top-K scan below it would choose those rows instead.
-    fn replace_scan_with_knn(
-        plan: LogicalPlan,
-        variable: &str,
-        property: &str,
-        query: Expr,
-    ) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Scan {
-                label_id,
-                labels,
-                variable: scan_var,
-                filter,
-                optional,
-            } => {
-                if scan_var == variable {
-                    let knn = LogicalPlan::VectorKnn {
-                        label_id,
-                        variable: variable.to_string(),
-                        property: property.to_string(),
-                        query,
-                        k: None,
-                        optional,
-                    };
-
-                    // A filter already pushed into the scan (an inline
-                    // property map) is kept above the KNN, so it narrows the
-                    // top-K rather than being lost. Under OPTIONAL it must
-                    // null-extend, not drop, exactly as it did inside the
-                    // optional scan.
-                    if let Some(f) = filter {
-                        let optional_variables = if optional {
-                            HashSet::from([variable.to_string()])
-                        } else {
-                            HashSet::new()
-                        };
-                        LogicalPlan::Filter {
-                            input: Box::new(knn),
-                            predicate: f,
-                            optional_variables,
-                        }
-                    } else {
-                        knn
-                    }
-                } else {
-                    LogicalPlan::Scan {
-                        label_id,
-                        labels,
-                        variable: scan_var,
-                        filter,
-                        optional,
-                    }
-                }
-            }
-            LogicalPlan::Filter {
-                input,
-                predicate,
-                optional_variables,
-            } => LogicalPlan::Filter {
-                input: Box::new(Self::replace_scan_with_knn(
-                    *input, variable, property, query,
-                )),
-                predicate,
-                optional_variables,
+            predicate: Expr::BinaryOp {
+                left: vid(walked),
+                op: BinaryOp::Eq,
+                right: vid(bound),
             },
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(Self::replace_scan_with_knn(
-                    *input, variable, property, query,
-                )),
-                projections,
-            },
-            LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-                left: Box::new(Self::replace_scan_with_knn(
-                    *left,
-                    variable,
-                    property,
-                    query.clone(),
-                )),
-                right: Box::new(Self::replace_scan_with_knn(
-                    *right, variable, property, query,
-                )),
-            },
-            other => other,
+            optional_variables,
         }
     }
 
@@ -10516,7 +10170,24 @@ impl QueryPlanner {
     /// configured default). A filter is the important case: the `fetch`
     /// nearest rows, then filtered, would return fewer rows than the `LIMIT`
     /// asked for. A `Limit` without `fetch` (`SKIP` alone) sizes nothing.
-    fn size_knn_from_limit(
+    /// [`Self::size_knn_from_limit`] for plan-time counts. A count that is a
+    /// deferred parameter leaves the KNN unsized here; the physical planner
+    /// sizes it once the count resolves (`plan_limit`), with the same rule.
+    fn size_knn_from_counts(
+        plan: LogicalPlan,
+        skip: Option<&CountExpr>,
+        fetch: Option<&CountExpr>,
+    ) -> LogicalPlan {
+        let (Some(skip), Some(fetch)) = (
+            skip.map_or(Some(None), |c| c.as_const().map(Some)),
+            fetch.map_or(Some(None), |c| c.as_const().map(Some)),
+        ) else {
+            return plan;
+        };
+        Self::size_knn_from_limit(plan, skip, fetch)
+    }
+
+    pub(crate) fn size_knn_from_limit(
         plan: LogicalPlan,
         skip: Option<usize>,
         fetch: Option<usize>,
@@ -10633,367 +10304,6 @@ impl QueryPlanner {
         }
     }
 
-    /// Find the label_id for a Scan node matching the given variable
-    fn find_scan_label_id(plan: &LogicalPlan, variable: &str) -> Option<u16> {
-        match plan {
-            LogicalPlan::Scan {
-                label_id,
-                variable: var,
-                ..
-            } if var == variable => Some(*label_id),
-            LogicalPlan::ScanAll { variable: var, .. } if var == variable => Some(0),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::MultiplicityInsensitive { input }
-            | LogicalPlan::Apply { input, .. } => Self::find_scan_label_id(input, variable),
-            LogicalPlan::CrossJoin { left, right } => Self::find_scan_label_id(left, variable)
-                .or_else(|| Self::find_scan_label_id(right, variable)),
-            LogicalPlan::Traverse { input, .. } => Self::find_scan_label_id(input, variable),
-            // Every other node is a non-target for scan-label lookup. This is
-            // deliberately conservative: only plain `Scan`/`ScanAll` are
-            // predicate-push targets, and we must NOT descend through nodes
-            // that would change semantics if a predicate were pushed past them
-            // (Distinct/Window/Unwind/Aggregate-output/path binders), nor
-            // through leaves that bind the variable in a non-pushable form.
-            // The match is exhaustive — no `_ => None` — so a new variant is
-            // forced to be classified here (the #131 bug class).
-            // `Scan`/`ScanAll` reach here only when their `var == variable`
-            // guard above failed (a different variable) → not this scan.
-            LogicalPlan::Scan { .. }
-            | LogicalPlan::ScanAll { .. }
-            | LogicalPlan::FusedIndexScan { .. }
-            | LogicalPlan::FusedIndexScanWrapped { .. }
-            | LogicalPlan::ExtIdLookup { .. }
-            | LogicalPlan::ScanMainByLabels { .. }
-            | LogicalPlan::VectorKnn { .. }
-            | LogicalPlan::ProcedureCall { .. }
-            | LogicalPlan::TraverseMainByType { .. }
-            | LogicalPlan::ShortestPath { .. }
-            | LogicalPlan::AllShortestPaths { .. }
-            | LogicalPlan::QuantifiedPattern { .. }
-            | LogicalPlan::BindZeroLengthPath { .. }
-            | LogicalPlan::BindPath { .. }
-            | LogicalPlan::Unwind { .. }
-            | LogicalPlan::Distinct { .. }
-            | LogicalPlan::Window { .. }
-            | LogicalPlan::Union { .. }
-            | LogicalPlan::RecursiveCTE { .. }
-            | LogicalPlan::SubqueryCall { .. }
-            | LogicalPlan::Create { .. }
-            | LogicalPlan::CreateBatch { .. }
-            | LogicalPlan::Merge { .. }
-            | LogicalPlan::Set { .. }
-            | LogicalPlan::Remove { .. }
-            | LogicalPlan::Delete { .. }
-            | LogicalPlan::Foreach { .. }
-            | LogicalPlan::Explain { .. }
-            | LogicalPlan::LocyProgram { .. }
-            | LogicalPlan::LocyFold { .. }
-            | LogicalPlan::LocyBestBy { .. }
-            | LogicalPlan::LocyPriority { .. }
-            | LogicalPlan::LocyDerivedScan { .. }
-            | LogicalPlan::LocyProject { .. }
-            | LogicalPlan::LocyModelInvoke { .. }
-            | LogicalPlan::LocyGenerate { .. }
-            | LogicalPlan::Empty
-            | LogicalPlan::OuterRow { .. }
-            | LogicalPlan::CreateVectorIndex { .. }
-            | LogicalPlan::CreateSparseIndex { .. }
-            | LogicalPlan::CreateInvertedIndex { .. }
-            | LogicalPlan::CreateFullTextIndex { .. }
-            | LogicalPlan::CreateScalarIndex { .. }
-            | LogicalPlan::CreateJsonFtsIndex { .. }
-            | LogicalPlan::DropIndex { .. }
-            | LogicalPlan::ShowIndexes { .. }
-            | LogicalPlan::Backup { .. }
-            | LogicalPlan::ShowDatabase
-            | LogicalPlan::ShowConfig
-            | LogicalPlan::ShowStatistics
-            | LogicalPlan::Vacuum
-            | LogicalPlan::Checkpoint
-            | LogicalPlan::CopyTo { .. }
-            | LogicalPlan::CopyFrom { .. }
-            | LogicalPlan::CreateLabel(_)
-            | LogicalPlan::CreateEdgeType(_)
-            | LogicalPlan::AlterLabel(_)
-            | LogicalPlan::AlterEdgeType(_)
-            | LogicalPlan::DropLabel(_)
-            | LogicalPlan::DropEdgeType(_)
-            | LogicalPlan::CreateConstraint(_)
-            | LogicalPlan::DropConstraint(_)
-            | LogicalPlan::ShowConstraints(_) => None,
-        }
-    }
-
-    /// Whether the given rewriter can actually reach its target node for `variable`.
-    ///
-    /// The `plan_where_clause` gates (`find_scan_label_id` / `is_scan_all_for` /
-    /// `is_traverse_target`) descend Sort/Limit/Aggregate/Apply/Union, but the
-    /// sibling rewriters do NOT rebuild those nodes — they fall through
-    /// `other => other`. So a predicate whose target sits under one of those
-    /// nodes is marked "consumed" by the gate yet silently not applied, dropping
-    /// the WHERE/label/vector predicate. Consumption must instead be gated on
-    /// this check, which descends only the "transparent" nodes each rewriter
-    /// actually rebuilds — so an unreachable predicate stays in the residual and
-    /// becomes a correct (if unoptimized) `Filter`. Keep the descent arms here in
-    /// lockstep with the matching rewriter.
-    fn rewrite_target_reachable(plan: &LogicalPlan, variable: &str, target: RewriteTarget) -> bool {
-        // Base-node match (the node the rewriter actually rewrites).
-        match plan {
-            LogicalPlan::Scan { variable: var, .. } if var == variable => {
-                if matches!(target, RewriteTarget::Knn | RewriteTarget::Scan) {
-                    return true;
-                }
-            }
-            LogicalPlan::ScanAll { variable: var, .. } if var == variable => {
-                if matches!(target, RewriteTarget::Scan | RewriteTarget::LabelUnion) {
-                    return true;
-                }
-            }
-            // A scan of a label the schema does not declare. Its `filter` is
-            // applied in full above the scan (`finalize_schemaless_scan`) and
-            // narrows its L0 read (W3b), so a WHERE pushed here is the inline
-            // `(n:M {p: v})` form.
-            LogicalPlan::ScanMainByLabels { variable: var, .. } if var == variable => {
-                if matches!(target, RewriteTarget::Scan) {
-                    return true;
-                }
-            }
-            LogicalPlan::Traverse {
-                target_variable, ..
-            } if target_variable == variable => {
-                if matches!(target, RewriteTarget::TraverseTarget) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        // Transparent descent — each rewriter's recursive arms, and no more.
-        match plan {
-            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
-                Self::rewrite_target_reachable(input, variable, target)
-            }
-            // Scan/label-union/traverse-target rewriters recurse through `Traverse`;
-            // the KNN rewriter does not.
-            LogicalPlan::Traverse { input, .. }
-                if matches!(
-                    target,
-                    RewriteTarget::Scan | RewriteTarget::LabelUnion | RewriteTarget::TraverseTarget
-                ) =>
-            {
-                Self::rewrite_target_reachable(input, variable, target)
-            }
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::rewrite_target_reachable(left, variable, target)
-                    || Self::rewrite_target_reachable(right, variable, target)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether `variable` is produced by a scan marked `optional` that
-    /// `push_predicate_to_scan` can reach.
-    ///
-    /// An optional scan emits one NULL row when nothing passes its filter, so
-    /// a predicate pushed into it null-extends rather than drops. Descends the
-    /// same nodes as [`Self::rewrite_target_reachable`] for
-    /// [`RewriteTarget::Scan`].
-    fn optional_scan_reachable(plan: &LogicalPlan, variable: &str) -> bool {
-        match plan {
-            LogicalPlan::Scan {
-                variable: var,
-                optional,
-                ..
-            }
-            | LogicalPlan::ScanAll {
-                variable: var,
-                optional,
-                ..
-            }
-            | LogicalPlan::ScanMainByLabels {
-                variable: var,
-                optional,
-                ..
-            } if var == variable => *optional,
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Traverse { input, .. } => Self::optional_scan_reachable(input, variable),
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::optional_scan_reachable(left, variable)
-                    || Self::optional_scan_reachable(right, variable)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether `variable`'s scan sits under a `shortestPath` /
-    /// `allShortestPaths` operator, on a route `push_predicate_to_scan` rebuilds.
-    ///
-    /// Pushing a predicate over one endpoint past the operator is sound: it
-    /// emits only copies of its input rows' values (one per path for
-    /// `allShortestPaths`, and none for a pair with no path under a mandatory
-    /// MATCH), so the predicate selects the same rows
-    /// before the search as after it. Before, it selects them for free —
-    /// `shortestPath((a {id: 0})-[*]->(b:N)) WHERE b.x < 20` searched to every
-    /// `N` node and then kept 20 (A8). Kept apart from
-    /// `rewrite_target_reachable` so that `plan_where_clause` can withhold it
-    /// from OPTIONAL MATCH.
-    fn scan_reachable_through_shortest_path(plan: &LogicalPlan, variable: &str) -> bool {
-        match plan {
-            LogicalPlan::ShortestPath { input, .. }
-            | LogicalPlan::AllShortestPaths { input, .. } => {
-                Self::rewrite_target_reachable(input, variable, RewriteTarget::Scan)
-                    || Self::scan_reachable_through_shortest_path(input, variable)
-            }
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Traverse { input, .. } => {
-                Self::scan_reachable_through_shortest_path(input, variable)
-            }
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::scan_reachable_through_shortest_path(left, variable)
-                    || Self::scan_reachable_through_shortest_path(right, variable)
-            }
-            _ => false,
-        }
-    }
-
-    /// Push a predicate into a Scan's filter for the specified variable
-    fn push_predicate_to_scan(plan: LogicalPlan, variable: &str, predicate: Expr) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Scan {
-                label_id,
-                labels,
-                variable: var,
-                filter,
-                optional,
-            } if var == variable => {
-                // Merge the predicate with existing filter
-                let new_filter = match filter {
-                    Some(existing) => Some(Expr::BinaryOp {
-                        left: Box::new(existing),
-                        op: BinaryOp::And,
-                        right: Box::new(predicate),
-                    }),
-                    None => Some(predicate),
-                };
-                LogicalPlan::Scan {
-                    label_id,
-                    labels,
-                    variable: var,
-                    filter: new_filter,
-                    optional,
-                }
-            }
-            LogicalPlan::ScanAll {
-                variable: var,
-                filter,
-                optional,
-            } if var == variable => {
-                let new_filter = match filter {
-                    Some(existing) => Some(Expr::BinaryOp {
-                        left: Box::new(existing),
-                        op: BinaryOp::And,
-                        right: Box::new(predicate),
-                    }),
-                    None => Some(predicate),
-                };
-                LogicalPlan::ScanAll {
-                    variable: var,
-                    filter: new_filter,
-                    optional,
-                }
-            }
-            LogicalPlan::ScanMainByLabels {
-                labels,
-                variable: var,
-                filter,
-                optional,
-            } if var == variable => {
-                let new_filter = match filter {
-                    Some(existing) => Some(Expr::BinaryOp {
-                        left: Box::new(existing),
-                        op: BinaryOp::And,
-                        right: Box::new(predicate),
-                    }),
-                    None => Some(predicate),
-                };
-                LogicalPlan::ScanMainByLabels {
-                    labels,
-                    variable: var,
-                    filter: new_filter,
-                    optional,
-                }
-            }
-            LogicalPlan::Filter {
-                input,
-                predicate: p,
-                optional_variables: opt_vars,
-            } => LogicalPlan::Filter {
-                input: Box::new(Self::push_predicate_to_scan(*input, variable, predicate)),
-                predicate: p,
-                optional_variables: opt_vars,
-            },
-            LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-                input: Box::new(Self::push_predicate_to_scan(*input, variable, predicate)),
-                projections,
-            },
-            LogicalPlan::CrossJoin { left, right } => {
-                // Check which side has the variable. `find_scan_label_id` does
-                // not descend a shortest-path operator, so it alone would send
-                // a predicate for a scan under one to the wrong side; nor does
-                // it see a `ScanMainByLabels`, whose predicate it would send to
-                // the other side, where nothing binds the variable and the
-                // predicate would be lost.
-                if Self::find_scan_label_id(&left, variable).is_some()
-                    || Self::rewrite_target_reachable(&left, variable, RewriteTarget::Scan)
-                    || Self::optional_scan_reachable(&left, variable)
-                    || Self::scan_reachable_through_shortest_path(&left, variable)
-                {
-                    LogicalPlan::CrossJoin {
-                        left: Box::new(Self::push_predicate_to_scan(*left, variable, predicate)),
-                        right,
-                    }
-                } else {
-                    LogicalPlan::CrossJoin {
-                        left,
-                        right: Box::new(Self::push_predicate_to_scan(*right, variable, predicate)),
-                    }
-                }
-            }
-            other @ (LogicalPlan::Traverse { .. }
-            | LogicalPlan::ShortestPath { .. }
-            | LogicalPlan::AllShortestPaths { .. }) => {
-                other.map_input(|child| Self::push_predicate_to_scan(child, variable, predicate))
-            }
-            other => other,
-        }
-    }
-
-    /// Extract predicates that reference only the specified variable
-    fn extract_variable_predicates(predicate: &Expr, variable: &str) -> (Vec<Expr>, Option<Expr>) {
-        let analyzer = PredicateAnalyzer::new();
-        let analysis = analyzer.analyze(predicate, variable);
-
-        // Return pushable predicates and combined residual
-        let residual = if analysis.residual.is_empty() {
-            None
-        } else {
-            let mut iter = analysis.residual.into_iter();
-            let first = iter.next().unwrap();
-            Some(iter.fold(first, |acc, e| Expr::BinaryOp {
-                left: Box::new(acc),
-                op: BinaryOp::And,
-                right: Box::new(e),
-            }))
-        };
-
-        (analysis.pushable, residual)
-    }
-
     // =====================================================================
     // Apply Predicate Pushdown - Helper Functions
     // =====================================================================
@@ -11029,481 +10339,58 @@ impl QueryPlanner {
         }
         Some(result)
     }
+}
 
-    /// Collect all variable names referenced in an expression.
-    fn collect_expr_variables(expr: &Expr) -> HashSet<String> {
-        let mut vars = HashSet::new();
-        Self::collect_expr_variables_impl(expr, &mut vars);
-        vars
-    }
+/// Whether a `Project` passes the variable `var` on under its own name.
+///
+/// When it does not, `var` names nothing above it, or something else: what is
+/// known about the `var` below says nothing about the one above.
+pub(crate) fn passes_on(projections: &[(Expr, Option<String>)], var: &str) -> bool {
+    projections.iter().any(|(expr, alias)| {
+        matches!(expr, Expr::Variable(v) if v == var) && alias.as_deref().is_none_or(|a| a == var)
+    })
+}
 
-    fn collect_expr_variables_impl(expr: &Expr, vars: &mut HashSet<String>) {
-        match expr {
-            Expr::Variable(name) => {
-                vars.insert(name.clone());
-            }
-            Expr::Property(inner, _) => {
-                if let Expr::Variable(name) = inner.as_ref() {
-                    vars.insert(name.clone());
-                } else {
-                    Self::collect_expr_variables_impl(inner, vars);
-                }
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                Self::collect_expr_variables_impl(left, vars);
-                Self::collect_expr_variables_impl(right, vars);
-            }
-            Expr::UnaryOp { expr, .. } => Self::collect_expr_variables_impl(expr, vars),
-            Expr::IsNull(e) | Expr::IsNotNull(e) => Self::collect_expr_variables_impl(e, vars),
-            Expr::FunctionCall { args, .. } => {
-                for arg in args {
-                    Self::collect_expr_variables_impl(arg, vars);
-                }
-            }
-            Expr::List(items) => {
-                for item in items {
-                    Self::collect_expr_variables_impl(item, vars);
-                }
-            }
-            Expr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(e) = expr {
-                    Self::collect_expr_variables_impl(e, vars);
-                }
-                for (w, t) in when_then {
-                    Self::collect_expr_variables_impl(w, vars);
-                    Self::collect_expr_variables_impl(t, vars);
-                }
-                if let Some(e) = else_expr {
-                    Self::collect_expr_variables_impl(e, vars);
-                }
-            }
-            Expr::LabelCheck { expr, .. } => Self::collect_expr_variables_impl(expr, vars),
-            // Skip Quantifier/Reduce/ListComprehension/PatternComprehension —
-            // they introduce local variable bindings not in outer scope.
-            _ => {}
+/// Whether `column` of the subquery `body` is a property of a variable of
+/// `outer` that the body returns as it is: `MATCH (p) CALL { MATCH (p) RETURN
+/// p.age }`. It is no variable of its own then; `p.age` is read from `p`.
+fn returns_outer_property(body: &Query, column: &str, outer: &[VariableInfo]) -> bool {
+    let statement = match body {
+        Query::Union { left, right, .. } => {
+            return returns_outer_property(left, column, outer)
+                && returns_outer_property(right, column, outer);
         }
-    }
-
-    /// Collect all variables produced by a logical plan.
-    fn collect_plan_variables(plan: &LogicalPlan) -> HashSet<String> {
-        let mut vars = HashSet::new();
-        Self::collect_plan_variables_impl(plan, &mut vars);
-        vars
-    }
-
-    fn collect_plan_variables_impl(plan: &LogicalPlan, vars: &mut HashSet<String>) {
-        match plan {
-            LogicalPlan::Scan { variable, .. } => {
-                vars.insert(variable.clone());
+        Query::Single(statement) => statement,
+        _ => return false,
+    };
+    let Some(Clause::Return(returned)) = statement.clauses.last() else {
+        return false;
+    };
+    let owner = returned.items.iter().find_map(|item| match item {
+        ReturnItem::Expr {
+            expr: Expr::Property(owner, key),
+            alias,
+            ..
+        } if alias.as_deref().is_none_or(|alias| alias == column) => match owner.as_ref() {
+            Expr::Variable(owner) if format!("{owner}.{key}") == column => Some(owner),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(owner) = owner.filter(|owner| is_var_in_scope(outer, owner)) else {
+        return false;
+    };
+    // A `WITH` that drops the variable leaves its name to another one.
+    statement.clauses.iter().all(|clause| match clause {
+        Clause::With(with) => with.items.iter().any(|item| match item {
+            ReturnItem::All => true,
+            ReturnItem::Expr { expr, alias, .. } => {
+                matches!(expr, Expr::Variable(name) if name == owner)
+                    && alias.as_ref().is_none_or(|alias| alias == owner)
             }
-            LogicalPlan::Traverse {
-                target_variable,
-                step_variable,
-                input,
-                path_variable,
-                ..
-            } => {
-                vars.insert(target_variable.clone());
-                if let Some(sv) = step_variable {
-                    vars.insert(sv.clone());
-                }
-                if let Some(pv) = path_variable {
-                    vars.insert(pv.clone());
-                }
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Filter { input, .. } => Self::collect_plan_variables_impl(input, vars),
-            LogicalPlan::OuterRow { variables } => {
-                vars.extend(variables.iter().map(|v| v.name.clone()));
-            }
-            LogicalPlan::Project { input, projections } => {
-                for (expr, alias) in projections {
-                    if let Some(a) = alias {
-                        vars.insert(a.clone());
-                    } else if let Expr::Variable(v) = expr {
-                        vars.insert(v.clone());
-                    }
-                }
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Apply {
-                input, subquery, ..
-            } => {
-                Self::collect_plan_variables_impl(input, vars);
-                Self::collect_plan_variables_impl(subquery, vars);
-            }
-            LogicalPlan::CrossJoin { left, right } => {
-                Self::collect_plan_variables_impl(left, vars);
-                Self::collect_plan_variables_impl(right, vars);
-            }
-            LogicalPlan::Unwind {
-                input, variable, ..
-            } => {
-                vars.insert(variable.clone());
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Aggregate { input, .. } => {
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Distinct { input } => {
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Sort { input, .. } => {
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Limit { input, .. } => {
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::VectorKnn { variable, .. } => {
-                vars.insert(variable.clone());
-            }
-            LogicalPlan::ProcedureCall { yield_items, .. } => {
-                for (name, alias) in yield_items {
-                    vars.insert(alias.clone().unwrap_or_else(|| name.clone()));
-                }
-            }
-            LogicalPlan::ShortestPath {
-                input,
-                path_variable,
-                step_variable,
-                ..
-            }
-            | LogicalPlan::AllShortestPaths {
-                input,
-                path_variable,
-                step_variable,
-                ..
-            } => {
-                vars.insert(path_variable.clone());
-                if let Some(sv) = step_variable {
-                    vars.insert(sv.clone());
-                }
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::RecursiveCTE {
-                initial, recursive, ..
-            } => {
-                Self::collect_plan_variables_impl(initial, vars);
-                Self::collect_plan_variables_impl(recursive, vars);
-            }
-            LogicalPlan::SubqueryCall {
-                input, subquery, ..
-            } => {
-                Self::collect_plan_variables_impl(input, vars);
-                Self::collect_plan_variables_impl(subquery, vars);
-            }
-            // Remaining scan leaves bind a single node variable (parity with the
-            // `Scan`/`VectorKnn` arms above; see `collect_variable_kinds`). The
-            // match is intentionally exhaustive — no `_ => {}` — so a new
-            // variable-producing variant must be classified here rather than
-            // silently dropped (the #131 bug class).
-            LogicalPlan::FusedIndexScan { variable, .. }
-            | LogicalPlan::ExtIdLookup { variable, .. }
-            | LogicalPlan::ScanAll { variable, .. }
-            | LogicalPlan::ScanMainByLabels { variable, .. } => {
-                vars.insert(variable.clone());
-            }
-            LogicalPlan::FusedIndexScanWrapped { inner, .. }
-            | LogicalPlan::MultiplicityInsensitive { input: inner } => {
-                Self::collect_plan_variables_impl(inner, vars);
-            }
-            LogicalPlan::TraverseMainByType {
-                target_variable,
-                step_variable,
-                input,
-                path_variable,
-                ..
-            } => {
-                vars.insert(target_variable.clone());
-                if let Some(sv) = step_variable {
-                    vars.insert(sv.clone());
-                }
-                if let Some(pv) = path_variable {
-                    vars.insert(pv.clone());
-                }
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::BindPath {
-                input,
-                node_variables,
-                edge_variables,
-                path_variable,
-                ..
-            } => {
-                for v in node_variables.iter().chain(edge_variables) {
-                    vars.insert(v.clone());
-                }
-                vars.insert(path_variable.clone());
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::BindZeroLengthPath {
-                input,
-                node_variable,
-                path_variable,
-            } => {
-                vars.insert(node_variable.clone());
-                vars.insert(path_variable.clone());
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::QuantifiedPattern {
-                input,
-                pattern_plan,
-                path_variable,
-                start_variable,
-                binding_variable,
-                ..
-            } => {
-                vars.insert(start_variable.clone());
-                vars.insert(binding_variable.clone());
-                if let Some(pv) = path_variable {
-                    vars.insert(pv.clone());
-                }
-                Self::collect_plan_variables_impl(input, vars);
-                Self::collect_plan_variables_impl(pattern_plan, vars);
-            }
-            LogicalPlan::Union { left, right, .. } => {
-                Self::collect_plan_variables_impl(left, vars);
-                Self::collect_plan_variables_impl(right, vars);
-            }
-            LogicalPlan::Window { input, .. }
-            | LogicalPlan::Create { input, .. }
-            | LogicalPlan::CreateBatch { input, .. }
-            | LogicalPlan::Merge { input, .. }
-            | LogicalPlan::Set { input, .. }
-            | LogicalPlan::Remove { input, .. }
-            | LogicalPlan::Delete { input, .. }
-            | LogicalPlan::Foreach { input, .. } => {
-                Self::collect_plan_variables_impl(input, vars);
-            }
-            LogicalPlan::Explain { plan } => {
-                Self::collect_plan_variables_impl(plan, vars);
-            }
-            // Locy program/post-fixpoint operators and all leaf / DDL / admin
-            // statements bind no Cypher-visible variables in this context.
-            LogicalPlan::LocyProgram { .. }
-            | LogicalPlan::LocyFold { .. }
-            | LogicalPlan::LocyBestBy { .. }
-            | LogicalPlan::LocyPriority { .. }
-            | LogicalPlan::LocyDerivedScan { .. }
-            | LogicalPlan::LocyProject { .. }
-            | LogicalPlan::LocyModelInvoke { .. }
-            | LogicalPlan::LocyGenerate { .. }
-            | LogicalPlan::Empty
-            | LogicalPlan::CreateVectorIndex { .. }
-            | LogicalPlan::CreateSparseIndex { .. }
-            | LogicalPlan::CreateInvertedIndex { .. }
-            | LogicalPlan::CreateFullTextIndex { .. }
-            | LogicalPlan::CreateScalarIndex { .. }
-            | LogicalPlan::CreateJsonFtsIndex { .. }
-            | LogicalPlan::DropIndex { .. }
-            | LogicalPlan::ShowIndexes { .. }
-            | LogicalPlan::Backup { .. }
-            | LogicalPlan::ShowDatabase
-            | LogicalPlan::ShowConfig
-            | LogicalPlan::ShowStatistics
-            | LogicalPlan::Vacuum
-            | LogicalPlan::Checkpoint
-            | LogicalPlan::CopyTo { .. }
-            | LogicalPlan::CopyFrom { .. }
-            | LogicalPlan::CreateLabel(_)
-            | LogicalPlan::CreateEdgeType(_)
-            | LogicalPlan::AlterLabel(_)
-            | LogicalPlan::AlterEdgeType(_)
-            | LogicalPlan::DropLabel(_)
-            | LogicalPlan::DropEdgeType(_)
-            | LogicalPlan::CreateConstraint(_)
-            | LogicalPlan::DropConstraint(_)
-            | LogicalPlan::ShowConstraints(_) => {}
-        }
-    }
-
-    /// Extract predicates that only reference variables from Apply's input.
-    /// Returns (input_only_predicates, remaining_predicates).
-    /// Whether an operand is one the Apply `input_filter` evaluator can resolve.
-    ///
-    /// `df_graph::apply::resolve_expr_value` resolves only literals, bare
-    /// variables, and `var.key` properties; anything else resolves to `Null`.
-    fn apply_operand_supported(expr: &Expr) -> bool {
-        match expr {
-            Expr::Literal(_) | Expr::Variable(_) => true,
-            Expr::Property(base, _) => matches!(base.as_ref(), Expr::Variable(_)),
-            _ => false,
-        }
-    }
-
-    /// Whether `expr` is a shape the Apply `input_filter` evaluator handles.
-    ///
-    /// `df_graph::apply::evaluate_filter` handles And/Or/Not over comparisons
-    /// (`Eq`/`NotEq`/`Lt`/`LtEq`/`Gt`/`GtEq`) whose operands pass
-    /// [`Self::apply_operand_supported`], plus a bare truth test on such an
-    /// operand. EVERY other operator or shape (STARTS WITH, CONTAINS, IN,
-    /// arithmetic, CASE, regex, function calls) silently evaluates to
-    /// `false`/`Null` there — and `NOT <unsupported>` inverts to `true`. Such
-    /// predicates must NOT be pushed into `input_filter`; they stay as a residual
-    /// `Filter` that evaluates them correctly. The planner now places the
-    /// accepted conjuncts in a `Filter` below the Apply rather than in
-    /// `input_filter`; the gate still bounds which conjuncts move.
-    fn apply_input_filter_supported(expr: &Expr) -> bool {
-        use uni_cypher::ast::{BinaryOp, UnaryOp};
-        match expr {
-            Expr::BinaryOp { left, op, right } => match op {
-                BinaryOp::And | BinaryOp::Or => {
-                    Self::apply_input_filter_supported(left)
-                        && Self::apply_input_filter_supported(right)
-                }
-                BinaryOp::Eq
-                | BinaryOp::NotEq
-                | BinaryOp::Lt
-                | BinaryOp::LtEq
-                | BinaryOp::Gt
-                | BinaryOp::GtEq => {
-                    Self::apply_operand_supported(left) && Self::apply_operand_supported(right)
-                }
-                _ => false,
-            },
-            Expr::UnaryOp {
-                op: UnaryOp::Not,
-                expr,
-            } => Self::apply_input_filter_supported(expr),
-            // Bare truth test: the evaluator's catch-all resolves the value and
-            // reads `.as_bool()`, which is only meaningful for these operands.
-            other => Self::apply_operand_supported(other),
-        }
-    }
-
-    fn extract_apply_input_predicates(
-        predicate: &Expr,
-        input_variables: &HashSet<String>,
-        subquery_new_variables: &HashSet<String>,
-    ) -> (Vec<Expr>, Vec<Expr>) {
-        let conjuncts = Self::split_and_conjuncts(predicate);
-        let mut input_preds = Vec::new();
-        let mut remaining = Vec::new();
-
-        for conj in conjuncts {
-            let vars = Self::collect_expr_variables(&conj);
-
-            // Predicate only references input variables (none from subquery)
-            let refs_input_only = vars.iter().all(|v| input_variables.contains(v));
-            let refs_any_subquery = vars.iter().any(|v| subquery_new_variables.contains(v));
-
-            // Only push shapes the input_filter evaluator can evaluate correctly;
-            // otherwise leave the conjunct as a residual Filter (which handles the
-            // full expression grammar) rather than have the evaluator silently
-            // mis-evaluate it to `false`.
-            if refs_input_only
-                && !refs_any_subquery
-                && !vars.is_empty()
-                && Self::apply_input_filter_supported(&conj)
-            {
-                input_preds.push(conj);
-            } else {
-                remaining.push(conj);
-            }
-        }
-
-        (input_preds, remaining)
-    }
-
-    /// Push eligible predicates below an Apply, as a `Filter` on its input.
-    /// This filters input rows BEFORE executing the correlated subquery.
-    fn push_predicates_to_apply(plan: LogicalPlan, current_predicate: &mut Expr) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Apply {
-                input,
-                subquery,
-                input_filter,
-            } => {
-                // Collect variables from input plan
-                let input_vars = Self::collect_plan_variables(&input);
-
-                // Collect NEW variables introduced by subquery (not in input)
-                let subquery_vars = Self::collect_plan_variables(&subquery);
-                let new_subquery_vars: HashSet<String> =
-                    subquery_vars.difference(&input_vars).cloned().collect();
-
-                // Extract predicates that only reference input variables
-                let (input_preds, remaining) = Self::extract_apply_input_predicates(
-                    current_predicate,
-                    &input_vars,
-                    &new_subquery_vars,
-                );
-
-                // Update current_predicate to only remaining predicates
-                *current_predicate = if remaining.is_empty() {
-                    Expr::TRUE
-                } else {
-                    Self::combine_predicates(remaining).unwrap()
-                };
-
-                // Recurse into input plan
-                let mut new_input = Self::push_predicates_to_apply(*input, current_predicate);
-
-                // The extracted predicates filter the input rows below the
-                // operator, where the engine evaluates them with full Cypher
-                // semantics, instead of in `input_filter`, whose row-map
-                // evaluator re-implements comparison by hand (it dropped a
-                // stored `2` under `a.x = 2.0`).
-                if let Some(extracted) = Self::combine_predicates(input_preds) {
-                    new_input = LogicalPlan::Filter {
-                        input: Box::new(new_input),
-                        predicate: extracted,
-                        optional_variables: HashSet::new(),
-                    };
-                }
-
-                LogicalPlan::Apply {
-                    input: Box::new(new_input),
-                    subquery,
-                    input_filter,
-                }
-            }
-            // Recurse into other plan nodes
-            LogicalPlan::Filter {
-                input,
-                predicate,
-                optional_variables,
-            } => LogicalPlan::Filter {
-                input: Box::new(Self::push_predicates_to_apply(*input, current_predicate)),
-                predicate,
-                optional_variables,
-            },
-            // A projection is crossed only when it rebinds no name: below
-            // `WITH a.x AS a` the predicate's `a` would read the entity.
-            LogicalPlan::Project { input, projections }
-                if projections.iter().all(|(expr, alias)| match (expr, alias) {
-                    (Expr::Variable(v), Some(a)) => v == a,
-                    (Expr::Variable(_), None) => true,
-                    _ => false,
-                }) =>
-            {
-                LogicalPlan::Project {
-                    input: Box::new(Self::push_predicates_to_apply(*input, current_predicate)),
-                    projections,
-                }
-            }
-            LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {
-                input: Box::new(Self::push_predicates_to_apply(*input, current_predicate)),
-                order_by,
-            },
-            // Not crossed: a `LIMIT`/`SKIP` keeps the first rows *before* the
-            // predicate (`CALL … YIELD … WITH a, c LIMIT 3 MATCH (a)-->(z)
-            // WHERE a.x > c.x` returned a row of a fourth `a` once the filter
-            // ran first), and an aggregation rebinds its output.
-            LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-                left: Box::new(Self::push_predicates_to_apply(*left, current_predicate)),
-                right: Box::new(Self::push_predicates_to_apply(*right, current_predicate)),
-            },
-            other @ LogicalPlan::Traverse { .. } => {
-                other.map_input(|child| Self::push_predicates_to_apply(child, current_predicate))
-            }
-            other => other,
-        }
-    }
+        }),
+        _ => true,
+    })
 }
 
 /// The user-visible output column names of `plan`, in query order.
@@ -11528,7 +10415,7 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         LogicalPlan::Project { projections, .. } => Some(
             projections
                 .iter()
-                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.to_string_repr()))
+                .map(|(expr, alias)| alias.clone().unwrap_or_else(|| expr.column_name()))
                 .collect(),
         ),
         LogicalPlan::Aggregate {
@@ -11536,14 +10423,15 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
             aggregates,
             ..
         } => {
-            let mut names: Vec<String> = group_by.iter().map(|e| e.to_string_repr()).collect();
-            names.extend(aggregates.iter().map(|e| e.to_string_repr()));
+            let mut names: Vec<String> = group_by.iter().map(Expr::column_name).collect();
+            names.extend(aggregates.iter().map(Expr::column_name));
             Some(names)
         }
         // Row-preserving wrappers: the columns are whatever the input projects.
         LogicalPlan::Limit { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::MultiplicityInsensitive { input }
+        | LogicalPlan::DropColumns { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Filter { input, .. } => projection_columns(input),
         // Both branches are validated to carry the same column names when the
@@ -11578,6 +10466,7 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         | LogicalPlan::RecursiveCTE { .. }
         | LogicalPlan::ProcedureCall { .. }
         | LogicalPlan::SubqueryCall { .. }
+        | LogicalPlan::SubqueryJoin { .. }
         | LogicalPlan::VectorKnn { .. }
         | LogicalPlan::ShortestPath { .. }
         | LogicalPlan::AllShortestPaths { .. }
@@ -11619,16 +10508,6 @@ pub fn projection_columns(plan: &LogicalPlan) -> Option<Vec<String>> {
         | LogicalPlan::LocyModelInvoke { .. }
         | LogicalPlan::LocyGenerate { .. } => None,
     }
-}
-
-/// Get the expected column name for an aggregate expression.
-///
-/// This is the single source of truth for aggregate column naming, used by:
-/// - Logical planner (to create column references)
-/// - Physical planner (to rename DataFusion's auto-generated column names)
-/// - Fallback executor (to name result columns)
-pub fn aggregate_column_name(expr: &Expr) -> String {
-    expr.to_string_repr()
 }
 
 /// Output produced by `EXPLAIN` — a human-readable plan with index and cost info.
@@ -11673,6 +10552,73 @@ pub struct IndexUsage {
     pub reason: Option<String>,
 }
 
+/// Properties of `variable` that `filter` compares in a way a scalar index
+/// could serve: `=`, `<`, `<=`, `>`, `>=` against a value not naming
+/// `variable`, and `IN`. Internal (`_`-prefixed) columns are skipped.
+fn indexable_filter_properties(filter: &Expr, variable: &str) -> Vec<String> {
+    fn property_of<'e>(expr: &'e Expr, variable: &str) -> Option<&'e str> {
+        match expr {
+            Expr::Property(base, prop)
+                if matches!(base.as_ref(), Expr::Variable(v) if v == variable)
+                    && !prop.starts_with('_') =>
+            {
+                Some(prop.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn names_variable(expr: &Expr, variable: &str) -> bool {
+        match expr {
+            Expr::Variable(v) => v == variable,
+            other => {
+                let mut found = false;
+                other.for_each_child(&mut |c| found = found || names_variable(c, variable));
+                found
+            }
+        }
+    }
+    fn walk(expr: &Expr, variable: &str, out: &mut Vec<String>) {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                walk(left, variable, out);
+                walk(right, variable, out);
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                right,
+            } => {
+                let found = match (property_of(left, variable), property_of(right, variable)) {
+                    (Some(p), None) if !names_variable(right, variable) => Some(p),
+                    (None, Some(p)) if !names_variable(left, variable) => Some(p),
+                    _ => None,
+                };
+                if let Some(p) = found
+                    && !out.iter().any(|o| o == p)
+                {
+                    out.push(p.to_string());
+                }
+            }
+            Expr::In { expr, list } => {
+                if let Some(p) = property_of(expr, variable)
+                    && !names_variable(list, variable)
+                    && !out.iter().any(|o| o == p)
+                {
+                    out.push(p.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(filter, variable, &mut out);
+    out
+}
+
 /// Rough cost and row count estimates for a complete logical plan.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CostEstimates {
@@ -11694,8 +10640,27 @@ impl QueryPlanner {
         let index_usage = self.analyze_index_usage(plan)?;
         let cost_estimates = self.estimate_costs(plan)?;
         let suggestions = self.collect_index_suggestions(plan);
-        let warnings = Vec::new();
-        let plan_text = format!("{:#?}", plan);
+        // The plan as it will run: physical planning applies the
+        // decorrelation pass first, so EXPLAIN shows its joins and reports
+        // every subquery it left per row, with the reason.
+        let diagnostics = crate::query::diagnostics::PlanDiagnostics::new();
+        let executed = crate::query::decorrelate::decorrelate(plan.clone(), &mut |d| {
+            diagnostics.record(d);
+        });
+        let mut warnings: Vec<String> = diagnostics
+            .declines()
+            .iter()
+            .map(crate::query::diagnostics::Decline::warning_text)
+            .collect();
+        let mut index_warnings = Vec::new();
+        self.collect_index_warnings(plan, &mut index_warnings);
+        for w in index_warnings {
+            let text = w.to_string();
+            if !warnings.contains(&text) {
+                warnings.push(text);
+            }
+        }
+        let plan_text = plan_as_written(&executed)?;
 
         Ok(ExplainOutput {
             plan_text,
@@ -11706,10 +10671,133 @@ impl QueryPlanner {
         })
     }
 
+    /// `NoIndexForFilter` / `IndexUnavailable` for the property predicates
+    /// of every label scan in `plan`.
+    ///
+    /// A predicate on a declared property of the scanned label that no scalar
+    /// index covers is `NoIndexForFilter`: the scan reads the label whole and
+    /// filters. One that an index covers but cannot serve yet (building,
+    /// stale or failed) is `IndexUnavailable`, with the status as the reason.
+    fn collect_index_warnings(&self, plan: &LogicalPlan, out: &mut Vec<crate::QueryWarning>) {
+        let scan_filter = |label_id: u16, variable: &str, filter: &Expr, out: &mut Vec<_>| {
+            if let Some(label) = self.env.schema.label_name_by_id(label_id) {
+                self.index_warnings_for(label, variable, filter, out);
+            }
+        };
+        match plan {
+            LogicalPlan::Scan {
+                label_id,
+                variable,
+                filter: Some(filter),
+                ..
+            } => scan_filter(*label_id, variable, filter, out),
+            LogicalPlan::Filter {
+                input, predicate, ..
+            } => {
+                if let LogicalPlan::Scan {
+                    label_id, variable, ..
+                } = input.as_ref()
+                {
+                    scan_filter(*label_id, variable, predicate, out);
+                }
+                self.collect_index_warnings(input, out);
+            }
+            other => {
+                for child in other.children() {
+                    self.collect_index_warnings(child, out);
+                }
+            }
+        }
+    }
+
+    fn index_warnings_for(
+        &self,
+        label: &str,
+        variable: &str,
+        filter: &Expr,
+        out: &mut Vec<crate::QueryWarning>,
+    ) {
+        let declared = self.env.schema.label_properties(label);
+        for property in indexable_filter_properties(filter, variable) {
+            if !declared.is_some_and(|p| p.contains_key(&property)) {
+                continue;
+            }
+            let covering: Vec<&IndexDefinition> = self
+                .env
+                .schema
+                .indexes
+                .iter()
+                .filter(|idx| match idx {
+                    IndexDefinition::Scalar(c) => {
+                        c.label == label && c.properties.first() == Some(&property)
+                    }
+                    _ => false,
+                })
+                .collect();
+            let warning = if covering.is_empty() {
+                crate::QueryWarning::NoIndexForFilter {
+                    label: label.to_string(),
+                    property,
+                }
+            } else if let Some(idx) = covering
+                .iter()
+                .find(|idx| idx.metadata().status != IndexStatus::Online)
+                .filter(|_| {
+                    !covering
+                        .iter()
+                        .any(|idx| idx.metadata().status == IndexStatus::Online)
+                })
+            {
+                crate::QueryWarning::IndexUnavailable {
+                    label: label.to_string(),
+                    index_name: idx.name().to_string(),
+                    reason: format!("index status is {}", idx.metadata().status.as_str()),
+                }
+            } else {
+                continue;
+            };
+            if !out.contains(&warning) {
+                out.push(warning);
+            }
+        }
+    }
+
     fn analyze_index_usage(&self, plan: &LogicalPlan) -> Result<Vec<IndexUsage>> {
         let mut usage = Vec::new();
         self.collect_index_usage(plan, &mut usage);
         Ok(usage)
+    }
+
+    /// The usage of a scalar index whose comparison the scan applies.
+    ///
+    /// `reason` holds for an `Online` index. One being rebuilt is not reported
+    /// as used: the scan applies the comparison all the same, over the rows no
+    /// index covers too.
+    fn scalar_usage(
+        &self,
+        label: &str,
+        property: String,
+        index_type: String,
+        reason: String,
+    ) -> IndexUsage {
+        let used = self.env.schema.indexes.iter().any(|idx| {
+            matches!(idx, IndexDefinition::Scalar(cfg)
+                if cfg.label == label
+                    && cfg.properties.contains(&property)
+                    && cfg.metadata.status == IndexStatus::Online)
+        });
+        let reason = if used {
+            reason
+        } else {
+            "the index is being rebuilt; the Lance scan applies the comparison".to_string()
+        };
+        IndexUsage {
+            label_or_type: label.to_string(),
+            property,
+            index_type,
+            used,
+            reason: Some(reason),
+        }
     }
 
     fn collect_index_usage(&self, plan: &LogicalPlan, usage: &mut Vec<IndexUsage>) {
@@ -11724,44 +10812,23 @@ impl QueryPlanner {
                 // same analyzer the physical planner uses; if it reports an
                 // index hit, surface it in EXPLAIN under the type that serves
                 // it, so a BTree is not reported as a HASH.
-                if let Some(label_name) = self.schema.label_name_by_id(*label_id) {
-                    let analyzer = crate::query::pushdown::IndexAwareAnalyzer::new(&self.schema);
+                if let Some(label_name) = self.env.schema.label_name_by_id(*label_id) {
+                    let analyzer =
+                        crate::query::pushdown::IndexAwareAnalyzer::new(&self.env.schema);
                     let strategy = analyzer.analyze(filter, variable, *label_id);
                     push_candidate_usage(&strategy, label_name, usage);
                     push_keyed_usage(
                         &strategy,
                         label_name,
-                        &self.params,
-                        self.index_keys_vouched,
+                        self.env.params.values(),
+                        self.env.index_keys_vouched,
                         usage,
                     );
                     for (prop, kind) in strategy.indexed_equality_columns {
-                        let kind_name = match kind {
-                            ScalarIndexType::Hash => "HASH",
-                            ScalarIndexType::BTree => "BTREE",
-                            ref other => {
-                                usage.push(IndexUsage {
-                                    label_or_type: label_name.to_string(),
-                                    property: prop,
-                                    index_type: format!("{other:?}").to_uppercase(),
-                                    used: true,
-                                    reason: Some(
-                                        "Scalar index point lookup pushed into Lance scan"
-                                            .to_string(),
-                                    ),
-                                });
-                                continue;
-                            }
-                        };
-                        usage.push(IndexUsage {
-                            label_or_type: label_name.to_string(),
-                            property: prop,
-                            index_type: kind_name.to_string(),
-                            used: true,
-                            reason: Some(format!(
-                                "{kind_name} index point lookup pushed into Lance scan"
-                            )),
-                        });
+                        let kind_name = format!("{kind:?}").to_uppercase();
+                        let reason =
+                            format!("{kind_name} index point lookup pushed into Lance scan");
+                        usage.push(self.scalar_usage(label_name, prop, kind_name, reason));
                     }
                     // Range, prefix and null-test candidates (perf audit F1).
                     for (prop, kind) in strategy.indexed_range_columns {
@@ -11772,15 +10839,10 @@ impl QueryPlanner {
                             continue;
                         }
                         let kind_name = format!("{kind:?}").to_uppercase();
-                        usage.push(IndexUsage {
-                            label_or_type: label_name.to_string(),
-                            property: prop,
-                            reason: Some(format!(
-                                "{kind_name} index range / prefix / null scan pushed into Lance scan"
-                            )),
-                            index_type: kind_name,
-                            used: true,
-                        });
+                        let reason = format!(
+                            "{kind_name} index range / prefix / null scan pushed into Lance scan"
+                        );
+                        usage.push(self.scalar_usage(label_name, prop, kind_name, reason));
                     }
                 }
             }
@@ -11789,7 +10851,7 @@ impl QueryPlanner {
             LogicalPlan::VectorKnn {
                 label_id, property, ..
             } => {
-                let label_name = self.schema.label_name_by_id(*label_id).unwrap_or("?");
+                let label_name = self.env.schema.label_name_by_id(*label_id).unwrap_or("?");
                 usage.push(IndexUsage {
                     label_or_type: label_name.to_string(),
                     property: property.clone(),
@@ -11812,31 +10874,31 @@ impl QueryPlanner {
                     ..
                 } = input.as_ref()
                     && labels.len() <= 1
-                    && let Some(label_name) = self.schema.label_name_by_id(*label_id)
+                    && let Some(label_name) = self.env.schema.label_name_by_id(*label_id)
                 {
-                    let analyzer = crate::query::pushdown::IndexAwareAnalyzer::new(&self.schema);
+                    let analyzer =
+                        crate::query::pushdown::IndexAwareAnalyzer::new(&self.env.schema);
                     let strategy = analyzer.analyze(predicate, variable, *label_id);
                     push_candidate_usage(&strategy, label_name, usage);
                     push_keyed_usage(
                         &strategy,
                         label_name,
-                        &self.params,
-                        self.index_keys_vouched,
+                        self.env.params.values(),
+                        self.env.index_keys_vouched,
                         usage,
                     );
                 }
                 self.collect_index_usage(input, usage)
             }
-            LogicalPlan::Project { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Limit { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Sort { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Aggregate { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Traverse { input, .. } => self.collect_index_usage(input, usage),
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                self.collect_index_usage(left, usage);
-                self.collect_index_usage(right, usage);
+            // Every other node reports through its children. The hand-listed
+            // arms this replaced stopped at DISTINCT, the write clauses,
+            // UNWIND and every subquery, so EXPLAIN dropped an index lookup
+            // beneath them (#362).
+            other => {
+                for child in other.children() {
+                    self.collect_index_usage(child, usage);
+                }
             }
-            _ => {}
         }
     }
 
@@ -11862,7 +10924,7 @@ impl QueryPlanner {
         const UNKNOWN_ROWS: f64 = 100.0;
         const COST_PER_ROW: f64 = 0.1;
 
-        let Some(cardinality) = self.cardinality.as_ref() else {
+        let Some(cardinality) = self.env.cardinality.as_ref() else {
             return Ok(CostEstimates {
                 estimated_rows: UNKNOWN_ROWS,
                 estimated_cost: 10.0,
@@ -11895,18 +10957,11 @@ impl QueryPlanner {
     fn collect_scanned_labels(plan: &LogicalPlan, out: &mut Vec<String>) {
         match plan {
             LogicalPlan::Scan { labels, .. } => out.extend(labels.iter().cloned()),
-            LogicalPlan::Explain { plan } => Self::collect_scanned_labels(plan, out),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Traverse { input, .. } => Self::collect_scanned_labels(input, out),
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                Self::collect_scanned_labels(left, out);
-                Self::collect_scanned_labels(right, out);
+            other => {
+                for child in other.children() {
+                    Self::collect_scanned_labels(child, out);
+                }
             }
-            _ => {}
         }
     }
 
@@ -11936,27 +10991,11 @@ impl QueryPlanner {
                 // Recurse into input
                 self.collect_temporal_suggestions(input, suggestions);
             }
-            LogicalPlan::Explain { plan } => self.collect_temporal_suggestions(plan, suggestions),
-            LogicalPlan::Project { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
+            other => {
+                for child in other.children() {
+                    self.collect_temporal_suggestions(child, suggestions);
+                }
             }
-            LogicalPlan::Limit { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Sort { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Aggregate { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Traverse { input, .. } => {
-                self.collect_temporal_suggestions(input, suggestions)
-            }
-            LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossJoin { left, right } => {
-                self.collect_temporal_suggestions(left, suggestions);
-                self.collect_temporal_suggestions(right, suggestions);
-            }
-            _ => {}
         }
     }
 
@@ -12035,7 +11074,7 @@ impl QueryPlanner {
         // We need to check all labels since we may not know the exact label from the variable
         let mut has_index = false;
 
-        for index in &self.schema.indexes {
+        for index in &self.env.schema.indexes {
             if let IndexDefinition::Scalar(config) = index
                 && config.properties.contains(&property.to_string())
             {
@@ -12065,14 +11104,17 @@ impl QueryPlanner {
         }
     }
 
-    /// Helper functions for expression normalization
-    /// Normalize an expression for storage: strip variable prefixes
-    /// For simple property: u.email -> "email"
-    /// For expressions: lower(u.email) -> "lower(email)"
-    fn normalize_expression_for_storage(expr: &Expr) -> String {
-        // A property chain on the variable, `n.m.k` -> "m.k": the dotted
-        // path in full (stripping each `x.` prefix would turn `n.m.a.b`
-        // into "m.b").
+    /// The stored form of what an index is declared on: a property chain of
+    /// the node variable as its dotted path (`u.email` is `email`), and any
+    /// other expression as text over the property names alone (`lower(u.email)`
+    /// is `lower(email)`), which every write parses and evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an expression that no text over the node's own properties
+    /// spells exactly.
+    fn normalize_expression_for_storage(expr: &Expr) -> Result<String> {
+        // The dotted path in full (`n.m.a.b` is "m.a.b").
         fn property_path(expr: &Expr) -> Option<String> {
             match expr {
                 Expr::Property(base, prop) => match base.as_ref() {
@@ -12082,46 +11124,62 @@ impl QueryPlanner {
                 _ => None,
             }
         }
-        property_path(expr).unwrap_or_else(|| {
-            // Serialize expression and strip variable prefix
-            let expr_str = Self::strip_variable_prefix(&expr.to_string_repr());
-            // Anything but a property chain is an expression index. One
-            // without a call of its own (`n.m.a + 1` → "m.a + 1") is
-            // parenthesized, which is how the executor tells an expression
-            // from a property name; unwrapped, it read as a key path into the
-            // map entry named `a + 1`.
-            if expr_str.contains('(') && expr_str.contains(')') {
-                expr_str
-            } else {
-                format!("({expr_str})")
+        /// `n.p` becomes `p`, wherever it stands.
+        fn strip_variable(expr: &Expr) -> Expr {
+            match expr {
+                Expr::Property(base, prop) if matches!(**base, Expr::Variable(_)) => {
+                    Expr::Variable(prop.clone())
+                }
+                other => other
+                    .clone()
+                    .map_children(&mut |child| strip_variable(&child)),
             }
+        }
+        if let Some(path) = property_path(expr) {
+            return Ok(path);
+        }
+        let text = strip_variable(expr).to_source().ok_or_else(|| {
+            anyhow!(
+                "an expression index cannot be declared on `{}`: only literals, operators and \
+                 function calls over the node's own properties can be stored",
+                expr.to_string_repr()
+            )
+        })?;
+        // Anything but a property chain is an expression index. One without a
+        // call of its own (`n.m.a + 1` is "m.a + 1") is parenthesized, which is
+        // how the executor tells an expression from a property name; unwrapped,
+        // it read as a key path into the map entry named `a + 1`.
+        Ok(if text.contains('(') && text.contains(')') {
+            text
+        } else {
+            format!("({text})")
         })
-    }
-
-    /// Strip variable references like "u.prop" from expression strings
-    /// Converts "lower(u.email)" to "lower(email)"
-    fn strip_variable_prefix(expr_str: &str) -> String {
-        VAR_PREFIX_RE.replace_all(expr_str, "$1").to_string()
     }
 
     /// Plan a schema command from the new AST
     fn plan_schema_command(&self, cmd: SchemaCommand) -> Result<LogicalPlan> {
         match cmd {
-            SchemaCommand::CreateVectorIndex(c) => {
-                use uni_common::vector_index_opts::{
-                    VectorIndexOpts, build_vector_index_type, parse_vector_metric,
-                };
+            SchemaCommand::CreateVectorIndex(CreateVectorIndex {
+                name,
+                label,
+                property,
+                options,
+                if_not_exists,
+            }) => match vector_ddl_options(&options)? {
                 // `CREATE VECTOR INDEX … OPTIONS{type:'sparse'}` shares the vector DDL
-                // surface but is a scored inverted index, not a dense ANN — route it to
-                // the sparse path (mirrors the `uni.schema.createIndex` SPARSE arm in
-                // `ddl_procedures.rs`). `build_vector_index_type` has no "sparse" case
-                // and would otherwise fall through to the dense IVF_PQ default.
-                if c.options.get("type").and_then(|v| v.as_str()) == Some("sparse") {
+                // surface but is a scored inverted index, not a dense ANN (mirrors the
+                // `uni.schema.createIndex` SPARSE arm in `ddl_procedures.rs`).
+                VectorDdlOptions::Sparse {
+                    quantize,
+                    idf,
+                    embedding_config,
+                } => {
                     let dimensions = self
+                        .env
                         .schema
                         .properties
-                        .get(&c.label)
-                        .and_then(|props| props.get(&c.property))
+                        .get(&label)
+                        .and_then(|props| props.get(&property))
                         .and_then(|meta| match &meta.r#type {
                             uni_common::DataType::SparseVector { dimensions } => Some(*dimensions),
                             _ => None,
@@ -12129,138 +11187,80 @@ impl QueryPlanner {
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Property '{}' is not a SparseVector column; cannot create a sparse index",
-                                c.property
+                                property
                             )
                         })?;
-                    let quantize = c
-                        .options
-                        .get("quantize")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    // `OPTIONS{type:'sparse', idf:true}` reweights query terms by
-                    // inverse document frequency (#120). Off unless asked for.
-                    let idf = c
-                        .options
-                        .get("idf")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    // `OPTIONS{type:'sparse', embedding:{alias, source}}` auto-embeds
-                    // a text column into the sparse column (same parser as dense).
-                    let embedding_config = match c.options.get("embedding") {
-                        Some(emb_val) => Self::parse_embedding_config(emb_val)?,
-                        None => None,
-                    };
-                    let config = SparseVectorIndexConfig {
-                        name: c.name,
-                        label: c.label,
-                        property: c.property,
-                        dimensions,
-                        quantize,
-                        idf_modifier: idf,
+                    Ok(LogicalPlan::CreateSparseIndex {
+                        config: SparseVectorIndexConfig {
+                            name,
+                            label,
+                            property,
+                            dimensions,
+                            quantize,
+                            idf_modifier: idf,
+                            embedding_config,
+                            metadata: Default::default(),
+                        },
+                        if_not_exists,
+                    })
+                }
+                VectorDdlOptions::Dense {
+                    index_type,
+                    metric,
+                    embedding_config,
+                } => Ok(LogicalPlan::CreateVectorIndex {
+                    config: VectorIndexConfig {
+                        name,
+                        label,
+                        property,
+                        metric,
+                        index_type,
                         embedding_config,
                         metadata: Default::default(),
-                    };
-                    return Ok(LogicalPlan::CreateSparseIndex {
-                        config,
-                        if_not_exists: c.if_not_exists,
-                    });
-                }
-                // Accept either a numeric value (`partitions: 256`) or a quoted string
-                // (`partitions: '256'`) — Cypher map literals produce the former.
-                let opt = |key: &str| -> Option<u32> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n as u32)
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-                    })
-                };
-                let opt_u8 = |key: &str| -> Option<u8> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n as u8)
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u8>().ok()))
-                    })
-                };
-                let opt_u64 = |key: &str| -> Option<u64> {
-                    c.options.get(key).and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    })
-                };
-                // Single source of truth (shared with the `uni.create_vector_index`
-                // procedure) so dense / native-multivector / MUVERA behave identically.
-                let index_type = build_vector_index_type(&VectorIndexOpts {
-                    type_name: c.options.get("type").and_then(|v| v.as_str()),
-                    partitions: opt("partitions"),
-                    m: opt("m"),
-                    ef_construction: opt("ef_construction"),
-                    sub_vectors: opt("sub_vectors"),
-                    num_bits: opt_u8("num_bits"),
-                    k_sim: opt("k_sim"),
-                    reps: opt("reps"),
-                    d_proj: opt("d_proj"),
-                    seed: opt_u64("seed"),
-                    inner: c.options.get("inner").and_then(|v| v.as_str()),
-                });
-
-                // Parse embedding config from options
-                let embedding_config = if let Some(emb_val) = c.options.get("embedding") {
-                    Self::parse_embedding_config(emb_val)?
-                } else {
-                    None
-                };
-
-                // Parse the distance metric from OPTIONS (default Cosine).
-                let metric = parse_vector_metric(c.options.get("metric").and_then(|v| v.as_str()))?;
-
-                let config = VectorIndexConfig {
-                    name: c.name,
-                    label: c.label,
-                    property: c.property,
-                    metric,
-                    index_type,
-                    embedding_config,
-                    metadata: Default::default(),
-                    // Resolved from the column's dimensionality by
-                    // `resolve_vector_index_defaults` before the definition is
-                    // persisted.
-                    default_refine_factor: None,
-                };
-                Ok(LogicalPlan::CreateVectorIndex {
-                    config,
-                    if_not_exists: c.if_not_exists,
-                })
-            }
-            SchemaCommand::CreateFullTextIndex(cfg) => {
-                reject_unknown_index_options("FULLTEXT", &cfg.options, FULLTEXT_INDEX_OPTIONS)?;
-                let tokenizer = Self::parse_tokenizer_options(&cfg.options)?;
-                let with_positions = match cfg.options.get("with_positions") {
-                    None => true,
-                    Some(v) => v.as_bool().ok_or_else(|| {
-                        anyhow!("FULLTEXT index option `with_positions` must be a boolean")
-                    })?,
-                };
+                        // Resolved from the column's dimensionality by
+                        // `resolve_vector_index_defaults` before the definition is
+                        // persisted.
+                        default_refine_factor: None,
+                    },
+                    if_not_exists,
+                }),
+            },
+            SchemaCommand::CreateFullTextIndex(CreateFullTextIndex {
+                name,
+                label,
+                properties,
+                options,
+                if_not_exists,
+            }) => {
+                reject_unknown_index_options("FULLTEXT", &options, FULLTEXT_INDEX_OPTIONS)?;
+                let (tokenizer, with_positions) = Self::parse_fulltext_options(&options)?;
                 Ok(LogicalPlan::CreateFullTextIndex {
                     config: FullTextIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        properties: cfg.properties,
+                        name,
+                        label,
+                        properties,
                         tokenizer,
                         with_positions,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
-            SchemaCommand::CreateInvertedIndex(cfg) => {
-                reject_unknown_index_options("INVERTED", &cfg.options, INVERTED_INDEX_OPTIONS)?;
-                let normalize = match cfg.options.get("normalize") {
+            SchemaCommand::CreateInvertedIndex(CreateInvertedIndex {
+                name,
+                label,
+                property,
+                options,
+                if_not_exists,
+            }) => {
+                reject_unknown_index_options("INVERTED", &options, INVERTED_INDEX_OPTIONS)?;
+                let normalize = match options.get("normalize") {
                     None => true,
                     Some(v) => v.as_bool().ok_or_else(|| {
                         anyhow!("INVERTED index option `normalize` must be a boolean")
                     })?,
                 };
-                let max_terms_per_doc = match cfg.options.get("max_terms_per_doc") {
+                let max_terms_per_doc = match options.get("max_terms_per_doc") {
                     None => 10_000,
                     Some(v) => v
                         .as_i64()
@@ -12274,49 +11274,76 @@ impl QueryPlanner {
                 };
                 Ok(LogicalPlan::CreateInvertedIndex {
                     config: InvertedIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        property: cfg.property,
+                        name,
+                        label,
+                        property,
                         normalize,
                         max_terms_per_doc,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
-            SchemaCommand::CreateScalarIndex(cfg) => {
+            SchemaCommand::CreateScalarIndex(CreateScalarIndex {
+                name,
+                label,
+                expressions,
+                where_clause,
+                options,
+                if_not_exists,
+            }) => {
+                // A partial index would need its predicate maintained on every
+                // write and a key-bound prefilter that stays a superset of the
+                // predicate's rows; neither exists. It used to be stored and a
+                // full index built.
+                if let Some(predicate) = where_clause {
+                    return Err(anyhow!(
+                        "CREATE INDEX {name}: a WHERE clause (a partial index, here `{}`) \
+                         is not supported: scalar indexes cover every row of the label. \
+                         Drop the WHERE to index all `{label}` rows, or index a property \
+                         that holds the predicate's value",
+                        predicate.to_string_repr()
+                    ));
+                }
+                let index_type = scalar_index_ddl_type(&options)?;
                 // Convert expressions to storage strings (strip variable prefix)
-                let properties: Vec<String> = cfg
-                    .expressions
+                let properties: Vec<String> = expressions
                     .iter()
                     .map(Self::normalize_expression_for_storage)
-                    .collect();
+                    .collect::<Result<_>>()?;
 
                 Ok(LogicalPlan::CreateScalarIndex {
                     config: ScalarIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
+                        name,
+                        label,
                         properties,
-                        index_type: ScalarIndexType::BTree,
-                        where_clause: cfg.where_clause.map(|e| e.to_string_repr()),
+                        index_type,
+                        where_clause: None,
                         metadata: Default::default(),
                         key: None,
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
-            SchemaCommand::CreateJsonFtsIndex(cfg) => {
+            SchemaCommand::CreateJsonFtsIndex(CreateJsonFtsIndex {
+                name,
+                label,
+                column,
+                options,
+                if_not_exists,
+            }) => {
                 reject_unknown_index_options(
                     "JSON FULLTEXT",
-                    &cfg.options,
+                    &options,
                     &["with_positions", "paths"],
                 )?;
-                let with_positions = cfg
-                    .options
-                    .get("with_positions")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let paths: Vec<String> = match cfg.options.get("paths") {
+                let with_positions = match options.get("with_positions") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        anyhow!("JSON FULLTEXT index option `with_positions` must be a boolean")
+                    })?,
+                };
+                let paths: Vec<String> = match options.get("paths") {
                     None => Vec::new(),
                     Some(Value::List(items)) => items
                         .iter()
@@ -12333,14 +11360,14 @@ impl QueryPlanner {
                 };
                 Ok(LogicalPlan::CreateJsonFtsIndex {
                     config: JsonFtsIndexConfig {
-                        name: cfg.name,
-                        label: cfg.label,
-                        column: cfg.column,
+                        name,
+                        label,
+                        column,
                         paths,
                         with_positions,
                         metadata: Default::default(),
                     },
-                    if_not_exists: cfg.if_not_exists,
+                    if_not_exists,
                 })
             }
             SchemaCommand::DropIndex(drop) => Ok(LogicalPlan::DropIndex {
@@ -12381,23 +11408,29 @@ impl QueryPlanner {
         }
     }
 
-    /// Parse `CREATE FULLTEXT INDEX ... OPTIONS { ... }` into a [`TokenizerConfig`].
+    /// Parse `CREATE FULLTEXT INDEX ... OPTIONS { ... }` into a [`TokenizerConfig`]
+    /// and the `with_positions` flag.
     ///
     /// With no analyzer-related options the result is [`TokenizerConfig::Standard`]
     /// (the unchanged default). Recognized keys:
     /// `analyzer`/`tokenizer` (base tokenizer name), `language`, `stemmer`/`stem`,
-    /// `stopwords` (bool or explicit list), `ascii_folding`, `lower_case`,
-    /// `max_token_length`, `ngram_min`/`ngram_max`.
+    /// `stopwords`/`stop_words` (bool or explicit list), `ascii_folding`,
+    /// `lower_case`, `max_token_length`, `ngram_min`/`ngram_max`. The options
+    /// are read through [`uni_common::options::OptionMap`], so every value is
+    /// type-checked; none falls back to its default. `with_positions` is not a
+    /// tokenizer option, but it is read here too (default `true`), so one map
+    /// reads every key.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown `language`, an unusable `ngram_min`/`ngram_max`
-    /// range, or an option value of the wrong type.
-    fn parse_tokenizer_options(
+    /// range, gram bounds on a tokenizer other than `ngram`, a value of the wrong
+    /// type, a `max_token_length` below 1, or both spellings of one option.
+    fn parse_fulltext_options(
         options: &std::collections::HashMap<String, Value>,
-    ) -> Result<TokenizerConfig> {
+    ) -> Result<(TokenizerConfig, bool)> {
         // Keys that, when present, opt into the richer analyzer pipeline.
-        const ANALYZER_KEYS: [&str; 11] = [
+        const ANALYZER_KEYS: [&str; 12] = [
             "analyzer",
             "tokenizer",
             "language",
@@ -12409,92 +11442,104 @@ impl QueryPlanner {
             "lower_case",
             "max_token_length",
             "ngram_min",
+            "ngram_max",
         ];
-        let has_ngram_max = options.contains_key("ngram_max");
-        if !has_ngram_max && !ANALYZER_KEYS.iter().any(|k| options.contains_key(*k)) {
+        let mut map = uni_common::options::OptionMap::from_map("FULLTEXT index", options);
+        let with_positions = map.take_or("with_positions", true)?;
+        if !ANALYZER_KEYS.iter().any(|k| options.contains_key(*k)) {
             // No FTS analyzer options → keep the historical default.
-            return Ok(TokenizerConfig::Standard);
+            map.finish()?;
+            return Ok((TokenizerConfig::Standard, with_positions));
         }
 
-        let base_raw = options
-            .get("analyzer")
-            .or_else(|| options.get("tokenizer"))
-            .and_then(|v| v.as_str());
-        let ngram_min = options.get("ngram_min").and_then(|v| v.as_i64());
-        let ngram_max = options.get("ngram_max").and_then(|v| v.as_i64());
+        let base_raw = take_one_spelling::<String>(&mut map, "analyzer", "tokenizer")?;
+        let ngram_min = map.take_in::<u32, _>("ngram_min", 1..)?;
+        let ngram_max = map.take_in::<u32, _>("ngram_max", 1..)?;
 
-        let base = match base_raw.map(|s| s.to_ascii_lowercase()).as_deref() {
+        let base = match base_raw.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("standard") | Some("simple") | None => BaseTokenizer::Simple,
             Some("whitespace") => BaseTokenizer::Whitespace,
             Some("raw") | Some("keyword") => BaseTokenizer::Raw,
             Some("ngram") => {
                 let min = ngram_min.unwrap_or(3);
                 let max = ngram_max.unwrap_or_else(|| min.max(3));
-                if min < 1 || min > max {
-                    return Err(anyhow!(
-                        "invalid ngram options: ngram_min ({min}) must be >= 1 and <= ngram_max ({max})"
-                    ));
+                if min > max {
+                    return Err(map
+                        .invalid(
+                            "ngram_min",
+                            format!(
+                                "invalid ngram options: ngram_min ({min}) must be <= ngram_max ({max})"
+                            ),
+                        )
+                        .into());
                 }
-                BaseTokenizer::Ngram {
-                    min: min as u32,
-                    max: max as u32,
-                }
+                BaseTokenizer::Ngram { min, max }
             }
             // Passthrough for backend-native tokenizers (e.g. "jieba/default",
             // "lindera/ipadic"); preserve the original casing.
-            Some(_) => BaseTokenizer::Custom(base_raw.unwrap().to_string()),
+            Some(_) => BaseTokenizer::Custom(base_raw.clone().unwrap_or_default()),
         };
+        if !matches!(base, BaseTokenizer::Ngram { .. }) {
+            for (key, given) in [("ngram_min", ngram_min), ("ngram_max", ngram_max)] {
+                if given.is_some() {
+                    return Err(map
+                        .invalid(
+                            key,
+                            "applies only to tokenizer 'ngram'; add tokenizer: 'ngram' or \
+                             drop it",
+                        )
+                        .into());
+                }
+            }
+        }
 
-        let language = match options.get("language").and_then(|v| v.as_str()) {
+        let language = match map.take::<String>("language")? {
             None => FtsLanguage::English,
-            Some(s) => Self::parse_fts_language(s)?,
+            Some(s) => Self::parse_fts_language(&s).map_err(|e| map.invalid("language", e))?,
         };
 
-        // Filters default to the analyzer's own defaults (all enabled).
-        let defaults = AnalyzerConfig::default();
-        let lower_case = options
-            .get("lower_case")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.lower_case);
-        let stem = options
-            .get("stemmer")
-            .or_else(|| options.get("stem"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.stem);
-        let ascii_folding = options
-            .get("ascii_folding")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(defaults.ascii_folding);
-        let max_token_length = options
-            .get("max_token_length")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.max(0) as u32);
+        // Unset filters take the base tokenizer's defaults, so a tokenizer
+        // named alone builds the same index as the plain `TokenizerConfig`
+        // of that name (the schema builder's `{"tokenizer": ...}`): all
+        // filters on, except that n-grams are neither stemmed nor
+        // stop-word filtered.
+        let defaults = AnalyzerConfig::defaults_for(&base);
+        let lower_case = map.take_or("lower_case", defaults.lower_case)?;
+        let stem = take_one_spelling::<bool>(&mut map, "stemmer", "stem")?.unwrap_or(defaults.stem);
+        let ascii_folding = map.take_or("ascii_folding", defaults.ascii_folding)?;
+        let max_token_length = map.take_in::<u32, _>("max_token_length", 1..)?;
 
         // `stopwords`/`stop_words` accepts either a bool toggle or an explicit
         // list of stop words (which also enables removal).
-        let stopwords_val = options
-            .get("stopwords")
-            .or_else(|| options.get("stop_words"));
-        let (remove_stop_words, custom_stop_words) = match stopwords_val {
+        let stopwords = match (
+            map.take_value("stopwords").filter(|v| !v.is_null()),
+            map.take_value("stop_words").filter(|v| !v.is_null()),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(map
+                    .invalid(
+                        "stop_words",
+                        "`stopwords` and `stop_words` are two spellings of one option; give one",
+                    )
+                    .into());
+            }
+            (Some(v), None) => Some(("stopwords", v.into_owned())),
+            (None, Some(v)) => Some(("stop_words", v.into_owned())),
+            (None, None) => None,
+        };
+        let (remove_stop_words, custom_stop_words) = match stopwords {
             None => (defaults.remove_stop_words, None),
-            Some(v) => {
-                if let Some(arr) = v.as_array() {
-                    let words: Vec<String> = arr
-                        .iter()
-                        .filter_map(|w| w.as_str().map(|s| s.to_string()))
-                        .collect();
-                    (true, Some(words))
-                } else if let Some(b) = v.as_bool() {
-                    (b, None)
-                } else {
-                    return Err(anyhow!(
-                        "invalid `stopwords` option: expected a boolean or a list of strings"
-                    ));
-                }
+            Some((_, Value::Bool(b))) => (b, None),
+            Some((key, v @ Value::List(_))) => (true, Some(map.read::<Vec<String>>(key, &v)?)),
+            Some((key, _)) => {
+                return Err(map
+                    .invalid(key, "expected a boolean or a list of strings")
+                    .into());
             }
         };
+        map.finish()?;
 
-        Ok(TokenizerConfig::Analyzer(AnalyzerConfig {
+        let tokenizer = TokenizerConfig::Analyzer(AnalyzerConfig {
             base,
             language,
             lower_case,
@@ -12503,7 +11548,17 @@ impl QueryPlanner {
             custom_stop_words,
             ascii_folding,
             max_token_length,
-        }))
+        });
+        Ok((tokenizer, with_positions))
+    }
+
+    /// The tokenizer half of [`Self::parse_fulltext_options`], for the unit
+    /// tests.
+    #[cfg(test)]
+    fn parse_tokenizer_options(
+        options: &std::collections::HashMap<String, Value>,
+    ) -> Result<TokenizerConfig> {
+        Ok(Self::parse_fulltext_options(options)?.0)
     }
 
     /// Map a language name (case-insensitive) onto an [`FtsLanguage`].
@@ -12541,57 +11596,6 @@ impl QueryPlanner {
         };
         Ok(lang)
     }
-
-    fn parse_embedding_config(emb_val: &Value) -> Result<Option<EmbeddingConfig>> {
-        let obj = emb_val
-            .as_object()
-            .ok_or_else(|| anyhow!("embedding option must be an object"))?;
-
-        // Parse alias (required)
-        let alias = obj
-            .get("alias")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("embedding.alias is required"))?;
-
-        // Parse source properties (required)
-        let source_properties = obj
-            .get("source")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("embedding.source is required and must be an array"))?
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect::<Vec<_>>();
-
-        if source_properties.is_empty() {
-            return Err(anyhow!(
-                "embedding.source must contain at least one property"
-            ));
-        }
-
-        let batch_size = obj
-            .get("batch_size")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(32);
-
-        let document_prefix = obj
-            .get("document_prefix")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let query_prefix = obj
-            .get("query_prefix")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        Ok(Some(EmbeddingConfig {
-            alias: alias.to_string(),
-            source_properties,
-            batch_size,
-            document_prefix,
-            query_prefix,
-        }))
-    }
 }
 
 /// Collect all properties referenced anywhere in the LogicalPlan tree.
@@ -12607,8 +11611,7 @@ pub fn collect_properties_from_plan(plan: &LogicalPlan) -> HashMap<String, HashS
     // to an identity test. Sharing the source is what keeps the two from
     // disagreeing: a variable this pass believes is a node, and therefore
     // declines to widen, is the variable that side will rewrite to `_vid`.
-    let mut kinds: HashMap<String, VariableKind> = HashMap::new();
-    crate::query::df_planner::collect_variable_kinds(plan, &mut kinds);
+    let kinds = crate::query::df_planner::variable_kinds_anywhere(plan);
     collect_properties_recursive(plan, &mut properties, &kinds);
     // A subquery body's `RETURN *` can export an outer entity whole without
     // naming it, so no bare-variable read widens it. A variable some site
@@ -12647,20 +11650,22 @@ pub(crate) fn reconcile_passthrough_properties(
     // 1. Extract alias→source links recorded by the Project walk (`WITH n AS m`
     //    records `__alias_of__n` on `m`), removing the transient markers.
     //    Discovery is complete because the recording happened during the same
-    //    full plan traversal that gathered properties.
-    let mut alias_source: HashMap<String, String> = HashMap::new();
+    //    full plan traversal that gathered properties. A name may be given to
+    //    several variables in turn: after `WITH d AS a, c WITH c AS a`, keeping
+    //    one source for `a` left the other's properties unread, and they came
+    //    back NULL.
+    let mut alias_sources: HashMap<String, HashSet<String>> = HashMap::new();
     for (var, set) in properties.iter_mut() {
-        let mut source = None;
         set.retain(|p| match p.strip_prefix(ALIAS_OF_PREFIX) {
             Some(src) => {
-                source = Some(src.to_string());
+                alias_sources
+                    .entry(var.clone())
+                    .or_default()
+                    .insert(src.to_string());
                 false
             }
             None => true,
         });
-        if let Some(src) = source {
-            alias_source.insert(var.clone(), src);
-        }
     }
 
     // Fold each alias's accessed properties onto every variable it renames,
@@ -12689,20 +11694,21 @@ pub(crate) fn reconcile_passthrough_properties(
             (v.clone(), props)
         })
         .collect();
-    for (alias, first) in &alias_source {
+    for alias in alias_sources.keys() {
         let Some(props) = real_props.get(alias).filter(|p| !p.is_empty()) else {
             continue;
         };
         let mut seen: HashSet<&String> = HashSet::from([alias]);
-        let mut src = first;
-        while seen.insert(src) {
-            properties
-                .entry(src.clone())
-                .or_default()
-                .extend(props.iter().cloned());
-            match alias_source.get(src) {
-                Some(next) => src = next,
-                None => break,
+        let mut pending: Vec<&String> = vec![alias];
+        while let Some(name) = pending.pop() {
+            for src in alias_sources.get(name).into_iter().flatten() {
+                if seen.insert(src) {
+                    properties
+                        .entry(src.clone())
+                        .or_default()
+                        .extend(props.iter().cloned());
+                    pending.push(src);
+                }
             }
         }
     }
@@ -12715,13 +11721,9 @@ pub(crate) fn reconcile_passthrough_properties(
     match terminal {
         Some(projections) => {
             for (expr, _alias) in projections {
-                if let Expr::Variable(v) = expr
-                    && !v.contains('.')
-                {
+                if let Expr::Variable(v) = expr {
                     returned_whole.insert(v.clone());
-                    if let Some(src) = alias_source.get(v) {
-                        returned_whole.insert(src.clone());
-                    }
+                    returned_whole.extend(alias_sources.get(v).into_iter().flatten().cloned());
                 }
             }
         }
@@ -12762,8 +11764,8 @@ pub(crate) fn reconcile_passthrough_properties(
         let keep_wide = set.contains("*")
             || returned_whole.contains(var)
             || !narrowable.contains(var)
-            || alias_source.contains_key(var)
-            || has_chained_alias(&alias_source, var);
+            || alias_sources.contains_key(var)
+            || has_chained_alias(&alias_sources, var);
         if keep_wide {
             set.insert("*".to_string());
         } else {
@@ -12774,11 +11776,11 @@ pub(crate) fn reconcile_passthrough_properties(
 
 /// True if any alias of `v` is itself renamed further (`WITH v AS m … WITH m AS
 /// p`), making `v` a rename-chain endpoint that must stay wide.
-fn has_chained_alias(alias_source: &HashMap<String, String>, v: &str) -> bool {
-    alias_source
+fn has_chained_alias(alias_sources: &HashMap<String, HashSet<String>>, v: &str) -> bool {
+    alias_sources
         .iter()
-        .filter(|(_, src)| src.as_str() == v)
-        .any(|(alias, _)| alias_source.values().any(|s| s == alias))
+        .filter(|(_, sources)| sources.contains(v))
+        .any(|(alias, _)| alias_sources.values().any(|s| s.contains(alias)))
 }
 
 /// Does the statement end in a write clause, and so return no rows?
@@ -12791,7 +11793,7 @@ fn has_chained_alias(alias_source: &HashMap<String, String>, v: &str) -> bool {
 fn ends_in_write(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Limit {
         input,
-        fetch: Some(0),
+        fetch: Some(CountExpr::Const(0)),
         ..
     } = plan
     else {
@@ -12854,8 +11856,7 @@ pub(crate) fn relax_count_only_entities(
     // *fewer* reads. Under-recording reads here is the one direction that
     // breaks correctness -- a variable whose read went unseen looks count-only
     // and loses properties something actually wanted.
-    let mut kinds: HashMap<String, VariableKind> = HashMap::new();
-    crate::query::df_planner::collect_variable_kinds(plan, &mut kinds);
+    let kinds = crate::query::df_planner::variable_kinds_anywhere(plan);
 
     let mut counted: HashSet<String> = HashSet::new();
     let mut used: HashSet<String> = HashSet::new();
@@ -13090,6 +12091,11 @@ fn survey_unwind_sources(
 
 /// Replace each `UNWIND`'s source expression with a null literal, so the only
 /// remaining mentions of a source variable are genuine other readers.
+///
+/// Walks every child through [`LogicalPlan::map_children`], the same
+/// exhaustive map [`survey_unwind_sources`] counts with: the hand-listed arms
+/// this replaced reached neither a `FOREACH` body nor a quantified pattern's
+/// iteration plan, so an `UNWIND` the survey counted there was never blanked.
 fn blank_unwind_sources(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Unwind {
@@ -13108,41 +12114,68 @@ fn blank_unwind_sources(plan: LogicalPlan) -> LogicalPlan {
                 variable,
             }
         }
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(blank_unwind_sources(*left)),
-            right: Box::new(blank_unwind_sources(*right)),
-            all,
-        },
-        LogicalPlan::CrossJoin { left, right } => LogicalPlan::CrossJoin {
-            left: Box::new(blank_unwind_sources(*left)),
-            right: Box::new(blank_unwind_sources(*right)),
-        },
-        LogicalPlan::Apply {
-            input,
-            subquery,
-            input_filter,
-        } => LogicalPlan::Apply {
-            input: Box::new(blank_unwind_sources(*input)),
-            subquery: Box::new(blank_unwind_sources(*subquery)),
-            input_filter,
-        },
-        LogicalPlan::SubqueryCall { input, subquery } => LogicalPlan::SubqueryCall {
-            input: Box::new(blank_unwind_sources(*input)),
-            subquery: Box::new(blank_unwind_sources(*subquery)),
-        },
-        LogicalPlan::RecursiveCTE {
-            cte_name,
-            initial,
-            recursive,
-        } => LogicalPlan::RecursiveCTE {
-            cte_name,
-            initial: Box::new(blank_unwind_sources(*initial)),
-            recursive: Box::new(blank_unwind_sources(*recursive)),
-        },
-        LogicalPlan::Explain { plan } => LogicalPlan::Explain {
-            plan: Box::new(blank_unwind_sources(*plan)),
-        },
-        other => other.map_input(blank_unwind_sources),
+        other => other.map_children(blank_unwind_sources),
+    }
+}
+
+/// Marks what the subqueries of the write clause `plan` match by name.
+///
+/// A write clause evaluates its expressions row by row, and a subquery gets
+/// the outer row as values: `SET a.x = COUNT { MATCH ()-[r]->() }` needs `r` to
+/// be a relationship, with its type and ends, and not the loose columns a plan
+/// keeps when nothing else reads it.
+fn mark_subquery_elements(plan: &LogicalPlan, properties: &mut HashMap<String, HashSet<String>>) {
+    use uni_cypher::visit::{Visitor, walk_expr};
+
+    #[derive(Default)]
+    struct Matched(HashSet<String>);
+    impl Visitor for Matched {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Exists { query, .. }
+                | Expr::CountSubquery(query)
+                | Expr::CollectSubquery(query) => {
+                    self.0.extend(crate::query::scope::pattern_variables(query));
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut matched = Matched::default();
+    match plan {
+        LogicalPlan::Create { pattern, .. } => matched.visit_pattern(pattern),
+        LogicalPlan::CreateBatch { patterns, .. } => {
+            patterns.iter().for_each(|p| matched.visit_pattern(p));
+        }
+        LogicalPlan::Merge {
+            pattern,
+            on_match,
+            on_create,
+            ..
+        } => {
+            matched.visit_pattern(pattern);
+            for item in [on_match, on_create]
+                .into_iter()
+                .flatten()
+                .flat_map(|set| &set.items)
+            {
+                matched.visit_set_item(item);
+            }
+        }
+        LogicalPlan::Set { items, .. } => items.iter().for_each(|i| matched.visit_set_item(i)),
+        LogicalPlan::Remove { items, .. } => {
+            items.iter().for_each(|i| matched.visit_remove_item(i));
+        }
+        LogicalPlan::Delete { items, .. } => items.iter().for_each(|e| matched.visit_expr(e)),
+        LogicalPlan::Foreach { list, .. } => matched.visit_expr(list),
+        _ => {}
+    }
+    for name in matched.0 {
+        properties
+            .entry(name)
+            .or_default()
+            .insert(STRUCT_ONLY_SENTINEL.to_string());
     }
 }
 
@@ -13152,6 +12185,7 @@ fn collect_properties_recursive(
     properties: &mut HashMap<String, HashSet<String>>,
     kinds: &HashMap<String, VariableKind>,
 ) {
+    mark_subquery_elements(plan, properties);
     match plan {
         LogicalPlan::Window {
             input,
@@ -13176,7 +12210,7 @@ fn collect_properties_recursive(
                 // for variables returned whole and downgrades the rest to a
                 // struct-only projection of the accessed properties.
                 if let Expr::Variable(src) = expr
-                    && !src.contains('.')
+                    && !is_property_column(src, kinds)
                 {
                     properties
                         .entry(src.clone())
@@ -13233,7 +12267,7 @@ fn collect_properties_recursive(
                 // rest to a struct-only projection of the properties actually
                 // accessed.
                 if let Expr::Variable(src) = expr
-                    && !src.contains('.')
+                    && !is_property_column(src, kinds)
                 {
                     properties
                         .entry(src.clone())
@@ -13384,14 +12418,7 @@ fn collect_properties_recursive(
             collect_properties_recursive(left, properties, kinds);
             collect_properties_recursive(right, properties, kinds);
         }
-        LogicalPlan::Apply {
-            input,
-            subquery,
-            input_filter,
-        } => {
-            if let Some(expr) = input_filter {
-                collect_properties_from_expr_into(expr, properties, kinds);
-            }
+        LogicalPlan::Apply { input, subquery } => {
             collect_properties_recursive(input, properties, kinds);
             collect_properties_recursive(subquery, properties, kinds);
         }
@@ -13446,9 +12473,30 @@ fn collect_properties_recursive(
         LogicalPlan::BindPath { input, .. } => {
             collect_properties_recursive(input, properties, kinds);
         }
-        LogicalPlan::SubqueryCall { input, subquery } => {
+        LogicalPlan::SubqueryCall {
+            input, subquery, ..
+        } => {
             collect_properties_recursive(input, properties, kinds);
             collect_properties_recursive(subquery, properties, kinds);
+        }
+        // The outer keys read the outer row. The per-row fallback is read as
+        // the subquery it replaced would have been, so a join declined at
+        // physical planning finds the outer columns its fallback needs.
+        LogicalPlan::SubqueryJoin { input, spec } => {
+            for key in &spec.keys {
+                collect_properties_from_expr_into(&key.outer, properties, kinds);
+            }
+            match &spec.fallback {
+                crate::query::decorrelate::SubqueryFallback::Expressions(exprs) => {
+                    for (_, expr) in exprs {
+                        collect_properties_from_expr_into(expr, properties, kinds);
+                    }
+                }
+                crate::query::decorrelate::SubqueryFallback::Call(body) => {
+                    collect_properties_recursive(body, properties, kinds);
+                }
+            }
+            collect_properties_recursive(input, properties, kinds);
         }
         LogicalPlan::LocyProject {
             input, projections, ..
@@ -13458,7 +12506,7 @@ fn collect_properties_recursive(
                     // Bare variable in LocyProject: only need _vid for node variables
                     // (plan_locy_project extracts VID directly). Adding "*" would create
                     // a structural Struct column that conflicts with derived scan columns.
-                    Expr::Variable(name) if !name.contains('.') => {
+                    Expr::Variable(name) if !is_property_column(name, kinds) => {
                         properties
                             .entry(name.clone())
                             .or_default()
@@ -13516,7 +12564,8 @@ fn collect_properties_recursive(
         }
         LogicalPlan::FusedIndexScan { filter: None, .. } => {}
         LogicalPlan::FusedIndexScanWrapped { inner, .. }
-        | LogicalPlan::MultiplicityInsensitive { input: inner } => {
+        | LogicalPlan::MultiplicityInsensitive { input: inner }
+        | LogicalPlan::DropColumns { input: inner, .. } => {
             collect_properties_recursive(inner, properties, kinds);
         }
         LogicalPlan::Explain { plan } => {
@@ -13699,6 +12748,12 @@ fn mark_path_elements(
     }
 }
 
+/// Whether the variable `name` is a property access that an earlier transform
+/// spelled as one (`e.dept`), not a name of the statement (`` `a.b` ``).
+fn is_property_column(name: &str, kinds: &HashMap<String, VariableKind>) -> bool {
+    name.contains('.') && !kinds.contains_key(name)
+}
+
 /// Collect properties from an expression into a HashMap.
 fn collect_properties_from_expr_into(
     expr: &Expr,
@@ -13723,8 +12778,11 @@ fn collect_properties_from_expr_into(
             collect_properties_from_expr_into(map_expr, properties, kinds);
         }
         Expr::Variable(name) => {
-            // Handle transformed property expressions like "e.dept" (after transform_window_expr_properties)
-            if let Some((var, prop)) = name.split_once('.') {
+            // A property the plan reads as the column it already is ("e.dept").
+            if is_property_column(name, kinds)
+                && let Some((var, prop)) = split_column(name, |base| kinds.contains_key(base))
+                    .or_else(|| name.split_once('.'))
+            {
                 properties
                     .entry(var.to_string())
                     .or_default()
@@ -13812,7 +12870,8 @@ fn collect_properties_from_expr_into(
             // skipped) and still widens to "*", correctly, as it returns whole
             // nodes.
             for (i, arg) in args.iter().enumerate() {
-                if handled_args.contains(&i) && matches!(arg, Expr::Variable(v) if !v.contains('.'))
+                if handled_args.contains(&i)
+                    && matches!(arg, Expr::Variable(v) if !is_property_column(v, kinds))
                 {
                     continue;
                 }
@@ -14026,16 +13085,31 @@ fn collect_properties_from_path_pattern(
     for element in &path.elements {
         match element {
             PatternElement::Node(NodePattern {
+                variable,
                 properties: props,
                 where_clause,
                 ..
             })
             | PatternElement::Relationship(RelationshipPattern {
+                variable,
                 properties: props,
                 where_clause,
                 ..
             }) => {
                 if let Some(props) = props {
+                    // `(a {k: 1})` compares `a.k`, a read of the element when
+                    // `a` is bound outside.
+                    if let Some(variable) = variable {
+                        let read = properties.entry(variable.clone()).or_default();
+                        match props {
+                            Expr::Map(entries) => {
+                                read.extend(entries.iter().map(|(key, _)| key.clone()));
+                            }
+                            _ => {
+                                read.insert("*".to_string());
+                            }
+                        }
+                    }
                     collect_properties_from_expr_into(props, properties, kinds);
                 }
                 if let Some(where_clause) = where_clause {
@@ -14755,8 +13829,8 @@ impl TraversalEndpoints {
 ///
 /// `bindings` is the relationship -> endpoints map. `renames` exists because
 /// this pass runs *after* planning: an `Aggregate`'s output columns were already
-/// named by `Expr::to_string_repr()`, and the projection above refers to them by
-/// that rendered string. Rewriting `collect(startNode(e).name)` into
+/// named by [`Expr::column_name`], and the projection above refers to them by
+/// that name. Rewriting `collect(startNode(e).name)` into
 /// `collect(x.name)` therefore changes the column's name out from under its own
 /// consumer, which surfaces as `No field named "collect(startNode(e).name)"`.
 /// Recording old-repr -> new-repr here and applying it to every expression above
@@ -14772,6 +13846,19 @@ struct EndpointScope {
 fn rewrite_scoped(expr: Expr, scope: &EndpointScope) -> Expr {
     let expr = rewrite_endpoint_calls(expr, &scope.bindings);
     apply_renames(expr, &scope.renames)
+}
+
+/// [`rewrite_scoped`] for an expression whose column is named by it.
+///
+/// The new name is kept for the nodes above, which read the column.
+fn rewrite_and_rename(expr: Expr, scope: &mut EndpointScope) -> Expr {
+    let before = expr.column_name();
+    let after = rewrite_scoped(expr, scope);
+    let name = after.column_name();
+    if before != name {
+        scope.renames.insert(before, name);
+    }
+    after
 }
 
 /// Apply [`rewrite_scoped`] through an `Option<Expr>`.
@@ -14968,7 +14055,7 @@ fn lift_per_row_endpoints(expr: Expr, endpoints: &HashMap<String, TraversalEndpo
     let Some(rel) = first_per_row_rel(&expr, endpoints) else {
         return expr;
     };
-    if expr.is_aggregate() {
+    if expr.is_aggregate(&is_plugin_aggregate) {
         return expr.map_children(&mut |child| lift_per_row_endpoints(child, endpoints));
     }
     let Some(TraversalEndpoints::PerRow {
@@ -15017,14 +14104,12 @@ fn narrow_endpoints_through_projection(
     if projections.iter().any(|(e, _)| matches!(e, Expr::Wildcard)) {
         return;
     }
-    // Variable -> the names it is visible under above this projection. A dotted
-    // name is a property access that survived an earlier transform, not a
-    // whole-entity passthrough.
+    // Variable -> the names it is visible under above this projection. A
+    // property access that an earlier transform spelled as a dotted name is
+    // listed too, and names no binding.
     let mut visible_as: HashMap<&str, String> = HashMap::new();
     for (expr, alias) in projections {
-        if let Expr::Variable(v) = expr
-            && !v.contains('.')
-        {
+        if let Expr::Variable(v) = expr {
             visible_as
                 .entry(v.as_str())
                 .or_insert_with(|| alias.clone().unwrap_or_else(|| v.clone()));
@@ -15099,7 +14184,7 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
         // A traversal both carries expressions of its own and contributes the
         // binding every rewrite above it depends on.
         plan @ (LogicalPlan::Traverse { .. } | LogicalPlan::TraverseMainByType { .. }) => {
-            let mut plan = plan.map_input(|input| resolve_endpoints_node(input, endpoints));
+            let mut plan = plan.map_children(|input| resolve_endpoints_node(input, endpoints));
             let binding = match &mut plan {
                 LogicalPlan::Traverse {
                     direction,
@@ -15163,10 +14248,27 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
         }
         LogicalPlan::Project { input, projections } => {
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
+            // Above, only what this node puts out has a name: an alias keeps the
+            // one it gives, even where it repeats that of a renamed column.
+            let mut renames = HashMap::new();
             let projections: Vec<(Expr, Option<String>)> = projections
                 .into_iter()
-                .map(|(expr, alias)| (rewrite_scoped(expr, endpoints), alias))
+                .map(|(expr, alias)| {
+                    let before = alias.is_none().then(|| expr.column_name());
+                    let expr = rewrite_scoped(expr, endpoints);
+                    if let Some(before) = before {
+                        let name = expr.column_name();
+                        if before != name {
+                            renames.insert(before, name);
+                        }
+                    }
+                    (expr, alias)
+                })
                 .collect();
+            let forwards_all = projections.iter().any(|(e, _)| matches!(e, Expr::Wildcard));
+            if !forwards_all {
+                endpoints.renames = renames;
+            }
             narrow_endpoints_through_projection(endpoints, &projections);
             LogicalPlan::Project { input, projections }
         }
@@ -15191,22 +14293,13 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
             // the projection above refers to them by that name, so a rewrite here
             // has to be published upward or it renames a column its own consumer
             // is still looking for.
-            let rewrite_and_record = |expr: Expr, scope: &mut EndpointScope| -> Expr {
-                let before = expr.to_string_repr();
-                let after = rewrite_scoped(expr, scope);
-                let after_repr = after.to_string_repr();
-                if before != after_repr {
-                    scope.renames.insert(before, after_repr);
-                }
-                after
-            };
             let group_by: Vec<Expr> = group_by
                 .into_iter()
-                .map(|expr| rewrite_and_record(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             let aggregates = aggregates
                 .into_iter()
-                .map(|expr| rewrite_and_record(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             // Only the grouping keys survive an aggregation, so a binding
             // outlives it on exactly the terms a projection would give it.
@@ -15226,7 +14319,7 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
             let window_exprs = window_exprs
                 .into_iter()
-                .map(|expr| rewrite_scoped(expr, endpoints))
+                .map(|expr| rewrite_and_rename(expr, endpoints))
                 .collect();
             LogicalPlan::Window {
                 input,
@@ -15283,35 +14376,72 @@ fn resolve_endpoints_node(plan: LogicalPlan, endpoints: &mut EndpointScope) -> L
             LogicalPlan::CrossJoin { left, right }
         }
         // The subquery sees the outer bindings but does not export its own.
-        LogicalPlan::Apply {
+        LogicalPlan::Apply { input, subquery } => {
+            let input = Box::new(resolve_endpoints_node(*input, endpoints));
+            let mut inner = endpoints.clone();
+            let subquery = Box::new(resolve_endpoints_node(*subquery, &mut inner));
+            LogicalPlan::Apply { input, subquery }
+        }
+        LogicalPlan::SubqueryCall {
             input,
             subquery,
-            input_filter,
+            source,
         } => {
             let input = Box::new(resolve_endpoints_node(*input, endpoints));
-            let input_filter = rewrite_scoped_opt(input_filter, endpoints);
             let mut inner = endpoints.clone();
             let subquery = Box::new(resolve_endpoints_node(*subquery, &mut inner));
-            LogicalPlan::Apply {
+            LogicalPlan::SubqueryCall {
                 input,
                 subquery,
-                input_filter,
+                source,
             }
-        }
-        LogicalPlan::SubqueryCall { input, subquery } => {
-            let input = Box::new(resolve_endpoints_node(*input, endpoints));
-            let mut inner = endpoints.clone();
-            let subquery = Box::new(resolve_endpoints_node(*subquery, &mut inner));
-            LogicalPlan::SubqueryCall { input, subquery }
         }
         LogicalPlan::Explain { plan } => LogicalPlan::Explain {
             plan: Box::new(resolve_endpoints_node(*plan, endpoints)),
         },
-        // Everything else either carries no expression that can name a
-        // relationship endpoint or is a leaf. `map_input` still walks the single
-        // child, so a traversal underneath is reached and a rewrite above it
-        // still fires.
-        other => other.map_input(|input| resolve_endpoints_node(input, endpoints)),
+        // Intentional stops: the input side is walked, the other children are
+        // not. A quantified pattern's iteration plan holds a step variable
+        // that is a list (see the function documentation). A FOREACH body's
+        // expressions are evaluated per item against the row, outside the
+        // property pruning this rewrite feeds. A recursive CTE's arms and the
+        // Locy clause bodies are planned and run apart from this pipeline.
+        // Rewriting there is an optimization this pass has never claimed;
+        // without it the endpoint is read off the relationship value.
+        LogicalPlan::Foreach {
+            input,
+            variable,
+            list,
+            body,
+        } => LogicalPlan::Foreach {
+            input: Box::new(resolve_endpoints_node(*input, endpoints)),
+            variable,
+            list,
+            body,
+        },
+        LogicalPlan::QuantifiedPattern {
+            input,
+            pattern_plan,
+            min_iterations,
+            max_iterations,
+            path_variable,
+            start_variable,
+            binding_variable,
+        } => LogicalPlan::QuantifiedPattern {
+            input: Box::new(resolve_endpoints_node(*input, endpoints)),
+            pattern_plan,
+            min_iterations,
+            max_iterations,
+            path_variable,
+            start_variable,
+            binding_variable,
+        },
+        other @ (LogicalPlan::RecursiveCTE { .. } | LogicalPlan::LocyProgram { .. }) => other,
+        // Everything else carries no expression that can name a relationship
+        // endpoint, and has at most one child: `map_children` walks it, so a
+        // traversal underneath is reached and a rewrite above it still fires.
+        // A variant with several children that share no scope needs an arm
+        // above, or this would thread one child's bindings into the next.
+        other => other.map_children(|input| resolve_endpoints_node(input, endpoints)),
     }
 }
 
@@ -15394,12 +14524,14 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
         LogicalPlan::ProcedureCall {
             procedure_name,
             arguments,
+            judged,
             yield_items,
         } => {
             let kind = procedure_call_fusion_kind(&procedure_name, &arguments, lookup);
             let inner = LogicalPlan::ProcedureCall {
                 procedure_name,
                 arguments,
+                judged,
                 yield_items,
             };
             match kind {
@@ -15444,28 +14576,6 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
                 knn
             }
         }
-        // Tree-recursive variants — only the ones that can carry a
-        // Scan in their subtree need to recurse here. Adding more is
-        // safe (a missing recursion just means fusion doesn't fire
-        // for that nested context, not incorrect results).
-        LogicalPlan::Filter {
-            input,
-            predicate,
-            optional_variables,
-        } => LogicalPlan::Filter {
-            input: Box::new(rewrite_node(*input, lookup)),
-            predicate,
-            optional_variables,
-        },
-        LogicalPlan::Project { input, projections } => LogicalPlan::Project {
-            input: Box::new(rewrite_node(*input, lookup)),
-            projections,
-        },
-        LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
-            input: Box::new(rewrite_node(*input, lookup)),
-            skip,
-            fetch,
-        },
         LogicalPlan::Sort { input, order_by } => {
             // Phase 5a-impl Sorted fusion: when the immediate child
             // is a single-label Scan AND the sole sort key is a
@@ -15507,15 +14617,39 @@ fn rewrite_node<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPla
                 order_by,
             }
         }
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(rewrite_node(*left, lookup)),
-            right: Box::new(rewrite_node(*right, lookup)),
-            all,
+        // Already fused: the rewrite is idempotent, and descending into a
+        // wrapper's `inner` would wrap it a second time.
+        fused
+        @ (LogicalPlan::FusedIndexScan { .. } | LogicalPlan::FusedIndexScanWrapped { .. }) => fused,
+        // A procedure that is the whole body of a correlated `CALL` keeps its
+        // bare node: `plan_apply`, the fallback executor's routing and the
+        // apply operator recognise a procedure subquery by its root.
+        LogicalPlan::Apply { input, subquery } => LogicalPlan::Apply {
+            input: Box::new(rewrite_node(*input, lookup)),
+            subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
         },
-        // Everything else passes through unchanged. Adding more
-        // arms is purely additive — fusion just doesn't fire inside
-        // un-recursed-into subtrees.
-        other => other,
+        LogicalPlan::SubqueryCall {
+            input,
+            subquery,
+            source,
+        } => LogicalPlan::SubqueryCall {
+            input: Box::new(rewrite_node(*input, lookup)),
+            subquery: Box::new(rewrite_subquery_body(*subquery, lookup)),
+            source,
+        },
+        // Every other node: rewrite each child. The walk used to recurse
+        // through Filter, Project, Limit, Sort and Union only, so a scan under
+        // a traversal, a DISTINCT, a write or a subquery never fused.
+        other => other.map_children(|child| rewrite_node(child, lookup)),
+    }
+}
+
+/// [`rewrite_node`] for the body of an `Apply` / `SubqueryCall`, leaving a
+/// procedure call at its root unwrapped.
+fn rewrite_subquery_body<L: ForkIndexLookup>(plan: LogicalPlan, lookup: &L) -> LogicalPlan {
+    match plan {
+        call @ LogicalPlan::ProcedureCall { .. } => call,
+        other => rewrite_node(other, lookup),
     }
 }
 
@@ -15691,7 +14825,7 @@ fn push_candidate_usage(
 fn push_keyed_usage(
     strategy: &crate::query::pushdown::PushdownStrategy,
     label_name: &str,
-    params: &HashMap<String, uni_common::Value>,
+    params: &uni_common::Params,
     vouched: bool,
     usage: &mut Vec<IndexUsage>,
 ) {
@@ -15728,6 +14862,99 @@ fn push_keyed_usage(
                 )
             }),
         });
+    }
+}
+
+/// What a `CREATE VECTOR INDEX … OPTIONS {..}` declares.
+enum VectorDdlOptions {
+    /// A dense ANN index.
+    Dense {
+        index_type: uni_common::core::schema::VectorIndexType,
+        metric: uni_common::core::schema::DistanceMetric,
+        embedding_config: Option<EmbeddingConfig>,
+    },
+    /// `type: 'sparse'`: a scored inverted index over a sparse vector column.
+    Sparse {
+        quantize: bool,
+        idf: bool,
+        embedding_config: Option<EmbeddingConfig>,
+    },
+}
+
+/// Reads `CREATE VECTOR INDEX … OPTIONS` through [`OptionMap`]: the dense
+/// options by the parser every surface shares
+/// ([`uni_common::vector_index_opts::take_vector_index_type`]), the sparse
+/// ones here. Every other key is refused.
+///
+/// [`OptionMap`]: uni_common::options::OptionMap
+fn vector_ddl_options(options: &HashMap<String, Value>) -> Result<VectorDdlOptions> {
+    use uni_common::vector_index_opts::{
+        take_embedding_config, take_vector_index_type, take_vector_metric,
+    };
+    let mut opts = uni_common::options::OptionMap::from_map("VECTOR index", options);
+    let is_sparse =
+        matches!(opts.take_value("type").as_deref(), Some(Value::String(t)) if t == "sparse");
+    let parsed = if is_sparse {
+        opts.set_mode("type 'sparse'");
+        VectorDdlOptions::Sparse {
+            quantize: opts.take_or("quantize", true)?,
+            // `idf:true` reweights query terms by inverse document frequency
+            // (#120). Off unless asked for.
+            idf: opts.take_or("idf", false)?,
+            embedding_config: take_embedding_config(&mut opts)?,
+        }
+    } else {
+        // `type` is read again, as a dense type, from an untouched map.
+        let mut dense = uni_common::options::OptionMap::from_map("VECTOR index", options);
+        let index_type = take_vector_index_type(&mut dense, "type")?;
+        let metric = take_vector_metric(&mut dense)?;
+        let embedding_config = take_embedding_config(&mut dense)?;
+        dense.note_other_mode_key("quantize", "type 'sparse'");
+        dense.note_other_mode_key("idf", "type 'sparse'");
+        dense.finish()?;
+        return Ok(VectorDdlOptions::Dense {
+            index_type,
+            metric,
+            embedding_config,
+        });
+    };
+    opts.finish()?;
+    Ok(parsed)
+}
+
+/// The scalar index kinds `CREATE INDEX … OPTIONS {type: ..}` accepts.
+const SCALAR_INDEX_TYPES: &[&str] = &["btree", "hash", "bitmap", "label_list"];
+
+/// Reads `CREATE INDEX … OPTIONS`: `type` (default `btree`). Every other key
+/// is refused. The options used to be ignored and every index built as a
+/// BTree.
+fn scalar_index_ddl_type(options: &HashMap<String, Value>) -> Result<ScalarIndexType> {
+    let mut opts = uni_common::options::OptionMap::from_map("INDEX", options);
+    let index_type = match opts.take_enum("type", SCALAR_INDEX_TYPES)? {
+        None | Some("btree") => ScalarIndexType::BTree,
+        Some("hash") => ScalarIndexType::Hash,
+        Some("bitmap") => ScalarIndexType::Bitmap,
+        Some(_) => ScalarIndexType::LabelList,
+    };
+    opts.finish()?;
+    Ok(index_type)
+}
+
+/// Reads an option that has two spellings (`analyzer` / `tokenizer`): either
+/// may be given, not both, since one of the two values would be dropped.
+fn take_one_spelling<T: uni_common::options::FromOption>(
+    map: &mut uni_common::options::OptionMap<'_>,
+    first: &str,
+    second: &str,
+) -> std::result::Result<Option<T>, uni_common::options::OptionError> {
+    let a = map.take::<T>(first)?;
+    let b = map.take::<T>(second)?;
+    match (a, b) {
+        (Some(_), Some(_)) => Err(map.invalid(
+            second,
+            format!("`{first}` and `{second}` are two spellings of one option; give one"),
+        )),
+        (a, b) => Ok(a.or(b)),
     }
 }
 
@@ -15803,113 +15030,6 @@ mod pushdown_tests {
             .cloned()
             .collect();
         assert_eq!(properties.get("e").unwrap(), &e_props);
-    }
-
-    // R6 / uni-query[22]: the Apply input_filter gate must admit ONLY the shapes
-    // the df_graph::apply fast-path evaluator can resolve, and reject every other
-    // operator/shape (which stays as a residual Filter). This is the load-bearing
-    // invariant that keeps the two files in lockstep; guard it directly.
-    #[test]
-    fn apply_input_filter_gate_accepts_only_supported_shapes() {
-        use uni_cypher::ast::{BinaryOp, UnaryOp};
-
-        fn prop(var: &str, key: &str) -> Expr {
-            Expr::Property(Box::new(Expr::Variable(var.into())), key.into())
-        }
-        fn lit_s(s: &str) -> Expr {
-            Expr::Literal(CypherLiteral::String(s.into()))
-        }
-        fn lit_i(i: i64) -> Expr {
-            Expr::Literal(CypherLiteral::Integer(i))
-        }
-        let cmp = |op: BinaryOp, l: Expr, r: Expr| Expr::BinaryOp {
-            left: Box::new(l),
-            op,
-            right: Box::new(r),
-        };
-
-        // ACCEPTED: comparisons over literal/variable/var.key operands, And/Or/Not,
-        // and a bare property truth test.
-        assert!(QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::Eq,
-            prop("a", "name"),
-            lit_s("Alice")
-        )));
-        assert!(QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::Gt,
-            prop("a", "x"),
-            lit_i(10)
-        )));
-        assert!(QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::And,
-            cmp(BinaryOp::Eq, prop("a", "name"), lit_s("Alice")),
-            cmp(BinaryOp::Gt, prop("a", "x"), lit_i(1)),
-        )));
-        assert!(QueryPlanner::apply_input_filter_supported(&Expr::UnaryOp {
-            op: UnaryOp::Not,
-            expr: Box::new(cmp(BinaryOp::Eq, prop("a", "name"), lit_s("Bob"))),
-        }));
-        assert!(QueryPlanner::apply_input_filter_supported(&prop(
-            "a", "active"
-        )));
-
-        // REJECTED: string operators, regex, arithmetic operand, IN, CASE,
-        // function calls, and NOT/OR wrapping an unsupported shape.
-        for op in [
-            BinaryOp::StartsWith,
-            BinaryOp::EndsWith,
-            BinaryOp::Contains,
-            BinaryOp::Regex,
-        ] {
-            assert!(
-                !QueryPlanner::apply_input_filter_supported(&cmp(
-                    op,
-                    prop("a", "name"),
-                    lit_s("x")
-                )),
-                "string/regex operator must be rejected: {op:?}"
-            );
-        }
-        // Arithmetic operand under a supported comparison.
-        assert!(!QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::Gt,
-            cmp(BinaryOp::Add, prop("a", "x"), lit_i(1)),
-            lit_i(100),
-        )));
-        // IN — dedicated Expr variant.
-        assert!(!QueryPlanner::apply_input_filter_supported(&Expr::In {
-            expr: Box::new(prop("a", "name")),
-            list: Box::new(Expr::List(vec![lit_s("Zed")])),
-        }));
-        // CASE — dedicated Expr variant.
-        assert!(!QueryPlanner::apply_input_filter_supported(&Expr::Case {
-            expr: None,
-            when_then: vec![(lit_s("x"), lit_s("y"))],
-            else_expr: None,
-        }));
-        // Function call as an operand.
-        assert!(!QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::Eq,
-            Expr::FunctionCall {
-                name: "toUpper".into(),
-                args: vec![prop("a", "name")],
-                distinct: false,
-                window_spec: None,
-            },
-            lit_s("ALICE"),
-        )));
-        // NOT / OR wrapping an unsupported shape must not sneak through.
-        assert!(!QueryPlanner::apply_input_filter_supported(
-            &Expr::UnaryOp {
-                op: UnaryOp::Not,
-                expr: Box::new(cmp(BinaryOp::Contains, prop("a", "name"), lit_s("li"))),
-            }
-        ));
-        assert!(!QueryPlanner::apply_input_filter_supported(&cmp(
-            BinaryOp::Or,
-            cmp(BinaryOp::Eq, prop("a", "name"), lit_s("Alice")),
-            cmp(BinaryOp::Contains, prop("a", "name"), lit_s("li")),
-        )));
     }
 
     #[test]
@@ -16573,7 +15693,7 @@ mod pushdown_tests {
 mod fts_tokenizer_option_tests {
     use super::*;
     use uni_common::Value;
-    use uni_common::core::schema::{BaseTokenizer, FtsLanguage, TokenizerConfig};
+    use uni_common::core::schema::{AnalyzerConfig, BaseTokenizer, FtsLanguage, TokenizerConfig};
 
     fn opts(pairs: &[(&str, Value)]) -> std::collections::HashMap<String, Value> {
         pairs
@@ -16637,6 +15757,40 @@ mod fts_tokenizer_option_tests {
             TokenizerConfig::Analyzer(a) => {
                 assert_eq!(a.base, BaseTokenizer::Ngram { min: 2, max: 4 })
             }
+            other => panic!("expected Analyzer, got {other:?}"),
+        }
+    }
+
+    /// A tokenizer named alone takes that tokenizer's own filter defaults:
+    /// n-grams are neither stemmed nor stop-word filtered.
+    #[test]
+    fn a_tokenizer_named_alone_takes_its_own_defaults() {
+        let o = opts(&[("tokenizer", Value::String("ngram".into()))]);
+        assert_eq!(
+            QueryPlanner::parse_tokenizer_options(&o).unwrap(),
+            TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&BaseTokenizer::Ngram {
+                min: 3,
+                max: 3
+            }))
+        );
+        for (name, base) in [
+            ("standard", BaseTokenizer::Simple),
+            ("whitespace", BaseTokenizer::Whitespace),
+        ] {
+            let o = opts(&[("tokenizer", Value::String(name.into()))]);
+            assert_eq!(
+                QueryPlanner::parse_tokenizer_options(&o).unwrap(),
+                TokenizerConfig::Analyzer(AnalyzerConfig::defaults_for(&base)),
+                "{name}"
+            );
+        }
+        // An explicit filter still wins over the tokenizer's default.
+        let o = opts(&[
+            ("tokenizer", Value::String("ngram".into())),
+            ("stopwords", Value::Bool(true)),
+        ]);
+        match QueryPlanner::parse_tokenizer_options(&o).unwrap() {
+            TokenizerConfig::Analyzer(a) => assert!(a.remove_stop_words && !a.stem),
             other => panic!("expected Analyzer, got {other:?}"),
         }
     }
@@ -17075,13 +16229,12 @@ mod write_endpoint_projection_tests {
     /// planner sees them.
     fn resolved(cypher: &str) -> HashMap<String, HashSet<String>> {
         let ast = uni_cypher::parse(cypher).unwrap_or_else(|e| panic!("parse {cypher}: {e}"));
-        let plan = QueryPlanner::new(Arc::new(Schema::default()))
+        let plan = PlannerEnv::detached(Arc::new(Schema::default()))
+            .planner()
             .plan(ast)
             .unwrap_or_else(|e| panic!("plan {cypher}: {e}"));
         let mut props = collect_properties_from_plan(&plan);
-        let mut kinds = HashMap::new();
-        crate::query::df_planner::collect_variable_kinds(&plan, &mut kinds);
-        let narrowable: HashSet<String> = kinds
+        let narrowable: HashSet<String> = crate::query::df_planner::variable_kinds_anywhere(&plan)
             .into_iter()
             .filter(|(_, k)| matches!(k, VariableKind::Node | VariableKind::Edge))
             .map(|(v, _)| v)

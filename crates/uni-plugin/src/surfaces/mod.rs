@@ -724,6 +724,15 @@ pub(crate) trait KeyedUniqueOps: KeyedUniqueSurface {
         Ok(())
     }
 
+    /// Reject a provider for what it does, whatever its key.
+    ///
+    /// # Errors
+    ///
+    /// The surface's own; by default none.
+    fn admit(_registry: &PluginRegistry, _provider: &Self::Provider) -> Result<(), PluginError> {
+        Ok(())
+    }
+
     /// Insert the (key, provider) pair into the slot and record this
     /// plugin's ownership.
     fn insert(
@@ -1021,6 +1030,9 @@ impl KeyedUniqueOps for CatalogSurface {
     fn record_register(rec: &mut PluginRecord, key: &Self::Key) {
         rec.catalogs.push(key.clone());
     }
+    fn admit(registry: &PluginRegistry, provider: &Self::Provider) -> Result<(), PluginError> {
+        registry.refuse_declared_names(provider)
+    }
 }
 
 // ── AppendOps impls ──────────────────────────────────────────────────
@@ -1235,7 +1247,8 @@ where
     }
     fn preflight(&self, registry: &PluginRegistry) -> Result<(), PluginError> {
         let key = self.resolve_key()?;
-        S::preflight(registry, &key)
+        S::preflight(registry, &key)?;
+        S::admit(registry, &self.provider)
     }
     fn apply(
         self: Box<Self>,

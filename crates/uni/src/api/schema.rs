@@ -2,13 +2,15 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use crate::api::Uni;
-use std::collections::HashMap;
+use crate::api::statement::StatementRun;
 use std::path::Path;
+use uni_common::core::names;
 use uni_common::core::schema::{
-    AnalyzerConfig, DataType, DistanceMetric, EmbeddingConfig, FullTextIndexConfig,
-    IndexDefinition, ScalarIndexConfig, ScalarIndexType, TokenizerConfig, VectorIndexConfig,
-    VectorIndexType,
+    AnalyzerConfig, ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType,
+    DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, ScalarIndexConfig,
+    ScalarIndexType, TokenizerConfig, VectorIndexConfig, VectorIndexType,
 };
+use uni_common::cypher_text::quote_identifier;
 use uni_common::{Result, UniError};
 use uni_store::storage::declared_values::DeclaredEntity;
 
@@ -58,6 +60,15 @@ pub enum SchemaChange {
         from_labels: Vec<String>,
         to_labels: Vec<String>,
         description: Option<String>,
+    },
+    /// A UNIQUE constraint over `properties` of a label or an edge type,
+    /// named `{target}_{properties}_unique` (the name Cypher
+    /// `CREATE LABEL ... UNIQUE` gives). Applied after every other change of
+    /// the batch, so it may name properties declared in the same batch; an
+    /// equivalent constraint already recorded makes it a no-op.
+    AddUniqueConstraint {
+        target: ConstraintTarget,
+        properties: Vec<String>,
     },
 }
 
@@ -160,8 +171,20 @@ impl<'a> SchemaBuilder<'a> {
     }
 
     pub async fn apply(self) -> Result<()> {
+        names::unjudged(self.apply_pending()).await
+    }
+
+    async fn apply_pending(self) -> Result<()> {
+        // From the first look at the catalog to the last index: a snapshot
+        // restore replaces both.
+        let _change = self
+            .db
+            .inner
+            .storage
+            .store_states()
+            .begin_change(None)
+            .await?;
         let manager = &self.db.inner.schema;
-        let mut indexes_to_build = Vec::new();
 
         // Changes apply one at a time to the live schema, so a property name
         // refused part-way would leave the labels and properties before it
@@ -189,7 +212,7 @@ impl<'a> SchemaBuilder<'a> {
                 .pending
                 .iter()
                 .filter_map(|change| match change {
-                    SchemaChange::AddLabel { name, .. } if !schema.labels.contains_key(name) => {
+                    SchemaChange::AddLabel { name, .. } if schema.resolve_label(name).is_none() => {
                         Some(name.clone())
                     }
                     _ => None,
@@ -246,8 +269,11 @@ impl<'a> SchemaBuilder<'a> {
         // writer's declaration lock keeps commits out, so none can slip a
         // value past both the check and its own commit-time re-validation.
         // See `StorageManager::check_declared_values`.
+        // A new label also gains what an edge type of its name declares.
         let gaining: Vec<String> = {
             let schema = manager.schema();
+            let storage = &self.db.inner.storage;
+            let inherits = |label: &&String| !storage.inherited_by_new_label(label).is_empty();
             by_entity
                 .iter()
                 .filter(|(entity, props)| {
@@ -256,10 +282,12 @@ impl<'a> SchemaBuilder<'a> {
                         .iter()
                         .any(|(name, _)| !declared.is_some_and(|p| p.contains_key(name)))
                 })
-                .map(|(entity, _)| entity.clone())
+                .map(|(entity, _)| entity)
+                .chain(new_labels.iter().filter(inherits))
+                .cloned()
                 .collect()
         };
-        let declaration_lock = match self.db.inner.writer.as_ref() {
+        let mut declaration_lock = match self.db.inner.writer.as_ref() {
             Some(writer) if !gaining.is_empty() => {
                 let held = writer
                     .declaration_lock()
@@ -284,8 +312,14 @@ impl<'a> SchemaBuilder<'a> {
                     _ => None,
                 })
                 .collect();
+            let new_labels: std::collections::HashSet<String> =
+                new_labels.iter().cloned().collect();
             move |entity: &str| {
-                if schema.edge_types.contains_key(entity) || new_edge_types.contains(entity) {
+                let is_label =
+                    schema.resolve_label(entity).is_some() || new_labels.contains(entity);
+                let is_type =
+                    schema.resolve_edge_type(entity).is_some() || new_edge_types.contains(entity);
+                if is_type && !is_label {
                     DeclaredEntity::EdgeType
                 } else {
                     DeclaredEntity::Label
@@ -301,13 +335,34 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(crate::api::storage_error)?;
         }
 
+        // The constraints this batch adds are checked against the rows their
+        // targets already hold before anything is recorded or marked. The
+        // dry run learns which they are; nullability does not affect them.
+        let added_constraints = {
+            let base = manager.schema();
+            let undecided = vec![None; self.pending.len()];
+            let scratch = uni_common::core::schema::dry_run_draft(&base, |draft| {
+                build_draft(draft, &self.pending, &undecided)
+            })
+            .map_err(schema_error)?;
+            base.constraints_added_in(&scratch)
+        };
+        if !added_constraints.is_empty() {
+            self.db
+                .inner
+                .background_executor()
+                .prepare_constraint_declaration(&mut declaration_lock, &added_constraints)
+                .await
+                .map_err(crate::api::storage_error)?;
+        }
+
         for label in &new_labels {
             self.db
                 .inner
                 .storage
                 .mark_label_backfill_pending(label)
                 .await
-                .map_err(UniError::Internal)?;
+                .map_err(crate::api::storage_error)?;
         }
 
         for (entity, properties) in &by_entity {
@@ -319,207 +374,71 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        for change in self.pending {
-            match change {
-                SchemaChange::AddLabel { name, description } => {
-                    match manager.add_label_with_desc(&name, description) {
-                        Ok(_) => {}
-                        Err(e) if e.to_string().contains("already exists") => {}
-                        Err(e) => {
-                            return Err(UniError::Schema {
-                                message: e.to_string(),
-                            });
-                        }
-                    }
-                }
-                SchemaChange::AddProperty {
-                    label_or_type,
-                    name,
-                    data_type,
-                    nullable,
-                    description,
-                } => {
-                    // `declare_property` is idempotent for an identical re-declaration
-                    // (the register-on-every-open pattern) but errors on a type or
-                    // nullability conflict. The old `add_property_with_desc` +
-                    // swallow-"already exists" combination silently ignored dim
-                    // changes like VECTOR(4) → VECTOR(8) (issue #137).
-                    // A `NOT NULL` property cannot be satisfied by rows that
-                    // already exist -- they have no value for it. `property()`
-                    // defaults to NOT NULL, so rejecting would make the most
-                    // common builder call fail against any populated label.
-                    // Record it as nullable instead, and say so: the catalog
-                    // then matches what the data can actually support, rather
-                    // than asserting a constraint every existing row violates.
-                    // (NOT NULL is enforced forward, at write time, either way.)
-                    //
-                    // That adjustment applies only to a property being added.
-                    // Applying it to one already in the catalog was issue #286:
-                    // a label declared while empty recorded NOT NULL, and every
-                    // later re-declaration of the same unchanged schema was
-                    // rewritten to nullable and then collided with the recorded
-                    // value, so a store could not be reopened once it held rows.
-                    // `declare_property` decides idempotency by comparing the
-                    // declaration against the stored one, so anything that
-                    // rewrites the declaration first defeats that check.
-                    let existing_nullable = manager
-                        .schema()
+        // A new property's nullability depends on whether rows exist that
+        // cannot satisfy NOT NULL, which is an async count; decided here, for
+        // every property the live catalog lacks, so the draft below is built
+        // synchronously.
+        let mut new_nullability: Vec<Option<bool>> = Vec::with_capacity(self.pending.len());
+        {
+            let schema = manager.schema();
+            for change in &self.pending {
+                let decided = match change {
+                    SchemaChange::AddProperty {
+                        label_or_type,
+                        name,
+                        nullable,
+                        ..
+                    } if !schema
                         .properties
-                        .get(&label_or_type)
-                        .and_then(|props| props.get(&name))
-                        .map(|meta| meta.nullable);
-                    let effective_nullable = match existing_nullable {
-                        // Recorded nullable, now re-declared NOT NULL: this is
-                        // the adjustment below, already applied on an earlier
-                        // open. Keep the recorded value so re-registering the
-                        // same schema stays a no-op.
-                        Some(true) if !nullable => true,
-                        // Otherwise pass the declaration through untouched and
-                        // let `declare_property` judge it — identical is a
-                        // no-op, a genuine change still errors (issue #137).
-                        Some(_) => nullable,
-                        // New property: relax NOT NULL only if rows exist that
-                        // cannot satisfy it. Counting rows here rather than
-                        // above also keeps re-registration off the row-count
-                        // path entirely. Unflushed rows exist too; see
-                        // `existing_row_count`.
-                        None => {
-                            let l0 = self
-                                .db
-                                .inner
-                                .writer
-                                .as_ref()
-                                .map(|w| w.committed_l0_context())
-                                .unwrap_or_default();
+                        .get(label_or_type)
+                        .is_some_and(|props| props.contains_key(name)) =>
+                    {
+                        // Unflushed rows exist too; see `existing_row_count`.
+                        let l0 = self
+                            .db
+                            .inner
+                            .writer
+                            .as_ref()
+                            .map(|w| w.committed_l0_context())
+                            .unwrap_or_default();
+                        Some(
                             self.db
                                 .inner
                                 .storage
-                                .new_property_nullability(&label_or_type, &name, nullable, &l0)
+                                .new_property_nullability(label_or_type, name, *nullable, &l0)
                                 .await
-                                .map_err(UniError::Internal)?
-                        }
-                    };
-                    manager
-                        .declare_property(
-                            &label_or_type,
-                            &name,
-                            data_type.clone(),
-                            effective_nullable,
-                            description,
+                                .map_err(UniError::Internal)?,
                         )
-                        .map_err(|e| UniError::Schema {
-                            message: e.to_string(),
-                        })?;
-                }
-                SchemaChange::AddIndex(idx) => {
-                    // The Python config paths build an `IndexDefinition` with no
-                    // schema in scope, so a vector index can still carry the
-                    // `AUTO_SUB_VECTORS` sentinel here. Resolve it (and attach a
-                    // refine default) against the declared column type before it
-                    // is registered, so a persisted schema never holds the
-                    // sentinel regardless of which surface created the index.
-                    let idx = match idx {
-                        uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
-                            let snapshot = manager.schema();
-                            let dim =
-                                uni_store::storage::index_manager::index_build_dim(&snapshot, &cfg);
-                            uni_store::storage::index_manager::resolve_vector_index_defaults(
-                                &mut cfg, dim, None,
-                            );
-                            uni_common::core::schema::IndexDefinition::Vector(cfg)
-                        }
-                        // The key a scalar index is stored with, so that the
-                        // comparison below sees the same configuration. A
-                        // refusal is reported by `add_index`.
-                        uni_common::core::schema::IndexDefinition::Scalar(mut cfg) => {
-                            let _ = manager.schema().resolve_scalar_index(&mut cfg);
-                            uni_common::core::schema::IndexDefinition::Scalar(cfg)
-                        }
-                        other => other,
-                    };
-                    // Skip the synchronous Lance rebuild when the index is
-                    // already registered with the same config — re-applying
-                    // the same schema is the documented "register on every
-                    // KB-open" pattern, and rebuilding all indexes per
-                    // re-apply is what made KB-open take minutes (issue
-                    // rustic-ai/uni-db#63).
-                    //
-                    // Compare configuration only. `IndexDefinition`'s derived
-                    // `PartialEq` includes lifecycle `metadata`, which only the
-                    // storage layer sets after a build, while a declaration
-                    // always carries the default. Comparing with `==` therefore
-                    // reported "different" for every index that had actually
-                    // been built, so this guard stopped working the moment it
-                    // mattered and #63's rebuild-per-open came back.
-                    //
-                    // When the config matches, leave the stored definition
-                    // alone: `add_index` is upsert-by-name and would replace it
-                    // with this metadata-less declaration, discarding the
-                    // build status and timestamp that the index-lifecycle
-                    // reporting reads.
-                    let already_present = manager
-                        .get_index(idx.name())
-                        .is_some_and(|existing| existing.same_config_as(&idx));
-                    if !already_present {
-                        manager
-                            .add_index(idx.clone())
-                            .map_err(|e| UniError::Schema {
-                                message: e.to_string(),
-                            })?;
-                        indexes_to_build.push(idx.label().to_string());
                     }
-                }
-                SchemaChange::AddEdgeType {
-                    name,
-                    from_labels,
-                    to_labels,
-                    description,
-                } => {
-                    // Keep the requested endpoint labels to compare against the
-                    // stored definition if the edge type already exists.
-                    let requested_from = from_labels.clone();
-                    let requested_to = to_labels.clone();
-                    match manager.add_edge_type_with_desc(
-                        &name,
-                        from_labels,
-                        to_labels,
-                        description,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) if e.to_string().contains("already exists") => {
-                            // `add_edge_type_with_desc` errors on NAME collision
-                            // and returns BEFORE updating the stored labels. A
-                            // re-declaration is idempotent only when the existing
-                            // endpoint labels match; a re-declaration with
-                            // different from/to labels is a real conflict that
-                            // must not be silently swallowed (which would leave
-                            // the stale definition). Mirror `declare_property`
-                            // and surface it.
-                            let existing_schema = manager.schema();
-                            let matches = existing_schema
-                                .get_edge_type_case_insensitive(&name)
-                                .is_some_and(|m| {
-                                    m.src_labels == requested_from && m.dst_labels == requested_to
-                                });
-                            if !matches {
-                                return Err(UniError::Schema {
-                                    message: format!(
-                                        "edge type '{name}' already exists with different \
-                                         endpoint labels; drop it before re-declaring with \
-                                         from={requested_from:?} to={requested_to:?}"
-                                    ),
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            return Err(UniError::Schema {
-                                message: e.to_string(),
-                            });
-                        }
-                    }
-                }
+                    _ => None,
+                };
+                new_nullability.push(decided);
             }
         }
+
+        // Every change is built on a draft and published together, after all
+        // of them are accepted, storage is widened and the catalog is saved: a
+        // change refused part-way leaves none of the batch behind (#366 K1).
+        let pending = &self.pending;
+        // Collected, not a lazy iterator: an iterator adapter's closure held
+        // across the `transact` await makes the future's type depend on a
+        // closure over borrowed lifetimes, which the Python binding's
+        // `future_into_py` rejects ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = by_entity
+            .iter()
+            .flat_map(|(entity, props)| {
+                props
+                    .iter()
+                    .map(move |(name, _)| (entity.as_str(), name.as_str()))
+            })
+            .collect();
+        let indexes_to_build = manager
+            .transact(
+                |draft| build_draft(draft, pending, &new_nullability),
+                |changes| async move { changes.ensure_widened(widened) },
+            )
+            .await
+            .map_err(schema_error)?;
 
         // The catalog holds the declaration: commits from here re-validate
         // against it. Released before the backfill, whose flush barrier takes
@@ -545,12 +464,9 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        // Test-only seam (no-op without `fail/failpoints`): the live catalog
-        // holds this batch's properties and is not yet saved, so any commit
-        // here persists it.
+        // Test-only seam (no-op without `fail/failpoints`): the batch is
+        // saved and live, its backfill done, its markers not yet cleared.
         fail::fail_point!("schema_builder::declared-before-save");
-
-        manager.save().await.map_err(UniError::Internal)?;
 
         for label in &new_labels {
             self.db
@@ -561,21 +477,337 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        // Trigger index builds for affected labels
-        // We use a set to avoid rebuilding same label multiple times if multiple indexes added
-        indexes_to_build.sort();
-        indexes_to_build.dedup();
-        for label in indexes_to_build {
-            // Trigger async rebuild
-            // Note: If synchronous behavior is desired, pass false.
-            // But usually schema changes should be fast, so async build is better?
-            // The prompt says "Indexes Not Built During Schema Changes", implying they should be.
-            // Let's do it synchronously to ensure they are ready, matching user expectation.
-            self.db.indexes().rebuild(&label, false).await?;
+        // Build the new indexes, label by label. The catalog already holds
+        // them, so each that could not be built is recorded as not built (not
+        // the `ONLINE` of the declaration), and every label is done before the
+        // first error is returned.
+        let mut labels: Vec<&str> = indexes_to_build.iter().map(|(l, _)| l.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let mut first_error = None;
+        for label in labels {
+            for failure in self.db.indexes().rebuild_now(label).await? {
+                let index = failure.index.as_deref();
+                if let Some(index) = index {
+                    let declared_here = indexes_to_build
+                        .iter()
+                        .any(|(l, name)| l == label && name == index);
+                    if !declared_here {
+                        // An index declared before this batch, rebuilt with the
+                        // label. Its status says so; this declaration did not
+                        // fail.
+                        tracing::warn!(
+                            label,
+                            index,
+                            error = %failure.error,
+                            "an index declared earlier could not be rebuilt"
+                        );
+                        continue;
+                    }
+                    self.db
+                        .inner
+                        .storage
+                        .index_manager()
+                        .record_failed_builds(&[index], &failure.error)
+                        .await;
+                }
+                first_error.get_or_insert(failure.error);
+            }
         }
-
-        Ok(())
+        match first_error {
+            Some(e) => Err(UniError::Internal(e)),
+            None => Ok(()),
+        }
     }
+}
+
+/// A DDL error as a `UniError`: a typed error keeps its variant, anything
+/// else is a schema error.
+fn schema_error(e: anyhow::Error) -> UniError {
+    match e.downcast::<UniError>() {
+        Ok(uni) => uni,
+        Err(e) => UniError::Schema {
+            message: e.to_string(),
+        },
+    }
+}
+
+/// Applies `pending` to `draft`, in order, for [`SchemaBuilder::apply`].
+///
+/// `new_nullability[i]` is the nullability decided for `pending[i]` when it
+/// adds a property the live catalog lacked. Returns the `(label, index name)`
+/// of each index the batch adds, to be built once the draft is live.
+fn build_draft(
+    draft: &mut uni_common::core::schema::SchemaDraft<'_>,
+    pending: &[SchemaChange],
+    new_nullability: &[Option<bool>],
+) -> anyhow::Result<Vec<(String, String)>> {
+    let schema_err = |e: anyhow::Error| -> anyhow::Error {
+        UniError::Schema {
+            message: e.to_string(),
+        }
+        .into()
+    };
+    let mut indexes_to_build = Vec::new();
+    for (change, decided) in pending.iter().zip(new_nullability) {
+        match change {
+            // After every other change: see below.
+            SchemaChange::AddUniqueConstraint { .. } => {}
+            SchemaChange::AddLabel { name, description } => {
+                match draft.add_label_with_desc(name, description.clone()) {
+                    Ok(_) => {}
+                    // A re-declaration: a description it gives replaces the
+                    // stored one (it used to be dropped); none keeps it.
+                    Err(e) if e.to_string().contains("already exists") => {
+                        let stored = draft
+                            .schema()
+                            .resolve_label(name)
+                            .and_then(|m| m.description.clone());
+                        if description.is_some() && *description != stored {
+                            draft
+                                .set_label_description(name, description.clone())
+                                .map_err(schema_err)?;
+                        }
+                    }
+                    Err(e) => return Err(schema_err(e)),
+                }
+            }
+            SchemaChange::AddProperty {
+                label_or_type,
+                name,
+                data_type,
+                nullable,
+                description,
+            } => {
+                // `declare_property` is idempotent for an identical re-declaration
+                // (the register-on-every-open pattern) but errors on a type or
+                // nullability conflict. The old `add_property_with_desc` +
+                // swallow-"already exists" combination silently ignored dim
+                // changes like VECTOR(4) → VECTOR(8) (issue #137).
+                // A `NOT NULL` property cannot be satisfied by rows that
+                // already exist -- they have no value for it. `property()`
+                // defaults to NOT NULL, so rejecting would make the most
+                // common builder call fail against any populated label.
+                // Store it nullable instead (the column then matches what
+                // the data can actually support) and record the declaration
+                // as required on write, so NOT NULL is enforced on every
+                // write after it.
+                //
+                // That adjustment applies only to a property being added.
+                // Applying it to one already in the catalog was issue #286:
+                // a label declared while empty recorded NOT NULL, and every
+                // later re-declaration of the same unchanged schema was
+                // rewritten to nullable and then collided with the recorded
+                // value, so a store could not be reopened once it held rows.
+                // `declare_property` decides idempotency by comparing the
+                // declaration against the stored one, so anything that
+                // rewrites the declaration first defeats that check.
+                let existing = draft
+                    .schema()
+                    .properties
+                    .get(label_or_type)
+                    .and_then(|props| props.get(name))
+                    .map(|meta| (meta.nullable, meta.required_for_writes));
+                // Recorded NOT NULL (over rows that existed when it was
+                // declared), now re-declared nullable: a change of
+                // declaration, refused as `declare_property` refuses
+                // NOT NULL -> nullable on a stored NOT NULL column.
+                if let Some((_, true)) = existing
+                    && *nullable
+                {
+                    return Err(schema_err(anyhow::anyhow!(
+                        "Property '{name}' on '{label_or_type}' is declared NOT NULL (rows \
+                         that existed when it was declared may lack it); cannot re-declare it \
+                         as nullable. Declare it NOT NULL (`property`), or use a new property \
+                         name"
+                    )));
+                }
+                let effective_nullable = match existing.map(|(stored, _)| stored) {
+                    // Stored nullable, now (re-)declared NOT NULL: the
+                    // adjustment below, applied on an earlier open, or a
+                    // property declared nullable before. Keep the stored
+                    // value so re-registering the same schema stays a no-op;
+                    // the declaration is recorded as required on write below.
+                    Some(true) if !nullable => true,
+                    // Otherwise pass the declaration through untouched and
+                    // let `declare_property` judge it — identical is a
+                    // no-op, a genuine change still errors (issue #137).
+                    Some(_) => *nullable,
+                    // New property: relax NOT NULL only if rows exist that
+                    // cannot satisfy it, as decided before the draft.
+                    None => decided.unwrap_or(*nullable),
+                };
+                let added = draft
+                    .declare_property(
+                        label_or_type,
+                        name,
+                        data_type.clone(),
+                        effective_nullable,
+                        description.clone(),
+                    )
+                    .map_err(schema_err)?;
+                // Declared NOT NULL over a nullable column: enforced on every
+                // later write, while the rows stored without it keep `null`.
+                draft
+                    .set_required_for_writes(label_or_type, name, !nullable && effective_nullable)
+                    .map_err(schema_err)?;
+                // An identical re-declaration with a new description updates
+                // it, as for labels and edge types.
+                if !added && description.is_some() {
+                    let stored = draft
+                        .schema()
+                        .properties
+                        .get(label_or_type)
+                        .and_then(|props| props.get(name))
+                        .and_then(|meta| meta.description.clone());
+                    if *description != stored {
+                        draft
+                            .set_property_description(label_or_type, name, description.clone())
+                            .map_err(schema_err)?;
+                    }
+                }
+            }
+            SchemaChange::AddIndex(idx) => {
+                // The Python config paths build an `IndexDefinition` with no
+                // schema in scope, so a vector index can still carry the
+                // `AUTO_SUB_VECTORS` sentinel here. Resolve it (and attach a
+                // refine default) against the declared column type before it
+                // is registered, so a persisted schema never holds the
+                // sentinel regardless of which surface created the index.
+                let declared = idx;
+                let idx = match declared.clone() {
+                    uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
+                        let dim = uni_store::storage::index_manager::index_build_dim(
+                            draft.schema(),
+                            &cfg,
+                        );
+                        uni_store::storage::index_manager::resolve_vector_index_defaults(
+                            &mut cfg, dim, None,
+                        );
+                        // A MUVERA inner count chosen without the width of the
+                        // derived column may not divide it.
+                        uni_store::storage::index_manager::resolve_declared_vector_index(
+                            draft.schema(),
+                            &mut cfg,
+                        );
+                        uni_common::core::schema::IndexDefinition::Vector(cfg)
+                    }
+                    // The key a scalar index is stored with, so that the
+                    // comparison below sees the same configuration. A
+                    // refusal is reported by `add_index`.
+                    uni_common::core::schema::IndexDefinition::Scalar(mut cfg) => {
+                        let _ = draft.schema().resolve_scalar_index(&mut cfg);
+                        uni_common::core::schema::IndexDefinition::Scalar(cfg)
+                    }
+                    other => other,
+                };
+                // Skip the synchronous Lance rebuild when the index is
+                // already registered with the same config — re-applying
+                // the same schema is the documented "register on every
+                // KB-open" pattern, and rebuilding all indexes per
+                // re-apply is what made KB-open take minutes (issue
+                // rustic-ai/uni-db#63).
+                //
+                // Compare configuration only. `IndexDefinition`'s derived
+                // `PartialEq` includes lifecycle `metadata`, which only the
+                // storage layer sets after a build, while a declaration
+                // always carries the default. Comparing with `==` therefore
+                // reported "different" for every index that had actually
+                // been built, so this guard stopped working the moment it
+                // mattered and #63's rebuild-per-open came back.
+                //
+                // When the config matches, leave the stored definition
+                // alone: `add_index` is upsert-by-name and would replace it
+                // with this metadata-less declaration, discarding the
+                // build status and timestamp that the index-lifecycle
+                // reporting reads.
+                let already_present = draft
+                    .get_index(idx.name())
+                    .is_some_and(|existing| existing.same_config_as(&idx));
+                if !already_present {
+                    // What the build would refuse from the schema alone is
+                    // refused here, before the batch is published. As declared:
+                    // resolving replaced a sub-vector count that does not fit.
+                    uni_store::storage::index_manager::check_index_declaration(
+                        draft.schema(),
+                        declared,
+                    )
+                    .map_err(schema_err)?;
+                    let added = (idx.label().to_string(), idx.name().to_string());
+                    draft.add_index(idx).map_err(schema_err)?;
+                    indexes_to_build.push(added);
+                }
+            }
+            SchemaChange::AddEdgeType {
+                name,
+                from_labels,
+                to_labels,
+                description,
+            } => {
+                match draft.add_edge_type_with_desc(
+                    name,
+                    from_labels.clone(),
+                    to_labels.clone(),
+                    description.clone(),
+                ) {
+                    Ok(_) => {}
+                    Err(e) if e.to_string().contains("already exists") => {
+                        // `add_edge_type_with_desc` errors on NAME collision
+                        // and returns BEFORE updating the stored labels. A
+                        // re-declaration is idempotent only when the existing
+                        // endpoint labels match; a re-declaration with
+                        // different from/to labels is a real conflict that
+                        // must not be silently swallowed (which would leave
+                        // the stale definition). Mirror `declare_property`
+                        // and surface it.
+                        let matches = draft.schema().resolve_edge_type(name).is_some_and(|m| {
+                            &m.src_labels == from_labels && &m.dst_labels == to_labels
+                        });
+                        if !matches {
+                            return Err(UniError::Schema {
+                                message: format!(
+                                    "edge type '{name}' already exists with different \
+                                     endpoint labels; drop it before re-declaring with \
+                                     from={from_labels:?} to={to_labels:?}"
+                                ),
+                            }
+                            .into());
+                        }
+                        // A description the re-declaration gives replaces the
+                        // stored one, as for labels.
+                        let stored = draft
+                            .schema()
+                            .resolve_edge_type(name)
+                            .and_then(|m| m.description.clone());
+                        if description.is_some() && *description != stored {
+                            draft
+                                .set_edge_type_description(name, description.clone())
+                                .map_err(schema_err)?;
+                        }
+                    }
+                    Err(e) => return Err(schema_err(e)),
+                }
+            }
+        }
+    }
+    // Constraints last, so a constraint may name a label, an edge type or a
+    // property this batch declares, wherever in the batch it was staged.
+    for change in pending {
+        if let SchemaChange::AddUniqueConstraint { target, properties } = change {
+            let decision = draft.schema().name_new_constraint(
+                None,
+                target.clone(),
+                ConstraintType::Unique {
+                    properties: properties.clone(),
+                },
+                true,
+            )?;
+            if let ConstraintDeclaration::Add(constraint) = decision {
+                draft.add_constraint(constraint).map_err(schema_err)?;
+            }
+        }
+    }
+    Ok(indexes_to_build)
 }
 
 #[must_use = "builders do nothing until .done() or .apply() is called"]
@@ -637,6 +869,29 @@ impl<'a> LabelBuilder<'a> {
 
     pub fn vector(self, name: &str, dimensions: usize) -> Self {
         self.property(name, DataType::Vector { dimensions })
+    }
+
+    /// Declare a UNIQUE constraint over `properties` of this label.
+    ///
+    /// No two vertices of the label may hold the same values for all of
+    /// `properties` (a vertex missing one of them is not checked). The
+    /// constraint is named `{label}_{properties}_unique` and recorded in the
+    /// same catalog change as the rest of the batch; the properties must be
+    /// declared, in this batch or before. Applying it again is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// `apply` fails with `UniError::Constraint`, recording nothing, when
+    /// vertices of the label already break the constraint, and with
+    /// `UniError::Schema` when a property is not declared.
+    pub fn unique(mut self, properties: &[&str]) -> Self {
+        self.builder
+            .pending
+            .push(SchemaChange::AddUniqueConstraint {
+                target: ConstraintTarget::Label(self.name.clone()),
+                properties: properties.iter().map(|p| (*p).to_string()).collect(),
+            });
+        self
     }
 
     pub fn index(mut self, property: &str, index_type: IndexType) -> Self {
@@ -757,6 +1012,14 @@ impl<'a> EdgeTypeBuilder<'a> {
         self
     }
 
+    /// Declares a `NOT NULL` property of the edge type.
+    ///
+    /// Every relationship of the type must carry a non-null value for it, on
+    /// every write path, as for a label's `NOT NULL` property; a write that
+    /// leaves it missing or null fails with `UniError::Constraint`. Declared on
+    /// an edge type that already holds relationships, it is recorded nullable
+    /// (with a warning), since those have no value. Use
+    /// [`Self::property_nullable`] for an optional property.
     pub fn property(mut self, name: &str, data_type: DataType) -> Self {
         push_add_property(
             &mut self.builder.pending,
@@ -769,6 +1032,7 @@ impl<'a> EdgeTypeBuilder<'a> {
         self
     }
 
+    /// Declares an optional (nullable) property of the edge type.
     pub fn property_nullable(mut self, name: &str, data_type: DataType) -> Self {
         push_add_property(
             &mut self.builder.pending,
@@ -790,6 +1054,29 @@ impl<'a> EdgeTypeBuilder<'a> {
             false,
             Some(desc.to_string()),
         );
+        self
+    }
+
+    /// Declare a UNIQUE constraint over `properties` of this edge type.
+    ///
+    /// No two edges of the type may hold the same values for all of
+    /// `properties` (an edge missing one of them is not checked). The
+    /// constraint is named `{edge_type}_{properties}_unique` and recorded in
+    /// the same catalog change as the rest of the batch; the properties must
+    /// be declared, in this batch or before. Applying it again is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// `apply` fails with `UniError::Constraint`, recording nothing, when
+    /// edges of the type already break the constraint, and with
+    /// `UniError::Schema` when a property is not declared.
+    pub fn unique(mut self, properties: &[&str]) -> Self {
+        self.builder
+            .pending
+            .push(SchemaChange::AddUniqueConstraint {
+                target: ConstraintTarget::EdgeType(self.name.clone()),
+                properties: properties.iter().map(|p| (*p).to_string()).collect(),
+            });
         self
     }
 
@@ -845,6 +1132,9 @@ pub struct EdgeTypeInfo {
 pub struct PropertyInfo {
     pub name: String,
     pub data_type: String,
+    /// Whether a write may leave the property null: `false` for a property
+    /// declared `NOT NULL`, including one declared over rows that already
+    /// existed (those rows read null; every later write must supply it).
     pub nullable: bool,
     pub is_indexed: bool,
     pub description: Option<String>,
@@ -1154,17 +1444,19 @@ fn element_active(state: Option<&uni_common::core::schema::SchemaElementState>) 
     )
 }
 
-/// Backtick-quote a schema element name for interpolation into Cypher.
+/// The `cnt` column of a one-row count query.
 ///
-/// `validate_schema_element_name` admits far more than Cypher's unquoted
-/// identifier grammar (`[A-Za-z_][A-Za-z0-9_]*`): punctuation such as `-` and
-/// `.` — the latter explicitly documented as supported for qualified names —
-/// leading digits, and every non-ASCII character, since `cypher.pest` matches
-/// `ASCII_ALPHA` only. Interpolating any of those unquoted produces a parse
-/// error rather than a query. A backtick inside the name is written doubled,
-/// openCypher's escape (`` `a``b` `` is the name ``a`b``).
-fn quote_cypher_identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
+/// # Errors
+///
+/// When the query returned no row or no integer: a count that cannot be read
+/// is not a count of zero.
+fn counted(result: &uni_query::QueryResult) -> Result<usize> {
+    let row = result
+        .rows()
+        .first()
+        .ok_or_else(|| UniError::Internal(anyhow::anyhow!("a count query returned no row")))?;
+    let count = row.get::<i64>("cnt")?;
+    usize::try_from(count).map_err(|e| UniError::Internal(e.into()))
 }
 
 /// Build the `PropertyInfo` projection for a label or edge type.
@@ -1194,7 +1486,9 @@ fn property_infos_for(
                 // Debug rendering produced `"BinaryVector { dimensions: 64 }"`,
                 // which nothing accepts.
                 data_type: prop_meta.r#type.type_spec(),
-                nullable: prop_meta.nullable,
+                // What writes are held to: false for a property declared NOT
+                // NULL, whether or not rows stored before the declaration lack it.
+                nullable: !prop_meta.required_on_write(),
                 is_indexed: schema
                     .indexes
                     .iter()
@@ -1335,23 +1629,72 @@ fn edge_index_descriptor(
     }
 }
 
+/// Reads a user-written schema file, refusing keys the schema format lacks.
+///
+/// The persisted catalog is decoded leniently, so an older binary can read a
+/// newer catalog; a hand-written file is not a catalog, and a misspelled key
+/// there (`"nulable"`) would otherwise be dropped. Every key serde skips is
+/// collected and the file refused, naming each by its path.
+///
+/// # Errors
+///
+/// [`UniError::InvalidArgument`] (arg `schema_file`) when the file cannot be
+/// read, is not a schema, or holds a key the format does not have.
+pub(crate) async fn read_schema_file(path: &Path) -> Result<uni_common::core::schema::Schema> {
+    let invalid = |message: String| UniError::InvalidArgument {
+        arg: "schema_file".to_string(),
+        message,
+    };
+    let content = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| invalid(format!("cannot read {}: {e}", path.display())))?;
+    let mut ignored: Vec<String> = Vec::new();
+    let mut de = serde_json::Deserializer::from_str(&content);
+    let schema: uni_common::core::schema::Schema =
+        serde_ignored::deserialize(&mut de, |p| ignored.push(p.to_string()))
+            .map_err(|e| invalid(format!("{} is not a schema: {e}", path.display())))?;
+    de.end()
+        .map_err(|e| invalid(format!("{} is not a schema: {e}", path.display())))?;
+    if !ignored.is_empty() {
+        return Err(invalid(format!(
+            "{} holds key(s) the schema format does not have: {}; \
+             correct or remove them (the file has the form of catalog/schema.json)",
+            path.display(),
+            ignored.join(", ")
+        )));
+    }
+    Ok(schema)
+}
+
 impl Uni {
     pub fn schema(&self) -> SchemaBuilder<'_> {
         SchemaBuilder::new(self)
     }
 
+    /// Declares the schema in the JSON file at `path`.
+    ///
+    /// The file has the catalog's own form (`catalog/schema.json`). Labels,
+    /// edge types, properties and indexes it adds are declared through the
+    /// same draft-and-publish path as [`SchemaBuilder::apply`]; properties it
+    /// adds to populated entities must fit the values they hold.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read; it is not a schema (decoded strictly: a key
+    /// the schema format does not have is refused with its path, where the
+    /// catalog's own reader would drop it); or a declaration is refused.
     pub async fn load_schema(&self, path: impl AsRef<Path>) -> Result<()> {
-        // We can't easily "replace" the SchemaManager's schema in-place if it's already Arc-ed around.
-        // But SchemaManager has internal RwLock<Schema>.
-        // Let's check if we can add a method to SchemaManager to reload.
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(UniError::Io)?;
-        let schema: uni_common::core::schema::Schema =
-            serde_json::from_str(&content).map_err(|e| UniError::Schema {
-                message: e.to_string(),
-            })?;
+        let schema = read_schema_file(path.as_ref()).await?;
+        names::unjudged(self.apply_loaded_schema(schema)).await
+    }
 
+    /// Declares `schema`, as read by [`read_schema_file`].
+    pub(crate) async fn apply_loaded_schema(
+        &self,
+        schema: uni_common::core::schema::Schema,
+    ) -> Result<()> {
+        // As in `SchemaBuilder::apply`: no snapshot restore meanwhile.
+        let _change = self.inner.storage.store_states().begin_change(None).await?;
         // Labels the loaded schema adds may already hold schemaless vertices,
         // flushed into the main table only; they are backfilled into the new
         // labels' tables as `SchemaBuilder::apply` does (#304).
@@ -1360,7 +1703,7 @@ impl Uni {
             schema
                 .labels
                 .keys()
-                .filter(|name| !current.labels.contains_key(*name))
+                .filter(|name| current.resolve_label(name).is_none())
                 .cloned()
                 .collect()
         };
@@ -1378,10 +1721,10 @@ impl Uni {
                 .properties
                 .iter()
                 .filter_map(|(entity, props)| {
-                    let kind = if schema.edge_types.contains_key(entity) {
-                        DeclaredEntity::EdgeType
-                    } else if schema.labels.contains_key(entity) {
+                    let kind = if schema.resolve_label(entity).is_some() {
                         DeclaredEntity::Label
+                    } else if schema.resolve_edge_type(entity).is_some() {
+                        DeclaredEntity::EdgeType
                     } else {
                         return None;
                     };
@@ -1395,15 +1738,22 @@ impl Uni {
                 })
                 .collect()
         };
-        let declaration_lock = match self.inner.writer.as_ref() {
-            Some(writer) if !added.is_empty() => {
+        // A new label also gains what an edge type of its name declares.
+        let gaining: Vec<&str> = {
+            let storage = &self.inner.storage;
+            let inherits = |label: &&String| !storage.inherited_by_new_label(label).is_empty();
+            let inheriting = new_labels.iter().filter(inherits);
+            let entities = added.iter().map(|(entity, _, _)| entity);
+            entities.chain(inheriting).map(String::as_str).collect()
+        };
+        let mut declaration_lock = match self.inner.writer.as_ref() {
+            Some(writer) if !gaining.is_empty() => {
                 let held = writer
                     .declaration_lock()
                     .await
                     .map_err(crate::api::storage_error)?;
-                let entities: Vec<&str> = added.iter().map(|(e, _, _)| e.as_str()).collect();
                 writer
-                    .flush_before_declaration(&held, &entities)
+                    .flush_before_declaration(&held, &gaining)
                     .await
                     .map_err(crate::api::storage_error)?;
                 Some(held)
@@ -1425,17 +1775,115 @@ impl Uni {
                 .map_err(UniError::Internal)?;
         }
 
+        // A NOT NULL property the file adds to a label or an edge type that
+        // already holds rows is stored nullable and recorded required on
+        // write, as every other declaration surface records it; one the
+        // catalog already stores nullable stays nullable (and is recorded
+        // required on write), so loading a saved schema again is a no-op (as
+        // for `SchemaBuilder::apply`). A file saved from such a catalog
+        // carries the flag itself.
+        let mut schema = schema;
+        {
+            let l0 = self
+                .inner
+                .writer
+                .as_ref()
+                .map(|w| w.committed_l0_context())
+                .unwrap_or_default();
+            let current = self.inner.schema.schema();
+            for (entity, props) in schema.properties.iter_mut() {
+                let stored = current.properties.get(entity);
+                let gains = added.iter().any(|(e, _, _)| e == entity);
+                for (name, meta) in props.iter_mut() {
+                    if meta.nullable {
+                        continue;
+                    }
+                    let stored_nullable = match stored.and_then(|p| p.get(name)) {
+                        Some(recorded) => recorded.nullable,
+                        None if gains => self
+                            .inner
+                            .storage
+                            .new_property_nullability(entity, name, false, &l0)
+                            .await
+                            .map_err(UniError::Internal)?,
+                        None => false,
+                    };
+                    // Declared NOT NULL: a nullable column keeps the
+                    // declaration as required on write.
+                    meta.nullable = stored_nullable;
+                    meta.required_for_writes = stored_nullable;
+                }
+            }
+        }
+
+        // Constraints the file adds must be ones the catalog can record
+        // (`Schema::name_new_constraint`, judged against the loaded schema
+        // without them), and must hold for the rows their targets already
+        // hold, before anything is recorded or marked.
+        let added_constraints = self.inner.schema.schema().constraints_added_in(&schema);
+        if !added_constraints.is_empty() {
+            let mut without = schema.clone();
+            without
+                .constraints
+                .retain(|c| !added_constraints.iter().any(|a| a.name == c.name));
+            for constraint in &added_constraints {
+                let decision = without
+                    .name_new_constraint(
+                        Some(&constraint.name),
+                        constraint.target.clone(),
+                        constraint.constraint_type.clone(),
+                        false,
+                    )
+                    .map_err(schema_error)?;
+                if let ConstraintDeclaration::Add(c) = decision {
+                    without.constraints.push(c);
+                }
+            }
+            self.inner
+                .background_executor()
+                .prepare_constraint_declaration(&mut declaration_lock, &added_constraints)
+                .await
+                .map_err(crate::api::storage_error)?;
+        }
+
         for label in &new_labels {
             self.inner
                 .storage
                 .mark_label_backfill_pending(label)
                 .await
-                .map_err(UniError::Internal)?;
+                .map_err(crate::api::storage_error)?;
         }
 
-        // We need a way to update the schema in SchemaManager.
-        // I'll add a `replace_schema` or similar to SchemaManager.
-        self.inner.schema.replace_schema(schema);
+        // Published through a draft: saved before it goes live, so a failed
+        // save leaves the catalog as it was rather than a loaded schema that
+        // only a later commit's `save_if_dirty` might persist.
+        // Collected for the reason given in `SchemaBuilder::apply`.
+        let widened: Vec<(&str, &str)> = added
+            .iter()
+            .flat_map(|(entity, _, props)| {
+                props
+                    .iter()
+                    .map(move |(name, _)| (entity.as_str(), name.as_str()))
+            })
+            .collect();
+        let loaded = &schema;
+        self.inner
+            .schema
+            .transact(
+                |draft| draft.replace(schema.clone()),
+                |mut changes| async move {
+                    // A property of an entity the file declares neither as a
+                    // label nor as an edge type has no table to widen, as
+                    // `added` above reflects.
+                    changes.added_properties.retain(|(entity, _, _)| {
+                        loaded.resolve_label(entity).is_some()
+                            || loaded.resolve_edge_type(entity).is_some()
+                    });
+                    changes.ensure_widened(widened)
+                },
+            )
+            .await
+            .map_err(crate::api::storage_error)?;
         // Commits from here re-validate against the loaded schema.
         drop(declaration_lock);
 
@@ -1468,14 +1916,14 @@ impl Uni {
     /// Check if a label exists in the schema.
     pub async fn label_exists(&self, name: &str) -> Result<bool> {
         let schema = self.inner.schema.schema();
-        Ok(element_active(schema.labels.get(name).map(|l| &l.state)))
+        Ok(element_active(schema.resolve_label(name).map(|l| &l.state)))
     }
 
     /// Check if an edge type exists in the schema.
     pub async fn edge_type_exists(&self, name: &str) -> Result<bool> {
         let schema = self.inner.schema.schema();
         Ok(element_active(
-            schema.edge_types.get(name).map(|e| &e.state),
+            schema.resolve_edge_type(name).map(|e| &e.state),
         ))
     }
 
@@ -1499,13 +1947,12 @@ impl Uni {
 
         // Data labels (covers schemaless labels that aren't in the schema)
         let query = "MATCH (n) RETURN DISTINCT labels(n) AS labels";
-        let result = self.inner.execute_internal(query, HashMap::new()).await?;
+        let result = self
+            .inner
+            .run_text(StatementRun::new(query, uni_common::Params::new()))
+            .await?;
         for row in result.rows() {
-            if let Ok(labels_list) = row.get::<Vec<String>>("labels") {
-                for label in labels_list {
-                    all_labels.insert(label);
-                }
-            }
+            all_labels.extend(row.get::<Vec<String>>("labels")?);
         }
 
         Ok(all_labels.into_iter().collect())
@@ -1538,7 +1985,7 @@ impl Uni {
         name: &str,
     ) -> Result<Option<crate::api::schema::LabelInfo>> {
         let schema = self.inner.schema.schema();
-        if let Some(label_meta) = schema.labels.get(name) {
+        if let Some(label_meta) = schema.resolve_label(name) {
             // Row count via Cypher, matching `get_edge_type_info`.
             //
             // `backend.count_rows` reads flushed storage only, so a label whose
@@ -1550,16 +1997,13 @@ impl Uni {
             // raw-dataset `open_raw()` path, whose `.lance` URI was wrong so it
             // reported 0 for *flushed* tables. Cypher is a third path and is
             // subject to neither failure.
-            let quoted = quote_cypher_identifier(name);
+            let quoted = quote_identifier(name);
             let query = format!("MATCH (n:{quoted}) RETURN count(n) AS cnt");
-            let count = self
+            let result = self
                 .inner
-                .execute_internal(&query, HashMap::new())
-                .await?
-                .rows()
-                .first()
-                .and_then(|r| r.get::<i64>("cnt").ok())
-                .unwrap_or(0) as usize;
+                .run_text(StatementRun::new(&query, uni_common::Params::new()))
+                .await?;
+            let count = counted(&result)?;
 
             Ok(Some(crate::api::schema::LabelInfo {
                 name: name.to_string(),
@@ -1583,7 +2027,7 @@ impl Uni {
         name: &str,
     ) -> Result<Option<crate::api::schema::EdgeTypeInfo>> {
         let schema = self.inner.schema.schema();
-        let edge_meta = match schema.edge_types.get(name) {
+        let edge_meta = match schema.resolve_edge_type(name) {
             Some(meta) => meta,
             None => return Ok(None),
         };
@@ -1604,14 +2048,13 @@ impl Uni {
         // all non-ASCII. Paired with the `Err(_) => 0` this silently reported an
         // empty edge type instead of failing.
         let count = {
-            let quoted = quote_cypher_identifier(name);
+            let quoted = quote_identifier(name);
             let query = format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS cnt");
-            let result = self.inner.execute_internal(&query, HashMap::new()).await?;
-            result
-                .rows()
-                .first()
-                .and_then(|r| r.get::<i64>("cnt").ok())
-                .unwrap_or(0) as usize
+            let result = self
+                .inner
+                .run_text(StatementRun::new(&query, uni_common::Params::new()))
+                .await?;
+            counted(&result)?
         };
 
         let source_labels = edge_meta.src_labels.clone();
@@ -1688,5 +2131,31 @@ mod index_status_projection_tests {
         let schema = schema_with_index_status(IndexStatus::Failed);
         let infos = index_infos_for(&schema, "Person", label_index_descriptor);
         assert_ne!(infos[0].status, "ONLINE");
+    }
+}
+
+#[cfg(test)]
+mod counted_tests {
+    use super::counted;
+    use std::sync::Arc;
+    use uni_common::Value;
+    use uni_query::{QueryMetrics, QueryResult, Row};
+
+    fn result(values: &[Value]) -> QueryResult {
+        let columns = Arc::new(vec!["cnt".to_string()]);
+        let rows = values
+            .iter()
+            .map(|v| Row::new(columns.clone(), vec![v.clone()]))
+            .collect();
+        QueryResult::new(columns, rows, Vec::new(), QueryMetrics::default())
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_read_is_not_zero() {
+        assert_eq!(counted(&result(&[Value::Int(0)])).unwrap(), 0);
+        assert_eq!(counted(&result(&[Value::Int(3)])).unwrap(), 3);
+        assert!(counted(&result(&[])).is_err());
+        assert!(counted(&result(&[Value::Null])).is_err());
+        assert!(counted(&result(&[Value::Int(-1)])).is_err());
     }
 }

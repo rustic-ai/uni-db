@@ -3,7 +3,7 @@
 
 //! `sum` and `avg` take numbers or durations, and reject anything else.
 //!
-//! As in Neo4j, `sum` of durations is their total and `avg` their mean, and
+//! `sum` of durations is their total and `avg` their mean, and
 //! a string, a boolean, or numbers mixed with durations are a type error.
 //! uni-db's Cypher-value `sum` skipped every value that was not a number, so
 //! `sum` over durations or strings answered 0, and `avg` (through a float
@@ -94,7 +94,7 @@ async fn sum_avg_take_numbers_or_durations_in_cypher() -> Result<()> {
         ("UNWIND [1, 2] AS x RETURN avg(x)", Value::Float(1.5)),
         ("UNWIND [] AS x RETURN sum(x)", Value::Int(0)),
         // Integers stay exact past 2^53, and continue as a float past the
-        // 64-bit range rather than wrapping (Neo4j's `sum`).
+        // 64-bit range rather than wrapping (sum overflow widens).
         (
             "UNWIND [9007199254740992, 1] AS x RETURN sum(x)",
             Value::Int(9_007_199_254_740_993),

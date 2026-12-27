@@ -8,7 +8,8 @@
 //! and it cannot be extended by adding another node.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
+use crate::algo::interrupt::checkpoint;
 use std::collections::HashSet;
 use uni_common::core::id::Vid;
 
@@ -107,6 +108,7 @@ fn bron_kerbosch_pivot(
     min_size: usize,
     cliques: &mut Vec<Vec<usize>>,
 ) {
+    checkpoint();
     if p.is_empty() && x.is_empty() {
         if r.len() >= min_size {
             cliques.push(r.into_iter().collect());
@@ -135,7 +137,7 @@ fn bron_kerbosch_pivot(
 
         let new_x: HashSet<usize> = x.iter().filter(|&n| adj[v].contains(n)).copied().collect();
 
-        bron_kerbosch_pivot(adj, new_r, new_p, new_x, min_size, cliques);
+        on_growing_stack(|| bron_kerbosch_pivot(adj, new_r, new_p, new_x, min_size, cliques));
 
         p.remove(&v);
         x.insert(v);

@@ -33,6 +33,7 @@ use arrow_schema::{DataType, Schema};
 use datafusion::error::Result as DFResult;
 use uni_cypher::ast::{Clause, Expr, PatternElement, Query};
 
+use super::common::is_identity_column;
 use super::expr_compiler::free_variables;
 
 /// How many matched identities the per-operator cache may hold in total.
@@ -220,10 +221,7 @@ impl BatchGrouping {
             let identity_cols: Vec<usize> = key_cols
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    let name = schema.field(i).name();
-                    name.ends_with("._vid") || name.ends_with("._eid")
-                })
+                .filter(|&i| is_identity_column(schema.field(i)))
                 .collect();
 
             let Some(rows) = encode_rows(batch, &key_cols)? else {
@@ -275,8 +273,11 @@ impl BatchGrouping {
     }
 }
 
-/// Encodes `cols` of every row as comparable bytes, or `None` if a column's
-/// type has no row encoding.
+/// Encodes `cols` of every row as bytes, the same for two rows only when their
+/// cells are identical, or `None` if a column's type has no row encoding.
+///
+/// Rows whose values are equal but not identical keep a key each: the body may
+/// tell `1` from `1.0`, so an answer for one is not an answer for the other.
 fn encode_rows(batch: &RecordBatch, cols: &[usize]) -> DFResult<Option<Vec<Vec<u8>>>> {
     if cols.is_empty() {
         return Ok(Some(vec![Vec::new(); batch.num_rows()]));

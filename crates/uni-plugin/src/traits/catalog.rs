@@ -31,6 +31,9 @@ pub trait CatalogProvider: Send + Sync {
     fn list_edge_types(&self) -> Result<Vec<CatalogEdgeType>, FnError>;
 
     /// Resolve a label name to a queryable table reference.
+    ///
+    /// Also asked when a statement writes the label, which is refused if this
+    /// answers `Some`: once per label and statement, not once per row.
     fn resolve_label(&self, label: &str) -> Option<Arc<dyn CatalogTable>>;
 
     /// Resolve an edge type name.
@@ -96,7 +99,8 @@ pub enum ReplacementRequest<'a> {
 pub enum Replacement {
     /// Serve via a catalog table.
     CatalogTable(Arc<dyn CatalogTable>),
-    /// Rewrite the call to a different procedure.
+    /// Rewrite the call to a different procedure, whose mode must be `Read`:
+    /// the statement was authorized by the name as written.
     Procedure(QName),
     /// Rewrite the call to a different scalar function.
     Function(QName),
@@ -117,6 +121,10 @@ impl std::fmt::Debug for Replacement {
 
 /// Replacement-scan provider — DuckDB-style auto-routing of unknown
 /// identifiers.
+///
+/// A procedure may only be replaced by one whose mode is `Read`. An
+/// `AuthzPolicy` is asked about the replacement and the arguments it is
+/// called with. It is asked about a label by the name the statement uses.
 pub trait ReplacementScanProvider: Send + Sync {
     /// Attempt to provide a [`Replacement`] for the given request.
     fn replace(&self, request: &ReplacementRequest<'_>) -> Option<Replacement>;

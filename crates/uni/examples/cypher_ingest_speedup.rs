@@ -173,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
     println!("### node CREATE");
     let node_ops = profile_node(&db).await?;
     for (op, rows, ms) in &node_ops {
-        println!("  {:<22} rows={:<4} {:.4} ms", op, rows, ms);
+        println!("  {:<22} rows={:<4?} {:.4?} ms", op, rows, ms);
     }
     println!("\n### edge MATCH/MATCH/CREATE/SET");
     let edge_ops = profile_edge(&db, &endpoint_vids).await?;
@@ -181,15 +181,15 @@ async fn main() -> anyhow::Result<()> {
     let mut set_ms = 0.0;
     let mut saw_vid_lookup = false;
     for (op, rows, ms) in &edge_ops {
-        println!("  {:<22} rows={:<4} {:.4} ms", op, rows, ms);
+        println!("  {:<22} rows={:<4?} {:.4?} ms", op, rows, ms);
         if matches!(
             op.as_str(),
             "GraphScanExec" | "FilterExec" | "ProjectionExec" | "HashJoinExec"
         ) {
-            endpoint_resolution_ms += ms;
+            endpoint_resolution_ms += ms.unwrap_or(0.0);
         }
         if op == "MutationSetExec" {
-            set_ms += ms;
+            set_ms += ms.unwrap_or(0.0);
         }
         if op == "VidLookupJoinExec" {
             saw_vid_lookup = true;
@@ -385,7 +385,7 @@ async fn bench_edge_bulk(db: &Uni, sz: usize, pool: &[u64]) -> anyhow::Result<f6
     Ok(median(wall))
 }
 
-async fn profile_node(db: &Uni) -> anyhow::Result<Vec<(String, usize, f64)>> {
+async fn profile_node(db: &Uni) -> anyhow::Result<Vec<(String, Option<usize>, Option<f64>)>> {
     let tx = db.session().tx().await?;
     let (_r, prof) = tx
         .execute_with(NODE_CYPHER)
@@ -401,7 +401,10 @@ async fn profile_node(db: &Uni) -> anyhow::Result<Vec<(String, usize, f64)>> {
     Ok(out)
 }
 
-async fn profile_edge(db: &Uni, pool: &[u64]) -> anyhow::Result<Vec<(String, usize, f64)>> {
+async fn profile_edge(
+    db: &Uni,
+    pool: &[u64],
+) -> anyhow::Result<Vec<(String, Option<usize>, Option<f64>)>> {
     let tx = db.session().tx().await?;
     let (_r, prof) = tx
         .execute_with(EDGE_CYPHER)

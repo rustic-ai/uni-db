@@ -4,13 +4,14 @@
 
 //! M5f acceptance — host-side dispatch of `TriggerPlugin`s.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use smol_str::SmolStr;
-use uni_db::{DataType, Uni, UniError};
+use uni_db::{DataType, Uni, UniError, Value};
 use uni_plugin::traits::trigger::{
     FireMode, MutationBatch, TriggerContext, TriggerEventMask, TriggerOutcome, TriggerPhase,
     TriggerPlugin, TriggerSubscription,
@@ -667,11 +668,9 @@ async fn update_emits_node_update_and_populates_old_value_before_commit() -> Res
     let old_bytes = old
         .as_ref()
         .expect("BeforeCommit dispatch with a non-empty L0 probe must populate old_value bytes");
-    let parsed: serde_json::Value =
-        serde_json::from_slice(old_bytes).expect("old_value is JSON-serialized Properties");
-    assert!(
-        parsed.is_object(),
-        "old_value should deserialize into a properties map"
+    assert_eq!(
+        uni_common::cypher_value_codec::decode(old_bytes).expect("old_value is an encoded map"),
+        Value::Map(HashMap::from([("x".to_owned(), Value::Int(1))])),
     );
     Ok(())
 }
@@ -721,25 +720,20 @@ async fn update_to_flushed_vertex_emits_node_update() -> Result<()> {
     );
     // M5f.2 acceptance — every UPDATE row must carry a populated
     // `old_value` (the L1 probe now fetches the full property image,
-    // not just the vid). The serialized JSON must round-trip back to
+    // not just the vid). The encoded map must decode to
     // a map containing the pre-tx `x: 1` value (the value before the
     // SET that set `x = 99`).
     for (_, old) in g.iter() {
         let bytes = old
             .as_ref()
             .expect("post-flush UPDATE must populate old_value via L1 pre-image probe");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(bytes).expect("old_value should be JSON-serialized Properties");
-        let obj = parsed
-            .as_object()
-            .expect("old_value should decode to a map");
-        let x = obj
-            .get("x")
-            .expect("pre-image must include the `x` property");
+        let parsed = uni_common::cypher_value_codec::decode(bytes)
+            .expect("old_value should be an encoded map");
+        let x = parsed.entity_property("x");
         // The pre-image must reflect the tx-1 value (1), not the
         // tx-2 mutation (99).
         assert!(
-            x.as_i64() == Some(1) || x.as_str() == Some("1"),
+            x == Value::Int(1),
             "pre-image x should be 1 (pre-tx value), got {x:?}"
         );
     }
@@ -780,7 +774,7 @@ async fn update_pre_image_matches_between_l0_and_flushed_vertex() -> Result<()> 
         let g = records.lock().expect("records mutex");
         assert_eq!(g.len(), 1, "one NODE_UPDATE expected, got {}", g.len());
         let bytes = g[0].1.as_ref().expect("an UPDATE carries a pre-image");
-        Ok(serde_json::from_slice(bytes)?)
+        Ok(uni_common::cypher_value_codec::decode(bytes)?.into())
     }
 
     let unflushed = pre_image(false).await?;
@@ -791,5 +785,107 @@ async fn update_pre_image_matches_between_l0_and_flushed_vertex() -> Result<()> 
         "L0 pre-image reference"
     );
     assert_eq!(flushed, unflushed, "flushed pre-image differs from L0");
+    Ok(())
+}
+
+/// A flushed vertex has its pre-image also when no table of its label holds
+/// it: the label is undeclared, or missing, or new.
+///
+/// Such a vertex was announced as created by its next update, with no old
+/// value, and deleted with none.
+#[tokio::test]
+async fn a_flushed_vertex_outside_a_label_table_has_a_pre_image() -> Result<()> {
+    // The event column counts the kinds; `TriggerEventMask` gives each a bit.
+    const NODE_DELETE_DISC: u8 = 3;
+    let mut wrong = Vec::new();
+    for flush in [false, true] {
+        for (create, write, kind) in [
+            ("(:Free {x: 1})", "SET n.x = 99", NODE_UPDATE_DISC),
+            ("(:Free {x: 1})", "SET n:Other, n.x = 99", NODE_UPDATE_DISC),
+            ("(:Free {x: 1})", "DELETE n", NODE_DELETE_DISC),
+            ("({x: 1})", "SET n.x = 99", NODE_UPDATE_DISC),
+            ("({x: 1})", "DELETE n", NODE_DELETE_DISC),
+            (
+                "(:Free {x: 1})",
+                "REMOVE n:Free SET n:_AuditMe, n.x = 99",
+                NODE_UPDATE_DISC,
+            ),
+        ] {
+            let db = db_with_audit_schema().await?;
+            let (trigger, records) = RecordingTrigger::new(
+                TriggerPhase::AfterCommit,
+                TriggerEventMask::NODE_CREATE
+                    .union(TriggerEventMask::NODE_UPDATE)
+                    .union(TriggerEventMask::NODE_DELETE),
+                None,
+                FireMode::Synchronous,
+                "record-outside-a-label-table",
+            );
+            register_trigger(&db, "test-outside-a-label-table", Arc::new(trigger))?;
+            let tx = db.session().tx().await?;
+            tx.execute(&format!("CREATE {create}")).await?;
+            tx.commit().await?;
+            if flush {
+                db.flush().await?;
+            }
+            records.lock().expect("records mutex").clear();
+            let tx = db.session().tx().await?;
+            tx.execute(&format!("MATCH (n {{x: 1}}) {write}")).await?;
+            tx.commit().await?;
+            let events = std::mem::take(&mut *records.lock().expect("records mutex"));
+            let want = Value::Map(HashMap::from([("x".to_owned(), Value::Int(1))]));
+            let good = !events.is_empty()
+                && events.iter().all(|(k, old)| {
+                    *k == kind
+                        && old.as_ref().is_some_and(|b| {
+                            uni_common::cypher_value_codec::decode(b).is_ok_and(|v| v == want)
+                        })
+                });
+            if !good {
+                wrong.push(format!("{create} {write}, flushed {flush}: {events:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A label a vertex lost and gets back does not make it a new vertex.
+///
+/// The label's table still holds it as deleted.
+#[tokio::test]
+async fn a_vertex_given_a_label_back_has_a_pre_image() -> Result<()> {
+    let db = db_with_audit_schema().await?;
+    let (trigger, records) = RecordingTrigger::new(
+        TriggerPhase::AfterCommit,
+        TriggerEventMask::NODE_CREATE.union(TriggerEventMask::NODE_UPDATE),
+        None,
+        FireMode::Synchronous,
+        "record-label-given-back",
+    );
+    register_trigger(&db, "test-label-given-back", Arc::new(trigger))?;
+    for q in [
+        "CREATE (:_AuditMe {x: 1})",
+        "MATCH (n {x: 1}) REMOVE n:_AuditMe",
+    ] {
+        let tx = db.session().tx().await?;
+        tx.execute(q).await?;
+        tx.commit().await?;
+        db.flush().await?;
+    }
+    records.lock().expect("records mutex").clear();
+    let tx = db.session().tx().await?;
+    tx.execute("MATCH (n {x: 1}) SET n:_AuditMe, n.x = 99")
+        .await?;
+    tx.commit().await?;
+    let events = std::mem::take(&mut *records.lock().expect("records mutex"));
+    let [(kind, Some(old))] = &events[..] else {
+        panic!("one update with an old value, got {events:?}");
+    };
+    assert_eq!(*kind, NODE_UPDATE_DISC);
+    assert_eq!(
+        uni_common::cypher_value_codec::decode(old)?,
+        Value::Map(HashMap::from([("x".to_owned(), Value::Int(1))]))
+    );
     Ok(())
 }

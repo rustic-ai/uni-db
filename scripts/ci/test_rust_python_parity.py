@@ -40,6 +40,20 @@ class ParityGuardTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.guard.main(), 0)
 
+    def test_an_error_mapped_to_the_base_class_is_refused(self):
+        # An explicit arm to the bare `UniError` passes the exhaustive-match
+        # lint; this guard is what refuses it, and it takes no allowlist.
+        self.guard.EXCEPTIONS_RS = self.changed(
+            self.guard.EXCEPTIONS_RS,
+            "ForkWritesNotYetSupported => UniForkWritesNotYetSupportedError::new_err(msg),",
+            "ForkWritesNotYetSupported => UniError::new_err(msg),",
+        )
+        self.rejects("ForkWritesNotYetSupported")
+
+    def test_the_error_allowlist_must_stay_empty(self):
+        self.guard.ERROR_NO_DEDICATED_EXCEPTION["ForkWritesNotYetSupported"] = "a reason"
+        self.rejects("ERROR_NO_DEDICATED_EXCEPTION must stay empty")
+
     def test_new_session_method_is_not_silently_ignored(self):
         source = Path(self.temporary.name) / "session.rs"
         source.write_text("impl Session {\n    pub fn audit_new_method(&self) {}\n}\n")

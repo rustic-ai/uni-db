@@ -27,8 +27,11 @@ Choose Rhai when you want to:
 The sandbox is a property of the language: Rhai has **no built-in I/O**. Every
 effectful operation comes from a host-registered function, and registering one
 is opt-in. The loader registers a capability-gated host function (for example
-`uni_fs_read`) on a plugin's engine **only when** the matching capability is in
-that plugin's effective grant set. A plugin without `Capability::Filesystem`
+`uni_fs_read`) on a plugin's engine **only when** the host granted the matching
+capability. Host-function registration follows the host's grant set, not the
+manifest: a Rhai manifest derives its declared capabilities from its entry
+kinds alone (scalar, aggregate, procedure, algorithm), and that intersection
+gates only which surfaces may register. A plugin without `Capability::Filesystem`
 cannot call the filesystem host fn — Rhai raises a "function not found" error at
 parse-resolution time. This *import-absence* posture makes Rhai the
 untrusted-script counterpart to the trusted, in-process [PyO3 loader](pyo3.md).
@@ -36,7 +39,7 @@ untrusted-script counterpart to the trusted, in-process [PyO3 loader](pyo3.md).
 This contrasts with [WASM components](wasm-components.md): Rhai trades the strong
 process/memory isolation of WASM for zero build friction and a smaller surface,
 relying on the language's lack of ambient I/O plus first-class engine resource
-limits (max operations, call depth, string/array/map sizes).
+limits (time, operations, call depth, string/array/map sizes).
 
 ## Authoring
 
@@ -82,7 +85,8 @@ How the script declares its surface:
   every registered name (the scalar above registers as
   `ai.dragonscale.geo.haversine`).
 - **`determinism`** (for example `"pure"`) flags whether the function is
-  side-effect-free, which the host carries onto the registered signature.
+  side-effect-free, which the host carries onto the registered signature. It is
+  `"pure"`, `"session"` or `"nondeterministic"`; anything else is refused.
 - **`scalar_fns`** lists scalar entries. Each entry gives the function `name`
   (matching a `fn` in the script), the argument type names, and the `returns`
   type. The loader maps these type names to the registered Arrow signature.
@@ -90,7 +94,21 @@ How the script declares its surface:
 Aggregates and procedures are declared the same way through `aggregate_fns` and
 `procedures` arrays. Aggregate entries add a `state` field; procedure entries
 declare `yields` columns and a `mode` (`read` / `write` / `schema` / `dbms`).
+A row that leaves a yield out returns `NULL` for it; a row that leaves one out and
+carries a key no yield declares is an error, since that is a misspelled yield.
 Each entry's function name must resolve to a `fn` defined in the same script.
+A manifest key the loader does not know is refused, not ignored.
+
+`null_handling` says what a null argument does, on any entry:
+
+| Entry | `"propagate"` | `"user_handled"` | Default |
+|---|---|---|---|
+| scalar | the result is null; the function is not called | called with `()` | `"propagate"` |
+| aggregate | the row is skipped | accumulated with `()` | `"propagate"` |
+| procedure | the call yields no rows | called with `()` | `"user_handled"` |
+
+An aggregate declared with `args: []` has its `${name}_accumulate(state)` called
+once per row of the group, with the state alone.
 
 ## Loading
 
@@ -166,6 +184,63 @@ Rhai-backed functions match the native implementation closely: the cross-loader
 parity test confirms the `haversine` scalar agrees with the native computation
 to **within 4 ULP** on the canonical inputs (Rhai uses its own math package, so
 trig functions differ by at most a few ULP).
+
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
+
+## Operation budget and other limits
+
+A script function may use 10,000,000 operations per call and a call may take 30
+seconds. A function that goes over fails its statement with
+`UniError::PluginLimitExceeded` (`UniPluginLimitError` in Python). The host raises
+or lowers the budget of one plugin on its load:
+
+=== "Python"
+
+    ```python
+    outcome = db.load_rhai_plugin(
+        script,
+        grants=["Algorithm", "GraphCompute", "HostQuery"],
+        limits={"fuel_per_call": 200_000_000, "call_timeout": 60.0},
+    )
+    assert outcome["limits"]["fuel_per_call"] == 200_000_000
+    ```
+
+=== "Rust"
+
+    ```rust
+    let caps = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::FuelPerCall(200_000_000),
+        Capability::WallClockMillisPerCall(60_000),
+    ]);
+    db.load_rhai_plugin(&loader, script, &caps)?;
+    ```
+
+`AsyncUni.load_rhai_plugin` takes the same arguments. The grant `"FuelPerCall"`
+without a number stands for the default budget. `plugin_limits` in the database
+config is the ceiling of every load.
+
+A script may lower its own limits, never raise them:
+
+```rhai
+fn uni_manifest() {
+    #{
+        id: "ai.example.ledger",
+        version: "0.1.0",
+        scalar_fns: [#{ name: "total", args: ["int"], returns: "int" }],
+        limits: #{ call_timeout_ms: 500, fuel_per_call: 100000 },
+    }
+}
+```
+
+The keys are `call_timeout_ms`, `fuel_per_call`, `max_memory_bytes`,
+`max_output_bytes`, `max_call_depth` and `max_concurrent_calls`. See
+[Quotas](../trust-and-capabilities.md#quotas) for what each bounds.
 
 ## Scope & limitations
 

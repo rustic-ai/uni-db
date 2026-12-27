@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::backend::table_names::StoredNames;
 use crate::backend::types::{FilterExpr, Scalar};
+use crate::storage::read_cut::ReadCut;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
 use arrow_array::{Array, RecordBatch, StringArray, UInt64Array};
@@ -22,6 +24,7 @@ fn uid_to_hex(uid: &UniId) -> String {
 }
 
 pub struct UidIndex {
+    label: String,
     uri: String,
     /// The store's read cut: lookups read the version it publishes, writes
     /// record theirs.
@@ -30,20 +33,23 @@ pub struct UidIndex {
 
 impl UidIndex {
     pub fn new(base_uri: &str, label: &str) -> Self {
-        let uri = format!("{}/indexes/uni_id_to_vid/{}/index.lance", base_uri, label);
         Self {
-            uri,
+            label: label.to_owned(),
+            uri: Self::uri(base_uri, label, &StoredNames::default()),
             cut: crate::storage::index_datasets::DatasetCut::none(),
         }
     }
 
+    fn uri(base_uri: &str, label: &str, names: &StoredNames) -> String {
+        let path = names.uid_index(label);
+        format!("{base_uri}/{}", crate::location::uri_path(base_uri, &path))
+    }
+
     /// The index under `base_uri`'s read cut `cut`.
     #[must_use]
-    pub fn with_read_cut(
-        mut self,
-        base_uri: &str,
-        cut: std::sync::Arc<crate::storage::read_cut::ReadCut>,
-    ) -> Self {
+    pub fn with_read_cut(mut self, base_uri: &str, cut: Arc<ReadCut>) -> Self {
+        let names = ReadCut::stored_names(Some(&cut));
+        self.uri = Self::uri(base_uri, &self.label, &names);
         self.cut =
             crate::storage::index_datasets::DatasetCut::new(Some(cut), base_uri, &self.uri, true);
         self
@@ -167,9 +173,12 @@ impl UidIndex {
     /// or already migrated. The BTree `_uid_hex` index is recreated by the
     /// `ensure_uid_hex_index` call that follows the append in the write path.
     async fn migrate_schema_if_legacy(&self) -> Result<()> {
-        let ds = match crate::backend::lance_directory::open_dataset_uri(&self.uri).await {
+        let opened = crate::backend::lance_directory::open_dataset_uri(&self.uri).await;
+        let ds = match opened.map_err(anyhow::Error::from) {
             Ok(ds) => ds,
-            Err(_) => return Ok(()), // doesn't exist yet — created fresh with the new schema
+            // Doesn't exist yet: created fresh with the new schema.
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(()),
+            Err(e) => return Err(e),
         };
         if ds.schema().field("_version").is_some() {
             return Ok(()); // already migrated
@@ -379,6 +388,51 @@ impl UidIndex {
         Ok(rows)
     }
 
+    /// Every `(uid, vid)` pair the index holds, at any version.
+    ///
+    /// A full scan of the index, for the one-time registration of stored
+    /// vertices it lacks (`StorageManager::register_missing_uids`). A missing
+    /// dataset holds no pair; a scan failure propagates.
+    ///
+    /// # Errors
+    ///
+    /// Opening (other than a missing dataset) or scanning the index failed.
+    pub async fn registered_pairs(&self) -> Result<std::collections::HashSet<(UniId, Vid)>> {
+        use arrow_array::FixedSizeBinaryArray;
+        let ds = match self.open().await {
+            Ok(ds) => ds,
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut scanner = ds.scan();
+        scanner.project(&["_uid", "_vid"])?;
+        let mut stream = scanner.try_into_stream().await?;
+        let mut pairs = std::collections::HashSet::new();
+        while let Some(batch) = stream.try_next().await? {
+            let uids = batch
+                .column_by_name("_uid")
+                .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+                .ok_or(anyhow!("UID index has no FixedSizeBinary `_uid` column"))?;
+            let vids = batch
+                .column_by_name("_vid")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or(anyhow!("UID index has no UInt64 `_vid` column"))?;
+            for i in 0..batch.num_rows() {
+                if uids.is_null(i) || vids.is_null(i) {
+                    continue;
+                }
+                let bytes: [u8; 32] = uids
+                    .value(i)
+                    .try_into()
+                    .map_err(|_| anyhow!("UID index `_uid` is not 32 bytes"))?;
+                pairs.insert((UniId::from_bytes(bytes), Vid::new(vids.value(i))));
+            }
+        }
+        Ok(pairs)
+    }
+
     /// The single best vid per UID: highest `_version` wins.
     ///
     /// A missing index dataset resolves to "nothing registered" rather than an
@@ -417,19 +471,30 @@ impl UidIndex {
     /// to one, which loses the fork-vs-primary disambiguation that fork diff and
     /// promote need — they must test each candidate against primary's view.
     ///
-    /// Unlike [`Self::resolve_uids`], a missing index dataset is an error here:
-    /// the caller treats it as "cannot answer" and falls back, rather than
-    /// silently concluding that no vids are registered.
-    pub async fn resolve_all_vids(&self, uids: &[UniId]) -> Result<HashMap<UniId, Vec<Vid>>> {
+    /// `None` when there is no index dataset: it says nothing about the label's
+    /// rows, so the caller must look them up another way rather than conclude
+    /// that no vid is registered.
+    ///
+    /// # Errors
+    ///
+    /// When the index exists and cannot be read.
+    pub async fn resolve_all_vids(
+        &self,
+        uids: &[UniId],
+    ) -> Result<Option<HashMap<UniId, Vec<Vid>>>> {
         if uids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Some(HashMap::new()));
         }
-        let ds = self.open().await?;
+        let ds = match self.open().await {
+            Ok(ds) => ds,
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let mut out: HashMap<UniId, Vec<Vid>> = HashMap::new();
         for (uid, vid, _) in Self::scan_uid_rows(&ds, uids).await? {
             out.entry(uid).or_default().push(vid);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

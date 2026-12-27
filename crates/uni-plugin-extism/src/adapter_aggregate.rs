@@ -31,10 +31,12 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::scalar::ScalarValue;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::aggregate::{AggSignature, AggregatePluginFn, PluginAccumulator};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{call_guest, extism_err_to_fn_err, sanitize_qname};
 use crate::ipc::{decode_batch, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -65,6 +67,7 @@ pub(crate) fn agg_evaluate_export_name(qname: &QName) -> String {
 /// `AggregatePluginFn` adapter wrapping an Extism plugin pool.
 pub struct ExtismAggregateFn {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     sig: AggSignature,
     new_export: String,
@@ -95,6 +98,7 @@ impl ExtismAggregateFn {
         let merge_export = agg_merge_export_name(&qname);
         let evaluate_export = agg_evaluate_export_name(&qname);
         Self {
+            limits: GuestLimits::defaults(GuestRuntime::Extism, qname.to_string()),
             pool,
             qname,
             sig,
@@ -105,20 +109,16 @@ impl ExtismAggregateFn {
         }
     }
 
+    /// Holds the calls of this adapter to `limits`, instead of the defaults of
+    /// Extism plugins.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Arc<GuestLimits>) -> Self {
+        self.limits = limits;
+        self
+    }
+
     fn call_new(&self) -> Result<Vec<u8>, FnError> {
-        let mut leased = acquire(&self.pool)?;
-        let bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.new_export, &[])
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.new_export),
-                )
-            })?
-            .to_vec();
-        drop(leased);
-        Ok(bytes)
+        call_guest(&self.pool, &self.limits, &self.new_export, &[])
     }
 }
 
@@ -141,6 +141,7 @@ impl AggregatePluginFn for ExtismAggregateFn {
             state,
             init_err,
             pool: Arc::clone(&self.pool),
+            limits: Arc::clone(&self.limits),
             update_export: self.update_export.clone(),
             merge_export: self.merge_export.clone(),
             evaluate_export: self.evaluate_export.clone(),
@@ -155,6 +156,7 @@ struct ExtismAggregateAccumulator {
     state: Vec<u8>,
     init_err: Option<FnError>,
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     update_export: String,
     merge_export: String,
     evaluate_export: String,
@@ -165,10 +167,10 @@ struct ExtismAggregateAccumulator {
 impl ExtismAggregateAccumulator {
     fn surface_init_err(&self) -> Result<(), FnError> {
         if let Some(e) = &self.init_err {
-            return Err(FnError::new(
-                e.code,
-                format!("aggregate init failed: {}", e.message),
-            ));
+            // Cloned, so that the error it reports stays its cause.
+            let mut err = e.clone();
+            err.message = format!("aggregate init failed: {}", e.message);
+            return Err(err);
         }
         Ok(())
     }
@@ -186,27 +188,22 @@ impl ExtismAggregateAccumulator {
         }
         let buf = build_envelope(&self.state, &ipc);
 
-        let mut leased = acquire(&self.pool)?;
-        let out: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(export, &buf)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{export}` failed: {e}"),
-                )
-            })?
-            .to_vec();
-        drop(leased);
-        Ok(out)
+        call_guest(&self.pool, &self.limits, export, &buf)
     }
 }
 
 impl PluginAccumulator for ExtismAggregateAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<(), FnError> {
+        let rows = values.first().map_or(0, |a| a.len());
+        self.update_rows(values, rows)
+    }
+
+    fn update_rows(&mut self, values: &[ArrayRef], rows: usize) -> Result<(), FnError> {
         self.surface_init_err()?;
-        let batch =
-            RecordBatch::try_new(Arc::clone(&self.args_schema), values.to_vec()).map_err(|e| {
+        // With an explicit row count: a zero-argument aggregate's batch has
+        // no columns, and the guest counts its rows from the batch.
+        let batch = record_batch_with_rows(Arc::clone(&self.args_schema), values.to_vec(), rows)
+            .map_err(|e| {
                 FnError::new(
                     FnError::CODE_TYPE_COERCION,
                     format!("update_batch: RecordBatch assembly: {e}"),
@@ -251,18 +248,7 @@ impl PluginAccumulator for ExtismAggregateAccumulator {
 
     fn evaluate(&self) -> Result<ScalarValue, FnError> {
         self.surface_init_err()?;
-        let mut leased = acquire(&self.pool)?;
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.evaluate_export, &self.state)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.evaluate_export),
-                )
-            })?
-            .to_vec();
-        drop(leased);
+        let out_bytes = call_guest(&self.pool, &self.limits, &self.evaluate_export, &self.state)?;
 
         let batch = decode_batch(&out_bytes)
             .map_err(extism_err_to_fn_err)?

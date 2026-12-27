@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use uni_plugin::limits::StopCheck;
 use uni_plugin::{CapabilitySet, HttpEgress};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -35,11 +36,85 @@ pub struct HostState {
     pub wasi: WasiCtx,
     /// WASI resource table.
     pub table: ResourceTable,
-    /// Store resource limits (linear-memory cap). Lives here because
-    /// `Store::limiter` borrows the limiter out of the store data.
-    /// Defaults to unlimited; the loader installs the effective cap via
-    /// `apply_resource_limits`.
-    pub limits: wasmtime::StoreLimits,
+    /// Counts the instance's memory. Lives here because `Store::limiter`
+    /// borrows the limiter out of the store data. Unlimited until the loader
+    /// installs the cap via `apply_resource_limits`.
+    pub memory: MemoryMeter,
+    /// When the guest must be interrupted, asked at every tick of the engine's
+    /// epoch. The loader sets it before any guest code runs.
+    pub stop: Option<StopCheck>,
+}
+
+/// Memory of one instance: every linear memory and table of every module in
+/// the component, together.
+#[derive(Debug)]
+pub struct MemoryMeter {
+    limit: usize,
+    used: usize,
+    refused: bool,
+}
+
+/// Bytes counted for one table element, a pointer-sized reference with its tag.
+const TABLE_ELEMENT_BYTES: usize = 16;
+
+impl MemoryMeter {
+    /// A meter that refuses to grow past `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            refused: false,
+        }
+    }
+
+    /// Whether the guest was refused memory at least once.
+    ///
+    /// A guest learns that its allocation failed and usually traps on it, which
+    /// by itself looks like a fault of the guest.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    fn grow(&mut self, bytes: usize) -> bool {
+        let wanted = self.used.saturating_add(bytes);
+        let fits = wanted <= self.limit;
+        if fits {
+            self.used = wanted;
+        } else {
+            self.refused = true;
+        }
+        fits
+    }
+}
+
+impl wasmtime::ResourceLimiter for MemoryMeter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Past the maximum the module itself declares, the growth fails anyway.
+        if maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        Ok(self.grow(desired.saturating_sub(current)))
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        let elements = desired.saturating_sub(current);
+        Ok(self.grow(elements.saturating_mul(TABLE_ELEMENT_BYTES)))
+    }
 }
 
 impl HostState {
@@ -56,7 +131,8 @@ impl HostState {
             graph: None,
             wasi,
             table: ResourceTable::new(),
-            limits: wasmtime::StoreLimits::default(),
+            memory: MemoryMeter::new(usize::MAX),
+            stop: None,
         }
     }
 

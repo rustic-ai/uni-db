@@ -4,8 +4,8 @@
 //! uni.algo.astar procedure implementation.
 
 use crate::algo::ProjectionBuilder;
-use crate::algo::algorithms::{AStar, AStarConfig, Algorithm};
-use crate::algo::procedure_template::{arg_str, err_stream, parse_vid_arg};
+use crate::algo::algorithms::{AStar, AStarConfig};
+use crate::algo::procedure_template::{arg_str, err_stream, parse_vid_arg, run_blocking};
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -48,7 +48,7 @@ impl AlgoProcedure for AStarProcedure {
         args: Vec<Value>,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
         let signature = self.signature();
-        let args = match signature.validate_args(args) {
+        let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return err_stream(e),
         };
@@ -71,11 +71,11 @@ impl AlgoProcedure for AStarProcedure {
         let stream = async_stream::try_stream! {
             let schema = ctx.storage.schema_manager().schema();
 
-            if !schema.edge_types.contains_key(&edge_type) {
-                Err(anyhow::anyhow!("Edge type '{}' not found", edge_type))?;
+            if schema.resolve_edge_type(&edge_type).is_none() {
+                Err(anyhow::anyhow!("Edge type '{edge_type}' not found{}", schema.edge_type_hint(&edge_type)))?;
             }
 
-            let edge_meta = schema.edge_types.get(&edge_type).unwrap();
+            let edge_meta = schema.resolve_edge_type(&edge_type).unwrap();
             let mut labels = edge_meta.src_labels.clone();
             labels.extend(edge_meta.dst_labels.clone());
             labels.sort();
@@ -116,9 +116,7 @@ impl AlgoProcedure for AStarProcedure {
                 heuristic,
             };
 
-            let result = tokio::task::spawn_blocking(move || {
-                AStar::run(&projection, config)
-            }).await?;
+            let result = run_blocking::<AStar>(projection, config).await??;
 
             if let (Some(path), Some(cost)) = (result.path, result.distance) {
                 let path_json: Vec<Value> = path.into_iter().map(|v| json!(v.as_u64())).collect();

@@ -8,7 +8,7 @@
 //!
 //! 1. `MATCH ()-[r:A|B]->()` — relationship type disjunction. openCypher
 //!    standard since pre-1.0; in GQL.
-//! 2. `MATCH (n:A|B)` — node label disjunction. Neo4j 5+ "label
+//! 2. `MATCH (n:A|B)` — node label disjunction. "Label
 //!    expression" syntax; GQL-aligned.
 //! 3. `MATCH (n) WHERE n:A OR n:B` — predicate form. Standard since
 //!    openCypher 1.x. The portable cross-engine fallback.
@@ -127,7 +127,7 @@ async fn q2_node_label_disjunction_executes() {
     );
 }
 
-/// Pipe-after-colon edge case: `(n:A|:B)` is the form Neo4j accepts as
+/// Pipe-after-colon edge case: `(n:A|:B)` is the legacy form accepted as
 /// equivalent to `(n:A|B)`. The relationship-type rule has accepted the
 /// optional colon since before this issue; the node-label rule needs to
 /// match for syntactic uniformity.
@@ -408,7 +408,7 @@ async fn q7_node_label_disjunction_heterogeneous_with_common_property() {
 }
 
 /// Q8: heterogeneous-schema predicate form. `WHERE n:DestA OR n:DestB`
-/// goes through the *separate* `replace_scan_all_with_label_union`
+/// goes through the *separate* `place`
 /// rewrite, so the heterogeneous fallback has to fire there too.
 #[tokio::test]
 async fn q8_where_label_disjunction_heterogeneous_no_panic() {

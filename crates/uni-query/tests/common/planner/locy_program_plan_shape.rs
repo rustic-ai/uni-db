@@ -18,7 +18,6 @@
 
 // Rust guideline compliant
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
@@ -61,8 +60,8 @@ async fn planner(path: &std::path::Path) -> (HybridPhysicalPlanner, u16) {
             storage,
             l0,
             property_manager,
-            schema,
-            HashMap::new(),
+            Arc::new(uni_query::PlannerEnv::detached(schema)),
+            uni_common::Params::new(),
         ),
         label_id,
     )
@@ -93,7 +92,6 @@ async fn a_locy_program_node_plans_the_locy_program_operator() {
         top_k_proofs: 0,
         semiring_kind: uni_locy::SemiringKind::default(),
         classifier_registry: Arc::new(Default::default()),
-        classifier_cache: None,
         classifier_provenance_store: None,
     };
 

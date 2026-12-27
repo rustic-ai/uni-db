@@ -42,6 +42,7 @@ async fn when_compiling_locy_program(world: &mut LocyWorld, step: &cucumber::ghe
                 },
                 &oracle,
                 &direction,
+                &|name: &str| uni_query::is_plugin_aggregate(Some(&plugins), name),
             )
             .map_err(|e| UniError::Query {
                 message: format!("LocyCompileError: {e}"),

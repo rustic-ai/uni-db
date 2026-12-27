@@ -3,6 +3,7 @@
 
 use crate::runtime::counters::QueryCounters;
 use crate::runtime::l0::L0Buffer;
+use crate::runtime::l0_manager::{L0Chain, PendingBuffers};
 use crate::storage::bulk_gate::RowVisibility;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ pub struct QueryContext {
     pub transaction_l0: Option<Arc<RwLock<L0Buffer>>>,
     /// L0 buffers currently being flushed to L1.
     /// These remain visible to reads until flush completes successfully.
-    pub pending_flush_l0s: Vec<Arc<RwLock<L0Buffer>>>,
+    pub pending_flush_l0s: PendingBuffers,
     pub deadline: Option<Instant>,
     /// Cooperative cancellation token. Checked alongside the deadline in
     /// `check_timeout()`.
@@ -44,7 +45,7 @@ impl QueryContext {
         Self {
             l0,
             transaction_l0: None,
-            pending_flush_l0s: Vec::new(),
+            pending_flush_l0s: PendingBuffers::default(),
             deadline: None,
             cancellation_token: None,
             counters: None,
@@ -59,7 +60,7 @@ impl QueryContext {
         Self {
             l0,
             transaction_l0,
-            pending_flush_l0s: Vec::new(),
+            pending_flush_l0s: PendingBuffers::default(),
             deadline: None,
             cancellation_token: None,
             counters: None,
@@ -70,7 +71,7 @@ impl QueryContext {
     pub fn new_with_pending(
         l0: Arc<RwLock<L0Buffer>>,
         transaction_l0: Option<Arc<RwLock<L0Buffer>>>,
-        pending_flush_l0s: Vec<Arc<RwLock<L0Buffer>>>,
+        pending_flush_l0s: PendingBuffers,
     ) -> Self {
         Self {
             l0,
@@ -81,6 +82,16 @@ impl QueryContext {
             counters: None,
             l1_visibility: None,
         }
+    }
+
+    /// The buffers this context reads, in their order of precedence.
+    #[must_use]
+    pub fn l0_chain(&self) -> L0Chain {
+        L0Chain::new(
+            self.transaction_l0.clone(),
+            Arc::clone(&self.l0),
+            self.pending_flush_l0s.clone(),
+        )
     }
 
     pub fn set_deadline(&mut self, deadline: Instant) {

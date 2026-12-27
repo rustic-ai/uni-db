@@ -87,7 +87,8 @@ impl BuiltinPlugin {
             depends_on: vec![],
             capabilities: Self::declared_capabilities(),
             determinism: Determinism::Pure,
-            side_effects: SideEffects::ReadOnly,
+            // `uni.periodic.*` registers write-mode procedures.
+            side_effects: SideEffects::Writes,
             scope: Scope::Instance,
             hash: None,
             signature: None,
@@ -147,14 +148,16 @@ impl Plugin for BuiltinPlugin {
         locy_aggregates::register_into(r)?;
         procedures::register_into(r)?;
         crdts::register_into(r)?;
-        collations::register_into(r)?;
         hooks::register_into(r)?;
-        logical_types::register_into(r)?;
-        index_vector::register_into(r)?;
         triggers::register_into(r)?;
         auth::register_into(r)?;
         extras::register_into(r)?;
-        optimizer::register_into(r)?;
+        // Not registered, because the engine consults none of these
+        // surfaces and the registrar refuses them: the collations
+        // (`collations`), logical types (`logical_types`), the reference
+        // exact-KNN index kind (`index_vector`) and the pushdown-negotiation
+        // optimizer rule (`optimizer`, a DataFusion logical rule). Their
+        // types stay public for direct use.
         // NOTE: `algorithms::register_into(r)?;` is intentionally NOT
         // called here. Algorithm qnames live in the `uni` namespace
         // (e.g. `uni.algo.pageRank`) so they cannot be registered by

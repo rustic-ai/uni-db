@@ -143,7 +143,18 @@ impl Crdt {
         let merged = lhs
             .persist()
             .map_err(|e| CrdtError::Serialization(format!("{kind:?} persist: {e}")))?;
-        *self = Crdt::from_msgpack(&merged)?;
+        // The provider's output goes through the one decoder (so it is
+        // validated) and must be the variant it was given: a provider that
+        // answers an ORSet merge with a GCounter would otherwise replace the
+        // stored type silently.
+        let merged = crate::decode(merged.as_slice())?.into_inner();
+        if std::mem::discriminant(&merged) != std::mem::discriminant(self) {
+            return Err(CrdtError::TypeMismatch(
+                self.type_name().to_owned(),
+                merged.type_name().to_owned(),
+            ));
+        }
+        *self = merged;
         Ok(())
     }
 }

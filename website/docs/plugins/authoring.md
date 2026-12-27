@@ -16,8 +16,8 @@ We show the two WASM paths side by side — the **Component Model** (WASM-CM)
 and **Extism** — because they are the production sandboxed loaders. If you
 want the in-process scripting loaders instead, the same surface and manifest
 concepts apply; jump to [Rhai](loaders/rhai.md) or [PyO3](loaders/pyo3.md)
-once you've read this page. To author the Rust-only surfaces — optimizer rules,
-index kinds, label storage, CRDTs, hooks, triggers, and more — see
+once you've read this page. To author the Rust-only surfaces — physical optimizer
+rules, label storage, CRDTs, hooks, triggers, and more — see
 [Authoring native (Rust) plugins](authoring-rust.md).
 
 The worked sources for this guide live in the repository:
@@ -51,7 +51,7 @@ carry. When you're choosing, the rule of thumb is:
   has side effects → **procedure**.
 
 The full catalogue of surfaces the framework defines (label storage,
-index kinds, CRDTs, hooks, algorithms, and more) — including which are
+CRDTs, hooks, algorithms, and more) — including which are
 reachable from native Rust plugins only — is on the
 [Concepts](concepts.md) page. This guide builds a scalar; the manifest and
 build mechanics are the same for the other two.
@@ -135,7 +135,70 @@ The signature is in Arrow terms: four `float64` arguments
 (`lat1, lon1, lat2, lon2`), one `float64` return. `volatility: "immutable"`
 is the planner-side echo of `determinism: "pure"`, and
 `null_handling: "propagate"` means a null in any argument yields a null
-result without the plugin being called.
+result without the plugin being called. `"user_handled"` passes the null on.
+
+### The call contract
+
+What an entry declares is what the engine does, in every loader:
+
+- **Number of arguments.** A call with too few or too many is refused before the
+  statement runs, also by `EXPLAIN`, with
+  `SyntaxError: InvalidNumberOfArguments` and the signature. A trailing variadic
+  argument takes any number. An omitted procedure argument takes its declared
+  default.
+- **Null arguments.** Under `"propagate"` a function answers null for the row, an
+  aggregate skips it and a procedure yields no rows; none of them is called. This
+  is the default for functions and aggregates, `"user_handled"` for procedures.
+- **Partial state of an aggregate.** One declared with `supports_partial = false`,
+  as every `uni.plugin.declareAggregate` is, cannot be spilled to disk. A query
+  whose groups pass `max_query_memory` fails with `MemoryLimitExceeded`
+  (`UniMemoryLimitExceededError` in Python), which names the aggregate.
+- **Outputs.** A yield the query reads must come back under its declared name and
+  in its declared type. A result without that column is an error, never null. A Rhai
+  or Python procedure returns rows instead: a row that only leaves a yield out has null
+  there, and one that also has an undeclared key is an error.
+- **Determinism and volatility.** An unknown name is refused when the plugin is
+  loaded. The planner folds or reuses a call only as the declaration allows.
+
+Every value that crosses into or out of a plugin follows one conversion
+contract, on every surface (scalar function, aggregate, window function,
+procedure, Locy predicate and generator, a function or aggregate declared
+from Cypher) and for every loader (Rust, WASM, Extism, Python, Rhai):
+
+- **Arguments** reach the plugin in the Arrow type each declares, wherever
+  it is called (a query, a trigger predicate, a procedure argument, a Locy
+  rule). A value of another type is converted when the declared type holds it
+  exactly: any integer or float width to a declared numeric type (an `Int32`
+  property or the `UInt8` trigger column `event_kind` to `int64`, an integer
+  literal to `float64`, an integral `2.0` to `int64`), any string type to
+  `utf8`, a NULL, and a schemaless property value (decoded from its stored
+  form). `CALL p.echo(2)` on a procedure declaring `float64` receives `2.0`.
+- **Results** (a function's value, an aggregate's final value, a window
+  function's column, a procedure's yield columns, a generator's outputs, a
+  declared function's body value) reach the query in the type the plugin
+  declares for them, under the same rule: an `Int32` column under a declared
+  `int64` result is widened, an integral `5.0` converted.
+- A value the declared type cannot hold exactly (`2.5` or `3000000000` where
+  `int32` is declared, an integer above 2^53 where `float64` is) is a
+  `TypeError`: `InvalidArgumentValue` for an argument, `InvalidReturnValue`
+  for a result, naming the function, the position and the value. Nothing is
+  truncated, rounded, stringified or turned into NULL: a function declared
+  `int` whose body computes `5 / 2.0` fails instead of returning `2`.
+- A type that never converts (a string where `int64` is declared, a number
+  where `utf8` is, a list where `float64` is) is `InvalidArgumentType` /
+  `InvalidReturnType`. For arguments it is refused when the query is planned,
+  wherever the argument types are known then (a function, aggregate, window
+  function or predicate argument, a literal procedure argument), and when the
+  value arrives otherwise.
+
+Declare `CypherValue` for an argument that takes any value as it arrives, or
+a result whose type varies. A native plugin receives and returns such a value
+as a `LargeBinary` cell in the CypherValue codec: read it with
+`uni_common::cypher_value_codec::decode` and write it with `encode`. A cell that
+does not decode is an error. A column of raw bytes is `Binary`, or a
+`LargeBinary` field with the metadata `uni_raw_bytes = true`. A result declared
+`UInt64` is a number; one above 9223372036854775807, which no Cypher integer
+holds, is an `InvalidReturnValue` error. Declare `Float64` or `Utf8` for those.
 
 ### Declared vs granted: effective capabilities
 
@@ -152,7 +215,8 @@ is rejected. So loading `geo.haversine` requires the host to grant
 `ScalarFn` (the `grants` / capability-set argument to the loader — see
 [Load & invoke](#load-invoke)). Anything the plugin asks for but the host
 withholds simply isn't in the effective set, and the corresponding host
-imports are never linked in. The full grant model — patterns, attenuation,
+imports are never linked in. A grant name that is not a grantable capability
+(a typo such as `Netwrok`) is refused by the loader, not dropped. The full grant model — patterns, attenuation,
 and the trust pipeline — is covered in
 [Trust & Capabilities](trust-and-capabilities.md).
 
@@ -230,13 +294,13 @@ across both example crates — only the *export plumbing* differs.
         fn invoke_scalar(qname: String, ipc_bytes: Vec<u8>) -> Result<Vec<u8>, FnError> {
             if qname != "ai.example.geo.haversine" {
                 return Err(FnError {
-                    code: 1,
+                    code: 0x100,
                     message: format!("unknown qname: {qname}"),
                     retryable: false,
                 });
             }
             compute_and_encode(&ipc_bytes).map_err(|e| FnError {
-                code: 2,
+                code: 0x101,
                 message: e,
                 retryable: false,
             })
@@ -250,8 +314,10 @@ across both example crates — only the *export plumbing* differs.
     the output IPC bytes or a typed `fn-error`. The `qname` argument lets one
     plugin serve several scalars from a single export by dispatching on it.
     `FnError` is the WIT-generated error type; framework error codes occupy
-    `0..=0xFF`, so use codes above that for your own. Full source:
-    `examples/example-wasm-geo/src/lib.rs`.
+    `0..=0xFF` (`0x01` is the framework's unknown-function code, `0x02` its
+    type-coercion code), so use `0x100` and above for your own. Full source:
+    `examples/example-wasm-geo/src/lib.rs` (the example crate still returns the
+    reserved codes `1` and `2`; the snippet above uses plugin-range codes).
 
 === "Extism"
 
@@ -289,21 +355,24 @@ across both example crates — only the *export plumbing* differs.
     ```rust
     #[plugin_fn]
     pub fn invoke_ai_example_geo_haversine(input: Vec<u8>) -> FnResult<Vec<u8>> {
-        let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+        let batch = decode_input(&input).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         let out_batch =
-            compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+            compute_haversine_batch(&batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         let out_bytes =
-            encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 2))?;
+            encode_output(&out_batch).map_err(|e| WithReturnCode::new(Error::msg(e), 0x100))?;
         Ok(out_bytes)
     }
     ```
 
     `WithReturnCode` attaches the plugin-defined error code to the host
-    boundary, the Extism analogue of the Component Model's `FnError.code`.
+    boundary, the Extism analogue of the Component Model's `FnError.code`: a
+    plugin code (`0x100` and above) becomes the caller's `FnError.code`, and a
+    reserved one, a trap or a fuel or time limit becomes
+    `FnError::CODE_GUEST_FAILED` (`0x06`).
     Full source: `examples/example-extism-geo/src/lib.rs`.
 
 Both example crates trim Arrow to just the IPC feature
-(`arrow = { version = "57", default-features = false, features = ["ipc"] }`)
+(`arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }`)
 so the wasm stays small — the default features pull in chrono / csv / json,
 none of which a scalar needs.
 
@@ -333,9 +402,9 @@ only in target triple.
 
     [dependencies]
     wit-bindgen = "0.51"
-    arrow = { version = "57", default-features = false, features = ["ipc"] }
-    arrow-array = "57"
-    arrow-schema = "57"
+    arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+    arrow-array = "58.4.1"
+    arrow-schema = "58.4.1"
 
     [profile.release]
     opt-level = "s"
@@ -369,9 +438,9 @@ only in target triple.
     [dependencies]
     extism-pdk = "1"
     serde_json = "1"
-    arrow = { version = "57", default-features = false, features = ["ipc"] }
-    arrow-array = "57"
-    arrow-schema = "57"
+    arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+    arrow-array = "58.4.1"
+    arrow-schema = "58.4.1"
 
     [profile.release]
     opt-level = "s"
@@ -425,7 +494,16 @@ session on that handle.
 === "Rust host API"
 
     The Rust path takes an explicit loader and capability set — this is
-    exactly what the Python methods wrap:
+    exactly what the Python methods wrap. `uni-db` does not re-export the
+    plugin crates, so add them as direct dependencies at the same version as
+    `uni-db`, and enable the loader feature on `uni-db`:
+
+    ```toml
+    [dependencies]
+    uni-db = { version = "<uni-db version>", features = ["wasm-plugins"] }  # "extism-plugins" for Extism
+    uni-plugin = "<uni-db version>"
+    uni-plugin-wasm = "<uni-db version>"  # or uni-plugin-extism
+    ```
 
     ```rust
     use uni_db::Uni;

@@ -188,7 +188,26 @@ pub fn register_column_types(engine: &mut Engine) {
         .register_indexer_set(MutableFloat64Column::set);
 
     // Allocator the script calls to make an output column.
-    engine.register_fn("uni_float_column", MutableFloat64Column::with_capacity);
+    engine.register_fn(
+        "uni_float_column",
+        |ctx: rhai::NativeCallContext<'_>,
+         n: i64|
+         -> Result<MutableFloat64Column, Box<EvalAltResult>> {
+            // The size is the script's: it is held to the engine's collection
+            // limit (0 for none) and to the statement's memory.
+            let rows = usize::try_from(n).unwrap_or(0);
+            let max = ctx.engine().max_array_size();
+            if max > 0 && rows > max {
+                return Err(Box::new(EvalAltResult::ErrorDataTooLarge(
+                    "Size of column".to_owned(),
+                    Position::NONE,
+                )));
+            }
+            uni_common::statement_limits::reserve_elements(rows, size_of::<Option<f64>>())
+                .map_err(|e| Box::new(EvalAltResult::ErrorSystem(String::new(), Box::new(e))))?;
+            Ok(MutableFloat64Column::with_capacity(n))
+        },
+    );
 }
 
 #[cfg(test)]

@@ -9,15 +9,14 @@
 //! one such rule POISONED every other rule's `QUERY`.
 //!
 //! Resolution (openCypher-conformant, issue #111 decision C): `duration.inDays`
-//! keeps returning a truncated `Duration` (Neo4j returns a Duration, not a
-//! number). The crash is removed by routing unary math through value-aware
+//! keeps returning a truncated `Duration` (a Duration, not a number). The crash is removed by routing unary math through value-aware
 //! coercion, and the numeric value is obtained via the `.days` component
 //! accessor — `duration.inDays(a, b).days` — which is usable in arithmetic.
 //!
 //! Two guarantees are asserted:
 //! 1. the previously-crashing direct form (`... * exp(... duration.inDays ...)`)
 //!    plans, and fails at evaluation with a type error naming the duration,
-//!    as Neo4j and `abs()` answer; the co-registered rule alone still runs.
+//!    as `abs()` answers; the co-registered rule alone still runs.
 //!    (Decision C first made `exp` of a duration NULL, so `decay` silently
 //!    matched nothing; math functions now refuse a non-number everywhere.)
 //! 2. the `.days` accessor form yields the correct numeric and filters rows.

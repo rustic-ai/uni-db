@@ -16,7 +16,7 @@ Expression functions in rule `WHERE` and `YIELD` clauses have full `GraphExecuti
 
 - `similar_to()` supports metric-aware vector scoring (Cosine, L2, Dot), auto-embedding, FTS/BM25, and multi-source fusion.
 - `EXISTS` subqueries run as correlated DataFusion subplans.
-- All DataFusion optimizations apply (pushdown, projection pruning, parallel execution).
+- Clause bodies are planned by `HybridPhysicalPlanner` and get the same physical rewrites as Cypher plans (plugin physical optimizer rules, deadline guards, fetch pushdown). DataFusion's own optimizer passes do not run.
 
 ## Phase 2: Command Dispatch
 

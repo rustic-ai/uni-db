@@ -1,6 +1,6 @@
 # CLI Reference
 
-Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, and snapshot management.
+Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, fork checks, and plugin installation.
 
 ## Synopsis
 
@@ -161,6 +161,18 @@ uni snapshot --path ./storage restore <ID>
 
 ---
 
+### `fork` — Inspect Forks
+
+**`check`** — Check that forks find the files they inherited. Checks the fork `<NAME>`, or every fork if it is left out.
+
+```bash
+uni fork check [NAME] [--path <PATH>]
+```
+
+Prints the state of each fork, and below it every table that is not sound. The store is opened read-only and nothing is changed. The exit code is 0 only if every checked fork is `sound`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store) for the states and what to do about each.
+
+---
+
 ### `plugin` — Manage Runtime-Loaded Plugins
 
 Install runtime-loaded plugins into a database.
@@ -185,6 +197,12 @@ uni plugin --path ./storage install <SOURCE> [--grants <NAMES>]
 |-------------------|-------------|---------|
 | `<SOURCE>` | Local path to install from. Dispatched by extension: `*.rhai` is loaded today. `*.wasm`, `http://`, `https://`, `oci://…` and `extism://…` sources are refused as not yet supported. | — |
 | `--grants <NAMES>` | Comma-separated capability grant names (e.g. `ScalarFn,Filesystem,Network`). | `ScalarFn,AggregateFn,Procedure` |
+| `--call-timeout-ms <MS>` | Longest a call of the plugin may run. | `30000` |
+| `--fuel-per-call <N>` | Operations one script function call may use. | `10000000` |
+| `--max-memory-bytes <N>` | Bytes one value of a script may grow to. | 64 MiB of text |
+| `--max-output-bytes <N>` | Bytes a call may return. | `1073741824` |
+| `--max-call-depth <N>` | Script functions active at once, at most 64. | `64` |
+| `--max-concurrent-calls <N>` | Calls of the plugin at once. | not limited |
 
 Available grant names include `ScalarFn`, `AggregateFn`, `Procedure`, `Filesystem`, `Network`, `HostQuery`, `Kms`, and `Secret`.
 
@@ -194,6 +212,9 @@ uni plugin --path ./storage install ./my_plugin.rhai
 
 # Grant filesystem and network access as well
 uni plugin --path ./storage install ./my_plugin.rhai --grants "ScalarFn,Filesystem,Network"
+
+# Allow more work per call
+uni plugin --path ./storage install ./my_plugin.rhai --fuel-per-call 50000000
 ```
 
 ---
@@ -215,7 +236,11 @@ uni query "SHOW INDEXES" --path ./graph
 
 **Create indexes:**
 ```bash
-# Vector index (HNSW)
+# Vector index (HNSW). The property must be a declared VECTOR(N) first:
+# declare it on a new label with CREATE LABEL, or on an existing label with
+# ALTER LABEL Paper ADD PROPERTY embedding VECTOR(768). A store built by
+# `uni import semantic-scholar` already declares Paper.embedding VECTOR(768).
+uni query "CREATE LABEL Paper (embedding VECTOR(768))" --path ./graph
 uni query "CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding OPTIONS { type: 'hnsw' }" --path ./graph
 
 # Scalar index

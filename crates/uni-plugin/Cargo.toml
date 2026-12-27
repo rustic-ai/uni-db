@@ -33,7 +33,7 @@ tokio-util = { workspace = true }
 # §1.2 / Phase 5: `host::principal::CURRENT_PRINCIPAL` lives here as a
 # `tokio::task_local!` so host-crate execute boundaries can install the
 # authenticated principal for plugin-procedure invocation sites to read.
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 
 # Direct dependencies (not in workspace.dependencies)
 semver = { version = "1.0", features = ["serde"] }
@@ -42,12 +42,15 @@ blake3 = "1.8"
 toml = "1"
 dashmap = "6.2"
 smallvec = { version = "1.15", features = ["serde"] }
+# The parser the HTTP egress uses, so a `Network` grant is checked against the
+# URL that is requested.
+url = { workspace = true }
 # Signed-manifest verification is a security primitive, so ed25519 + base64 are
 # non-optional: a build that could be configured to skip signature verification
 # is a footgun whose failure mode is silent acceptance of forged manifests. The
 # ~2 MB of ed25519-dalek + curve25519-dalek + base64 is negligible next to the
 # DataFusion / Arrow / Lance / wasmtime that uni-db already links.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 base64 = { version = "0.22" }
 # M11: cron-expression parsing for `Schedule::Cron(...)` background jobs.
 # Compute the next fire instant from a cron expression + current time.
@@ -67,9 +70,10 @@ tracing-opentelemetry = { workspace = true, optional = true }
 otel = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 
 [dev-dependencies]
+anyhow = { workspace = true }
 proptest = { workspace = true }
 serde_test = "1.0"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "rand_core"] }
 rand = { workspace = true }
 base64 = "0.22"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

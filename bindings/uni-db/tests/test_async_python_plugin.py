@@ -11,6 +11,8 @@ and the source-string `await session.load_python_plugin(...)` path,
 all registering plugins session-scoped per proposal §5.4.2.
 """
 
+import datetime
+
 import pytest
 
 import uni_db
@@ -135,3 +137,49 @@ async def test_session_scoped_plugin_invisible_to_other_session(test_dir):
     with pytest.raises(Exception):
         result_b = await sess_b.query("RETURN greet('bob') AS s")
         list(result_b)
+
+
+@pytest.mark.asyncio
+async def test_null_handling_of_the_decorators(test_dir):
+    """A decorator's `null_handling` decides whether a call sees `None`."""
+    db = await uni_db.AsyncUni.open(test_dir)
+    sess = db.session()
+
+    @sess.scalar_fn("skips", args=["float"], returns="float")
+    def skips(x):
+        return 1.0
+
+    @sess.scalar_fn(
+        "sees", args=["float"], returns="float", null_handling="user_handled"
+    )
+    def sees(x):
+        return 1.0
+
+    await sess.finalize_plugin("ai.example.nulls", version="0.1.0")
+    rows = await sess.query(
+        "UNWIND [1.0, null] AS x RETURN skips(x) AS a, sees(x) AS b"
+    )
+    assert [(r["a"], r["b"]) for r in rows] == [(1.0, 1.0), (None, 1.0)]
+    with pytest.raises(uni_db.UniError, match="takes 1 argument, got 0"):
+        await sess.query("RETURN skips() AS a")
+    await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dates_and_durations_cross_into_plugins_exactly():
+    db = await uni_db.AsyncUni.in_memory()
+    sess = db.session()
+
+    @sess.scalar_fn("later", args=["datetime", "duration"], returns="datetime")
+    def later(at, by):
+        assert isinstance(at, datetime.datetime)
+        assert isinstance(by, datetime.timedelta)
+        return by + at
+
+    await sess.finalize_plugin("ai.example.times", version="0.1.0")
+    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.UTC, nanosecond=5)
+    for by in (datetime.timedelta(hours=23), uni_db.Duration(hours=24, nanoseconds=1)):
+        rows = await sess.query("RETURN later($at, $by) AS v", {"at": at, "by": by})
+        assert rows[0]["v"] == at + by
+    with pytest.raises(uni_db.UniError, match="InvalidArgumentType.*DURATION"):
+        await sess.query("RETURN later($at, 'P1D') AS v", {"at": at})

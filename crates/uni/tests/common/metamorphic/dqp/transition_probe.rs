@@ -215,10 +215,8 @@ async fn probe_flush_transition() -> anyhow::Result<()> {
 /// **Probe 2 — plan cache.** Is a fresh session's cache genuinely cold, and does
 /// a second execution of the same text register a hit?
 ///
-/// `QueryResult::plan_cache_hit` is a write-path-only field, permanently `false`
-/// on the read path — measured in Phase 0A and pinned by a test in
-/// `feasibility.rs`. So the witness must come from `SessionMetrics`, and the
-/// question is whether the delta is observable per query.
+/// The witness comes from `SessionMetrics`, and the question is whether the
+/// delta is observable per query.
 ///
 /// If it is, this lever is **not stateful at all**: the plan cache is per
 /// `Session` (`session.rs:202,257`), so cold and warm are two sessions rather

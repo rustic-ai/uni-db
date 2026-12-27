@@ -619,3 +619,38 @@ fn test_two_sided_range_never_double_quotes_identifiers() {
     );
     assert_eq!(sql, "(`createdAt` >= 2) AND (`createdAt` <= 4)");
 }
+
+/// A comparison goes to the scan while its index is rebuilt, and not once the
+/// index has failed.
+#[test]
+fn test_a_comparison_is_pushed_while_the_index_is_rebuilt() {
+    let property = || {
+        Box::new(Expr::Property(
+            Box::new(Expr::Variable("n".to_string())),
+            "name".to_string(),
+        ))
+    };
+    let compare = |op| Expr::BinaryOp {
+        left: property(),
+        op,
+        right: Box::new(Expr::Literal(CypherLiteral::String("John".to_string()))),
+    };
+    let (eq, less) = (compare(BinaryOp::Eq), compare(BinaryOp::Lt));
+    for (status, pushed) in [
+        (IndexStatus::Online, 1),
+        (IndexStatus::Building, 1),
+        (IndexStatus::Stale, 1),
+        (IndexStatus::Failed, 0),
+    ] {
+        let mut schema = create_test_schema_with_btree_index("Person", 1, "name");
+        *schema.indexes[0].metadata_mut() = uni_common::core::schema::IndexMetadata {
+            status: status.clone(),
+            ..Default::default()
+        };
+        let analyzer = IndexAwareAnalyzer::new(&schema);
+        let point = analyzer.analyze(&eq, "n", 1);
+        assert_eq!(point.indexed_equality_columns.len(), pushed, "{status:?}");
+        let range = analyzer.analyze(&less, "n", 1);
+        assert_eq!(range.indexed_range_columns.len(), pushed, "{status:?}");
+    }
+}

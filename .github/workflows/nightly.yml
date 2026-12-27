@@ -45,13 +45,24 @@ permissions:
 # self-hosted aks-isolated-linux pool, set the variable to the self-hosted label
 # (shown in parens) in Settings > Secrets and variables > Actions > Variables;
 # to roll back, clear the variable.
-#   CI_RUNNER_XLARGE64  default ubuntu-xlarge  → set to linux-64core  — soak, fuzz,
-#                                                 model-check, metamorphic, dqp, tsan, miri, bench
+#   CI_RUNNER_XLARGE64  default ubuntu-xlarge  → set to linux-64core  — soak,
+#                                                 ignored-sweep, fault-model, fuzz, model-check,
+#                                                 metamorphic, metamorphic-binding, dqp, tsan,
+#                                                 miri, bench
 # Note XLARGE64's GitHub-hosted default is ubuntu-xlarge here vs ci.yml's
 # linux-xlarge-64 (preserving each workflow's pre-existing choice); the self-hosted
 # target you'd set it to (linux-64core) is shared. The cloud job is NOT indirected:
 # it is hardcoded to the GitHub-hosted linux-xlarge-32 (matches ci.yml) so its
 # LocalStack S3 tests always run on GitHub infra even after the self-hosted cutover.
+# Every `run:` step gets `bash -eo pipefail`. Without `shell:`, GitHub runs
+# steps under plain `bash -e`, where a pipeline's status is its LAST command's:
+# `iai_gate.py ... | tee` and `cargo miri test ... | tee` exited 0 whatever the
+# gate or the tests said. The perf gate printed FAIL (hnsw_top10_search +2.1%)
+# on three consecutive main runs from 2026-11-23 and the job stayed green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   soak:
     if: github.repository == 'rustic-ai/uni-db'
@@ -163,6 +174,53 @@ jobs:
             --run-ignored ignored-only \
             -E "$(python3 scripts/ci/ignored_tests.py sweep-filter)"
 
+  # The fault-model state machine's long randomized run (RFC 2026-12-19,
+  # section 6.1; crates/uni/tests/common/fault_model/). It needs
+  # `--features failpoints`, which `ignored-sweep` does not build, so the sweep
+  # would never see it: this lane runs it instead and is registered in
+  # `scripts/ci/ignored_tests.py` DEDICATED_LANES. The seed comes from the
+  # clock and is printed with every report; replay one with
+  # `FAULT_MODEL_SEED=<seed> FAULT_MODEL_RUNS=1`.
+  fault-model:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Fault-model state machine (failpoints)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # pr.yml's failpoints job writes this cache; the feature resolution
+          # is the same, so reuse it rather than evicting "ci" entries.
+          shared-key: "failpoints"
+          cache-on-failure: true
+          save-if: false
+
+      # `ignored-only` over every `fault_model::` test: `soak_nightly` does the
+      # work; the child entry point and `minimize_seed` return at once without
+      # their environment, and running them keeps them compiling and honest.
+      - name: Run randomized fault-model seeds
+        env:
+          FAULT_MODEL_RUNS: 20
+          FAULT_MODEL_STEPS: 200
+        run: |
+          cargo nextest run --profile soak -p uni-db --features failpoints \
+            --run-ignored ignored-only \
+            -E 'test(/fault_model::/)'
+
   cloud:
     if: github.repository == 'rustic-ai/uni-db'
     name: Cloud Integration (LocalStack)
@@ -247,7 +305,10 @@ jobs:
     if: github.repository == 'rustic-ai/uni-db'
     name: Fuzz (parsers & codecs)
     runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
-    timeout-minutes: 60
+    # 8 targets x 5 min = 40 min of fuzzing, plus the build. 60 fit the
+    # original 4 targets; the CRDT and catalog decoders (RFC 2026-12-19 §6.5)
+    # doubled the fuzzing time.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -294,7 +355,7 @@ jobs:
         # core"). Pin the runner's native gnu target (dynamic libc + prebuilt
         # instrumentable std) so the default never leaks in.
         run: |
-          for target in cypher_parse locy_parse wal_decode btic_decode; do
+          for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
             echo "::group::fuzz $target"
             # Keep discovered inputs in the writable corpus and replay the
             # curated regressions too (including parser timeout artifacts).
@@ -383,7 +444,8 @@ jobs:
           cache-on-failure: true
           save-if: false
 
-      # The seven non-binding suites retain 50k cases each. Binding has its
+      # The non-binding suites retain 50k cases each, except `placement`, which
+      # takes a fifth of them (see its soak test). Binding has its
       # own sharded job below; DQP also has a dedicated job and case budget.
       - name: Metamorphic soak
         env:

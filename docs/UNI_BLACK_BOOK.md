@@ -41,10 +41,10 @@ Traditional graph databases force you to choose:
 
 | Trade-off | Traditional Choice | Uni's Answer |
 |---|---|---|
-| Embedded vs. Server | Server (Neo4j, TigerGraph) | Embedded (single process) |
+| Embedded vs. Server | Server (client-server graph databases) | Embedded (single process) |
 | OLTP vs. OLAP | Pick one | Both (Arrow columnar + graph traversal) |
 | Graph vs. Vector | Separate systems | Unified (Lance vector indexes) |
-| Schema vs. Schemaless | Pick one | Both (schema-defined + overflow JSONB) |
+| Schema vs. Schemaless | Pick one | Both (schema-defined columns + an overflow binary map) |
 | Simple queries vs. Reasoning | Simple pattern matching | Cypher + Locy recursive rules |
 | Local vs. Cloud | Pick one | Both (local, S3/GCS/Azure, hybrid) |
 
@@ -163,13 +163,133 @@ The query layer translates OpenCypher text into a streaming execution plan:
 3. **Physical Planner**: Maps logical plan to DataFusion physical operators — `GraphScanExec`, `GraphTraverseExec`, `GraphVectorKnnExec`, `MutationExec`, etc.
 4. **Executor**: Streams Arrow `RecordBatch` results through the DataFusion pipeline.
 
+#### One planning environment and one executor tree per statement
+
+Everything planning depends on is one value, `PlannerEnv` (`uni-query/src/query/planner.rs`): the schema, the plugin registry (catalog providers, replacement scans, virtual-label write rejection), the parameters (`ParamBinding::Bound(map)`, or `Deferred` for a prepared statement), the cardinality cache EXPLAIN reads, whether a keyed index may bound its key (`index_keys_vouched`: not on a pinned snapshot or a fork), the session's replacement-scan setting, and where the statement-level fusion rewrite looks up fork-local indexes (`fork_indexes`: the statement's storage; on primary it holds none and the rewrite only labels index-backed procedure calls for EXPLAIN). It has no `Default` and public fields: it is built from a full struct literal, so a new field breaks every construction site until it decides the value. `QueryPlanner::new` is private; `PlannerEnv::planner()` and `QueryPlanner::child()` are the only constructors, and `PlannerEnv::detached(schema)` (no registry, no parameters, no statistics) exists for tests and tools only.
+
+The API builds the environment once per statement (`UniInner::planner_env`) and every planner of that statement descends from it: the statement's own, PROFILE's embedded EXPLAIN (`Executor::profile` plans under the executor's environment, so it reads the same cardinality cache as EXPLAIN, #365), a prepared statement's (`PreparedQuery` stores the `Deferred` environment and binds each execution's parameters into a copy), Locy's program planner and its clause bodies, and every planner built during execution. Those last ones (a per-row subquery in the fallback interpreter, an `EXISTS`/`COUNT`/pattern-comprehension body compiled by the physical expression compiler, the `[NOT] EXISTS` join rewrite, a MERGE match, a DDL's populated-label count, `COPY TO`, a Locy Cypher passthrough, a procedure's inner query) take the statement's environment over the executor's *current* schema (`PlannerEnv::with_schema`): a statement may change the catalog it runs against, and these planners always read it live. The physical planner receives the environment (`HybridPhysicalPlanner::new` / `with_l0_context` take it in place of a bare schema) and puts it on the `GraphExecutionContext`, so sub-plans and the operators it builds inherit it. `PlannerEnv::finish` applies the statement-level rewrites (fork-index fusion, then CREATE/SET fusion); it runs per execution, also on a plan-cache hit and a prepared plan, which used to execute without it.
+
+`LIMIT`/`SKIP` counts are `CountExpr::{Const(usize), Param(Expr)}`. Planning with bound parameters folds them to `Const` and records the folded parameter names, so the plan caches (session and transaction) key on the folded values (`PlanCache::effective_key`). Under `Deferred` a count that reads a parameter (`$k`, `$page * $size`) stays `Param`, after the checks that need no value (no row variables), and the physical planner resolves it against the execution's parameters (`resolve_limit_counts`; the fallback interpreter likewise). A KNN the planner would have sized from that count is left unsized at plan time and sized by the same rule (`QueryPlanner::size_knn_from_limit`) once the count resolves. A parameter missing from a count is `ParameterMissing`, not a syntax error. The plan caches keep keying on the folded value, not on the parameter's name (RFC 2026-12-19 Q3): every cached plan is planned with bound parameters, the fold lets `size_knn_from_limit` size a KNN at plan time, and `effective_key` already separates values with a bounded side table; a deferred `Param` exists only in a prepared statement's own plan, which no text-keyed cache holds. The cost is one cache entry per distinct folded value of a paged query, bounded by the cache's LFU eviction.
+
+Executors form a tree. A database handle builds one root (`Executor::root`, in `build_executor_template`); `UniInner::statement_executor(config, env)` copies it for each statement (`Clone` gives the copy fresh warnings, counters and memory pool), sets the statement's configuration, the current custom functions and the statement's `PlannerEnv`, and is the only place the API creates an executor. A query run on a statement's behalf is `Executor::child()` of the statement's executor: it inherits the configuration, writer, L0 manager, registries, custom functions, Xervo runtime, planning environment, transaction buffer, read snapshot, deadline and cancellation token, and shares the parent's counters and memory pool; the struct literal lists every field, so a new field must decide whether a child inherits it. A procedure host takes the statement's executor from the graph context (`GraphExecutionContext::parent_executor`) or, for a host built from components (a declared trigger's after-commit action), from `with_parent_executor(UniInner::background_executor())`. Before this, each of ~15 executor setups and ~19 planner sites copied a hand-picked subset: a `COUNT {}` or `EXISTS {}` over a catalog label counted 0, `prepare("… LIMIT $k")` and PROFILE failed with "not a constant integer", Locy on a read-only handle missed every WAL-only row, and a declared procedure's body ran without the database's `UniConfig`.
+
+Enforcement: `scripts/ci/check_source_patterns.py` (rule `fresh-construction`) refuses `QueryPlanner::new(`, `PlannerEnv::detached(`, `Executor::root(` and `Executor::root_with_writer(` in non-test code outside its allowlist, each entry with its reason. The API-path differential (`crates/uni/tests/common/api_paths/`) runs every corpus case through every API path (session query, `query_with`, transaction commit and rollback, prepare, PROFILE, EXPLAIN then query, a pinned snapshot, a fork, read-only reopens after a flush and after a crash, Locy, and `COUNT {}` / `EXISTS {}` re-plans of count cases) and requires the same row multiset or error class, apart from the differences its per-path table declares.
+#### Traversal contract: one exhaustive child map per tree
+
+A walker over a plan or an AST that matches a few variants and ends in `_ => {}` (or `other => other`) silently skips every subtree it did not list. That is RFC 2026-12-19's class K2, and it produced: a `FOREACH (… | SET …)` that passed `Session::query`'s read-only check and was authorized as `read`; a `CALL { }` body served from the read cache because the write sat below a `UNION` or a traversal; EXPLAIN index usage lost under `DISTINCT`, `SET`, `REMOVE`, `DELETE` and `UNWIND` (#362). The contract:
+
+- **`LogicalPlan`** (`uni-query/src/query/planner.rs`) has `children()`, `children_mut()` and `map_children(self, f)`. The first two expand one macro (`logical_plan_children!`) with an explicit arm per variant and no wildcard, under `#[deny(clippy::wildcard_enum_match_arm)]`; `map_children` maps through `children_mut`. A new variant does not compile until it is classified. Children include a `FOREACH` body (after the input), both sides of `Apply` / `SubqueryCall`, a quantified pattern's iteration plan, `FusedIndexScanWrapped`'s inner node and every clause body under `LocyProgram`. `contains_writes()` is the one write test (the `MutationContext` decision and the `CALL { }` cache both use it).
+- **A walker recurses through these primitives.** Its own arms handle the nodes it cares about; everything else goes to `children()` / `map_children`. A walker that must stop says so with an explicit arm and a comment: `is_ddl_or_admin` stops at `LocyProgram` (the fallback executor cannot run Locy); `resolve_traversal_endpoints` does not enter a quantified pattern's iteration plan, a `FOREACH` body, a recursive CTE or Locy bodies; `rewrite_for_fork_fusion` leaves fused nodes and a procedure call at the root of a correlated `CALL` alone; `bind_outer_row` binds only the input side of a nested subquery. A shape predicate (the apply operator's `is_procedure_call`) lists every variant.
+- **The AST** has `uni_cypher::visit`: a `Visitor` whose methods default to `walk_*` functions that enter every clause, a `FOREACH` body, a `CALL { }` body, `UNION` arms, the bodies of `EXISTS` / `COUNT` / `COLLECT` and the pattern of a pattern comprehension (`Expr::for_each_child` deliberately stops at subqueries; this walk does not). `Clause::is_write()`, `Query::contains_write()`, `Expr::contains_write()` and `SchemaCommand::is_read_only()` are exhaustive. The read-only check and procedure scan (`uni-query/src/lib.rs`: `validate_read_only_with`, `strongest_procedure_mode`), the expression-subquery write check (`has_mutation_clause`), and the authorization fields (`session.rs`: `walk_authz_query`, also behind Locy authorization and `tx.query`'s verb) are visitors.
+- **Workspace lints** allow `clippy::wildcard_enum_match_arm` by default (`[workspace.lints.clippy]`), so the per-function `deny` marks the matches that define the contract.
+
+The `context_matrix` generator (`crates/uni/tests/common/querygen/context.rs`) is the test for this class: it crosses write clauses with the contexts they can sit in (FOREACH, nested FOREACH, correlated and uncorrelated `CALL { }` under duplicate rows, a `UNION` branch, a `WITH` pipeline, an expression subquery) and checks the result against running the write once per item, and the read-only and authorization classification against a diff of the graph.
+
+**FOREACH runs its body as a pipeline.** `Executor::execute_foreach_body` runs the body clauses in order over the item's scope. A `MERGE` goes through `execute_merge`, the top-level MERGE executor: it matches L0, so an iteration sees the nodes earlier iterations created, applies `ON MATCH` / `ON CREATE`, and a multi-node match runs the rest of the body once per matched row. Variables the body binds end with the iteration; updates to the variables the scope already held carry to the next item. The planner emits `None` for an empty `ON MATCH` / `ON CREATE` list (`merge_set_clause`), and the keyed MERGE fast path reads a matched node's properties before `ON MATCH SET` only when that list has items (#367).
+
+**Findings of the context matrix, fixed with it.** A `CALL { }` body may be a `UNION` (`call_subquery_body` in `cypher.pest`); before, a union body was a parse error, so the read cache's `Union` arm was unreachable. A statement ending in a unit subquery is wrapped in `LIMIT 0` like one ending in a write clause (the end of `plan_single_typed`), instead of failing in the result namer on the MATCH's internal columns. The apply operator counts its output rows apart from its column accumulators, so a standalone unit subquery (an output with no columns) no longer panics. A `SET` over many rows runs them in order and each sees the earlier rows' writes: `apply_mutations` keeps the latest post-`SET` binding of every entity and copies it, with its flat `var.prop` columns, into a later row that binds the same entity (`refresh_entity_bindings`). A FOREACH body re-syncs each entity's flat columns from its binding after every clause (`sync_flat_properties`), since the evaluator reads `n.p` from the flat column first; so a later item, and a later clause of the body, see the earlier writes (`FOREACH (i IN [1,2,3] | SET n.seen = n.seen + 1)` leaves 3). The plain items of one SET clause still read the row as the items before them left its flat columns, which a plain item does not touch (`set_projection_test::f2_*`); a map item (`n += map`, `n = map`) syncs the flat columns of every variable written so far before it evaluates and its own after it applies, so it sees the items before it and the items after it see it (`execute_set_items_locked`, `bugs::set_item_visibility`).
+
+**Refreshing imported entities across a per-row boundary (`WriteMark`).** The in-operator refresh above sees only writes made *through* a row's binding. A write inside a sub-plan (a correlated `CALL { }` body, a `FOREACH` body's `MERGE`) or through another variable bound to the same entity is invisible to it, and the clauses after a writing operator read each row's own copy, made before the later rows wrote. `mutation_common::WriteMark` covers both: taken when an operator starts, it records the buffer every write of the statement lands in (the transaction's L0, else the writer's current main L0) and its `current_version`. An entity whose L0 write version (`vertex_write_version`, `edge_versions`) is past the mark was written since; `fresh_bindings` reads those back whole (`get_all_*_props_with_ctx`, plus the L0 labels) and `refresh_entity_bindings` puts them into the rows, flat columns included. A rotated main L0 makes every entity a candidate. `GraphApplyExec` refreshes each outer row before its run (rebuilding the one-row batch the body imports from, via `value_to_single_row_array`) and its whole output after the last run; `ForeachExec` refreshes each row, each iteration after the first, and its output batches; `execute_merge` refreshes each row before it runs, and a MERGE whose key reads a bound entity while it carries `ON MATCH` / `ON CREATE` items leaves the batched key fast path (the keys would be evaluated before the earlier rows' writes); `MutationExec` refreshes SET / REMOVE / MERGE output for entities bound at least twice (a binding the write went through is already current; CREATE and DELETE need none). Arrow cells are re-encoded only where the value changed, and entities compare by properties and labels there, since `Value`'s equality is identity. Pinned by `bugs::apply_write_visibility` and `issue_362_365_class_p5_correlated_call_rows_see_earlier_rows`. Once an operator can change labels, a property may take any type, whatever the `MATCH` typed its column with. `SET` and `MERGE` after it, and a `CALL { }` or `FOREACH` whose own body relabels or that writes after one that did (`mutation_common::relabeled_by`, `LogicalPlan::may_change_labels`), therefore carry their properties and entities as encoded values (`any_property_schema`); a new operator that refreshes rows must do the same.
+
+#### Inputs are consumed or refused
+
+An input the engine accepts must be honoured completely or refused with a typed error at the earliest point. The failure this rules out is an input accepted and then ignored: an option-map key nobody reads (`map.get("k")` drops every other key, falls back to a default on a wrong type, and sends an unknown enum value down a `_ =>` arm), a struct field or builder value nobody consults, an AST field a planner arm drops behind `..` or a `_` binding. Before this convention, refusal existed only as hand-written key lists kept apart from the readers, so a key could be "known" and still unread.
+
+**Variables with a dot: `uni_common::core::names::in_plan`.** A plan has a column per variable (`a`)
+and one per property (`a.id`), so a variable called `` `a.id` `` would share a column with the
+property. The parser therefore writes a `.` in a variable or alias as U+0001 `0`, and no variable of
+a plan has a dot in its name. A column that a subquery or a `UNION` returns without an alias is
+named the same way. `as_written` leads back where a name leaves the engine: result columns
+(`ResultColumns`, `columns_as_written` for inner queries), errors (`normalize_error_message`),
+EXPLAIN (`plan_as_written`), map projections (in the parser) and `Expr::to_source`. Whoever adds
+another exit decodes there. Locy programs and single expressions (`parse_expression`) keep the names
+as written, because rules and plugins bind variables by name; for them `scope::refuse_shared_column`
+still refuses the pair.
+
+**Identity columns: `df_graph::common::owner_of_engine_column`.** A property may have a dot, and only
+its start is checked against the reserved names, so `n.a._vid` is the property `a._vid` of `n` and not
+the id of `n.a`. A name counts as an engine's column when the variable before it has no dot, or, for
+the dotted variables of Locy rules, when the column has the engine's type (`UInt64` for an id; an
+undeclared property is `LargeBinary`, and a declared one has no dot). `identified_by` and
+`is_identity_column` are the forms for `_vid` and `_eid`. A plugin catalog gives its columns any type,
+so `check_no_reserved_columns` refuses `._` there.
+
+**Columns of computed values: `Expr::column_name`.** An aggregate, a grouping key and a window
+function have a column whose name the nodes above use. The name is U+0001 `2` and `Expr::identity`
+(`uni-cypher/src/source.rs`), text that two expressions share only when they have one syntax tree:
+operands in parentheses, `1.0` apart from `1` and `'1'`, strings escaped, odd names in backticks,
+the `Debug` text of a subquery. Spaces and the case of an undotted function name do not count. No
+`in_plan` name starts with U+0001 `2`, so a variable called `` `count(*)` `` is not the column of
+`count(*)`. A variable and its property keep the names `n` and `n.a`. `Expr::to_string_repr` is
+the text of errors and `EXPLAIN` only: it writes `(a + b) * c` as `a + b * c`, and naming columns by
+it gave `sum((n.a + n.b) * n.c)` the answer of `sum(n.a + n.b * n.c)` in the same clause. Rule
+`expression-text` lists each use. `over_groups` (`planner.rs`) rewrites an expression above an
+`Aggregate` to read these columns, a key inside a larger expression included.
+
+**Option maps: `uni_common::options::OptionMap`.** Built from a Cypher map (`from_value`, `from_map`, `from_owned`), JSON (`from_json`, `from_json_map`) or a Python dict converted to `Value`. Each `take::<T>` / `take_or` / `take_in(key, range)` / `require` / `take_enum(key, &[allowed])` / `take_map` consumes one key, converts it strictly (an integer reader refuses a float and a negative value for an unsigned type; `f64` refuses a non-finite value or an integer it cannot hold exactly; `f32` refuses a value outside its range; `take_enum` matches exactly, with no fallback) and records the key as accepted. `finish()` refuses every key not taken, naming it and listing the keys accepted on the path the parser ran; `with_other_mode_key(key, applies_to)` turns "unknown" into "applies only to …" for a key another mode reads, and `set_mode` names the mode in the list. A `null` value reads as absent; a `null` under a key nobody takes is still refused. Every refusal is an `OptionError` whose text starts with `INVALID_OPTION_TAG` (`InvalidOption: <context>: <detail>`); `From<OptionError> for UniError` gives `UniError::InvalidArgument { arg: context, message: detail }`, and `UniError::invalid_option_from_message` recovers the same variant from executor error text in `into_query_error`, `into_execution_error`, `into_stream_error` and the Locy runtime classifier, so the Python bindings raise `UniInvalidArgumentError`. The first adopter is `ExtractOptions::from_value` (`uni-query/src/nlp.rs`, shared by `uni.nlp.extract` / `uni.nlp.entities` and the Python `extract_facts` / `extract_entities`). Others: the DDL index options (`vector_ddl_options`, `scalar_index_ddl_type` in `planner.rs`), the `uni.schema.*` config maps (`parse_label_config`, `parse_index_config` in `executor/ddl_procedures.rs`), COPY's `WITH` (`CopyOptions::parse`), the Python index dict (`create_index_definition_from_config`), `uni.nlp.words` / `uni.nlp.sentences` (`AnalyzeOptions::from_value`, shared with the Python `analyze_words` / `analyze_sentences`), and `CREATE FULLTEXT INDEX`'s analyzer options (`QueryPlanner::parse_fulltext_options`: one map reads every key, `with_positions` included; gram bounds without `tokenizer: 'ngram'` and both spellings of one option, such as `analyzer` and `tokenizer`, are refused). Dense vector options have one reader for every surface, `uni_common::vector_index_opts::take_vector_index_type(opts, type_key)` (type key `type` in DDL, `algorithm` in the procedure and Python): the type is matched exactly against `VECTOR_INDEX_TYPES`, each type takes only its own numeric keys (the rest are registered with `note_other_mode_key`, so they read "applies only to"), and numbers are integers or digit strings in range; `take_vector_metric` and `take_embedding_config` (a nested map with `finish`) complete it. `OptionMap::note_other_mode_key` is the `&mut` form of `with_other_mode_key`, for a mode known only after a key is read; `remaining_keys` lists the keys of a data-keyed map (property names) so each can be taken and parsed.
+
+**Dates, times and durations.** `uni_common::datetime` holds the only parser and
+formatter of them and the only arithmetic on them. `TemporalParts::parse` reads
+a date, a time or both, each with or without a zone, and `None` stands for a
+part the text leaves out; `parse_duration` reads a duration, in exact decimals.
+`plus_duration`, `CypherDuration::{add, sub, multiply, divide, negate}`,
+`add_days`, `add_months` and `nanos_from_civil` refuse a result out of range with
+a `TemporalRangeError` (`UniError::InvalidArgument`); nothing wraps, clamps or
+panics. A datetime outside the 64-bit range is carried through a statement as the
+text of it (`carried_instant` recognises it, and only it), is compared, ordered and
+moved as the datetime it is, and is refused by a declared property. The planner types
+it as `Utf8`, so `carried_datetime_operator` sends `-`, `<` and `>` over text that may
+be one to the Cypher functions, and no such bound is pushed to storage. Any other text is text:
+`'P1D' * 2` is an error and `'10' < '9'` is true. The source rule `temporal-arith`
+(`scripts/ci/check_source_patterns.py`) refuses a second parser or unchecked chrono
+arithmetic elsewhere; `uni-btic` reads interval literals of its own.
+In Python, `uni_plugin_pyo3::temporal` converts for the bindings and for Python
+plugins alike. A value Python's own type holds exactly is of that type; a finer one
+is of a subclass written in Python (`uni_db/_temporal.py`: `Duration`, `Time`,
+`DateTime`; the stable ABI cannot extend `datetime` natively), so the type a caller
+tests for never depends on the value. Only durations with months and dates outside
+years 1 to 9999 have types of their own (`CalendarDuration`, `WideDate`). A Python
+plugin's `date` .. `duration` argument is registered as `CypherValue`, and the
+adapter checks its type (`TemporalSlots`); in the JSON state of an aggregate such a
+value is an object with the key `__uni_temporal__`.
+
+**Value maps of the Cypher constructors.** `date({..})`, `localtime`, `time`, `localdatetime`, `datetime` and `duration` take a map of components, and the `*.truncate` functions a map of components to set; `point({..})` takes coordinates. These are values, not options, so they are not `OptionMap`s, but they follow the same rule: `check_temporal_map` / `truncate_adjustment` (`uni-query-functions/src/datetime.rs`) and `check_point_keys` (`spatial.rs`) refuse a key no component reads and a component of the wrong type (an integer is required except for `duration`, which cascades fractions; `timezone` is a string). The error is an `OptionError` (context `date()` and so on), so it reaches the caller as `UniError::InvalidArgument`. The accepted keys follow the openCypher temporal proposal, whose constructor sections list the components and say nothing of other keys; `duration`'s `quarters` (three months each), listed there and never read before, is honoured. An epoch (`epochMillis`, or `epochSeconds` with `nanosecond`) is a complete instant and takes no other key. `point()` reads `{latitude, longitude}` (WGS-84) or `{x, y[, z]}` (Cartesian); `crs` / `srid` are accepted only when they name that CRS (`wgs-84`/4326, `cartesian`/7203, `cartesian-3d`/9157), and `height` (3-D WGS-84) is refused. The openCypher TCK has no scenario for a constructor map with an unknown key; `crates/uni/tests/common/accepted_inputs/temporal_point_map_keys.rs` pins it.
+
+**`exists()` is decided at parse time.** The openCypher 9 reference defines `exists(property)` (true when the property is set); the walker (`build_exists_function` in `uni-cypher/src/grammar/walker.rs`) builds it as `property IS NOT NULL`. Any other argument, the non-openCypher pattern form `exists((a)-->(b))` included, is a parse error pointing to `EXISTS { … }` and the bare pattern predicate; before, every form parsed to a call of an unregistered function and failed at run time.
+
+**Errors keep their variant to Python.** `uni_error_to_pyerr` (`bindings/uni-db/src/exceptions.rs`) names every `UniError` variant under `#[deny(clippy::wildcard_enum_match_arm)]`, listed in `scripts/ci/exhaustive_fns.txt`: `UniError` is `#[non_exhaustive]`, so the match keeps a `_` arm, and the lint (which counts the variants the match names) fails while one is unnamed. Seven variants used to fall into that arm as the bare `UniError`. A variant raised below the query layer reaches the API through `into_query_error` / `into_execution_error` / `into_stream_error`, which classify by message text: `EphemeralWriteAttempt` is recovered by `UniError::ephemeral_write_from_message`, like the other typed variants.
+
+**A session's plugins reach its Locy programs.** `session.query` resolves a procedure in the session's registry, then the instance one (`SESSION_PLUGIN_REGISTRY` task-local, executor fallback). The session Locy builder (`LocyBuilder::run` / `profile`) and the lazy deriver now install both, through `uni_query::scoped_with_locy_context(session, instance, principal, ..)`: the session registry as the session-local one and the instance registry in `INSTANCE_PLUGIN_REGISTRY`, which `try_dispatch_locy_predicate` falls back to (the only resolver that reads task-locals alone). The Locy gates (`refuse_undeferrable_procedures` through `LocyEngine::registered_procedure_mode`, and `locy_authz`'s verbs) look modes up with `plugins::scoped_procedure_mode`, the scoped session registry first, merged as `Session::registered_procedure_mode` merges (`plugins::effective_procedure_mode`). Before, the builder installed the instance registry alone, so a session-registered procedure was `ProcedureNotFound` in a Locy program and invisible to its gates. A statement prepared on a session resolves as the session does: `PreparedQuery` carries the session registry and runs under `scoped_with_session_context(session, principal, ..)`; `PreparedLocy` keeps the session registry and runs under `scoped_with_locy_context(session, instance, ..)`. Before, both scoped the instance registry alone, so a procedure or scalar function registered on the session was unknown to the prepared statement while `session.query` resolved it. (Superseded by the plugin context below: transactions carry their session's registry too.)
+
+**One plugin context, one lookup order.** Every entry point that plans or runs Cypher or Locy builds a `uni_query::PluginContext` (session registry, instance registry, principal) and runs under `PluginContext::scope`, which installs `SESSION_PLUGIN_REGISTRY`, `INSTANCE_PLUGIN_REGISTRY` and `CURRENT_PRINCIPAL`: `Session::plugin_context()` for the session paths (planning included, `query_with` rows / cursor / `explain` / `profile`, the admin path), `Transaction::plugins` (captured from its session at begin) for every transaction statement, prepared statement and Locy program, `PreparedQuery` / `PreparedLocy` for prepared statements (planning at prepare time runs under `PluginContext::sync_scope`), `LocyEngine::plugins` for Locy evaluation, its lazy deriver and its ASSUME re-entry, and a cursor's stream re-installs `PluginContext::current()` around every poll. Lookups go through one order, `uni_query::resolve_plugin` (session registry, then instance; `resolve_plugin_in_scope` reads the task-local): procedures and algorithms (`user_procedure_in` / `user_algorithm_in`, the one name-splitting rule for dispatch, the planner's `YIELD` check and the read-only / authorization gates), aggregates, window functions, Locy aggregates, predicates and generators, and row-at-a-time scalar calls (`find_plugin_scalar` / `invoke_plugin_scalar_row`, used by `CREATE` / `SET` property values and Locy's in-memory evaluator, which used to consult only the legacy custom-function registry). Aggregates, window functions and generators used to resolve instance-first; they are session-first now, like scalars and procedures. Locy's compile-time oracles (recursive-`FOLD` monotonicity, `REQUIRE` direction) read the same context explicitly (`PluginContext::locy_monotonicity` / `locy_direction`), for every compile path: the session and transaction evaluators, `explain`, `profile`, prepared programs and rule registration (`RuleRegistry::with_plugin_context`). Procedure modes merge the two registries as before (`plugins::procedure_mode` over `effective_procedure_mode`). Hooks, triggers and authorization policies stay instance-only (session-scoped native plugins are refused). A periodic job runs through a fresh session's transaction, so it resolves the instance registry; it cannot see the submitting session's plugins.
+
+**Typed errors across boundaries.** An engine error must reach the caller as its own `UniError` variant whatever it crosses: an operator (`DataFusionError`), the executor's `anyhow` context, a plugin `FnError`, the host's Cypher executor (`HostCypherExecutor`, behind `uni.periodic.*`), or the Locy runtime. A layer that adds text keeps the error it wraps as the **source** of what it returns; nothing parses messages back. The carriers: `uni_common::CarriedError` (a message plus its source), `DataFusionError::External`, `anyhow` context, `FnError::with_cause` (the `FnError::source()`), `LocyError::Engine` (`LocyError::executor` / `evaluation` / `executor_boxed`), and `HostCypherExecutor` returning `UniError`. `uni_common::carry(message, err)` is the one decision point: it carries `err` when its chain holds a typed error and returns the plain message otherwise, so the text of an untyped error is unchanged; `uni_query::typed_error::{df_error, df_error_with, anyhow_with, fn_error_with}` and `uni_plugin::errors::fn_error_to_datafusion` build on it (`exec_err` in `df_graph/common.rs` is `df_error`). At the API (`into_query_error`, `into_execution_error`, `into_stream_error`, `map_native_df_error`, `map_runtime_error`), `UniError::recover` walks the source chain and returns the first `UniError` that is not the generic `Query` or `Internal` (an `OptionError` counts as `InvalidArgument`), copied with `UniError::duplicate` (exhaustive; a wrapped `Io`/`Internal`/`Storage`/`ForkLifecycle` source is kept as text). Only conditions raised as text keep a text classifier: `GraphComputeIncomplete::from_tagged_message` (a guest plugin returns only a code and a message), `classify_limit_refusal` (an operator's "Query timed out" / "Query cancelled", DataFusion's "Resources exhausted", the regex backtrack message), `TypeError:` and `ConstraintVerificationFailed:` text, and the TCK normalization of planner messages. The per-variant classifiers (`UniError::*_from_message`) are gone. A `thiserror` wrapper of a typed error must not be `#[error(transparent)]`: that forwards `source()` past the wrapped error and hides it from the chain (`SimilarToError::Option`). Guard: `typed_error_boundaries` (integration) and the `typed_error` unit tests.
+
+**Storage options** are a string map with an open key set, checked in `StoreLocation::resolve`'s raw layer (`uni-store/src/location.rs`): a key must parse as the provider's `object_store` config key (aliases included) or be in `LANCE_STORAGE_KEYS`, the keys `lance-io` reads beyond `object_store`'s. Lance's own reader keeps only keys it knows (`StorageOptions::as_s3_options` ignores the rest), so without this a misspelled key reached no client. `lance.<key>` (`LANCE_PASSTHROUGH_PREFIX`) inserts `<key>` for Lance unchecked, for a key a newer Lance adds. A local path or `file://` location reads none and refuses them.
+
+**One statement runner.** Every Cypher statement is described by a `StatementRun` (`uni/src/api/statement.rs`: text, parameters, `QueryOverrides`, `CancelScope`, `TxView`, replacement scans, read-only, plan cache, start) and goes to a terminal of `UniInner`: `run_text`, `run_ast`, `run_plan`, `profile_text`, `cursor_text` or `explain_text`. They differ in what they return only and share `front_end` (parse, parameter and read-only checks, time travel, cache, planning), `begin` (executor with limits, transaction view, token, `on_execute_start`), `bounded` (deadline from the statement's start, cancellation) and `result` (columns, warnings, metrics). Eight functions did this before; `apply` and the commands of a Locy program read past the transaction's snapshot, commands ignored the program's limits, PROFILE lost its warnings. A cursor polls under its statement's clock with what remains of its timeout, which counts the time of the polls. The strata of a Locy program take their executor from `LocyEngine::program_executor`; its commands are `StatementRun`s with the program's view, remaining budget and memory limit.
+
+**Each statement is observed once.** `StatementObserver` (`statement_hooks.rs`) holds a session's hooks, the registry and the counters. An entry point authorizes, calls `start` (before hooks) and ends the `Observation`; dropping it reports the statement as cancelled. `Observation::watch` ends with the cursor. A Locy program is judged after it is compiled, so `ProgramObservation::begin` is called by the engine. Both hook families get the `StatementOutcome`: `ExecuteContext::outcome`, and `after_query_outcome`, whose default calls `after_query`. A statement refused by a policy or a before hook has not started: no after hook, no count. Bodies of procedures and triggers, commands of programs and the database's own statements (`Transaction::internal_run`) are not observed.
+
+**Session defaults travel to every statement.** A session's `query_timeout` (from a `SessionTemplate`) is applied in `Session::query_overrides`, which every session statement path calls; a transaction copies it at begin and applies it in `Transaction::statement_overrides` (its statements, the bounded bulk writes, `apply`'s replay, `tx.locy`); prepared queries and Locy programs capture it when prepared; Locy builders use it as the evaluation timeout when neither the config nor `.timeout(..)` sets one (`LocySetters::applied`, which also keeps the individual setters from being replaced by a later `with_config`). The session's `transaction_timeout` is the fallback in `Transaction::new_with_options`, the one constructor `tx()`, `tx_with()` and `scratch()` share.
+
+**Store existence.** `Uni::create` / `Uni::open_existing` ask `StoreLocation::holds_database()` (layout marker, a non-empty `catalog/` or `wal/`, tables, a legacy root `schema.json` / `id_allocator.json`) after the location resolves and before anything writes, for local and object stores alike; a missing local directory is still `NotFound` for `open_existing`. A directory existing is not a database existing.
+
+**A failed lookup is an error, never "nothing there".** Storage and catalog lookups are tri-state: present, absent, or failed. Absence is told by the error's variant (`store_utils::is_not_found` for objects, `is_dataset_not_found` for Lance), and every other failure propagates. Reading a failure as `false`, empty or NULL is worst where the answer drives a write: adjacency compaction took a failed `table_exists` for "no L2 table", replaced the table with the pending deltas and then deleted the deltas, so the stored edges left every traversal (`main_edges` kept them). Best-effort background work (compaction status, index row counts) records the failure and keeps its previous state. A promote that cannot look up what primary holds stops with `ForkLifecycle` at stage `promote_lookup` and rolls its transaction back; it used to insert the rows and count them as unverified. Where the operation itself is defined to go on, the result says so: `recovery_trigger_skips`, Locy's `EntityHydrationIncomplete`. `StorageBackend` and the other traits a wrapper implements have no default body that succeeds quietly, so a wrapper that forgets the write fence, the table lock or the read cut does not compile. Enforcement: `check_source_patterns.py`, rules `swallowed-lookup` (`.await.unwrap_or*`, `.await.ok()`, `if let Ok(..) = ...await`, `let _ = ...await;`, an `Err(_) =>` arm yielding an absent value, a skipped `cypher_value_codec::decode`; `SWALLOW_ALLOWLIST` lists each deliberate site with its reason) and `silent-default` (`SILENT_DEFAULT_TRAITS`). Pinned by `failed_lookup_is_not_absence` (`uni-store`) and `failed_lookup_resilience` (`uni`).
+
+**Enforcement: `check_source_patterns.py`, rule `consumed-inputs`, registry `scripts/ci/consumed_inputs.txt`.** Three forms. (a) A `destructure FILE FN STRUCT` entry requires FN to destructure STRUCT with a struct pattern naming every field: no `..`, no `field: _` unless an `ignore` entry gives the reason. Adding a field then fails to compile at the consumer, and an unread binding fails `clippy -D warnings`. A `pending` entry registers a site that a named issue will make exhaustive (the function must keep existing); once every pattern of the site names every field the `pending` entry itself is refused, so a fixed site is turned into a guarded `destructure` entry. (b) An `options FILE FN` entry requires FN to build an `OptionMap`, call `finish()`, have no `return Ok(` before the first `finish()`, and read no key with a raw `.get("..")`; this reads text order, not control flow. (c) A `live FILE STRUCT` entry requires every `pub` field of a wide shared struct (`UniConfig` and its nested configs, `LocyConfig`, the index configs, …) to be read somewhere in non-test code under `crates/`, not counting its definition, mechanical trait impls and its own uncalled methods; a field known dead is listed `dead STRUCT.FIELD` with the issue that removes or wires it, and the entry must go once the field is read. `#[deprecated]` fields are exempt. A field name shared with another struct can hide a dead field. Inputs honoured on some paths only (a session timeout read by one entry point) are not structural: their read belongs in the one entry point every path goes through.
+
 #### Join planning: equi-joins over a cross product
 
 A correlated pattern (`UNWIND $rows AS r MATCH (a:E {uid: r.a})`, two MATCH patterns sharing a predicate, WITH-then-MATCH) reaches the physical planner as `Filter(CrossJoin(L, R), pred)`. `HybridPhysicalPlanner::try_plan_cross_join_as_hash_join` (`uni-query/src/query/df_planner.rs`) splits `pred` into equi-pairs (`l = r`, each side over one subtree's variables), single-side conjuncts (pushed below the join), and a residual. Each equi-pair becomes a pair of hash keys through `unify_join_key_types`; if any pair cannot be keyed, the whole rewrite falls back to `FilterExec` over `CrossJoinExec` (N × V rows).
 
 A pattern predicate is a single-side conjunct when its pattern names variables of one side only: `NOT (m)-[:REFERS_TO]->()` reads `m`. `conjunct_variables` lists a conjunct's variables with those of any pattern predicate in it (through `NOT`, `AND` and `OR`); before it, the classification did not look inside a pattern predicate, took the conjunct for a constant and left it in the residual, one adjacency lookup per joined pair. A pattern with a property map or an inline `WHERE` is not classified and stays in the residual, since those hold expressions that could read the other side. A single-side conjunct holding a subquery cannot be merged into the scan's own filter, which goes through the DataFusion expression translator; `filter_join_side` keeps it as a `Filter` over the side, compiled by the physical expression compiler. Without an equi-pair nothing is pushed: the plan stays `FilterExec` over `CrossJoinExec` with every conjunct above the join.
 
-**`[NOT] EXISTS` tied to the outer row by its `WHERE` is a join.** `EXISTS { MATCH (o:L) WHERE p }` runs once per outer row (`ExistsExecExpr`: a physical plan and a scan of `L` each time), so "no other row like this one" over N rows was N scans of N rows. `HybridPhysicalPlanner::try_plan_exists_as_join`, tried first in `plan_filter`, plans a top-level `AND` conjunct of that shape, or its `NOT`, as a `RightSemi` / `RightAnti` join with the body as the build side: the input streams through in order and the body is scanned once. Accepted (`exists_join_shape`): a body of one `MATCH` of plain nodes binding only new variables (no relationship, property map or inline `WHERE`), each `WHERE` conjunct reading a body variable. Conjuncts reading only body variables filter the body through `QueryPlanner::plan_where_clause`, pushdown included; the others, at least one, are the join condition, classified by `classify_join_predicate`: cross-side equalities become hash keys (`HashJoinExec`), with none it is a `NestedLoopJoinExec`, and everything else, plus an equality only bucketed by its key, is the `JoinFilter` (`build_recheck_join_filter`, compiled over both sides' columns). Declined, and left to the per-row path: an `EXISTS` under `OR` or in a projection, `COUNT { }` / `COLLECT { }`, an uncorrelated body, a body naming an outer variable (the per-source path serves that), a conjunct reading only outer variables (it must decide the row once, not per pair), a join-condition conjunct holding a subquery, and any column name both sides share. `EXISTS` is never NULL: keys compare `NullEqualsNothing` and a condition that is not `true` is no match, for both kinds; the anti-join is not null-aware. The body's scans record the read set once, with the rows they recorded per execution. `UNI_EXISTS_JOIN=0` keeps every subquery on the per-row path, for comparing the two. Measured on the entity-resolution program's new-entity `MERGE` at 1,000 mentions (debug): 4.5 s to 0.14 s. Guards: `bugs::exists_join` (answers against the `COUNT { }` form, which is never rewritten, and against hand-computed sets; NULL keys and filters; uncommitted rows; plan shape with its negative twin).
+**`[NOT] EXISTS` tied to the outer row by its `WHERE` is a join.** `EXISTS { MATCH (o:L) WHERE p }` runs once per outer row (`ExistsExecExpr`: a physical plan and a scan of `L` each time), so "no other row like this one" over N rows was N scans of N rows. `HybridPhysicalPlanner::try_plan_exists_as_join`, tried first in `plan_filter`, plans a top-level `AND` conjunct of that shape, or its `NOT`, as a `RightSemi` / `RightAnti` join with the body as the build side: the input streams through in order and the body is scanned once. Accepted (`exists_join_shape`): a body of one `MATCH` of plain nodes binding only new variables (no relationship, property map or inline `WHERE`), each `WHERE` conjunct reading a body variable. Conjuncts reading only body variables filter the body through `QueryPlanner::plan_where_clause`, pushdown included; the others, at least one, are the join condition, classified by `classify_join_predicate`: cross-side equalities become hash keys (`HashJoinExec`), with none it is a `NestedLoopJoinExec`, and everything else, plus an equality only bucketed by its key, is the `JoinFilter` (`build_recheck_join_filter`, compiled over both sides' columns). Declined here: an `EXISTS` under `OR` or in a projection, `COUNT { }` / `COLLECT { }`, and a body naming an outer variable in its pattern (all of which the decorrelation pass below plans as a join when their correlation is equality, and the per-row path serves otherwise), an uncorrelated body, a conjunct reading only outer variables (it must decide the row once, not per pair), a join-condition conjunct holding a subquery, and any column name both sides share. `EXISTS` is never NULL: keys compare `NullEqualsNothing` and a condition that is not `true` is no match, for both kinds; the anti-join is not null-aware. The body's scans record the read set once, with the rows they recorded per execution. `UNI_EXISTS_JOIN=0` keeps every subquery on the per-row path, for comparing the two. Measured on the entity-resolution program's new-entity `MERGE` at 1,000 mentions (debug): 4.5 s to 0.14 s. Guards: `bugs::exists_join` (answers against the `COUNT { }` form, which is never rewritten, and against hand-computed sets; NULL keys and filters; uncommitted rows; plan shape with its negative twin).
+
+**Correlated subqueries are planned once when their correlation is equality (decorrelation, K4/#360).** A correlated `EXISTS { }`, `COUNT { }`, `COLLECT { }` or `CALL { WITH … }` otherwise runs its body once per outer row (`ExistsExecExpr`, `GraphApplyExec`): N outer rows build N + 1 physical plans. `crate::query::decorrelate` is a logical pass that `HybridPhysicalPlanner::plan` runs first (and EXPLAIN runs too, so its `plan_text` is the plan that executes). It rewrites a subquery in a `Filter` or `Project` (a `Project` over a `Limit`/`Sort` chain gets the join beneath the chain, so an `ORDER BY` alias still resolves) into `LogicalPlan::SubqueryJoin` plus a column reference (`__sq{n}`). The body is re-planned once with its correlation removed: every outer node it names bare, `(i)`, becomes a fresh variable `__sqa{n}` and a join key on identity (`_vid`), and every `WHERE` conjunct that equates an expression of body variables with one of outer variables (`o.seq = i.seq + 1`) becomes a key too; the body returns the key columns (`__k{n}`) and any folded value (`__v{n}`). `SubqueryJoinExec` (`df_graph/subquery_join.rs`) drains the body once into a hash table keyed by those values, folding per key (row count, non-null count, or a CypherValue list exactly as the per-row `COLLECT` builds it), then streams the outer rows in order and appends `false` / `0` / `[]` where nothing matched. Filtered on, it is a semi- or anti-join; projected, a left join plus a per-key aggregate; outer duplicates keep their multiplicity either way. Accepted: one non-optional `MATCH` (plus, for `COLLECT`, a plain `RETURN` of one property-reading value; for `CALL`, `WITH` of bare imports and a `RETURN` of `count(…)` / `collect(…)` items with aliases), with no variable-length relationship, path variable, shortest path, quantified pattern, inline `WHERE`, outer relationship, labelled or property-constrained anchor, and no write in the outer input (storage and the outer row must agree on what `i` is). The body keeps every edge filter, endpoint label and property map and runs in the statement's own context, so it reads the same L0 buffers and transaction-local writes the per-row body read. Keys must have one Arrow type on both sides among those whose row encoding is Cypher equality (integers, strings, booleans; no floats, since the row encoding separates `-0.0` from `0.0` and matches NaN); a NULL key part matches nothing. A plain-node `EXISTS` tied by its `WHERE` alone is left to `try_plan_exists_as_join` (below the reach of this pass's report). Anything else is declined with a reason and keeps the per-row path; a decline found only at physical planning (`decorrelate.key_type`, `decorrelate.body_unplannable`) falls back to `SubqueryJoinSpec::fallback`, the original per-row evaluation (the `CALL` body is a child of the node for that reason). `uni_query::query::decorrelate::set_subquery_decorrelation(false)` or `UNI_DECORRELATE=0` turns the pass off, for differentials only. Guards: `bugs::decorrelation_differential` (every shape with the pass on and off over seeded random graphs with NULLs, self-loops, parallel edges, duplicate outer rows, NULL anchors and empty answers, unflushed, L1+L0 and inside a transaction with uncommitted writes; plus the `SubqueryJoinExec` plan-shape proof and its twin), `bugs::issues_360_361_optimizer` (#360, `audit_f1_*`), `plan_shape::scaling`.
+
+**Every declined rewrite is reported (`PlanDiagnostics`).** A narrow-shape rewrite answers with `diagnostics::Rewrite::{Applied(plan), Declined(Decline)}` instead of `Ok(None)`: the hash join over a cross join (`hash_join.*`), the `[NOT] EXISTS` join (`exists_join.*`), the vid and property lookup joins (`vid_lookup.*`, `property_lookup.*`), the edge-driven source scan (`edge_source.*`) and decorrelation (`decorrelate.*`). A `Decline` carries a stable `rewrite.reason` code and an optional detail. `HybridPhysicalPlanner::accept` records each into the query's `QueryCounters::add_rewrite_declined` (surfaced as `QueryMetrics::rewrites_declined` and `rewrites_declined_by_reason`) and the process-wide `uni_query_rewrites_declined_total{reason}` counter. EXPLAIN's `warnings` (empty, hard-coded, until this) list the decorrelation declines with `QueryWarning::NoIndexForFilter` (a filtered declared property no scalar index covers) and `QueryWarning::IndexUnavailable` (one whose only covering index is not `ONLINE`); PROFILE adds the physical-planning declines EXPLAIN cannot see. Only a shape that is a candidate is reported: a filter with no `EXISTS` conjunct, or a traversal whose input is not its own unfiltered `ScanAll`, declines nothing. `subquery_executions` counts every per-row execution: each `ExistsExecExpr` body execution (per-source ones included) and each `GraphApplyExec` execution not served from its cache, besides the pattern-comprehension fallback it counted before (it read 0 for every per-row subquery).
 
 **Subquery conjuncts are evaluated last.** `plan_where_clause` emits a `WHERE`'s `EXISTS { }` / `COUNT { }` / `COLLECT { }` conjuncts as a second `Filter` above the rest (`holds_row_subquery`; not under OPTIONAL MATCH, and not pattern predicates, which are vectorised and may move beneath a join). In one `AND` the expression evaluator runs the right side on the rows the left kept only when those are a fifth or fewer, so `cheap AND EXISTS { }` ran the subquery for every row whenever the cheap conjunct kept more than 20%.
 
@@ -177,17 +297,19 @@ Key lowering, by the dtypes of the two compiled sides:
 
 | Pairing | Keys | Re-check |
 |---|---|---|
-| Same dtype, Arrow equality is Cypher equality (integers, `Utf8`, `LargeUtf8`, `Boolean`, `Date32/64`) | as they are | no |
+| Same dtype, one with a `semantics::key_domain` (integers, strings, `Boolean`, dates, local times and datetimes) | as they are | no |
 | Two integer dtypes | both `CAST … AS Int64` (a `UInt64` above `i64::MAX` becomes a null key; no `Int64` equals it) | no |
 | `Utf8` against `LargeUtf8` | both `CAST … AS LargeUtf8` | no |
-| `CypherValue` (`LargeBinary`) against a string, number, boolean or `CypherValue`; float against float or integer | both `_cypher_join_key(x)` | yes |
+| `CypherValue` (`LargeBinary`) against any of those, a float, a zoned datetime or time, or a `CypherValue`; float against float or integer; two zoned columns of one type | both `_cypher_join_key(x)` | yes |
 | Anything else (temporal or struct columns of different dtypes, a string against a number) | refused, cross-join fallback | — |
 
-`_cypher_join_key` (`uni-query-functions/src/df_udfs/join_key.rs`) is a **bucket key**, not an identity: whenever two values compare equal their keys are equal, but unequal values may share a key. Numbers are why. `cypher_eq` compares an integer with a float through `f64`, so it is not transitive above 2^53 (`2^53+1 = 2^53.0` and `2^53 = 2^53.0`, but `2^53+1 <> 2^53`), and no key can be equal exactly when such a relation holds. The key encodes integral numbers below 2^53 exactly (so `1` and `1.0` share a bucket), larger ones through `f64`, every NaN in one bucket, strings and bytes length-prefixed, entities by identity (both the `Node` and the `_vid`-map encodings), lists and maps recursively (map keys sorted), temporals by UTC instant, and anything else by kind only. `null` gets a null key and joins nothing.
+`_cypher_join_key` (`uni-query-functions/src/df_udfs/join_key.rs`) is a **bucket key**, not an identity: whenever two values compare equal their keys are equal, but unequal values may share a key. The caller compares each candidate again with `=`. The key encodes integral numbers below 2^53 exactly (so `1` and `1.0` share a bucket), larger ones through `f64`, every NaN in one bucket, strings and bytes length-prefixed, entities by identity (both the `Node` and the `_vid`-map encodings), lists and maps recursively (map keys sorted), temporals by UTC instant, and anything else by kind only. `null` gets a null key and joins nothing.
 
-**Float comparison and equivalence are openCypher's, not Arrow's.** Arrow's comparison kernels, hash grouping and `DISTINCT` order `f64` by IEEE total order (`-0.0 < 0.0`, a NaN equal to itself bit-for-bit, a sign-bit NaN below `-inf`). openCypher (CIP2016-06-14) compares floats numerically: `-0.0 = 0.0`, every comparison with NaN is false except `<>`, and equivalence (grouping, `DISTINCT`) is equality except that all NaNs are one value. `df_expr::float_comparison` lowers every comparison between two numbers at least one of which is a float — in the logical translator, `build_cypher_comparison` (simple `CASE`, `IN` chains) and the physical compiler's `compile_binary_op` — to `_cypher_float_{eq,not_eq,lt,lt_eq,gt,gt_eq}` (`df_udfs/float_cmp.rs`, Rust's IEEE operators over `Float64`). Against a numeric literal it keeps a native `BinaryExpr` where that is exact (an integer operand; a float column and a finite non-zero literal, guarded by `AND NOT isnan(col)` / `OR isnan(col)` for `<>`; `-0.0` literals become `0.0`), because the scan's L0 pre-filter recovers column-versus-literal `BinaryExpr`s and a UDF is opaque to it. Joins need nothing extra: the `_cypher_join_key` bucket already folds `-0.0` into `0` and the re-check compiles through the same lowering. Group keys (`Distinct`, `Aggregate`, `UNION` dedup) and `DISTINCT` aggregate arguments go through `_cypher_float_key` (type-preserving: `-0.0` → `0.0`, any NaN → `f64::NAN`) for float columns and `_cypher_value_key` for `CypherValue` columns (re-encodes only when a `TAG_FLOAT` byte is present).
+**One module says when two values are the same.** `uni-common/src/semantics.rs` works on `Value` alone and implements the openCypher chapter "Comparability, equality, orderability and equivalence": `equals` (three-valued `=`), `equality_key` (bytes two values share exactly when `=` holds, none for a value that does not equal itself), `equivalence_key` (the same bytes, always present: `DISTINCT` and grouping), `compare` (`<` and the others, with NaN unordered and null unknown), `order_key` (`ORDER BY`, `min`, `max`), `truth` (what a condition accepts) and `key_domain` (the Arrow types whose native values are their own key). Equality and equivalence share one encoding, two values have one order key exactly when they are equivalent, and `compare` never contradicts `order_key`; property tests hold these laws. Constraint keys, `CHECK`, Locy and both Cypher engines use it: the columnar UDFs (`_cypher_equal`, `_cypher_lt`, `_cypher_in`, `_cypher_value_key`, `_cypher_sort_key`, `_cypher_min`/`_cypher_max`), the row executor's grouping, `DISTINCT`, `UNION`, windows and conditions, and `MERGE`. A column whose type has a `key_domain` is compared, grouped, joined and sorted by Arrow; a float column by `_cypher_float_*`; any other by its values. `scripts/ci/value_key_sites.txt` lists each function outside the module that keys or compares values with the reason it stays, and `crates/uni/tests/common/value_semantics/known_failures.txt` every answer that differs from openCypher meanwhile.
 
-**Integers compare with floats exactly.** An `i64` widened to `f64` rounds above 2^53, so every path that compared an integer with a float through `as f64` (or an Arrow cast to `Float64`) answered `9007199254740993 = 9007199254740992.0` true. The single primitive is `uni_common::cmp_i64_f64`; `expr_eval::cypher_numeric_cmp` wraps it for `Value`s and is what `cypher_eq` / `cypher_partial_cmp`, the CypherValue fast paths in `df_udfs.rs` (`compare_numbers`), and list ordering (`cypher_value_cmp`) use. Not yet converted (no reproduction built): Locy's `values_equal` / `value_less_than` and the legacy executor's `cypher_cross_type_cmp`. `float_comparison` casts an integer operand to `Int64`, not `Float64` (`float_comparison_operand_type`), and `_cypher_float_*` accepts `Int64` on either side. Against a literal it rewrites to the operand's own type so the native form stays exact and pushable: an integer operand against a float takes `integer_bound` (`x < 2.5` → `x <= 2`; no form for `=`/`<>` against a fraction, NaN, infinities or values outside `i64`), a float operand against an integer no `f64` holds takes `float_bound` (`y < 2^53+1` → `y <= 2^53`). Equivalence follows equality: `_cypher_value_key` maps an integral float that fits `i64` to that integer (`float_cmp::canonical_number`), so `1` and `1.0` share a group. Because the key is then not the value, a `CypherValue` group key (`Distinct`, `Aggregate`, `UNION` dedup) is emitted through `_cypher_first_seen` over the original column (`equivalence_group_key` / `plan_equivalence_distinct` in `df_planner.rs`), keeping the first value of the group as Neo4j does. `UNION` of an integer column with a float column encodes both as `CypherValue` (`coerce_union_entity_columns`).
+**Float comparison and equivalence are openCypher's, not Arrow's.** Arrow's comparison kernels, hash grouping and `DISTINCT` order `f64` by IEEE total order (`-0.0 < 0.0`, a NaN equal to itself bit-for-bit, a sign-bit NaN below `-inf`). openCypher (CIP2016-06-14) compares floats numerically: `-0.0 = 0.0`, every comparison with NaN is false except `<>`, and equivalence (grouping, `DISTINCT`) is equality except that all NaNs are one value. `df_expr::float_comparison` lowers every comparison between two numbers at least one of which is a float — in the logical translator, `build_cypher_comparison` (simple `CASE`, `IN` chains) and the physical compiler's `compile_binary_op` — to `_cypher_float_{eq,not_eq,lt,lt_eq,gt,gt_eq}` (`df_udfs/float_cmp.rs`, Rust's IEEE operators over `Float64`). Against a numeric literal it keeps a native `BinaryExpr` where that is exact (an integer operand; a float column and a finite non-zero literal, guarded by `AND NOT isnan(col)` / `OR isnan(col)` for `<>`; `-0.0` literals become `0.0`), because the scan's L0 pre-filter recovers column-versus-literal `BinaryExpr`s and a UDF is opaque to it. Joins need nothing extra: the `_cypher_join_key` bucket already folds `-0.0` into `0` and the re-check compiles through the same lowering. Group keys (`Distinct`, `Aggregate`, `UNION` dedup) and `DISTINCT` aggregate arguments go through `_cypher_float_key` (type-preserving: `-0.0` → `0.0`, any NaN → `f64::NAN`) for float columns and `_cypher_value_key` for `CypherValue` columns (an encoding that is not its own key is decoded).
+
+**Integers compare with floats exactly.** An `i64` widened to `f64` rounds above 2^53, so every path that compared an integer with a float through `as f64` (or an Arrow cast to `Float64`) answered `9007199254740993 = 9007199254740992.0` true. The single primitive is `uni_common::cmp_i64_f64`, which `uni_common::semantics` uses; `expr_eval::cypher_numeric_cmp` wraps it for `Value`s in the CypherValue fast paths of `df_udfs.rs` (`compare_numbers`) and in percentiles. `float_comparison` casts an integer operand to `Int64`, not `Float64` (`float_comparison_operand_type`), and `_cypher_float_*` accepts `Int64` on either side. Against a literal it rewrites to the operand's own type so the native form stays exact and pushable: an integer operand against a float takes `integer_bound` (`x < 2.5` → `x <= 2`; no form for `=`/`<>` against a fraction, NaN, infinities or values outside `i64`), a float operand against an integer no `f64` holds takes `float_bound` (`y < 2^53+1` → `y <= 2^53`). Equivalence follows equality: `_cypher_value_key` keys an integral float that fits `i64` as that integer (`semantics::push_key`), so `1` and `1.0` share a group. Because the key is then not the value, a `CypherValue` group key (`Distinct`, `Aggregate`, `UNION` dedup) is emitted through `_cypher_first_seen` over the original column (`EquivalenceGroups` in `df_planner.rs`, for `plan_aggregate` and `plan_equivalence_distinct`), keeping the first value of the group. `UNION` of an integer column with a float column encodes both as `CypherValue` (`coerce_union_entity_columns`).
 
 Every pair keyed that way also contributes its original equality, compiled exactly as the cross-join fallback would compile it, to a `JoinFilter` on the `HashJoinExec`. The answer is therefore identical to the fallback's by construction; the filter (not a post-join `FilterExec`) keeps OPTIONAL MATCH right, since a candidate rejected by the re-check leaves the outer row NULL-padded. `VidLookupJoinExec` compares non-anchor pairs with `ScalarValue` equality, so it is only chosen when no pair needs a re-check.
 
@@ -195,11 +317,21 @@ Every pair keyed that way also contributes its original equality, compiled exact
 
 History: until 2026-10 the mixed case was handled by wrapping both sides in `toInteger`, and everything else was refused. `toInteger` truncates (`1 = 1.5` matched), parses strings (`1 = '1'` matched) and raises a type error on a boolean or list key; `LargeBinary = LargeBinary` compared raw bytes (`1 = 1.0` missed); and the `Utf8 = CypherValue` refusal made the in-memory load above quadratic (502,000 cross-join rows at N = 1k). `crates/uni/tests/common/bugs/mixed_type_hash_join.rs` runs every pairing against the fallback's answer, flushed and unflushed.
 
-**`IN` over a constant list is a probe, not a scan.** `_cypher_in` scanned the list once per row, so a filter over `n` rows with a literal or parameter list of `k` items made `n × k` comparisons (P10: `FilterExec` 38.6 → 585.8 ms for 2k → 8k ids). When the list argument is a DataFusion scalar (a literal, or a parameter after substitution) and the element is a column of at least two rows, `in_list::invoke_constant_list` (`uni-query-functions/src/df_udfs/in_list.rs`) decodes the list once per batch and builds an `InListIndex`: items of a bucketable kind (entity, boolean, number, string, bytes, temporal) are bucketed by `_cypher_join_key`, entity items are also indexed by their bare id, and every other item (`null`, lists, maps, vectors) goes to a residual list. A bucketable element is compared, with the same `entity_aware_eq` the scan uses, against its key's bucket, the entities or bare ids `entity_aware_eq` equates with it across keys (`n IN [5]` after the `_vid` rewrite, `5 IN [n]`), and the whole residual. Every other item is a bucketable kind with a different key, which `entity_aware_eq` answers `false` for, so the three-valued answer equals the scan's: a key hit is re-checked (keys collide above 2^53), and `null` comes only from the residual. Any other element (a list, a map) takes the scan. A list that arrives as a column (`WITH`-bound, `collect()`ed — the IC5 shape) is split by `in_list::invoke_column_list` into runs of identical rows (equal bytes for a CypherValue `LargeBinary`, equal Arrow values otherwise — exact, never Cypher equality); each run's list is decoded once, and a run of two or more rows is answered from an `InListIndex` built for it, a single row by the scan. `WITH [8 lists of k] UNWIND 1,024 rows each WHERE x IN fs`, debug, IN cost over a control carrying the same lists: 40 / 149 / 613 ms at k = 256 / 1,024 / 4,096 before, 6 / 16 / 91 ms after; what remains is the per-row byte comparison of the replicated list. Pinned by `in_list::tests::list_column_runs_*` (runs, `NULL` lists and lists holding `NULL` against the scan; 2,097,152 comparisons on the scan for 512 rows of 4,096-item runs, at most 2,048 now) and `perf/in_list_column_runs.rs` (against `any(y IN fs WHERE y = x)`). Pinned by `in_list::tests` (scan-vs-probe differential over a 41-value matrix, known answers, an exact comparison-count guard: 512 rows against 256 and 4096 items, 131,072 and 2,097,152 comparisons on the scan) and `cypher_read/constant_in_list_test.rs` (parameter and literal lists against the `WITH`-bound oracle, entities, and a wall-time growth ratio against a linear control).
+**`IN` over a constant list is a probe, not a scan.** `_cypher_in` scanned the list once per row, so a filter over `n` rows with a literal or parameter list of `k` items made `n × k` comparisons (P10: `FilterExec` 38.6 → 585.8 ms for 2k → 8k ids). When the list argument is a DataFusion scalar (a literal, or a parameter after substitution) and the element is a column of at least two rows, `in_list::invoke_constant_list` (`uni-query-functions/src/df_udfs/in_list.rs`) decodes the list once per batch and builds an `InListIndex`: items of a bucketable kind (entity, boolean, number, string, bytes, temporal) are bucketed by `_cypher_join_key`, entity items are also indexed by their bare id, and every other item (`null`, lists, maps, vectors) goes to a residual list. A bucketable element is compared, with the same `is_list_item` the scan uses (`semantics::equals`, except that a bare integer id stands for the node or relationship that has it: `n IN [7]` is an extension, and `n IN ['7']` is false), against its key's bucket, the entities or bare ids `is_list_item` equates with it across keys (`n IN [5]` after the `_vid` rewrite, `5 IN [n]`), and the whole residual. Every other item is a bucketable kind with a different key, which `is_list_item` answers `false` for, so the three-valued answer equals the scan's: a key hit is re-checked (keys collide above 2^53), and `null` comes only from the residual. Any other element (a list, a map) takes the scan. A list that arrives as a column (`WITH`-bound, `collect()`ed — the IC5 shape) is split by `in_list::invoke_column_list` into runs of identical rows (equal bytes for a CypherValue `LargeBinary`, equal Arrow values otherwise — exact, never Cypher equality); each run's list is decoded once, and a run of two or more rows is answered from an `InListIndex` built for it, a single row by the scan. `WITH [8 lists of k] UNWIND 1,024 rows each WHERE x IN fs`, debug, IN cost over a control carrying the same lists: 40 / 149 / 613 ms at k = 256 / 1,024 / 4,096 before, 6 / 16 / 91 ms after; what remains is the per-row byte comparison of the replicated list. Pinned by `in_list::tests::list_column_runs_*` (runs, `NULL` lists and lists holding `NULL` against the scan; 2,097,152 comparisons on the scan for 512 rows of 4,096-item runs, at most 2,048 now) and `perf/in_list_column_runs.rs` (against `any(y IN fs WHERE y = x)`). Pinned by `in_list::tests` (scan-vs-probe differential over a 41-value matrix, known answers, an exact comparison-count guard: 512 rows against 256 and 4096 items, 131,072 and 2,097,152 comparisons on the scan) and `cypher_read/constant_in_list_test.rs` (parameter and literal lists against the `WITH`-bound oracle, entities, and a wall-time growth ratio against a linear control).
 
 **List parameters keep their items.** `value_to_scalar` coerced every item of a list with no common native type to `LargeBinary` by stringifying it, so `$l = [[]]` arrived as `[Bytes("[]")]` (`[] IN $l` false while `[] IN [[]]` is true), and a list of dates matched no date. Such a list is now encoded whole as one CypherValue, as a mixed list literal is; a list of only binary items keeps the per-item form.
 
-**Decode failures surface.** `arrow_to_json_value` (`df_graph/unwind.rs`), which decodes values for `UNWIND`, correlated-subquery parameters (`extract_row_params`, used by Apply, `EXISTS`/`COUNT`/`COLLECT` bodies and pattern comprehensions), `COLLECT { }` results and recursive CTEs, returns `Result`: a column whose type the canonical `arrow_to_value` cannot decode, or a typed payload that fails, is a query error rather than `NULL`. An untyped `LargeBinary` that is neither CypherValue nor JSON is returned as `Value::Bytes`, matching `arrow_to_value`'s contract, instead of `NULL`. `typed_large_list_to_cv_array` decodes element types it has no fast arm for (the `Null` type of `[]`, `Date32`) through `arrow_to_value` instead of rejecting them, so `c.v = []` and `c.v = [date(…)]` with `c.v` a CypherValue run.
+**Interned lists stop at the edge of a plan.** A `collect()` whose encoding reaches `handle::INTERN_MIN_BYTES` (1 KiB) travels as a 17-byte handle: `TAG_HANDLE`, a per-process random nonce, an id into a global registry. The `HandleScope` on the plan's `GraphExecutionContext` owns the entry. A sub-plan (`execute_subplan_planned_with`: `CALL { }`, `EXISTS`/`COUNT`/`COLLECT { }`, pattern comprehensions, recursive CTEs, Locy rule bodies) has a context, and so a scope, of its own, and its output is materialized before it is returned (`materialize_handles_in_batches`), as a statement's is in `read.rs`. Until #372 it was not: the outer plan read a reference into a scope that had ended. One scope for the whole statement was the alternative; it holds everything every body interns until the statement ends, once per outer row, including lists that never leave the body, and it makes the fixpoint's byte-wise fact deduplication compare ids. `GraphApplyExec` interns the lists a body returned again, encoded, in its own plan's scope, so a clause that fans the row out still copies a reference. `uni_plugin::handles::materialize_array` replaces handles at any nesting (a map literal is a struct column) and also runs on plugin arguments (`convert_args`, `convert_arg_arrays`). A handle that does not resolve is an error in `decode`. The nonce keeps stored bytes from resolving: the 9-byte form of 4.0.0-6.0.0 (tag and id) and other processes' handles never do. `refuse_handle` guards the writers (`Writer::put_in_declared_form`, on the transactional and the bulk path) and WAL serialization. Grouping keys a handle, and any canonical encoding of 1 KiB or more, by its digest (`canonical_cypher_value_key`), computed once per interned value. A native list or map column that holds floats or CypherValues is keyed as the value it holds (`nested_value_needs_key`), and the group emits its first value (`_cypher_first_seen`). `PARTITION BY` and `count(DISTINCT x)` use the same key; every other `DISTINCT` aggregate over such a value goes through `distinct_udaf`, because the key replaces the value. Pinned by `metamorphic::large_value_transport`.
+
+**A decoded value is final.** What a cell holds is decided by its field (the declared type, the `uni_raw_bytes` marker, a DateTime or Time struct; `uni_common::arrow_value::CellType`), never by what the value looks like. `batches_to_rows` and `record_batches_to_rows` used to parse a decoded `cv_encoded` string as JSON a second time, so `UNWIND ['123'] AS c CREATE (:A {code: c})` stored the integer 123, and `scalar_to_value` / `get_value_from_array` parsed text starting with `{`, `[` or `"`, so `reverse('[1,2]')` was `[2, 1]`. Both passes are gone. A producer of a dynamic value therefore tags it: a `LargeBinary` column in the CypherValue codec, marked `cv_encoded`. The list yields of `uni.schema.*` (`schema::list_field`), an `Any` output of a registered procedure and a Rhai aggregate returning `"map"` / `"object"` / `"any"` do; they were JSON text. On the write side `build_property_column_static` takes a `BlobEncoding` (`Tagged` or `Raw`, from the declared type): it used to store a list of small integers as raw bytes when those bytes happened to decode (`[2, 5]` read back as 5). A value spliced into a statement's AST (`MERGE` pattern values, `DERIVE`) that Cypher has no literal for is `CypherLiteral::tagged`, not text or NULL. Pinned by `metamorphic::value_transport` and `value_transport_boundaries`, which send awkward values through every write and read route and compare value and type; a new route belongs in their tables. Nothing reads JSON out of a `LargeBinary` column any more: see the next paragraph.
+
+**Values and Arrow cells are converted in one place**, `crates/uni-common/src/arrow_value.rs`: `cell_to_value` reads a cell and `encode_column` builds a column. A value crosses a boundary either as a typed Arrow column or as CypherValue codec bytes in `LargeBinary`, never as JSON. A `CellType` says what the column holds: `declared` (a schema type), `engine` (a batch between operators, where structs with `_vid` / `_eid` are elements and the exact path layout is a path), `tagged` (codec bytes), `argument` and `plugin` (a plugin's side, where unmarked `Binary` is bytes). The field and the codec's tag decide; map keys and text never do, so a map `{nodes: [..], relationships: [..]}` stays a map. An empty tagged cell is null. What the target cannot hold is an error with its type (an `Int32` or `Date` overflow, a `Float32` out of range, an undecodable tagged cell, a point without a coordinate), never null, text or a default. The store's CRDT codec is passed in (`arrow_convert::CRDT`), because `uni-common` does not know CRDTs. Plugins go through `uni_plugin::convert` on top of it, which also resolves handles; algorithms take JSON arguments and get them from `argument_json`, which refuses NaN and the infinities. `Value` itself has one JSON form (its `Serialize` impl): ISO text for dates and times, base64 for bytes; reading it back gives lists as lists, never as bytes. About twenty copies of these conversions are gone. The rule `value-decode` of `check_source_patterns.py` lists the sites that remain (`scripts/ci/value_decode_sites.txt`), and `arrow_value/tests.rs` and `metamorphic::value_conversion` hold every route to keeping a value or refusing it.
+
+**A row is grouped by which element it holds.** A node or a relationship is its id and a path its ids in order, so `nested_value_needs_key` answers `true` for their structs and for lists and maps of them, and `_cypher_value_key` reads the id alone (`keyed_value`), without decoding a property. Arrow compared every field, so two rows of one node were two groups when a `SET` lay between them. The columns that travel beside an element (`n.age` beside `n._vid`) are no keys either: `plan_aggregate` and `plan_equivalence_distinct` (`entity_companions`) read them from the group's first row, except a column that the statement projects by that name. `_cypher_first_seen` has a `GroupsAccumulator` that copies the first rows a column at a time. Pinned by `bugs::elements_group_by_identity`.
+
+**A null is a null cell.** A null in a `CypherValue` column, and a property a row does not have, is an Arrow null. Up to 6.0.0 the flush wrote the codec's null (`[0]`) as a value, so `IS NULL` was false and `count` included the row once it was flushed. `columnar_scan::nulls_as_null_cells` reads such cells as null, for old stores and for a null kept in `overflow_json` or `props_json`; those blobs keep an explicit null, because the content UID hashes the row as written. A grouping key does not rely on it: `canonical_cypher_value_key` gives a null no key, whether it is a null cell, the codec's null or an empty cell, so the three are one group, `count(DISTINCT x)` counts none of them, and `_cypher_first_seen` emits a null cell. Pinned by `bugs::nulls_are_one_group`.
+
+**Decode failures surface.** `field_cell_value` (`df_graph/unwind.rs`), which decodes values for `UNWIND`, correlated-subquery parameters (`extract_row_params`, used by Apply, `EXISTS`/`COUNT`/`COLLECT` bodies and pattern comprehensions), `COLLECT { }` results and recursive CTEs, returns `Result`: a cell that `cell_to_value` cannot decode is a query error rather than `NULL`. `typed_large_list_to_cv_array` decodes element types it has no fast arm for (the `Null` type of `[]`, `Date32`) through `cell_to_value` instead of rejecting them, so `c.v = []` and `c.v = [date(…)]` with `c.v` a CypherValue run.
 
 ### Graph Runtime (`uni-store` runtime + `uni`)
 
@@ -214,7 +346,7 @@ The runtime manages in-memory graph state and write coordination:
 
 Persistent storage using Lance (Arrow-native columnar format):
 
-- **VertexDataset**: Per-label Lance tables (`vertices_{label}`) with schema-defined columns plus JSONB overflow.
+- **VertexDataset**: Per-label Lance tables (`vertices_{label}`) with schema-defined columns plus an `overflow_json` column (a CypherValue-encoded binary map).
 - **EdgeDataset**: The main `edges` Lance table with endpoint VIDs and properties; per-type L1 runs live in the delta tables.
 - **AdjacencyDataset**: Chunked CSR format for O(1) neighbor lookups.
 - **DeltaDataset**: LSM-style L1 sorted runs with Insert/Delete operations.
@@ -244,7 +376,7 @@ crates/
 ├── uni-tck/        # OpenCypher TCK compliance tests
 ├── uni-locy-tck/   # Locy TCK tests
 ├── uni-plugin/             # Plugin framework foundation — traits, manifest, capability, registry, lifecycle
-├── uni-plugin-builtin/     # Built-ins as plugins (Locy aggregates, CRDTs, collations, vector index, storage)
+├── uni-plugin-builtin/     # Built-ins as plugins (Locy aggregates, CRDTs, APOC); also exports collation, logical-type, exact-KNN and memory-storage types
 ├── uni-plugin-apoc-core/   # APOC-analogue procedures (38 across 6 namespaces)
 ├── uni-plugin-custom/      # Meta-plugin: uni.plugin.declare* from Cypher
 ├── uni-plugin-host/        # Scheduler, declared-plugin persistence, OTel host layer
@@ -347,8 +479,8 @@ sequenceDiagram
 
     App->>Writer: execute("CREATE (n:Person {name: 'Alice'})")
     Writer->>Writer: check_write_pressure()
+    Writer->>Writer: fill_auto_embeddings()
     Writer->>Writer: validate_constraints()
-    Writer->>Writer: process_embeddings()
     Writer->>WAL: append(InsertVertex{...})
     WAL->>WAL: buffer mutation
     Writer->>L0: insert_vertex(vid, props)
@@ -587,15 +719,40 @@ synthesizes (`_label`, `_score`, `_fwd`), Lance's row columns (`_rowid`,
 `_rowaddr`, `_rowoffset`, `_row_created_at_version`,
 `_row_last_updated_at_version`) and the planner's property-set markers
 (`__set_struct__`, `__with_passthrough__`) — and for the
-`RESERVED_PROPERTY_PREFIXES` families `_gen_`, `__fde_` and `__alias_of__`.
-Writes (`check_written_property_names`, which takes the schema: a prefixed
-name the schema declares is the engine's own generated or FDE column and is
-allowed, since the engine writes it and a SET stages it back): checked on
-every vertex and edge insert path in `Writer`, in
+`RESERVED_PROPERTY_PREFIXES` families `_gen_`, `__fde_`, `__jfts_`, `__key_` and `__alias_of__`.
+
+**A generated column is found by its expression, not by its name.** `PropertyMeta::
+generation_expression` records what a `_gen_*` column holds, and writes, forks and read-only handles
+read the name from the catalog. Only `Executor::declare_generated_columns` (`CREATE INDEX`) makes a
+name, for an expression that no column of the label holds (`Expr::is_same`); a name that is taken
+gets a number. 6.x made names from a lossy text, so its names differ from today's and two
+expressions could share one column. That column holds the first expression, and the catalog has no
+record of the second.
+
+**The engine alone fills its columns.** `Writer` checks the caller's names first (`write_vertex_row`,
+`insert_vertices_batch`, `write_edge_row`), then adds what it derives: embeddings, then the
+generated columns (`Writer::fill_generated_columns`, also called by the bulk writer), and at flush
+the MUVERA encodings (`materialize_fde_columns`). So every route fills them, and none accepts one. A
+path that reads a row to write it again drops them from what it read (`drop_engine_columns`: SET,
+REMOVE, MERGE, `replace_vertex_row`, `insert_vertex_partial`). A vertex that gains a label with such
+columns is written again whole (`hold_to_labels`). The expression language is above the store, so the
+database installs an evaluator (`GeneratedColumnEvaluator`, `Writer::set_generated_columns`) at open
+and for each fork, before the log is replayed; without one a write to such a label fails. WAL replay
+and compaction carry the stored values. A content UID covers neither these columns nor a null
+(`uid_properties`, for vertices and edges alike), since a query result, from which promote
+recomputes it, shows neither. 6.x hashed both, and its rows keep that UID in `_uid` and in the UID
+index: a manifest covering such rows lacks the writer feature `content_uids_without_nulls` and never
+gains it (nor does one from the rename or drop of a label's property on, whose rows keep the UID of
+the content they had), and while it does, promote looks for the UIDs the index lacks in the whole label
+(`StorageManager::uid_index_is_complete`) instead of among the unflushed rows.
+
+Writes (`check_written_property_names`, which refuses every reserved name, declared or not): checked
+on every vertex and edge insert path in `Writer`, in
 `BulkWriter::insert_vertices`/`insert_edges` (whatever `validate_constraints`
 says), and at plan time for a literal `SET x.k = …` target. The error is
-`UniError::InvalidIdentifier`; it crosses the executor's string boundary
-tagged (`RESERVED_PROPERTY_TAG`) and is recovered in `impl_query.rs`. Reads:
+`UniError::InvalidIdentifier` (reason tagged `RESERVED_PROPERTY_TAG`); it
+crosses the executor as an error source (see "Typed errors across
+boundaries"). Reads:
 every path that separates an entity's user properties from its system fields
 (`Value::property_names` / `entity_properties` / `canonical_entity`, the
 `keys`/`properties`/map-projection UDFs and the fallback evaluator, the
@@ -740,11 +897,19 @@ Since 2.2.0 the ORSet is **tombstone-free** — it uses an ORSWOT (Observed-Remo
 ### LWWRegister (Last-Write-Wins Register)
 
 ```
-Structure: (value: T, timestamp: u64)
-Merge: highest timestamp wins
+Structure: (value: T, timestamp: i64)
+Order: (timestamp, canonical bytes of value)
+Merge: the larger state under that order wins
+Local set: a timestamp <= current is stamped current + 1 (HLC bump)
 ```
 
 Use case: Simple mutable values where "latest write wins" is acceptable.
+
+A local `set` (and `LWWMap::put` / `remove`) always moves the register up the
+merge order: without the bump, a write at an equal timestamp could lose the byte
+tie-break to the state it replaced, so merging the replica with its own earlier
+snapshot undid the write (an ancestor-absorption violation, K6a). The bump is
+not configurable. A remote state merges by `(timestamp, bytes)` with no bump.
 
 ### LWWMap (Last-Write-Wins Map)
 
@@ -778,11 +943,116 @@ Use case: Tracking causal ordering between events from different actors.
 ### VCRegister (Vector-Clock Register)
 
 ```
-Structure: (value: T, vector_clock: VectorClock)
-Merge: causally dominant value wins; concurrent → LWW fallback
+Structure: antichain of (value: T, clock: VectorClock) entries
+set(v, actor): one entry, clock = join(all held clocks) advanced at actor
+Merge: union of both antichains, keeping entries no other entry dominates
+Read: get() = the entry whose value has the largest canonical JSON; values() = all
 ```
 
 Use case: Values that need causal consistency rather than simple timestamp ordering.
+
+VCRegister is a multi-value register (#368). The earlier single-value design
+merged concurrent writes by keeping one value under the joined clock, which is
+not associative (60 violations and 88 delivery-order disagreements in 2000
+shared-history trials). Union-and-prune is commutative, associative and
+idempotent by construction, and a replica merged with its own past is unchanged.
+
+Wire format: a single-entry register writes the v1 shape `{value, clock}`, which
+earlier readers decode. A conflicted register writes v2
+`{v: 2, value, entries: [{value, clock}, ...]}`, where `value` is the
+deterministic read; v2 has no top-level `clock`, so an earlier reader refuses it
+("missing field `clock`") instead of reading one value as the only one. A v1
+payload written by the earlier merge decodes as one entry: that merge had already
+discarded the losing value and kept the joined clock, and the upgrade cannot
+recover the discarded value. Two entries can share a clock only when two replicas
+wrote under the same actor id; both are kept, so merge stays commutative.
+
+A Cypher read of `n.reg.d.value` returns the deterministic read; the
+`crdt_values(n.reg)` function returns every concurrent value as a list.
+
+### Decoding and validation
+
+Every CRDT decode goes through `uni_crdt::decode` (`&serde_json::Value`, JSON
+text or MessagePack bytes → `Validated<Crdt>`). Each type deserializes through a
+private wire struct whose `try_from` checks the type's invariants (`Validate`), so
+a payload that parses but describes an unreachable state is refused with
+`CrdtError::Invalid`; one that does not parse is `CrdtError::Serialization`.
+`scripts/ci/check_source_patterns.py` (rule `crdt-decode`) refuses any other
+`serde_json::from_*::<Crdt>`, `rmp_serde::from_*::<Crdt>` or `Crdt::from_msgpack`
+in non-test code. The invariants:
+
+| Type | Invariant |
+|---|---|
+| ORSet | every dot has counter >= 1 and <= `vv[actor]`; each dot belongs to one element; empty dot sets and zero `vv` entries are normalized away; a payload mixing v1 and v2 fields is refused |
+| VectorClock / VCRegister | zero entries are normalized away; VCRegister entries form a non-empty antichain |
+| Rga | every node is keyed under its own id; every `origin_left` resolves; no origin cycles; `insert(Some(unknown))` returns `CrdtError::UnknownNode` |
+| GCounter | zero counts normalized away; the total fits in a `u64` (checked sums; a merge that would overflow is refused) |
+| Registry dispatch | a provider's merged output must decode and be the input variant |
+
+Where each path stands:
+
+- **Write paths** (Cypher `CREATE`/`SET`, the Rust and Python insert APIs,
+  merge-on-write) refuse an invalid payload for a declared CRDT property with
+  `UniError::Constraint`, in both the JSON-text and the map form. #369: an ORSet
+  payload with a live dot beyond its version vector, stored, defeated a later
+  remove. They also refuse another CRDT variant (in either form) and a value
+  that is not a CRDT at all, and store the accepted value in its **declared
+  form**: the validated CRDT's map (`writer::crdt_declared_form`, applied by
+  `Writer::put_in_declared_form` on every vertex and edge write, by the bulk
+  writer's `insert_vertices` / `insert_edges`, and by the Cypher executor's
+  declared-type coercion). Stored as the JSON text it
+  was written as, an unflushed node read back as a string where a flushed one
+  read as a map (`RETURN n`, `collect`), and the flush hashed the text into the
+  content UID while fork diff/promote hashed the map read back, so promote
+  duplicated CRDT-bearing vertices (`bugs::crdt_declared_form_in_l0`). WAL
+  replay rewrites legacy JSON-text CRDTs the same way
+  (`Writer::canonicalize_replayed_crdts`), leaving an invalid one for the
+  flush to quarantine. Content UIDs (`compute_vertex_uid`, `compute_edge_uid`)
+  render a map's entries in key order (`storage::vertex::uid_value_rendering`);
+  `HashMap` iteration order made two equal maps hash differently.
+- **Removing a CRDT.** A CRDT value merges with every older one it meets, and
+  versions are kept until compaction, so a removal has to end that merge
+  everywhere older state can be. In a buffer it is the explicit null plus an
+  entry in `L0Buffer::vertex_removals` / `edge_removals`, which stays when a new
+  value replaces the null: `accumulate_crdt_from_l0`, the batch overlays, the
+  commit-time seeding and `merge_validated` stop there. In storage it is a row
+  without the value: `fold_vertex_rows`, `fetch_prop_from_storage`,
+  `replay_edge_delta_rows` and `Compactor::fold_crdt_rows` sort a vertex's or
+  edge's rows by version and drop what is older than such a row. A property
+  removed and written again within one buffer has no such row, so the flush
+  writes one (`Writer::removal_row`) at the version below the entity's own; a
+  commit's removal therefore takes a version of its own. The WAL carries it the
+  same way, as a record with the null ahead of the record with the value. No
+  stored format changed. A transaction whose value was built on state removed
+  since it began is refused at commit (`occ::built_on_removed_state`, and
+  `WriteSet::removed` against `WriteSet::merged` for writes the CRDT carve-out
+  keeps out of the write set). With `ssi_enabled = false` the second check does
+  not run, so a removal that was also flushed before the late commit is missed.
+- **Read paths** honour `UniConfig::crdt_decode_mode`: `Strict` (default)
+  returns a typed error; `Lenient` quarantines (logs, returns the stored value
+  unchanged, `NULL` only if the bytes do not parse). Property-manager reads
+  follow the config; delta reads stay `Lenient` so one unreadable row does not
+  fail a scan. The generic decoders below any configuration — `arrow_to_value`
+  (the Cypher result path for flushed CRDT columns) and the UDF argument
+  decoder (`df_udfs::scalar_to_value`) — read the mode from
+  `uni_crdt::read_mode`, a thread-local the executor installs with
+  `uni_crdt::with_read_mode` around each poll of a query's plan
+  (`executor::crdt_read_scope`, in `drain_plan` / `stream_plan`) and around
+  `record_batches_to_rows`. Outside a scope it is `Strict`, so work DataFusion
+  moves to another task (a repartitioned partition) fails closed: an invalid
+  CRDT there is an error even under `Lenient`, never a quarantined value the
+  configuration did not ask for (`bugs::crdt_decode_mode_cypher`).
+- **Flush** stores a value that fails validation unchanged (quarantined, logged)
+  rather than as `NULL`, so a read reports it.
+
+ORSet v1 payloads upgrade deterministically: each live v1 tag becomes the dot
+`(v1:<tag>, 1)` and every tag the payload mentions is recorded in the version
+vector. Earlier releases minted a fresh actor per decode, so two decodes of the
+same stored v1 bytes disagreed on dot identity and a remove on one copy was
+undone by merging the other. The missing-`vv` compatibility path (#233) derives
+the version vector from the surviving dots; it is lossy by construction (an actor
+whose every dot was removed is forgotten, and a stale snapshot can resurrect that
+element), and logs a warning.
 
 ### Serialization
 
@@ -851,7 +1121,7 @@ EdgeTypeMeta {
 }
 ```
 
-Declared endpoints are enforced on write (wave P1, G2). `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::check_label_removal_keeps_edges_declared`, probing the CSR + L0 overlay with `get_neighbors`). Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
+Declared endpoints are enforced on write (wave P1, G2). `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::check_label_removal_keeps_edges_declared`, probing the CSR + L0 overlay with `get_neighbors`). Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. An edge type that declares no labels for an end accepts any vertex there, but it must exist: the paths that take ids from the caller (`bulk_insert_edges`, `BulkWriter::insert_edges`) refuse a deleted or unknown one with `UniError::Constraint` (`Writer::check_endpoints_exist`). Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
 
 ### PropertyMeta
 
@@ -864,6 +1134,103 @@ PropertyMeta {
     generation_expression: Option<String>,  // For computed/generated properties
 }
 ```
+
+### DDL publishes a draft
+
+DDL is built on a draft and published only after storage widening and save
+succeed. `SchemaManager` holds the live catalog as `RwLock<Arc<Schema>>`;
+every DDL entry point (`SchemaBuilder::apply`, `load_schema`, the
+`uni.schema.*` procedures, the Cypher `CREATE`/`ALTER`/`DROP` label, edge
+type and constraint executors) calls `SchemaManager::transact(build, widen)`:
+
+1. `build` runs on a `SchemaDraft` over a clone of the live catalog. Every
+   mutator (`add_label`, `add_property_with_desc`, `add_index`, …) is a
+   `SchemaDraft` method; a refusal ends the call with nothing changed.
+2. If the draft differs from the live catalog, `widen` receives its
+   `SchemaChangeSet` (added labels, edge types and `(entity, property,
+   type)`s) and widens storage. DDLs that widened under the writer's
+   declaration lock before building pass `SchemaChangeSet::ensure_widened`
+   with the pairs they widened, which refuses a property that would enter
+   the catalog with no column; changes that add none use `no_widening`.
+3. The draft is saved, compare-and-swap, under `save_order`.
+4. Still under `save_order`, the draft replaces the live `Arc`.
+
+`load_schema` (and `UniBuilder::schema_file`, which applies the same way once
+the handle is open) reads the file with `schema::read_schema_file`, which decodes
+through `serde_ignored` and refuses any key serde would skip, naming its path;
+the persisted catalog keeps the lenient decoder so an older binary reads a newer
+catalog. It replaces the whole draft (`SchemaDraft::replace`), which
+validates first: `Schema::validate_ids` refuses two labels or two declared
+edge types under one id, and a declared edge type id in the schemaless id
+space (bit 31). The file's schemaless registry is not adopted: schemaless types
+are identified by name and their ids are held by committed edges, so the live
+registry is kept and names it lacks are interned with fresh ids. A registry
+decoded from storage is validated too (its two maps must agree; a counter that
+does not exceed every held id is repaired), and `get_or_assign_id` never hands
+out a held id. Taking the file's registry let a stale counter, or a file
+without one, give a live type's id to a new name, and `type(r)` then answered
+the new name for the old edges. A fork's merged view
+(`SchemaManager::with_overlay`) re-assigns an overlay label or edge type id
+that primary has since given to another name, on every open, in name order:
+restoring it verbatim put two names under one id and made the reopened fork's
+reads ambiguous.
+
+An `Err` before step 4 leaves the live catalog and `schema_version` as they
+were. Before this, `uni.schema.createLabel` added the label to the live
+catalog, then failed on an index definition, and the next commit's
+`save_if_dirty` persisted the label (#366 K1).
+
+Storage effects follow the same rule. What a DDL may do to storage before its
+draft is published is limited to what is harmless without the catalog:
+converting main-table values to their declared form (still valid schemaless
+values), adding all-NULL columns to an already declared label's tables (a
+column the catalog does not name is invisible), and the backfill marker
+(cleared at open when its label is not in the catalog). A new label's table is
+built by the backfill, and the backfill runs only after the transact that
+declares the label has saved and published it; the marker covers a crash
+between the two. Before, the backfill ran before validation and before the
+save: a refused `createLabel` left `vertices_B` behind, and a crash in the
+save left it too. On reopen the label was undeclared but its table remained,
+so declaring it another way read that orphan table: every property NULL, or
+"column types must match schema types, expected Int64 but found LargeBinary"
+when the orphan's columns did not line up with the new declaration (both found
+by the fault-model driver). A crash after widening a declared label's table
+for a property and before the catalog save leaves an all-NULL column; a later
+declaration with the same type is idempotent, and one with another type is
+refused with "cannot add column … it already exists as …", leaving the label
+readable. Transacts are serialized
+(`ddl_order`). Synchronous mutators outside DDL (schemaless interning, index
+build status) are not: if one replaced the live `Arc` after the draft was
+taken, `build` runs again on the current catalog at step 4 and the manager is
+marked dirty (`force_dirty`) so the next save writes both, which is why
+`build` is `FnMut` and must be free of side effects. A fork's merged view
+(`with_overlay`) refuses `transact` and `save`: it shares primary's catalog
+path, and fork schema changes persist through `Session::fork_schema()` and the
+fork registry's overlay. Before this, Cypher `CREATE LABEL` and `CREATE INDEX`
+on a forked session succeeded and wrote the fork's merged catalog over
+primary's catalog file, so primary declared the fork's label or index after a
+reopen; the executor now refuses index DDL on a forked session before building
+anything. Index creation records definitions through the index
+manager, which orders the catalog after the build and records the outcome
+(`Online` / `Stale` / `Failed`); the procedures register the definition through
+`transact` before building.
+
+The index manager's own catalog writes follow the rule too
+(`IndexManager::record_index`). A definition the catalog does not record yet
+is DDL and goes through `transact`; Cypher `CREATE INDEX` used to add it to the
+live catalog and then save, so with the save failing the statement reported
+`Err` and the next commit persisted the index anyway (found by the fault model,
+seeds `0xc0ffee52` / `0xc0ffee54`;
+`bugs::issue_366_catalog_draft::save_failure_resilience::issue_366_catalog_create_index_save_fails`).
+A definition already recorded (same kind, name and label, and for a scalar
+index the same properties) is a build-status update from the flush or rebuild
+path: it is applied in place and saved, without the DDL order, which a flush
+must not take (a DDL holding it may wait on the flush); a failed save leaves
+the newer status live, which the artifact already built makes true. `DROP
+INDEX` removes the physical index first (best-effort), then transacts the
+catalog change (the index and any derived or key column it was the last user
+of): a failed save leaves the index recorded, to be rebuilt, rather than gone
+live and reported as failed.
 
 ## Schema Element Lifecycle
 
@@ -948,19 +1315,149 @@ What happens on `ADD PROPERTY`:
    is no WAL record for schema DDL, so ordering is the only recovery lever, and
    because the widening is idempotent a half-applied DDL converges on re-run.
    (Note this is deliberately the *opposite* of the index path's order, which
-   is how an index can end up recorded `Online` with no artifact on disk.)
+   is how an index can end up recorded `Online` with no artifact on disk.
+   The declaration paths that publish an index and build it after --
+   `SchemaBuilder::apply`, `uni.schema.createIndex`, `uni.schema.createLabel`
+   -- narrow that window two ways. Every refusal the schema alone decides
+   (an undeclared label; a vector index whose property is not a declared
+   `VECTOR(N)`, whose metric or algorithm has no ANN backend, whose PQ
+   sub-vectors do not divide the dimension, or whose type is IVF-RQ over a
+   dimension that is no multiple of 8; an invalid full-text analyzer) is
+   made on the draft by `index_manager::check_index_declaration`, the same
+   function each `create_*` build calls, so the whole batch is refused before
+   it is published. A build that fails after publishing records each index it
+   did not build (`IndexManager::record_failed_builds`: a vector index `Stale`,
+   any other `Failed`) before the error is returned; the label's other indexes,
+   and the batch's other labels, are built all the same
+   (`rebuild_indexes_for_label_kinds` returns one `FailedBuild` per index that
+   could not be, never stopping at the first). A crash between the publish and the build, a rebuild
+   that did not finish (`Building`, which no trigger picks up), and a vector
+   index declared before its label had a table (the flush builds scalar and
+   full-text indexes only) are reconciled at the next writable primary open:
+   `IndexManager::reconcile_index_artifacts`, run after
+   `upgrade_keyed_indexes`, marks every index recorded `Building`, or `Online`
+   over a label table with rows that holds no artifact for it (no Lance index
+   on a scalar index's columns or of a full-text, JSON full-text or non-L1
+   vector index's name; no postings dataset for a set-membership inverted or
+   sparse index), `Stale` and
+   saves that first, then rebuilds each affected label from the head versions
+   (`rebuild_indexes_for_label`) before `publish_cut`. A failed rebuild is
+   logged and leaves the index `Stale` for the rebuild policy. An index over a
+   label with no flushed rows stays `Online` (`BuildOutcome::NotAttempted`):
+   nothing to index yet, and the first flush builds a scalar or full-text one.
+   Then `IndexManager::build_missing_vector_indexes` builds each vector index
+   recorded `Stale` with no artifact, and each PQ index whose artifact covers no
+   fragment though the table has rows enough to train it (what a build with the
+   sub-vector count 0 left behind). One that fails again is recorded `Failed`,
+   so that the next open does not repeat it; `db.indexes().rebuild` does.
+   Pinned by
+   `index/index_artifact_reconciled_at_open_resilience` (failpoint panic in the build)
+   and `vector_search/index_metric`.)
+
+- **What an index declares, and whether its artifact is used, are two
+  questions.** `Schema::declared_vector_index` and `declared_sparse_index` find
+  the definition whatever its status (an `Online` one first): the metric, the
+  embedding model and the IDF modifier hold while the index is rebuilt, after a
+  build that failed and after a crash. `Schema::online_vector_index` is for the
+  one place that needs an artifact: the choice of a physical index (MUVERA
+  candidates). Both used to be one lookup that saw only `Online`, so a cosine
+  index ranked by L2 with no error whenever it was not.
+- **A vector index build that storage refuses is an error of the statement.**
+  `create_vector_index` records the index `Stale` and returns the refusal; it
+  used to log it and report success. Too few rows to train PQ is not a refusal:
+  Lance records the index without an artifact over any fragment
+  (`IndexInfo::covers_rows` is false), searches scan, and the first
+  `optimize_table` that finds enough rows trains it. Work that builds indexes on
+  the side (a bulk load, a restore, semantic compaction, the siblings of a
+  create) records and logs a refusal and goes on.
+- **`optimize_table` brings indexes up to date one at a time.** Lance commits
+  nothing of an `optimize_indices` call in which any index fails, so one bad
+  index froze every other one, and the error returned before `finish_commit`
+  left the rewrite already committed unrecorded. The names that failed come back
+  in `OptimizeReport::failed_indexes`, and `StorageManager` records them `Stale`.
 
 Two related behaviours:
 
-- **`NOT NULL` on a populated label is recorded as nullable**, with a `warn!`
-  naming the row count. `SchemaBuilder::property` defaults to `NOT NULL`, so
-  rejecting would break the most common builder call; and pre-existing rows
-  cannot satisfy the constraint. `NOT NULL` is still enforced forward, at write
-  time, exactly as before.
-- **`DROP PROPERTY` is the mirror case.** Lance tolerates a column missing from
-  an appended batch only when the *stored* field is nullable, so dropping a
-  `NOT NULL` property wedges the table with `missing=[p], unexpected=[]`. The
-  stored column is relaxed to nullable instead — also metadata-only.
+- **`NOT NULL` on a populated label or edge type is stored nullable and
+  enforced on every later write.** The column is stored nullable
+  (`PropertyMeta::nullable`, which every Arrow schema reads) and the
+  declaration is recorded as `PropertyMeta::required_for_writes`; the write
+  checks (`Schema::missing_required_property`, the writer's per-row and batch
+  vertex checks, the bulk loader's) read `PropertyMeta::required_on_write()`
+  (`!nullable || required_for_writes`), so a created row, or an update that
+  leaves the row without the value, is refused with `UniError::Constraint`
+  while the rows stored before the declaration keep `null`. Introspection
+  (`PropertyInfo::nullable`, `uni.schema.labelInfo`) reports the declaration.
+  The flag is serialized only when set; a catalog written before it loads with
+  it off until the property is declared `NOT NULL` again (a builder re-apply or
+  a re-loaded file records it). One rule decides the stored nullability,
+  `StorageManager::new_property_nullability` (rows from
+  `existing_row_count`: L0, the entity's tables, the main vertex table for a
+  schemaless label, and an undeclared edge type's `delta_{type}_fwd`), used by
+  the builder, `ALTER ... ADD PROPERTY`, `load_schema`, `CREATE LABEL` /
+  `CREATE EDGE TYPE` and `uni.schema.createLabel` / `createEdgeType`, each of
+  which then sets `required_for_writes` (`SchemaDraft::set_required_for_writes`)
+  for a property declared `NOT NULL` over a nullable column. A property the
+  catalog already stores nullable stays stored nullable when a re-declaration
+  (builder re-apply, re-loaded schema file) says `NOT NULL`, and is recorded
+  required on write; a property recorded required and re-declared nullable is
+  refused, as `NOT NULL` -> nullable is on a stored `NOT NULL` column.
+  `SchemaBuilder::property` defaults to `NOT NULL`, so rejecting would break the
+  most common builder call; and pre-existing rows cannot satisfy the
+  constraint. A required auto-embedded column is satisfied by its embedding:
+  eagerly before the check, or, with `defer_embeddings`, by the flush-time
+  embedding when the row has source text
+  (`Writer::filled_by_deferred_embedding`); a row without source text is
+  refused.
+- **Rows the populated check cannot count.** Two more sources of rows hold no
+  value for a `NOT NULL` property, and each used to leave committed history
+  that every flush refused ("declared as non-nullable but contains null
+  values"):
+  - *A fork's rows.* `existing_row_count` counts primary's rows, so a label or
+    edge type a fork holds schemaless (flushed on its branch or still in its
+    WAL) is declared `NOT NULL` on primary. `UniInner::at_fork` records, in the
+    fork's merged view only (never saved), every `NOT NULL` property whose
+    `added_in` is at or above `ForkInfo::schema_version_at_creation` nullable,
+    with `required_for_writes` cleared (`relax_post_fork_not_null`), except a
+    property the fork's own overlay declares. Fork writes are then not held to
+    it: the fork did not declare it, and its rows written before the
+    declaration cannot be told from those written after. Promoting such a row
+    is refused by primary's own check. A `NOT NULL` primary declared before the
+    fork was created (relaxed or not) is inherited and enforced on the fork's
+    writes. Pinned by `fork/fork_not_null_declared_after_fork` and
+    `session_tx/not_null_forward_enforcement_test`.
+  - *A replayed WAL.* Replay applies committed history as written, so a row
+    committed before the property was enforced (an older binary) comes back
+    without it. At a writable primary open, after replay,
+    `Writer::relax_replayed_not_null` finds every declared `NOT NULL` property
+    a live L0 row lacks, relaxes the stored column (`evolve_table_schema` on
+    `vertices_{label}` / `deltas_{type}_{fwd,bwd}` where it is non-nullable),
+    publishes the read cut, then stores the property nullable with
+    `required_for_writes` set in one `transact`, with a `warn!` per property.
+    The value cannot be invented and the commit cannot be dropped, so the
+    stored column yields, as over a populated entity; the replayed rows are
+    accepted and every write after the open is held to the declaration. Pinned
+    by `storage/wal_replay_not_null` (records written into the store's WAL
+    directly).
+  - *A catalog saved before `required_for_writes` existed* holds such a
+    declaration as a plain nullable property and nothing else (the old
+    `new_property_nullability` logged it and kept no record; the catalog is a
+    single CAS-replaced file, so no earlier version survives), so the lost
+    declarations cannot be identified. Writer feature
+    `not_null_declarations_recorded` (`WRITER_FEATURES`) marks a catalog saved
+    by a binary that records them. `warn_unrecorded_not_null` (primary open,
+    after the conformance check) logs one `warn!` listing every active
+    nullable property as a candidate
+    (`SchemaManager::unrecorded_not_null_candidates`) when the loaded catalog
+    lacks the feature, and a writable open saves the catalog so it carries
+    the feature and later opens are quiet. Re-applying the schema records the
+    declarations again. Pinned by `not_null_unrecorded_catalog`.
+- **A column the catalog does not declare is the mirror case.** Lance tolerates a
+  column missing from an appended batch only when the *stored* field is nullable,
+  so a leftover `NOT NULL` column wedged the table with `missing=[p],
+  unexpected=[]`. Such a column (one a 6.x `DROP PROPERTY` left behind) is
+  relaxed to nullable, which is metadata-only too. `DROP PROPERTY` itself now
+  drops the column; see "Renaming and dropping a property" below.
 
 A write-path reconcile in `uni-store/src/storage/schema_evolution.rs` backstops
 all of this: before an append or merge, a batch carrying a column its table
@@ -981,7 +1478,8 @@ label declaration path — `SchemaBuilder::apply`, Cypher `CREATE LABEL`,
 `uni.schema.createLabel`, `Uni::load_schema`, and `ForkSchemaBuilder::apply` — therefore
 **backfills** the new label:
 
-1. **Marker** (primary only): `catalog/label_backfill/{hex(label)}` is written
+1. **Marker** (primary only): `catalog/label_backfill/{record_file(label)}`
+   (`table_names::record_file`; `{hex(label)}` before 7.0.0, still read) is written
    before the label enters the live catalog.
 2. **Catalog**: the label and its batch's properties and indexes are declared
    in memory. Rows are fine catalog-first because the backfill is re-runnable;
@@ -1014,8 +1512,26 @@ which `ForkSchemaBuilder::apply` persists *after* the backfill.
 
 `existing_row_count` also counts main-table rows carrying a label, so a
 `NOT NULL` property declared together with a schemaless-populated label is
-recorded nullable, as above; Cypher `CREATE LABEL` and `uni.schema.createLabel`
-apply the same rule.
+stored nullable and enforced forward, as above; Cypher `CREATE LABEL` and `uni.schema.createLabel`
+apply the same rule, and `CREATE EDGE TYPE` / `uni.schema.createEdgeType` over
+relationships written schemaless under the type's name do too.
+
+**`NOT NULL` is enforced on edge types as on labels.** `Schema::missing_required_property`
+names the first `NOT NULL` property a row lacks or nulls. The writer calls it in
+`validate_edge_constraints` (every edge write: `write_edge_row` for CREATE / MERGE /
+SET / REMOVE / COPY FROM / `bulk_insert_edges` / forks / promote, and
+`revalidate_constraints` at a commit whose schema moved), after DDL `DEFAULT`s are
+applied; the bulk loader calls it in `validate_edge_batch_constraints` (gated by
+`validate_constraints`, like the vertex NOT NULL check). Violations are
+`UniError::Constraint`. WAL replay applies committed mutations without
+re-validating them (`apply_replayed_mutations`): replay never rejects history.
+Until this was enforced, such a relationship was stored and the next flush failed
+on the non-nullable delta column.
+
+The batch vertex path (`Writer::insert_vertices_batch`, behind
+`bulk_insert_vertices_labeled` and the promote sink) validates every label a row carries,
+as the per-row path does; it used to check only the first label's NOT NULL /
+UNIQUE / NODE KEY / EXISTS / CHECK.
 
 The backfill adds the live rows it copied to the label's
 `SnapshotManifest::vertices[label].count` (via the writer's cached manifest,
@@ -1094,7 +1610,7 @@ a value of a now-declared property that the type cannot hold. Three layers:
 use uni_db::{Uni, DataType, IndexType, ScalarType};
 
 let db = Uni::open("./my-graph")
-    .schema_file("schema.json")  // Load from file at build time
+    .schema_file("schema.json")  // Declared at build, as load_schema does (strict JSON)
     .build()
     .await?;
 
@@ -1111,7 +1627,7 @@ db.schema()
         .vector("embedding", 384)
     .edge_type("KNOWS", &["Person"], &["Person"])
         .property("since", DataType::Date)
-        .property("weight", DataType::Float64)
+        .property_nullable("weight", DataType::Float64)
     .apply().await?;
 ```
 
@@ -1146,6 +1662,82 @@ ALTER LABEL Person RENAME PROPERTY name TO full_name
 DROP LABEL IF EXISTS TempData
 DROP EDGE TYPE IF EXISTS OLD_RELATION
 ```
+
+#### Renaming and dropping a property
+
+`ALTER ... RENAME PROPERTY` and `DROP PROPERTY` go to `Writer::change_property`
+with a `PropertyChange` (`uni-store/src/storage/property_change.rs`), which
+changes the rows with the catalog. A value lives in the typed column of the
+label's table (or both delta tables), in `props_json` of the main table, in
+`overflow_json` of the tables of a node's *other* labels, and in L0.
+
+`Schema::properties` is keyed by name alone, so a label and an edge type of one
+name share one set of properties (while only the type is declared, they say nothing
+about nodes: `Schema::label_properties`), and every step below covers the rows of both,
+whichever the statement names. Relationships are covered even when only the
+label is declared (a flush gives the delta tables of a schemaless type the
+columns of that set); nodes only when the label is declared, since they have no
+table otherwise. Declaring a property follows the same rule
+(`StorageManager::property_tables_for`): all three tables are widened, the values
+of both kinds must fit, and `NOT NULL` counts the rows of both. A label declared
+after an edge type of its name has its nodes checked against that type's
+properties (`inherited_by_new_label`). A constraint and a description belong to
+the kind the statement names.
+
+The steps:
+
+1. Refuse with `PropertyChangeBlocked` for `Schema::users_of_property` (indexes,
+   constraints, generated columns, by name or by a mention in their expression)
+   and for any fork: a branch has its own columns, and the shared main tables
+   would lose its names.
+2. Take the turn of a restore (`StoreStates::begin_restore`), so the executor
+   must not announce these two as a schema change (`changes_schema`). Pause index
+   builds and compaction, take the declaration lock, bump `restore_epoch` (a fork
+   being created gives way), look at forks and catalog again, flush L0, publish
+   loose commits.
+3. Look at the live rows (`blockers_in_storage`, and the transaction's own
+   buffer): a value under the new name, or another label that declares either. A
+   stored node whose labels the transaction changed is in the way as well when it
+   has or had the label: the buffer holds its new labels only, and the stored rows
+   go by the old ones.
+4. Store `catalog/property_change_intent.json` with the id of a new manifest. As
+   one read-cut unit of that id: `StorageBackend::change_column` (Lance
+   `alter_columns` / `drop_columns`, manifest-only commits), then rewrite the maps
+   of every stored row *version*, since a pinned reader reads older ones, keyed
+   by `(id, _version)`. An older version of a node that then had another label
+   declaring the property or the new name is left alone (`PropertyChange::sharers`):
+   the value is that label's too. Publish the manifest, with `restores` one higher and, for
+   a label, without `content_uids_without_nulls`.
+5. Save the catalog (`SchemaManager::transact`, whose `widen` steps 4 are), sync
+   it, clear the intent. Change the transaction's buffer and the flushed buffers
+   it still reads (`L0Buffer::change_property`); its `SeenState` catches up.
+
+This is the one DDL that cannot put storage first and stay readable: between the
+two the old catalog names a column that is gone. Hence the intent. At open,
+`recover_interrupted_change` runs right after `begin_read_cut`: if `latest` is the
+intent's manifest, the catalog gets the change (a read-only handle changes its
+own copy), otherwise the commits are above the read cut and
+`reconcile_read_cut` rolls them back. In the running handle nothing is served
+from step 4 to the end, as during a restore, and a failure trips the fence. A
+caller that leaves meanwhile does not stop it ("The caller may leave" under the
+snapshot restore).
+
+Indexes on the entity's other columns stay valid. Lance keys an index by field id: a
+rename keeps the ids, and a drop removes the indexes of the dropped field only
+(`retain_relevant_indices`). The rewrite of `overflow_json` moves rows into new
+fragments, which an index does not cover and a search scans, like after any update.
+
+A read-only handle reads the catalog again when `restores` moved
+(`StorageManager::read_at`), and stays on its old cut until the stored
+`schema_version` has reached the manifest's. At its open a writer may be at work:
+the handle reads the intent *before* the catalog, since the writer clears it after
+saving the catalog, and takes the cut again if `restores` moved after that. A label a 6.x rename left without its
+column is repaired by renaming the property back: `blockers_in_storage` lets that
+pass when the table has the new name and not the old. An explicit snapshot is read with
+the catalog of its restore point when a property it has is not declared like that
+any more (`Schema::as_of`); a view of a flush manifest reads the live tables and
+ends (`StorageManager::history_seen`). Tests: `bugs/property_changes_reach_the_rows.rs`,
+`bugs/property_change_crash_resilience.rs`.
 
 `DROP LABEL` / `DROP EDGE TYPE` (and `uni.schema.dropLabel` / `uni.schema.dropEdgeType`) are refused while data carries the label or edge type: `Executor::refuse_drop_while_populated` counts it with a `MATCH ... RETURN count(...)` in the statement's own view, so unflushed writes and the current transaction's count. The error names it and the count (`Cannot drop label 'TempData': 3 vertices still carry it; remove the label from them or delete them first`).
 
@@ -1188,7 +1780,6 @@ Previously, mismatched values were silently accepted at write time and nulled at
 
 **One label per entity type.** Each label maps to a Lance table. Labels are the primary unit of storage organization.
 
-<!-- doctest: skip -->
 ```cypher
 // GOOD: Clear entity separation
 CREATE LABEL Person ( name STRING, age INTEGER )
@@ -1202,7 +1793,6 @@ CREATE LABEL Entity ( type STRING, name STRING, age INTEGER, founded DATE )
 
 **Use directional semantics** that read naturally in English. Specify source/destination label constraints when the relationship has clear domain semantics.
 
-<!-- doctest: skip -->
 ```cypher
 // GOOD: Clear directional semantics with constraints
 CREATE EDGE TYPE WORKS_AT (since DATE) FROM Person TO Company
@@ -1265,7 +1855,7 @@ Use multi-labels when an entity naturally belongs to multiple categories. Avoid 
 | **Missing indexes** | Full table scans on filtered properties | Index every property used in WHERE clauses |
 | **Strings for numbers** | Can't do range queries or aggregations | Use Int64/Float64 for numeric data |
 | **Large blobs as properties** | Bloats Lance tables, slows scans | Store blobs externally, keep references |
-| **Schemaless everything** | Properties in overflow JSONB lose columnar benefits | Define schema for frequently-queried properties; use `strict_schema: true` to enforce |
+| **Schemaless everything** | Properties in the overflow map lose columnar benefits | Define schema for frequently-queried properties; use `strict_schema: true` to enforce |
 
 ---
 
@@ -1369,7 +1959,7 @@ Sparse:         storage/indexes/{label}/{property}_sparse
 | **Remote** | S3/GCS/Azure at the URI (e.g., `s3://bucket/path`) | Cloud production |
 | **Hybrid** | WAL + ID allocation local; everything else in the object store | Low-latency writes + cloud durability |
 
-**One location, one layout.** `uni_store::location::StoreLocation` resolves the URI once (plain path, `file://`, `s3://`/`s3a://`, `gs://`/`gcs://`, `az://`, `abfss://`). It builds one option map that configures **both** object-store clients — uni's `object_store` 0.13 client (catalog, WAL, ID allocator) and Lance's 0.14 client (tables, indexes). Precedence, lowest first: environment (`AWS_*`, `GOOGLE_*`, `AZURE_*`), the URI, the typed `CloudStorageConfig`, raw `storage_options`. uni's handle is a `PrefixStore` rooted at the store root `R`, never at the bucket. Every store kind has the same layout under `R`:
+**One location, one layout.** `uni_store::location::StoreLocation` resolves the URI once (plain path, `file://`, `s3://`/`s3a://`, `gs://`/`gcs://`, `az://`, `abfss://`). It builds one option map that configures **both** object-store clients — uni's `object_store` 0.13 client (catalog, WAL, ID allocator) and Lance's 0.14 client (tables, indexes). Precedence, lowest first: environment (`AWS_*`, `GOOGLE_*`, `AZURE_*`), the URI, the typed `CloudStorageConfig`, raw `storage_options`. uni's handle is a `PrefixStore` rooted at the store root `R`, never at the bucket. A local root, a hybrid store's local half included, first goes through `location::real_dir`: absolute, links resolved, parts that do not exist yet kept (only absolute on Windows, and where the result is not UTF-8). Lance writes a table's address into fork branches and compares it as text, so one directory must have one address; `Uni::uri()` still returns what the caller gave. Every store kind has the same layout under `R`:
 
 ```text
 R/catalog/            schema.json, locy_rules.json, fork_registry.json, fork_schemas/, fork_tombstones/, layout.json
@@ -1380,7 +1970,7 @@ R/storage/            *.lance, indexes/, catalog/{manifests,latest,forks/,…}, 
 
 `R/catalog/layout.json` records `standard`, or `flat` for a remote store written before 6.0 at its bucket root with its tables directly under `R`. Flat stores are recognized and never moved, because Lance writes full table URIs into fork `BasePath`s. Before 6.0, a remote store under a prefix kept its metadata at the bucket root. Such a store is refused at open (`LayoutProbe::LegacyPrefixed`) until its catalog is copied under the prefix, since several prefixes may share those root files. Layout detection runs before anything writes, and a read-only open writes no marker.
 
-**ID floor.** Every saved manifest records the end of the ID allocator's reserved ranges (`next_vid` / `next_eid`, stamped centrally in `SnapshotManager::save_snapshot`). At open, the allocator starts at `max(id_allocator.json, manifest marks)`. When `id_allocator.json` is missing and a manifest exists, it starts above the higher of the marks and `max(_vid, src_vid, dst_vid)` / `max(_eid)` streamed from the main `vertices`/`edges` tables: a manifest from before the marks has none, and one published by bulk-load recovery is saved before the allocator exists, so it carries the marks from before the load. A read-only open skips the scan. After WAL replay, it starts above any id in L0. Losing a hybrid store's local directory therefore cannot reuse an id. The allocator's conditional writes create the file only if it is absent, and adopt another creator's batches on `AlreadyExists`. On a store without conditional writes they fall back to a plain put only for a local directory.
+**ID floor.** Every saved manifest records the end of the ID allocator's reserved ranges (`next_vid` / `next_eid`, stamped centrally in `SnapshotManager::save_snapshot`). At open, the allocator starts at `max(id_allocator.json, manifest marks)`. When `id_allocator.json` is missing and a manifest exists, it starts above the higher of the marks and `max(_vid, src_vid, dst_vid)` / `max(_eid)` streamed from the main `vertices`/`edges` tables: a manifest from before the marks has none, and one published by bulk-load recovery is saved before the allocator exists, so it carries the marks from before the load. A read-only open skips the scan. After WAL replay, it starts above any id in L0. An id at or above `Vid::ASSIGNED_END` (2^62) counts in neither case: no allocator gave it out, and counting on from it reached the ephemeral ids. Marks an earlier release saved that high are replaced by a scan of the tables. Losing a hybrid store's local directory therefore cannot reuse an id. The allocator's conditional writes create the file only if it is absent, and adopt another creator's batches on `AlreadyExists`. On a store without conditional writes they fall back to a plain put only for a local directory.
 
 **WAL lineage** (`uni_store::runtime::wal_lineage`, hybrid stores only). A hybrid store's WAL is local while its manifests are remote, so successive hosts each bring their own WAL, and a manifest's `wal_high_water_mark` is a number from whichever WAL flushed last. The local WAL carries an id in `wal_id.json` beside `wal/`; the store records the id of the WAL it follows in `catalog/wal_claim.json` under its metadata root. At open, after the latest manifest is read and before the writer exists: if a claim exists and names another id, and the local WAL has segments carrying mutations (`segments_with_commits`: a seal segment, which a clean close writes, has none and does not count; an unreadable one does), a writable open fails with `UniError::StaleWal { store, wal, segments }`, unless the builder's `set_aside_stale_wal()` is set, which moves the segments to `wal_set_aside/{wal_id}-{time}/` (copy, then delete). A mismatch with only mutation-free segments moves them aside without asking, since replay would otherwise read their announcement marks as the claiming WAL's. A writable open then records its own WAL's id in the claim (fence checked first), before its first commit and whether or not the store was ever flushed. A read-only open writes nothing and skips replay of a mismatched WAL. A store without a claim (opened only by older binaries) proves nothing: the WAL is replayed as before and the store claimed for it. A lost `wal_id.json` beside a WAL with commits reads as a stale WAL; that WAL can only be set aside. The claim also names the claiming WAL's home (`WalHome`: host, canonical directory, device and inode, of which only the inode is compared, or the directory where the platform has no inodes, since a restart may change a container's host name, the mount point or the device number), and a WAL whose id matches but whose inode does not (a file-level copy of the directory: an rsync or `cp` to a standby) is treated as another writer's; a block-level copy (a cloned VM disk, a volume snapshot) keeps the inode and is not detected, nor is a copy of a directory that is a filesystem's root onto another volume (every root has the same inode number; the open warns when the WAL directory is a mount root); moving a hybrid directory to another host therefore needs a clean shutdown first, after which only seal segments remain and are set aside quietly. The claim is written with a compare-and-swap from the version read (`Create` when there was none; a plain put on a local filesystem, under its OS lock); a lost swap (`ClaimLost`) trips the fence. Local and remote-only stores keep the WAL beside the store, shared by every writer, and are not checked, but a writable open of one that finds a claim (a hybrid writer had the store) re-claims it for the shared WAL (`wal_id.json` at the root, created on demand), so a hybrid host returning with unflushed commits is refused. Fork WALs live under the table root. BACKUP copies `wal_id.json` with the WAL and writes a fresh claim naming it (`claim_new`), and leaves `wal_set_aside/` out.
 
@@ -1399,7 +1989,7 @@ Read-only handles take nothing and write nothing: no staging, bulk-load, restore
 - **Two views.** `StorageManager::backend()` is a `ReadCutBackend`: scans, counts, the vector and full-text searches and a published table's schema read at the view through the inner backend's `at_table_versions` view (a table the view does not name reads as empty); everything else, writes and `table_exists` / `list_indexes` / `table_names` included, goes to the inner backend at each table's newest version. `head_backend()` is that inner backend: semantic compaction, restore, bulk, flush-intent recovery, index-manager backfills, the ID-floor scan, label backfill, value conversion and widening read there, so a rewrite keeps rows a running flush has committed but not yet published. UID, inverted and sparse index readers open their datasets at the view (`DatasetCut::open`); their writers at the newest version.
 - **Open.** `begin_read_cut` (before bulk and restore recovery) adopts the latest manifest's cut, or for a manifest without one (an older binary's) holds every table's newest version as the baseline, and starts recording with foreign-commit checks off. `reconcile_read_cut` (after recovery, before WAL replay) first publishes the commits recovery completed (a bulk publish found already landed, a restore's rewind), which no manifest may name yet, then rolls each table above the resume manifest's version back with Lance `restore()`, empties a table it does not name, restores or deletes index datasets the same way, logs what it discarded, and turns the checks on. It returns the labels and edge types whose tables or index datasets it rolled back; the open marks their user indexes `Stale` (`StorageManager::mark_indexes_stale`, saved) and queues them with the rebuild manager, since the catalog may record an index built over a version that is gone. A read-only open reads at the resume manifest and re-reads `latest` at query start (Cypher, prepared queries, Locy evaluation), at most once per `UniConfig::read_cut_refresh`.
 - **Foreign commits.** A ticket that reads a table above the version this handle holds, or a single commit whose result skips a version (Lance folded another commit in), while no other commit of this handle on that table runs (an in-flight count and epoch per table), trips the fence: the handle stops writing with `WriterFenced`. Its unpublished commits are still in the WAL, which is truncated only after a publish; the next writable open discards the foreign version and replays them. A ticket dropped without finishing (a Lance call that committed and then failed, or a write acknowledged too late) marks the table uncertain, and the next commit on it adopts the version it reads instead of judging it.
-- **Cleanup** in `optimize_table` passes `CleanupPolicy::before_version` = this handle's published version of the table, so it never deletes the version the latest manifest names. A read-only handle still on an older cut (inside its refresh interval) is protected only by `compaction.version_retention`; nothing is protected before a store's first manifest names its tables.
+- **Cleanup** in `optimize_table` passes `CleanupPolicy::before_version` = this handle's published version of the table, so it never deletes the version the latest manifest names. It also leaves every version a fork starts from (see *Pins* in Part XVI). A read-only handle still on an older cut (inside its refresh interval) is protected only by `compaction.version_retention`; nothing is protected before a store's first manifest names its tables.
 
 Fewer manifests: `optimize_into` does not publish; a compaction pass and `compact_label` / `compact_edge_type` publish once at their end, and a publish whose stamp equals the published cut is skipped (`ReadCut::has_publishable_loose`). A unit's commit does not rebuild the read view (only loose commits move it), so `ReadCutBackend`'s view cache survives flush streams.
 
@@ -1448,6 +2038,24 @@ store at all (WAL segments, a table, no snapshot manifest). Both now require a
 `.manifest` under `_versions/`. Pinned by
 `storage::shutdown_test::an_interrupted_first_create_does_not_wedge_the_store`
 and `a_fork_writes_past_an_interrupted_first_create`.
+
+**A crash inside the first flush is recovered when the WAL still starts at LSN 1.**
+One step past that window, a first flush can commit its tables and crash before
+writing the manifest that would name them: the store then has WAL segments,
+tables with rows, and no manifest, which the issue #72 guard used to refuse
+outright. `Uni::build` now recovers it when the oldest WAL segment is LSN 1
+(`wal_holds_every_commit`, which reads `replay_segments_since(0)`): only a
+published flush truncates the WAL, so a log that still starts at its first LSN
+has lost nothing, and every row the unpublished tables hold is also in it. A
+writable open calls `StorageManager::discard_unpublished_first_flush`, which
+empties every table and deletes every index dataset (none was ever published,
+and the rows carry versions from a counter the replay restarts at 0), marks
+their indexes stale, and replays the WAL from version 0. A read-only open writes
+nothing, so it refuses with an error that says to open writable once. Any other
+shape (oldest segment above LSN 1, as after the #72 lost-manifest case, or a
+fresh store whose first WAL write failed and so consumed LSN 1 with no segment)
+is still refused, conservatively. Pinned by
+`fault_model::tests::pr_trace_first_flush_crash_after_table_commits_recovers`.
 
 `UniSync` owns its runtime, so its `Drop` runs the full `shutdown()` (outside an
 async context; inside one it only signals). It used to signal and drop the
@@ -1600,6 +2208,37 @@ The 3-tier design provides:
 
 ### Per-Label Vertex Tables (`vertices_{label}`)
 
+**File names.** A table is known by its logical name (`vertices_a b`) in the manifest, the read
+cut, the fork registry and every lock. `table_names::StoredNames` turns it into the name of its
+`.lance` directory, and `table_of` reads it back. A file system may ignore case, so of the
+spellings of a name one at most is a file name as it is: `Paper` for a label, `KNOWS` for a
+relationship type, `title` for a property, in ASCII. Every other name is marked with 16 digits of
+its blake3 hash: `c<hash>-vertices_ResearchPaper`, and `x<hash>-vertices_a-20-b` (`names::escaped`)
+if it holds whitespace, a control character, `/`, `\` or `?`. The name alone decides, not which
+spelling came first, so a reopened store, a fork and a read-only handle that knows nothing of the
+other spelling agree. What earlier releases wrote under a plain name keeps it: `LanceDirectory`
+lists the files once when it connects, and a name that differs from one of them only in case is
+marked. Datasets of indexes (UID, inverted, sparse, JSON) follow the same rule, by label and by
+property; those of marked labels live under `indexes_x/`, since a label may be called like a marked
+one. They get the listing through `ReadCut::stored_names`; whatever lists `indexes/` goes through
+`INDEX_ROOTS`.
+
+A name has any length. A file name of more than 200 bytes, mark included, is cut to `h<hash>-` with 32
+digits and the first 100 bytes of the readable part; a file system takes 255, and the rest is for
+`.lance`, `_inverted` and the like. Nothing leads back from such a file but the name itself, so
+`StoredNames` remembers the names it was asked for (`table_of`, `label_of`), and
+`StorageManager::learn_file_names` asks for those of the catalog and the manifest before an open, a
+fork or a restore lists tables. A table nobody knows (its first flush crashed before the catalog had
+the name) is listed under its file name, which stands for it, and emptied like any table
+no manifest names. The replay of the WAL then tells the name: `ReadCut` moves what it holds under the
+file name to the table's own as soon as `StoredNames` knows it (`ReadCut::lock`), and `ReadCut::stamp`
+leaves out a table that still has none, which has no rows. So a manifest never names a file;
+`SnapshotManager::save_snapshot` refuses to write one that would. Branches and tags of forks use `fork::ref_part`, cut in the same way at 112 bytes, so that a tag with 64
+bytes of the user's fits in `fork::MAX_REF` (209): Lance writes a ref as `{ref}.json.tmp.{32 digits}#{n}`
+first. It makes that path anew from the text of the final one, percent-encoded, which for a table or a
+store directory called `Café` is a directory beside it. `backend::lance_refs` takes the encoding back;
+tags and branches are created only through a dataset opened with it (`open_for_refs`).
+
 Each label gets its own Lance table with typed columns:
 
 | Column | Arrow Type | Description |
@@ -1613,7 +2252,7 @@ Each label gets its own Lance table with typed columns:
 | `_created_at` | Timestamp(ns) | Creation timestamp |
 | `_updated_at` | Timestamp(ns) | Last update timestamp |
 | *property columns* | *schema-defined* | One column per schema property |
-| `overflow_json` | LargeBinary | JSONB for non-schema properties |
+| `overflow_json` | LargeBinary | Non-schema properties as a CypherValue-encoded map |
 
 ### Main Vertex Table (`vertices`)
 
@@ -1625,7 +2264,7 @@ A unified table containing all vertices regardless of label:
 | `_uid` | FixedSizeBinary(32) | UniId |
 | `ext_id` | Utf8 (nullable) | External ID |
 | `labels` | List\<Utf8\> | All labels |
-| `props_json` | LargeBinary | All properties as JSONB |
+| `props_json` | LargeBinary | All properties as a CypherValue-encoded map |
 | `_deleted` | Boolean | Soft-delete |
 | `_version` | UInt64 | MVCC version |
 | `_created_at`, `_updated_at` | Timestamp(ns) | Timestamps |
@@ -1661,7 +2300,7 @@ into a `Utf8` child, and the read failed against the declared type.
 
 ### Overflow Properties (Schemaless)
 
-Properties not defined in the schema are stored in the `overflow_json` column as JSONB binary. When a query reads or filters on a property the label does not declare, the planner adds `overflow_json` to the scan's projection and the property is extracted from it during execution; the filter is not rewritten into Lance JSONB functions.
+Properties not defined in the schema are stored in the `overflow_json` column as one binary map per row, encoded with the CypherValue codec (`uni_common::cypher_value_codec`: a type tag byte plus a MessagePack payload; despite the column name, not JSON). When a query reads or filters on a property the label does not declare, the planner adds `overflow_json` to the scan's projection and the property is extracted from it during execution; the filter is not rewritten into JSON functions.
 
 Read-your-writes semantics apply to schemaless properties too: direct property access and `properties(node)` consult the L0 overlay before storage, so `SET n.extra = 42` is visible immediately without an explicit flush. The same overflow properties are preserved through flush and later compaction cycles.
 
@@ -1743,7 +2382,7 @@ L1Entry {
 | `_eid` | UInt64 | Edge ID |
 | `src_vid`, `dst_vid` | UInt64 | Endpoint vertices |
 | `type` | Utf8 | Edge type name |
-| `props_json` | LargeBinary | All properties as JSONB |
+| `props_json` | LargeBinary | All properties as a CypherValue-encoded map |
 | `_deleted`, `_version` | Boolean, UInt64 | MVCC fields |
 | `_created_at`, `_updated_at` | Timestamp(ns) | Timestamps |
 
@@ -1773,7 +2412,7 @@ graph LR
 
 ```rust
 CompressedSparseRow {
-    offsets: Vec<u32>,        // O(1) neighbor range lookup
+    offsets: VertexOffsets,   // Neighbor range of a vertex
     neighbors: Vec<DenseIdx>, // Dense indices for algorithms
     neighbor_vids: Vec<Vid>,  // Actual VID values
     edge_ids: Vec<Eid>,       // Edge IDs parallel to neighbors
@@ -1781,7 +2420,7 @@ CompressedSparseRow {
 ```
 
 - **Lookup**: `offsets[vid]..offsets[vid+1]` gives the range into `neighbors[]` and `edge_ids[]`
-- **Memory**: `offsets.len() × 4 + neighbors.len() × 4 + neighbor_vids.len() × 8 + edge_ids.len() × 8`
+- **Memory**: `offsets + neighbors.len() × 4 + neighbor_vids.len() × 8 + edge_ids.len() × 8`
 
 ### MainCsr (Versioned CSR)
 
@@ -1789,12 +2428,14 @@ For MVCC support, `MainCsr` stores per-edge version metadata:
 
 ```rust
 MainCsr {
-    offsets: Vec<u32>,
+    offsets: VertexOffsets,
     entries: Vec<CsrEdgeEntry>,  // neighbor_vid, eid, created_version
 }
 ```
 
 Each `CsrEdgeEntry` carries a `created_version` field, enabling snapshot queries without rebuilding the CSR.
+
+`VertexOffsets` is an array indexed by raw VID for the ids below a bound, and a sorted list for those above it. The bound is 64 ids per entry and at least 2^20. Allocated ids are sequential, so nearly always the array covers them all and a lookup is one step. An id read from a store is data: an array as long as the highest one let a single row with VID 2^40 ask for 4 TB at every traversal, also after a reopen. Do not size an allocation by an id.
 
 ### ShadowCsr (Deleted-Edge Overlay)
 
@@ -1805,20 +2446,44 @@ ShadowEdge {
     neighbor_vid: Vid,
     eid: Eid,
     edge_type: u32,
-    created_version: u64,
+    created_version: Option<u64>,
     deleted_version: u64,
 }
 ```
 
-An entry is alive at `version` when `created_version <= version < deleted_version` (`get_entries_at_version`). Entries arrive from two places: `AdjacencyManager::compact`, which moves overlay tombstones into the shadow as it merges frozen segments, and `AdjacencyManager::warm`, which pushes one for every `op = 1` row it reads out of the L1 delta. The regular (non-snapshot) read path never consults it.
+An entry is alive at `version` when `created_version <= version < deleted_version` (`get_entries_at_version`). `created_version` is `None` when the creation is not known: a tombstone names only its own version, and the creating row may be gone. Such an entry is shown to nobody. Recording 0 instead showed a pinned transaction every edge that was created *and* deleted after it began. `compact` takes the creation from the segments or the Main CSR, `warm` from the delta rows it reads, and an edge the pinned reader saw unflushed comes from its own L0 chain (below). Entries arrive from two places: `AdjacencyManager::compact`, which moves overlay tombstones into the shadow as it merges frozen segments, and `AdjacencyManager::warm`, which pushes one for every `op = 1` row it reads out of the L1 delta. The regular (non-snapshot) read path never consults it.
 
-**Retention.** `add_deleted_edge` ignores a repeat of an `Eid` it already holds. The dedup is load-bearing rather than tidiness: unlike `warm_coalesced`, `warm` has no `has_csr` short-circuit, so each warm of the same `(edge_type, direction)` re-pushed the *entire* delete history — growth was unbounded in the number of warms, not the number of deletes. Reads already dedupe by `Eid` downstream, which is why it surfaced as memory rather than as wrong answers.
+**Retention.** `add_deleted_edge` merges a repeat of an `Eid` it already holds into one entry, keeping the lowest creation known. The dedup is load-bearing rather than tidiness: unlike `warm_coalesced`, `warm` has no `has_csr` short-circuit, so each warm of the same `(edge_type, direction)` re-pushed the *entire* delete history — growth was unbounded in the number of warms, not the number of deletes. Reads already dedupe by `Eid` downstream, which is why it surfaced as memory rather than as wrong answers.
 
 **GC bound.** `AdjacencyManager::gc_shadow(current_version)` drops entries whose `deleted_version` is at or below a floor, and is called after CSR compaction. The floor is `min(min_pinned_version, current_version)`, collapsing to `current_version` when nothing is pinned. `StorageManager::pinned_at_version` registers a `PinGuard` for the lifetime of the view it builds, and `PinnedVersions` is refcounted so the floor cannot rise while another reader still holds the same version.
 
 The bound is that narrow for a specific reason: `StorageManager::pinned()` and `at_fork` each build a **fresh** `AdjacencyManager` with its own empty `ShadowCsr`, so those readers never consult the live one. `pinned_at_version` — the path a read-write transaction takes whenever it pins at all (`ssi_enabled`, or any ephemeral/scratch transaction) — is the only one that shares it. `SnapshotManager` cannot supply the floor because it is a manifest reader-writer and tracks no live readers.
 
-**Observability.** `AdjacencyManager::memory_usage` adds `ShadowCsr::approx_bytes` to the main-CSR byte counter, so shadow retention is visible to the cache budget; `shadow_entry_count()` / `ShadowCsr::entry_count()` expose the raw count for retention tests and diagnostics.
+**Observability.** The shadow is **not** charged to the cache budget (below): pinned readers need every entry it holds, so it cannot be evicted. Its estimate is reported on its own, as `AdjacencyManager::shadow_bytes` and `DatabaseMetrics::adjacency_shadow_bytes`; `AdjacencyManager::memory_usage` adds it to the manager's main-CSR bytes for diagnostics, and `shadow_entry_count()` / `ShadowCsr::entry_count()` expose the raw count for retention tests. (An earlier version of this section said shadow retention was "visible to the cache budget". There was no budget: `max_bytes` was stored and never compared with anything.)
+
+### Overlay Compaction
+
+Every edge a writer commits is dual-written into the manager's active overlay (`L0CsrSegment`), the only in-memory copy of it until a compaction folds it into a Main CSR. After each successful flush the writer freezes the active overlay into a frozen segment (`AdjacencyManager::freeze_active`), and once `compaction.frozen_segments_compact_threshold` (default 2) segments have accumulated it spawns `AdjacencyManager::compact` on the blocking pool, then `gc_shadow`. Before the freeze existed, `compact` was the only producer of frozen segments, so the threshold could never be reached (only `0` fired), compaction never ran, and the overlay and the shadow grew for the life of the process.
+
+`compact(published)` keeps one invariant: **a Main CSR never holds the only copy of an edge.** A CSR is rebuilt from storage whenever it is evicted, invalidated or re-warmed (semantic compaction re-warms every adjacency it rewrote), so an unflushed edge folded into it would vanish at the next rebuild. A first version of this change folded every overlay insert into the CSR and lost edges under load exactly that way (`bugs::issue46_compaction_race`, 9 of 42 parallel runs short by 1 to 3 edges); it is why only published inserts are folded.
+
+- folds the frozen segments' **published** inserts (`PublishedThrough::covers`) into the Main CSR of every `(edge_type, direction)` that **has one**, installing it only over the CSR it started from (`SlotTable::replace_if`; a CSR a concurrent warm replaced keeps all its overlay entries instead); unpublished inserts stay in the residual segment; A published manifest's version covers every row below it, which is not enough: a flush that failed or whose future was dropped leaves its buffer in `pending_flush` with rows below the version of the next manifest. The writer therefore excludes `L0Manager::pending_edge_versions` as well as the versions of unpublished bulk loads.
+- records every overlay tombstone in the shadow under both directions;
+- for an `(edge_type, direction)` with **no** Main CSR (never warmed, or evicted) builds no CSR. A CSR built from the overlay alone would hide every edge already in storage, because readers warm only keys without one; this was a silent data-loss bug (a type written but not traversed this session lost its stored edges from every later traversal once a compaction ran). Its entries go to a residual frozen segment, minus those the flush's published manifest covers (`PublishedThrough`: version at or below the manifest's `version_high_water_mark`, and not an unpublished bulk version or a version the bulk gate hides), which the next warm reads from storage. Tombstones the manifest does not cover stay in the residual too.
+- A warm that started reading storage before the flush published would install a CSR without that flush's edges, so every warm registers its key in `warms_in_flight` while it reads, and compaction leaves all overlay entries of such a key in place (no fold, no drop). A warm that registers after compaction looked started after the publish, so its read already holds what compaction takes out of the overlay. (Retrying a warm whenever a compaction moved entries would not terminate under continuous writes if each read outlasts the compaction interval.)
+- Repeats of one eid (a property update re-records the edge at the update's version) are merged keeping the **lowest** version, the CSR entry's `created_version`, which pinned readers test. Keeping the highest, as before, made an edge updated after a reader's pin invisible to that reader once a warm or compaction merged the versions.
+
+### Adjacency Cache Budget
+
+`UniConfig::cache_size` is a byte budget (`AdjacencyBudget`, `storage/adjacency_budget.rs`) for the Main CSRs the cache retains. One budget is created per database in `StorageManager` and shared by `pinned()` views and `at_fork` forks, each of whose managers registers its `SlotTable` with it.
+
+- **Slots.** Each `(edge_type, direction)` CSR lives in a `CsrSlot` with its charged bytes (`MainCsr::memory_usage`, the capacity of its two `Vec`s; Arrow size functions are never used), a lease count and an LRU tick. Every install, replacement, invalidation and eviction adjusts the table's and the budget's counters by the slot's difference while holding its shard lock. (Before: `set_main_csr` added without subtracting the CSR it replaced, invalidation never subtracted, and `compact` read the old size before inserting without holding the entry, so the counter only rose.)
+- **Leases.** Every warm (`warm`, `warm_coalesced`, `StorageManager::warm_adjacency*`) returns a `CsrLease` taken before anything can evict the slot. A Cypher or Locy query holds its leases in `GraphExecutionContext::csr_leases` (one per key, shared by every clone of the context) until the query's last operator drops it; storage-level readers (`load_subgraph_cached`, the writer's edge-identity probe, the algorithm projection and shortest path, the Locy neighbour aggregator) hold theirs for the duration of their reads. Every strict read (`AdjacencyManager::get_neighbors`, `get_neighbors_visible`, `get_neighbors_at_version`, `collect_source_vids`, `StorageManager::neighbors`, `DirectTraversal`) takes the reader's own leases as a `&dyn CsrLeaseHolder` (a `CsrLease`, a `CsrLeaseSet`, a `Vec` or map of leases, or the context's `Mutex<HashMap<_, CsrLease>>`), and debug builds assert that one of them is on the slot read: `CsrLease::slot_id` is the address of the slot's lease counter, which survives a replacement of the CSR and outlives no lease, so the check is per reader, not "some lease is held on the key" (that passed a reader that never warmed whenever another query happened to lease the key, and such a reader loses its edges when that query ends and the slot is evicted). Release builds never evaluate the check; the argument is a reference. The `*_best_effort` reads take none. The check runs on every manager a `StorageManager` builds (`AdjacencyManager::with_budget`); `AdjacencyManager::new` (unit tests of the overlay) is exempt and its readers pass `NoCsrLease`.
+- **Eviction.** After an install and when a slot's last lease drops, if the budget's total exceeds `max_bytes`, `evict_to_fit` removes unleased slots across every registered table, least recently leased first, until it fits. A leased slot is never removed, so the budget is exceeded only by the CSRs running queries read; a CSR larger than the whole budget is admitted for the query that needs it, counted in `oversize_admissions`, and evicted when its last lease drops. An evicted key is rebuilt by the next warm. Invalidation of a leased slot marks it stale (no longer cached, still readable by its holder) instead of removing it.
+- **Not charged.** The overlay (the only copy of unfolded edges) and the shadow (needed by pinned readers) cannot be evicted; both are reported (`adjacency_overlay_bytes`, `adjacency_shadow_bytes`).
+- **Metrics.** `DatabaseMetrics::{adjacency_cache_bytes, adjacency_cache_max_bytes, adjacency_cache_evictions, adjacency_cache_warms, adjacency_cache_oversize_admissions, adjacency_overlay_bytes, adjacency_shadow_bytes}`, with the same fields in Python.
+
+The property cache (`runtime/property_cache.rs`) has its own budget of `cache_size` bytes, shared by vertex and edge properties: each entry is charged an estimate of its heap footprint and entries are evicted least recently used first; a value larger than the budget is not cached. It used to be bounded by `cache_size / 1024` entries per cache (two caches), so large values could retain several times the configured size.
 
 ### CSR Cache Freshness (Second-Handle Revalidation)
 
@@ -2039,9 +2704,9 @@ of these caches.
 ### Regular Writer
 
 1. **Validate**: `check_write_pressure()` — enforce write throttle limits
-2. **Embed**: `process_embeddings_for_labels()` — auto-generate vector embeddings if configured
+2. **Declared form + embed**: `Writer::put_in_declared_form()` (CRDTs validated, float lists in `VECTOR` columns made `Vector`s, integers in float columns made floats), then `Writer::fill_auto_embeddings()` — fill every auto-embedded column the row lacks, for every label of the vertex that declares one, in model calls of at most `AUTO_EMBED_CHUNK` (256) texts (or defer it to the flush under `defer_embeddings`)
 3. **Constrain**: Validate constraints (NOT NULL, UNIQUE, EXISTS, CHECK, global ext_id uniqueness)
-4. **Merge**: `prepare_vertex_upsert()` — CRDT merge for CRDT properties, LWW for others
+4. **Merge**: `prepare_vertex_upsert()` / `prepare_edge_upsert()` — CRDT merge for CRDT properties, LWW for others. The row written is the entity's whole state, so the merge reads whichever layer holds it, storage included; an edge flushes as a full row and readers take its newest one. A batched `SET` hands the writer the CRDT state its own prefetch read (`Writer::carry_stored_edge_crdts`), so an edge update costs no read per row
 5. **Log**: `WAL::append(mutation)` — buffer mutation for durability
 6. **Buffer**: Write to L0Buffer (SimpleGraph topology + property maps + version tracking)
 
@@ -2090,10 +2755,11 @@ Two refinements to this sequence:
 
 For large data loads, `BulkWriter` bypasses WAL for performance:
 
-- `insert_vertices(label, vertices)` — allocate VIDs, buffer by label, flush at `batch_size` (10k) or `max_buffer_size_bytes` (1GB)
-- `insert_edges(edge_type, edges)` — allocate EIDs, buffer, flush at thresholds
+- `insert_vertices(label, vertices)` — defaults, `Writer::put_in_declared_form`, `Writer::fill_auto_embeddings` (the database's writer, so a fork's writer on a fork, which has the Xervo runtime), the vector-dimension check (always), constraint validation (when `validate_constraints`), then allocate VIDs, buffer by label, flush at `batch_size` (10k) or `max_buffer_size_bytes` (1GB). Everything that can refuse runs before the VID allocation, so a failed call buffers nothing; rows of earlier calls stay staged. Filling the columns here, not at flush, keeps the error on the call that supplied the row and lets the NOT NULL check and the flush's content-UID hash see the filled, declared-form values (the UID of a bulk row equals that of the same row written by Cypher).
+- Each vertex flush also appends its rows' `(_uid, _vid)` pairs (the batch's own `_uid` column) to the label's `UidIndex`, stamped with the load's `write_version`, as a regular flush registers the rows it writes. Stores loaded by a binary without this are repaired once at a writable primary open (`StorageManager::register_missing_uids`, after `upgrade_keyed_indexes`): when the latest manifest lacks the writer feature `bulk_uid_index`, each declared label table's newest live row per vertex is read at the head and every `(_uid, _vid)` pair the index lacks is appended at the row's own version, through the index's `DatasetCut`; then the cut is published, with a successor manifest if nothing was loose, so the feature is recorded and the next open skips the scan. It runs after `distrust_conformance_after_unmarked_writes`, which reads the latest manifest's features before this publishes one. A fork never runs it (the index is shared and promote resolves against primary). Fork diff/promote resolve a primary vertex through that index (`batch_resolve_primary_vids`); bulk-loaded rows used to be missing from it, and since they are not in L0 either the unflushed-row scan did not find them, so promote inserted a duplicate of every bulk-loaded vertex it met. The mappings are written while the load is still invisible: every consumer verifies that a resolved vid is live and still hashes to the UID, so a mapping to a staged or aborted row resolves to nothing.
+- `insert_edges(edge_type, edges)` — defaults, declared form, vector dimensions, then allocate EIDs, buffer, flush at thresholds
 - No WAL; isolation by **staged writes** (below)
-- Deferred index rebuilds (sync or async) on `commit()`
+- User index rebuilds on `commit()`, per kind (`BulkConfig::deferred_index_kinds`, `IndexKinds`): a deferred kind (`defer_vector_indexes` / `defer_scalar_indexes`, unset following `async_indexes`) is marked `Stale` and scheduled on the view's `IndexRebuildManager` with `schedule_kinds`, whose task (`IndexRebuildTask::kinds`, serde default all) rebuilds and re-marks only that kind; the other kind is rebuilt synchronously (`IndexManager::rebuild_indexes_for_label_kinds`). The vector kind is `IndexDefinition::Vector` and `Sparse`; the scalar kind is every other index. The flags used to be OR'd under `async_indexes` only.
 
 **Staged writes — an open load is invisible.** On a backend whose
 `StorageBackend::stages_invisibly()` is true (Lance), a flush writes data files
@@ -2102,8 +2768,10 @@ the resulting fragments in the writer; no table version references them.
 `commit()` then *publishes* them, one Append commit per table, re-based onto the
 table's current version under the per-table write lock, in a fixed order:
 per-label vertex tables, `vertices`, `edges` (`main_edges`), then each touched
-edge type's `fwd`/`bwd` delta. Only after that are the fixed indexes built and
-the published VIDs registered in `VidLabelsIndex`. `abort()` — or dropping the
+edge type's `fwd`/`bwd` delta. Only after that are the published VIDs registered
+in `VidLabelsIndex`, then the load is shown (`show_load`), and then the fixed
+indexes are built. Registered after it was shown, the vertices were for a moment
+dropped as ends of an undeclared relationship type. `abort()` — or dropping the
 writer — discards files nobody can reach; it touches no table.
 
 The previous design appended every flush into the live tables and made `abort()`
@@ -2148,6 +2816,12 @@ Invariants:
   discarded other sessions' commits made inside the window or afterwards
   (measured: a vertex and an edge committed and flushed during the publish, or
   after a failed one, were gone after reopen).
+- **A call that fails after buffering rows ends the load.** So does one whose
+  future is dropped then: staging empties a buffer and writes several tables,
+  which can be neither undone nor repeated (`BulkWriter::flush_full_buffers`).
+  The load is discarded at once, and later calls, `commit` included, return
+  `UniError::BulkLoadFailed`. A refusal before that has no effect, so the
+  batch's UNIQUE keys are recorded only once its rows are buffered.
 - **The marker write is the commit point, and `commit()` reports which side
   of it the load ended on.** `BulkWriter::commit` is `prepare_commit` (flush
   buffers, save the schema, `plan_publish`) → `reach_commit_point` (the
@@ -2167,8 +2841,8 @@ Invariants:
   (committed), and the load is handed to a background re-drive (`Redrive` in
   `uni-bulk/src/bulk.rs`): it retries `publish_records` with exponential
   backoff (200 ms doubling to 30 s), keeps the load hidden behind the
-  visibility gate (below) until every table is published, then shows it,
-  registers its vertices in `VidLabelsIndex`, re-checks declared endpoints
+  visibility gate (below) until every table is published, then registers its
+  vertices in `VidLabelsIndex`, shows it, re-checks declared endpoints
   (below), marks the labels' user indexes `Stale`, flushes L0 if it holds rows
   and raises the snapshot ceiling to the load's version, writes the receipt
   and deletes the marker. It is tracked by the database's
@@ -2214,7 +2888,11 @@ Invariants:
   `L0Manager::reserve_bulk_version` now advances the counter and records the
   version as unpublished under the current buffer's lock (the lock every
   ceiling capture reads the counter under); `BulkVersionReservation` releases
-  it once the load is shown (or discarded). Every ceiling records the
+  it as the load is shown, under the gate's lock (`show_load`), or discarded.
+  Released after that step, a transaction or a flush manifest begun in between
+  excluded for good a load that other statements had read; and because the
+  load's keys were let go first (`LoadEntry::shown`), such a transaction could
+  commit a key of the load. Every ceiling records the
   unpublished versions at or below it and excludes them for good:
   `SnapshotView::unpublished_bulk` (transactions,
   `pinned_at_version_excluding`), `SnapshotManifest::unpublished_bulk_versions`
@@ -2407,6 +3085,8 @@ L0Buffer {
     mutation_stats: MutationStats,               // Statement side-effect counters (see below)
     estimated_size: usize,                       // O(1) maintained estimate
     constraint_index: HashMap<Vec<u8>, Vid>,     // Unique constraint lookups
+    constraint_keys_by_vid: HashMap<Vid, Vec<KeySlot>>, // Key held or given up, per constraint
+    vertex_removals: Removals<Vid>,              // Properties removed here (edge_removals alike)
     wal: Option<Arc<WriteAheadLog>>,             // Durability
     wal_lsn_at_flush: u64,                       // WAL LSN at rotation
     // Version tracking
@@ -2430,7 +3110,7 @@ L0Buffer {
 - A label write is a delta against the vertex's *current* labels (`Executor::current_vertex_labels`: the L0 chain, transaction buffer first; then the row's binding, which no write of the statement can have outdated when no L0 holds the vertex; then the `VidLabelsIndex`). `L0Buffer::set_vertex_labels` replaces the whole set, and the executor used to compute that set from the row's binding — a snapshot from match time — so a second binding of the same vertex (another variable of the row, or the same variable in a later row) rebuilt the set from labels that no longer held: `SET a:X SET b:Y` on one vertex stored `[A, Y]`, `REMOVE a:B REMOVE b:C` stored `[A, B]`. Property writes (`SET n.p`, `SET n = / += map`, `REMOVE n.p`) pass the same current labels: `L0Buffer::apply_vertex_write` appends the labels it is given, so a stale binding put back a label removed a moment earlier. After a label write every binding of the vertex in the row takes the new set (`Executor::set_labels_on_bindings`), so `RETURN a, b` projects it for both, as openCypher's by-reference node binding requires.
 - Keyed MERGE fast paths bind the matched node's **complete** labels, from the query's L0 chain or a bounded batch of main-table label lookups under `QueryContext::l1_visibility` (falling back to the storage view's row visibility). The pattern's one required label is not the full set: binding only `A` for an existing `A:B` node made `MERGE (n:A {key: ...}) ON MATCH SET ...` drop `B`, and plain MERGE returned incomplete `labels(n)`. Both keyed-node and keyed-endpoint relationship paths use `Executor::bind_matched_node`; labels are fetched once per persisted batch, independently of the CRDT property-prefetch gate. The live in-memory label index is not authoritative when the context carries a snapshot ceiling. The current-label write rule above assumes a complete match binding.
 - A statement's net effect: an `l0::StatementScope` (opened per statement and per bulk batch, see Write Throttling) remembers the vertices and edges the statement created. A change to one of them adjusts the create's counts instead of adding new ones (`CREATE (n {x: 1}) SET n.x = 2` is `+properties 1`, as TCK Set1 [6] expects).
-- Counters follow Neo4j's `QueryStatistics`, not the TCK's side effects. openCypher specifies no execution counters, and `uni-tck` computes `+labels`, `-properties`, ... itself by diffing the graph (`world.rs`, `capture_before` / `capture_after`), so the TCK never reads `ExecuteResult`. Hence: a deleted entity's properties are not counted in `properties_removed` (Neo4j has no such counter; counting them was measured at 1.6–2.3x on a 20k-node `DETACH DELETE`, debug build), and labels count per node (`labelsAdded`), not as labels newly in use across the graph. Pinned by `cypher_write::execute_counters_matrix::deleting_counts_entities_not_their_properties`.
+- Counters follow the reference openCypher behaviour (measured), not the TCK's side effects. openCypher specifies no execution counters, and `uni-tck` computes `+labels`, `-properties`, ... itself by diffing the graph (`world.rs`, `capture_before` / `capture_after`), so the TCK never reads `ExecuteResult`. Hence: a deleted entity's properties are not counted in `properties_removed` (there is no such counter; counting them was measured at 1.6–2.3x on a 20k-node `DETACH DELETE`, debug build), and labels count per node (`labelsAdded`), not as labels newly in use across the graph. Pinned by `cypher_write::execute_counters_matrix::deleting_counts_entities_not_their_properties`.
 - A delete counts once (wave Q): `L0Buffer::apply_vertex_deletion` / `apply_edge_deletion` bump `nodes_deleted` / `relationships_deleted` only when the tombstone is new, so an entity named twice in one `DELETE` (or deleted by name and again by `DETACH`) is one deletion. `DETACH DELETE n, m` with `m = n` used to report `nodes_deleted 2`.
 
 ## L0 Visibility Chain
@@ -2466,7 +3146,7 @@ The L0Manager coordinates this chain:
 ```rust
 L0Manager {
     current: RwLock<Arc<RwLock<L0Buffer>>>,               // Active L0
-    pending_flush: RwLock<Vec<Arc<RwLock<L0Buffer>>>>,     // L0s being flushed
+    pending_flush: RwLock<PendingBuffers>,       // L0s being flushed; no plain iterator
 }
 ```
 
@@ -2492,6 +3172,42 @@ manifest mark of, say, 3: recovery skipped every segment written between the
 reopen and the next flush (`bugs::wal_lsn_after_reopen`). `flushed_lsn` is
 raised to the mark too, so a later manifest's mark never goes backwards.
 Segments carry `writer_features` (see declared-endpoint conformance).
+
+**A failed commit has no effect; only plain appends are requeued (#366).**
+The WAL buffer holds two kinds of entry: a transaction commit's mutations, appended as one
+unit (`append_commit`, recorded as a `CommitSpan` and identified by a `CommitTicket`), and
+plain appends (`append`: non-transactional writes and declared trigger actions, logged by
+the main-L0 mutator that has just applied them). Every flush failure (serialization, segment
+put, fsync) takes one path, `reject_unflushed`: each commit span in the failed batch is
+dropped, never carried into a later segment, and the plain appends are put back, in order,
+ahead of whatever arrived since. A commit asks `flush_commit(ticket)` whether its own span
+became durable, so a later caller's successful flush cannot make a commit durable that was
+reported as failed. Before this, put and serialization failures restored the whole batch, and
+the next unrelated commit wrote the rejected one into its segment: live reads gave `[1,3]`,
+recovery `[1,2,3]`, and a retry was stored twice (`bugs::issue_366_*`; forks too, since they
+share `WriteAheadLog`). A put that reports failure may have landed (a timeout after the store
+accepted it), so the put branch deletes the segment as the fsync branch does; a delete that
+also fails is reported as a hard error, since the segment may survive and replay. A segment
+path is fixed for its flush, so `put_with_timeout`'s retries overwrite one object, and replay
+reads two byte-identical segments under one LSN once and refuses two different ones.
+A main-L0 edge insert refused for a deleted endpoint is logged only once applied, so the
+refusal leaves nothing in the buffer. Seams: `FAIL_NEXT_FLUSH` / `FAIL_NEXT_FSYNC` (unit
+tests), `wal::put-landed-then-fail` (`failpoints`).
+
+**A local WAL directory that is not a directory is refused.**
+`object_store::LocalFileSystem::list` answers `Ok([])` for a prefix that is a
+regular file, so `has_segments`, `find_max_lsn` and `replay_segments_since` took
+an unreadable log for an empty one: the open succeeded and every acknowledged
+commit only the WAL held was lost silently (found by the fault model). When
+`local_root` is set, `WriteAheadLog::check_log_directory` runs first in
+`initialize`, `find_max_lsn`, `replay_segments_since` and `has_segments`: an
+absent directory is a log with no segments yet, a directory is read, and
+anything else (or metadata that cannot be read) fails the open. Every local WAL
+carries the root: the primary WAL, the fork WAL (`fork/writer_factory.rs`), and
+the `wal_check` log `Uni::build` uses for the lost-manifest guard, whose
+`has_segments` error now propagates instead of reading as "no WAL". Pinned by
+`runtime::wal::tests::log_directory_that_is_a_file_is_refused` and
+`fault_model::tests::pr_trace_open_with_wal_path_a_regular_file_is_refused`.
 
 ## PropertyManager
 
@@ -2630,6 +3346,8 @@ CREATE INDEX idx_status FOR (o:Order) ON (o.status)         // BTree
 
 **Column types (#356).** Lance's BTree and Bitmap refuse a nested field, so a property stored as a nested Arrow column (`DateTime`, `Time` and points are structs; lists, maps and vectors are lists) cannot take a BTree, Hash or Bitmap index on its own column (`KeyKind::for_property`; LabelList is for lists). `SchemaManager::add_index`, where every declaration path registers an index, refuses a new one (`Schema::resolve_scalar_index` names the property and its type), and `IndexManager::create_scalar_index` refuses it before building. One already in a catalog (declared while the property was untyped, or by an earlier release) still loads: its build records it `Failed` without attempting it, `ensure_declared_indexes` skips a `Failed` scalar index at flush, and the background rebuild marks Online only the indexes it left built (not `Stale` or `Failed`), where it used to mark every index on the label Online. A `TIMESTAMP` property is a plain Arrow timestamp and indexes; it keeps no offset or zone name. `DATETIME` is no longer refused: it is indexed through a key (below).
 
+**One property per scalar index.** Lance builds a scalar index on exactly one column (`CreateIndexBuilder` refuses more), so `resolve_scalar_index` refuses any `ScalarIndexConfig` whose `properties` is not exactly one entry, whatever the types and index kind, with a pointer to one index per property (a conjunction over several indexed properties consults each index). Before, `CREATE INDEX … ON (p.a, p.b)` was accepted and recorded `Online` (`NotAttempted`, nothing built), the first flush's build failed and recorded it `Stale`, the rebuild retried it, and queries scanned every row with no warning; the existing test never flushed. A composite entry already in a catalog loads and is recorded `Failed` at its build, as the #356 refusals are. The uncalled `IndexManager::create_composite_index`, which asserted Lance had multi-column indexes, was removed. Pinned by `index/composite_index_flush`.
+
 **Index keys (keyed scalar indexes).** A property whose own column cannot take a Lance scalar index is indexed through flat *key columns* derived from it (design: `docs/proposals/index_keys_2026_11_23.md`). `ScalarIndexConfig::key: Option<IndexKey>` (absent from the JSON when `None`, so older catalogs read unchanged and older binaries see an unkeyed BTree) is chosen from the declared type by `Schema::resolve_scalar_index` (`KeyKind::for_property`), which `SchemaManager::add_index` and `IndexManager::create_scalar_index` call on every declaration path; a user never spells it. `properties` keeps the logical property, so listings report `ts`. Implemented kinds: `KeyKind::DateTimeInstant`, one Int64 column `__key_dt_<p>` holding `nanos_since_epoch` (a `localdatetime` stored in the column, offset NULL, keys its own nanos: `WHERE` treats it as the instant); and `KeyKind::BticBounds`, two Int64 columns `__key_lo_<p>` / `__key_hi_<p>` holding the interval's **raw** `lo` / `hi` in ms, sentinels `i64::MIN` / `i64::MAX` kept (not `btic_lo` / `btic_hi`, which are NULL for an unbounded side), derived from a stored `Btic` or a BTIC literal string as `build_btic_column` accepts. A BTIC column is a `FixedSizeBinary(24)`: a plain BTree on it built but no predicate used it; one already in a catalog is upgraded at the next writable open (`needs_key_upgrade`), and the rewrite drops the packed-column BTree. `KeyKind::TimeUtc` and `KeyKind::MapPath` (see *TIME and MAP key paths* below) and `KeyKind::PointCoords` (see *POINT* below) are implemented too; the types no scalar index serves are refused with a pointer (see *Refusals* below). A key serves a single-property index only.
 
 - *TIME and MAP key paths.* `KeyKind::TimeUtc`: one Int64 column `__key_time_<p>` holding `nanos_since_midnight − offset_seconds · 10⁹` with **no modulo**, which is what `WHERE` compares (`extract_time_nanos` on the struct, `compare_temporal` on values), so `time('23:00-05:00')` (28 h) is after `time('04:00Z')`, and `time('10:00+14:00')` is −4 h; the range fits Int64. A `localtime` stored in a TIME column is offset NULL (`values_to_time_struct_array`): `WHERE` computes NULL for it against every TIME, so it matches no served predicate and its key is NULL (pinned by T11). `=` and the ranges are exact on the key, `IN` (structural) a superset; a `localtime` constant has no key. `KeyKind::MapPath { path, value }`: `CREATE INDEX … ON (n.m.k)` normalizes to the property `m.k`; `resolve_scalar_index` turns an undeclared dotted property whose head is a declared `MAP<STRING, T>` (`Schema::map_path_choice`) into a key path when `T` is STRING, INT32/64 or FLOAT32/64 (`KeyKind::for_map_path`; BOOL, BYTES and nested values, a deeper path, and a composite are refused), one column `__key_map_<m>_<k>_<fnv32(path)>` of the type a read of `n.m.k` returns (Int64, Float64, String: `column_types`), so two paths of one map coexist. `KeyKind::source_property` names the column the key reads (`m`), for `derived_rows` and the backfill. The key is the value at the path converted as `build_map_column` stores it (INT32 drops an out-of-range integer, FLOAT32 rounds to `f32`, a float map stores an integer as a float), `-0.0` normalized, NULL for a missing key. The analyzer recognizes `variable.m.k` as the property `m.k`, either side of the comparison (`orient_property_comparisons` orients only `variable.p`). `cypher_expr_to_df` cannot read into a map, so a key-path conjunct has no Arrow form: its bound goes to the Lance SQL alone (as the `ext_id` equality's does), with a `true` runtime filter, and `apply_scan_filter` and the `Filter` above apply the conjunct to every row. `CREATE INDEX` keeps a property chain whole (`normalize_expression_for_storage`: `n.m.a.b` is `m.a.b`, refused; the regex strip made it `m.b`). `uni.schema.createIndex` now builds a keyed index whatever the row count, as the DDL does, so its key columns are registered before data (before, they were not, and the flush left the index for the next writable open; DATETIME too). A constant has a key only of the values' type (an exactly representable integer against floats); NaN and the infinities, which the SQL dialect cannot spell, have none. Whole-map predicates are never keyed. T12 (`index_keys/map_path_differential`) covers Cypher DDL, `uni.schema.createIndex` and the schema builder; the Python builder reaches the same `add_index`.
@@ -2676,14 +3394,25 @@ Three things this replaces earlier guidance with:
   Resolved by `uni_common::vector_index_opts::default_refine_factor`, stored on
   `VectorIndexConfig.default_refine_factor` at creation, and recomputed at query
   time for indexes created before the field existed.
+- **A multi-vector search refines by default over every index type.** It scores
+  a document from the few of its vectors the index returned, so even an index of
+  full-precision vectors ranks documents roughly. On a hard synthetic corpus
+  recall@10 went from 0.28 to 0.59 (PQ), 0.31 to 0.68 (RaBitQ) and 0.30 to 0.67
+  (flat), for 28 to 42% more CPU. `default_multivector_refine_factor` answers the
+  default above or 12, cut so that at most 1,000 documents are read
+  (`MULTIVECTOR_REFINE_CANDIDATE_CAP`). The first stage of a MUVERA index does
+  the same unless its inner index holds full-precision vectors.
 - **`sub_vectors` is dimension-aware (since 3.5).** It was a fixed 16 regardless
   of `dim`, which meant compression grew with embedding width — 32x at 128-d but
   192x at 768-d and 384x at 1536-d. `default_sub_vectors(dim)` now picks the
-  smallest divisor of `dim` at or above `dim/8`, holding compression near 32x
-  (768-d -> 96, 1536-d -> 192). It must be a **divisor**: `IndexManager` rejects
-  `dim % sub != 0`. Dimensions below 128, and those with no divisor in range,
-  keep 16 — which preserves the deliberate `sub > dim` case that lets an index be
-  declared on an empty table.
+  smallest divisor of `dim` at or above `max(16, dim/8)`, holding compression
+  near 32x (768-d -> 96, 1536-d -> 192), or `dim` itself where that is smaller
+  or no other divisor is in range (8-d -> 8, 20-d -> 20). It is always a
+  **divisor**, because storage refuses `dim % sub != 0` when it trains: a fixed
+  16 below 128 dimensions could never be built at 20 or 50. An explicit count
+  that does not divide the dimension is refused at the declaration, also over an
+  empty table; one an earlier release recorded is replaced by the default at the
+  next build.
 - **The old "HNSW < 1M, IVF-PQ > 1M" rule does not hold.** Both work at 1M;
   IVF-PQ with refine beats HNSW on recall *and* throughput.
 - **`ef_search` saturates.** Recall stops improving at 50 and QPS falls
@@ -2737,7 +3466,7 @@ YIELD node, score
 
 `CREATE FULLTEXT INDEX` `OPTIONS` are checked against the keys the planner reads (`FULLTEXT_INDEX_OPTIONS` in `planner.rs`: the tokenizer/analyzer keys plus `with_positions`, default `true`); an unknown key is an error rather than silently ignored, and the error points `normalize` / `max_terms_per_doc` at `CREATE INVERTED INDEX`.
 
-**Query syntax.** `backend::fts_query::parse_fts_query` parses a query into `FtsQueryNode` (`Term`, `Phrase`, `And`, `Or`, `Not`): adjacency and `OR` are OR, `AND` binds tighter, `NOT` / a leading `-` negate, `"..."` is a phrase, parentheses group; operators only in upper case. A blank query is `None` (no rows); a group whose every member is negated, an unbalanced quote or parenthesis, or an operator without an operand is an error, raised by `StorageManager::fts_search` before any read. A plain word list (`FtsQueryNode::is_plain`) keeps the original path: one OR `MatchQuery` of the original text. Anything else becomes Lance's `BooleanQuery` / `PhraseQuery` / `MatchQuery` tree (`lance_fts::lance_query`; a negated member is the group's `MUST_NOT`) for the index-covered fragments, and is evaluated by `lance_fts::score_structured` for the rows Lance's flat pass would score (fragments the index does not cover, unflushed rows, schemaless corpora): statistics come from the positive tokens (`positive_text`) through the same flat pass, a leaf scores `idf * doc_weight(freq, len)` summed over its tokens, a phrase matches on token positions, a group sums its matching positive members. Lance's error for a phrase on an index without positions is rewritten to name the index.
+**Query syntax.** `backend::fts_query::parse_fts_query` parses a query into `FtsQueryNode` (`Term`, `Phrase`, `And`, `Or`, `Not`): adjacency and `OR` are OR, `AND` binds tighter, `NOT` / a leading `-` negate, `"..."` is a phrase, parentheses group; operators only in upper case. Parentheses and negations nest at most `MAX_NESTING` (64) levels. A blank query is `None` (no rows); a group whose every member is negated, an unbalanced quote or parenthesis, or an operator without an operand is an error, raised by `StorageManager::fts_search` before any read. A plain word list (`FtsQueryNode::is_plain`) keeps the original path: one OR `MatchQuery` of the original text. Anything else becomes Lance's `BooleanQuery` / `PhraseQuery` / `MatchQuery` tree (`lance_fts::lance_query`; a negated member is the group's `MUST_NOT`) for the index-covered fragments, and is evaluated by `lance_fts::score_structured` for the rows Lance's flat pass would score (fragments the index does not cover, unflushed rows, schemaless corpora): statistics come from the positive tokens (`positive_text`) through the same flat pass, a leaf scores `idf * doc_weight(freq, len)` summed over its tokens, a phrase matches on token positions, a group sums its matching positive members. Lance's error for a phrase on an index without positions is rewritten to name the index.
 
 ### JSON FTS Indexes
 
@@ -2782,6 +3511,8 @@ VidLabelsIndex {
     shards: HashMap<u64, Arc<HashMap<Vid, Vec<String>>>>, // keyed by vid >> 12
     label_counts: Arc<HashMap<String, usize>>,
     len: usize,
+    read_at: Option<u64>, // the version of `vertices` it is exactly what holds
+    settled: Option<SettledRows>, // which rows that version has, by its manifest
 }
 ```
 
@@ -2796,6 +3527,37 @@ vertices, 636× its cost at 1k; it is now flat (9.6 µs at both;
 `label_counts` answers the per-label counts the map was kept for.
 
 Rebuilt from the main vertex table on database open. Updated incrementally on writes.
+
+It has to go where the rows a handle reads go, since a schemaless expansion drops a target it
+has no labels for (`GraphTraverseMainExec`), and a typed one judges a target by labels that may be
+another vertex's. So it is read again when they move without a write of the handle's own:
+
+- a fork that is opened again (`UniInner::at_fork`). The copy of the parent's index has no vertex the
+  fork flushed, and has those the parent wrote since the fork point under the same VIDs. A fork
+  created just now keeps the copy if the parent's table is still at the version it was branched at.
+  Otherwise `follow_fork_point` reads the vertices with a row at or above the fork point's version
+  in either table, through the fork. If the two then differ in how many older rows they have (a load
+  of the parent begun before the fork point was shown after it), it reads the whole table;
+- a read-only handle that moves to a newer manifest (`StorageManager::read_at`), unless `read_at` says
+  the index is of the version the manifest names. Rows are only added to `vertices` between two
+  restores, deletions included, so it reads the vertices with a row above the last manifest's
+  ceiling or of a load that one left out (`newer_labels`). It reads the whole table after a restore
+  (`SnapshotManifest::restores` differs), if the rows do not add up, or above 100,000 new ones.
+  Finding the rows still scans the `_vid` and `_version` columns. Statements that find the handle
+  behind at the same time wait for one of them to move it;
+- an open that undid commits on the table or completed a load's (`reconcile_read_cut`,
+  `discard_unpublished_first_flush`);
+- a restore, whose labels are read before its manifest is published and swapped in with it
+  (`replace_vid_labels_at_publish`).
+
+`StorageManager::vid_labels_passes` counts the reads of the whole table.
+
+An index read again shares its unchanged shards with the one it replaces (`share_with`).
+
+A rebuild that fails fails the open. Nothing stands in for the index: a
+traversal keeps a target whose labels it does not know, so an open that logged
+the failure and went on with an empty index matched targets of any label
+(`failed_lookup_is_not_absence::an_open_that_cannot_read_vertex_labels_fails`).
 
 ## Index Lifecycle
 
@@ -2822,13 +3584,13 @@ stateDiagram-v2
     end note
 ```
 
-**Index Status Gating**: The query planner only uses indexes with `Online` status. A rebuild sets the label's index definitions to `Building` (then `Stale` on a retryable failure, `Failed` once retries are exhausted), so while it runs, queries that would use the index fall back to a scan; results stay correct, only slower. The index is used again once the rebuild succeeds and marks it `Online`.
+**Index Status Gating**: A rebuild sets the label's index definitions to `Building` (then `Stale` on a retryable failure, `Failed` once retries are exhausted). Until it is `Online` again, a vector, full-text, sparse, inverted, JSON full-text or keyed scalar index is not used, and queries fall back to a scan. A scalar index on the property's own column is different (`ScalarIndexConfig::narrows_lookups`): `=`, `IN`, ranges, prefixes and null tests go to the Lance scan while it is `Building` or `Stale` too, because the filter names the column and Lance reads the rows an index does not cover. Until 7.0.0 such a lookup read the whole label. EXPLAIN reports the index as not used in those states, and `IndexUnavailable` is still raised.
 
 | Status | Query Visible | Writes Trigger Rebuild | Description |
 |---|---|---|---|
 | `Online` | Yes | No | Up-to-date and serving queries |
-| `Building` | No (scan fallback) | Queued | Rebuild in progress |
-| `Stale` | No (scan fallback) | Queued | Scheduled for rebuild after transient failure |
+| `Building` | Scalar: the comparison is applied in the scan. Others: no | Queued | Rebuild in progress |
+| `Stale` | As `Building` | Queued | Scheduled for rebuild after transient failure |
 | `Failed` | No (scan fallback) | Retry if under max_retries | Exhausted retry attempts |
 
 **An index declared before the label has data is built at its first flush.**
@@ -3054,34 +3816,115 @@ spec. Regression suite: `crates/uni/tests/common/index/range_prefix_null_pushdow
 L0, mutated in L0, mutated and re-flushed, in a transaction, on a fork; counter
 guards at 2,000 and 8,000 rows).
 
-**An `OPTIONAL MATCH`'s `WHERE` reaches only the clause's own optional
-scans.** `plan_where_clause` takes a `WhereScope`. Under
-`WhereScope::Mandatory` (MATCH, `CALL … YIELD`, Locy rule bodies) all four
-rewrites run: the vector KNN rewrite (`n.prop ~= q` only — see "A
-`vector_similarity` threshold is never index-served" below; under `Optional`
-it runs too, for a created variable's `optional` scan — see "`~=` is sized by
-the `LIMIT` it feeds"), the label/type
-disjunction rewrite,
-scan/traverse-target pushdown, and the correlated-subquery
-`Apply.input_filter`. Under `WhereScope::Optional { created }` one pushdown is
-left. A conjunct over a single variable the clause creates may go into that
-variable's scan, but only a scan marked `optional`
-(`optional_scan_reachable`). Such a scan is the clause's own and emits one
-NULL row when nothing passes. This is what the inline
-`OPTIONAL MATCH (b:N {uid: $u})` form always did, and it keeps the index
-lookup: without it, `MATCH (a:A) OPTIONAL MATCH (b:N) WHERE b.uid = 'u42'` read
-all 4003 rows instead of 3. Everything else goes into one `Filter` carrying
-`created`, which lowers to `OptionalFilterExec`, so a row it rejects is
-null-extended instead of dropped. Every other pushdown target is a producer the
-null-extension sits above or beside. That covers an earlier clause's scan
-(`MATCH (a) WHERE a.x < 4 OPTIONAL MATCH (a)-->(b) WHERE a.x < 3` lost the
-`x = 3` row), an earlier OPTIONAL's traversal target (a rejected `b.x < 3`
-nulled `b` itself), a subquery's input filter, and a traversal's
-`target_filter`, which drops rows rather than null-extending them. The KNN
-rewrite stays off because `VectorKnn` has no `optional` flag: a vector
-predicate nothing satisfied lost the NULL row. The label-disjunction rewrite
-stays off because it would build a union of optional scans, each able to emit
-its own NULL row.
+**A conjunct goes to the node that binds its variable, or stays above.**
+`planner/pushdown.rs::binding_site` is the only way to find that node. It
+descends from the clause's plan, stops at the first node that gives the variable
+its value, and crosses only nodes a filter commutes with: `Filter`, `CrossJoin`,
+`Traverse`, `Sort`, the shortest-path operators, and a `Project` that passes the
+variable on under its own name. `QueryPlanner::place` edits the node it returns
+and says whether it did; `plan_where_clause` drops a conjunct from its list only
+on that answer. So nothing can be marked handled without an edit, which is how
+`type(r) = 'A' OR type(r) = 'B'` used to vanish above a `LIMIT`, an aggregate or a
+`UNION`: one walk decided, another rewrote, and they crossed different nodes.
+`role`, the per-node rule, matches every `LogicalPlan` variant.
+
+Two rules decide what a conjunct may reach:
+
+- *Scope.* A name can be bound twice in a plan. `MATCH (c:C) WITH 1 AS one MATCH
+  (c:X) WHERE c.x = 1` filtered the dropped `C` scan. The `Project` rule is the
+  only one that ends a name, and three other lookups follow it: the
+  generated-column rewrite (`bound_by`), the names a join side exposes
+  (`df_planner::collect_plan_variables`), and the values of a static `UNWIND`
+  (`walk_static_unwind_chain`; `UNWIND [1, 2] AS x WITH x + 1 AS x MATCH (d) WHERE
+  d.v = x` read `d` with `v IN [1, 2]`).
+- *`OPTIONAL MATCH`.* `plan_where_clause` takes a `WhereScope`, which becomes a
+  `Reader`. An optional scan or step answers a filter nothing passes with a NULL
+  row. A `Mandatory` reader (MATCH, `CALL … YIELD`, Locy rule bodies) must drop
+  that row, so it never reaches an optional node, and stays above a
+  null-preserving `Filter` keyed by its variable. An `OwnOptional` reader reaches
+  only optional nodes of its own clause, because everything else is a producer
+  the null-extension sits above or beside: an earlier clause's scan
+  (`MATCH (a) WHERE a.x < 4 OPTIONAL MATCH (a)-->(b) WHERE a.x < 3` lost the
+  `x = 3` row), an earlier OPTIONAL's target, a procedure call's input, and a
+  traversal's `target_filter`. Pushing into the clause's own scan is what the
+  inline `OPTIONAL MATCH (b:N {uid: $u})` always did, and it keeps the index
+  lookup: without it, `MATCH (a:A) OPTIONAL MATCH (b:N) WHERE b.uid = 'u42'` read
+  all 4003 rows instead of 3. Everything else goes into one `Filter` carrying
+  `created`, which lowers to `OptionalFilterExec`, so a row it rejects is
+  null-extended instead of dropped.
+
+The edits are a predicate ANDed into the filter of a scan or a mandatory step's
+target; the pattern's types *intersected* with a type disjunction (replacing them
+made `-[r:A]->` match B edges), refused when nothing is left; a `ScanAll` replaced
+by a scan per label, refused for an optional scan and more than one label, whose
+empty branches would each emit a NULL row; and the KNN of `n.prop ~= q` (see "A
+`vector_similarity` threshold is never index-served" and "`~=` is sized by the
+`LIMIT` it feeds"), which crosses no operator that multiplies, drops or reorders
+rows. The same `place` narrows a traversal's source to its declared endpoint
+label, with the clause's own reader: under `OPTIONAL MATCH (a)-[:T]->()` an `a`
+from an earlier clause survives without a `T`.
+
+What the `OPTIONAL MATCH` rule gives up: `OPTIONAL MATCH (n:N) … MATCH … WHERE
+n.x = 1` reads every `N`. A null-rejecting conjunct could instead turn the optional
+scan into a mandatory one. That is exact only when the scan is the whole optional
+clause: with `OPTIONAL MATCH (n:N)-->(m)`, an `n` that passes but has no edge
+becomes a NULL row the predicate would have dropped. Not done until a workload
+needs it.
+
+Oracle: `metamorphic::placement` runs generated multi-clause queries as written,
+with every predicate hidden from placement, and against a brute-force evaluator.
+
+**A column nothing reads is dropped where rows are multiplied (#373, #184).**
+`UNWIND $p AS p MATCH (r:Item) RETURN count(r)` copied `p` into every `r` row: 280
+MiB for one unread 256 KiB value and 1,024 rows. `planner/required.rs`
+(`drop_unread_columns`) is the last logical pass, run by
+`HybridPhysicalPlanner::plan`. It walks from the root with the names read above
+each node and wraps the operators that emit several rows per input row
+(`Unwind`, the traversals and shortest paths, `CrossJoin`, `Apply`,
+`SubqueryCall`) in `LogicalPlan::DropColumns`: their input, for what neither they
+nor anything above reads, and an `Unwind`, `Apply` or `SubqueryCall` itself, for
+what it reads last (the list, the arguments). `common::drop_columns` lowers it: a
+projection, except that `GraphUnwindExec` and `GraphApplyExec` leave the columns
+out themselves, before copying. When no column is left, one constant stays to
+count the rows by. Of an entity, unread properties go and the identity stays.
+
+`reads_of_node` lists what each node reads and matches every variant. What is not
+read by name keeps its columns: `DISTINCT`, `UNION` branches and `*` read
+everything; so do `startNode` / `endNode`, which search the row; a relationship
+reads the ids of its end nodes; Locy bodies are left alone; and nothing is
+dropped inside an `OPTIONAL MATCH` clause, whose operators recognize its columns
+by name. A `CALL {}` body with `rand()` is not served from the
+per-row cache, since rows that differed only in a dropped column now look alike.
+List comprehensions, quantifiers, `reduce` and pattern comprehensions copy per
+element only the outer columns their body reads (`common::repeat_outer_columns`).
+
+Before that pass, `planner/renamed_parameters.rs` reads `l` as `$l` after
+`WITH $l AS l`, so the list is never a column (#370). An aggregate's arguments are
+rewritten too, under a projection that restores the aggregates' names, when every
+grouping key is a plain variable.
+
+`set_unread_column_dropping(false)` switches both off for differential tests:
+`metamorphic::placement` runs every generated query both ways,
+`bugs::unread_columns` the constructs above, and `memory::fan_out` bounds peak
+bytes for each operator. What is read above the operator is still copied into
+every row. `UNWIND` and a reading `CALL {}` close an output batch once the copies
+reach `common::CHUNK_BYTES` (16 MiB), so the rows never exist all at once unless
+something above holds them; traversals and cross joins do not.
+
+**Values are read by reference, one row at a time.** The write clauses evaluate
+their property maps and `SET` values per row (`executor/evaluate.rs`). The
+evaluator returns `Cow<Value>`: a parameter, a column, a loop variable or a part
+of one is borrowed, and the caller copies what it keeps. `$l[i]` copied all of `$l`
+per row (#370). A loop variable is linked into the `Scope`, not inserted into a
+copy of the row. It hides the columns and parameters its name had outside (`n.g`,
+the column of a grouping key too), here through `Scope::rebinds_in` and in a compiled
+plan through `TranslationContext::loop_variables`. A subquery gets only the columns it mentions
+(`uni_cypher::visit::Mentions`). Scalar functions take `&[&Value]`. A statement's
+parameters are `uni_common::Params`, shared by its plan nodes and sub-plans;
+adding a binding per outer row copies no other value. `memory::per_row_copies`
+asserts for every write clause and access form that allocation does not grow with
+rows times parameter length.
+
 `plan_match_clause` makes the same rule hold for the pattern's own syntax
 before planning. In an OPTIONAL clause, labels and a property map on a node an
 earlier clause bound (`OPTIONAL MATCH (a:L {x: 1})-->(b)`) are moved into the
@@ -3154,6 +3997,57 @@ parse properties once, followed by an optional `WHERE` expression. The existing
 nesting limit remains in force; it is not a substitute for these backtracking
 guards.
 
+**No text is parsed as an expression twice.** pest does not remember what it
+parsed, so two alternatives that start alike and differ after a nested expression
+double the work per nesting level, on valid text too. `(a)-[{k: ..}]-(b)`, with
+one alternative per direction, took ten minutes at depth 20. The rules for a new
+or changed alternative:
+
+- Factor the shared prefix, as `relationship_pattern` and `index_or_slice` do.
+- Where that is impossible, decide with a lexical lookahead that is *exact* up to
+  the nested expressions, and rule the other reading out with its negation:
+  `pattern_ahead` / `hop_ahead` (pattern or arithmetic), `committed_call` (`count`,
+  `exists`, `reduce` and the quantifiers or a plain function call),
+  `pattern_comprehension_ahead`, `valid_at_args_ahead`. A lookahead that is only
+  necessary leaves the second reading reachable. `(a {k})--(b)` shows why exactness
+  matters: `{k}` is a map projection, so that text is a subtraction, and
+  `properties_ahead` checks each entry for a key and a colon.
+
+`grammar/nesting_cost.rs` guards the class: it nests a form for every bracketed
+rule in itself and in every other, valid, malformed and truncated, and limits the
+parser's own call count in proportion to the text. It reads the two `.pest` files
+and fails when a bracket that can hold an expression has no form.
+
+**Depth limits** (`grammar/limits.rs`). One O(n) pass before the parser measures
+everything that later code recurses over: bracket nesting (200, `NestingTooDeep`),
+the depth of expression trees (4,096, `ExpressionTooDeep`) and of the plan (2,500,
+`StatementTooDeep`: a step per clause, pattern hop and MATCH path, two per UNION
+branch). Operators are counted by the tree they build, so list items, arguments and
+CREATE patterns, however many, are not deep.
+
+**Deep plans get stack space** (`uni_query::deep_stack`, #374). Every phase after the
+parser recurses once per plan node or operator, in this code, in DataFusion's
+operators and in drop glue: about 10 KB per step in a release build. So whatever
+plans, runs or drops a statement must do it under `run_statement`
+(`api/statement_stack.rs`), which reads the depth off the text and switches to a
+larger stack (`stacker`) when the thread has less left; an ordinary statement needs
+none. A deep plan is not put in the plan cache, whose eviction would drop it on some
+other statement's stack, and `DeepStackExec` goes under every
+`CoalescePartitionsExec`, which runs its inputs on other threads. It carries the
+statement's limits and CRDT read mode there too, and is named `StatementScopeExec` when
+the statement needs no larger stack. The threads that
+`EXISTS` and pattern comprehensions start for their bodies ask `deep_stack::needed`. A new entry point
+or a new operator that spawns must do the same.
+`cypher_read::deep_statements` runs the deepest accepted statement of each kind on
+a 2 MiB thread, and every entry point.
+
+The nesting guard keeps a stack of what is open:
+brackets, `CASE`, `LIST<` / `MAP<` in a property type, and an `ASSUME` whose `THEN`
+body is another `ASSUME`. It may count too much and must never count too little,
+since the parser recurses on the native stack. A closer closes only its own
+opener, and `end` closes a `CASE` only straight after an operand; anywhere else it
+is a name.
+
 
 ```mermaid
 graph LR
@@ -3193,7 +4087,7 @@ OPTIONAL MATCH (n:Person)-[r:MANAGES]->(m:Person) RETURN n, m
 
 ### Node Patterns
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="node pattern fragments, not a query" -->
 ```cypher
 (n)                    // Any node, bound to variable n
 (n:Person)             // Node with label Person
@@ -3205,7 +4099,7 @@ OPTIONAL MATCH (n:Person)-[r:MANAGES]->(m:Person) RETURN n, m
 
 ### Edge Patterns
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="relationship pattern fragments, not a query" -->
 ```cypher
 -[r]->                 // Outgoing edge
 <-[r]-                 // Incoming edge
@@ -3324,7 +4218,6 @@ nodes rather than rescanning the label each round.
 
 Recursive common table expressions (`WITH RECURSIVE name AS (...)`, no column list; the name is the set of values the single returned column produces):
 
-<!-- doctest: skip -->
 ```cypher
 WITH RECURSIVE reachable AS (
     MATCH (n:Person {name: 'Alice'}) RETURN n
@@ -3355,7 +4248,7 @@ RETURN count(*) AS total                // Aggregation
 
 Filtering conditions (applies to MATCH, WITH, RETURN):
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="WHERE predicate forms listed as clause fragments, not a query" -->
 ```cypher
 WHERE n.age > 25
 WHERE n.name = 'Alice' AND n.active = true
@@ -3453,7 +4346,7 @@ MATCH (n:Person) RETURN n.name UNION ALL MATCH (n:Company) RETURN n.name
 
 ### CASE Expression
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="CASE expression fragments, not a query" -->
 ```cypher
 CASE n.status
     WHEN 'active' THEN 'Active'
@@ -3470,7 +4363,7 @@ END
 
 ### Quantifiers
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="quantifier expression fragments, not a query" -->
 ```cypher
 ALL(x IN n.scores WHERE x > 50)       // All elements match
 ANY(x IN n.tags WHERE x = 'important') // At least one matches
@@ -3480,14 +4373,14 @@ NONE(x IN n.errors WHERE x IS NOT NULL) // No elements match
 
 ### REDUCE
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="REDUCE expression fragment, not a query" -->
 ```cypher
 REDUCE(total = 0, x IN n.scores | total + x) AS sum
 ```
 
 ### List Comprehension
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="list comprehension expression fragment, not a query" -->
 ```cypher
 [x IN range(1, 10) WHERE x % 2 = 0 | x * x] AS even_squares
 ```
@@ -3526,12 +4419,12 @@ the pest tree for every `parameter` pair -- so subqueries, `SKIP`/`LIMIT`,
 procedure arguments and property maps all count and string literals do not --
 and returns their names in order of first appearance. Any the caller did not
 supply raise `ParameterMissing { names }` with all of them, as openCypher
-specifies (compile time) and Neo4j reports. A plan-cache hit skips the parse,
+specifies (compile time). A plan-cache hit skips the parse,
 so `PlanCacheEntry::parameters` keeps the names (session and `UniInner`
 caches), and `PreparedQuery` keeps them for each execution. Checked on the
 session and transaction paths, cursors, `PROFILE`, prepared queries and the two
-Locy evaluation entries (`evaluate_with_db_and_config_capturing`,
-`LocyEngine::evaluate_with_config_capturing`); not on `EXPLAIN`, which Neo4j
+Locy evaluation entries (`LocyEngine::evaluate_with_config_capturing` and
+prepared programs); not on `EXPLAIN`, which
 plans without parameters. A parameter referenced only inside a rule registered
 earlier is not in the program text: each `CompiledRule` carries its own
 `parameters` (`RuleDefinition::parameters`, collected by the Locy walker from
@@ -3554,7 +4447,8 @@ query saw a string.
 rebuilds a subquery's post-`SET` entity columns. Types without a dedicated arm
 -- a declared `MAP` (`List<Struct<key, value>>`), typed lists, vectors,
 temporals, `Float32` -- are built by `columnar_scan::build_property_column_static`,
-the builder that covers every declared property type, and a result of any
+the builder that covers every declared property type. It takes the `Field`, so a
+declared `Bytes` column (`uni_raw_bytes`) is rebuilt verbatim. A result of any
 other type is an error rather than a mistyped column. DateTime, Time and sparse
 vector structs are values, not entities, and take the same route.
 
@@ -3604,21 +4498,42 @@ RETURN n.name, n.salary, n.department,
 | `NTH_VALUE(expr, n)` | Nth value |
 | `NTILE(n)` | Distribute into n buckets |
 
-Windows are planned in `RETURN` (`plan_return_clause`) and in `WITH`
-(`plan_with_clause`, through `WithWindows`). In a `WITH` the clause projection
-reads each window as the column its `LogicalPlan::Window` node computed, so the
-clause's `WHERE`, its `ORDER BY` and later clauses use the window's alias
-(`WITH n, ROW_NUMBER() OVER (...) AS rn WHERE rn <= 3` is top-N per group). When
-the `WITH` aggregates, the Window node sits between the `Aggregate` and the
-renaming `Project`: a window item is neither a grouping key nor an aggregate,
-the aggregates it reads (`count(*)` in `SUM(count(*)) OVER ()`) are added to
-the `Aggregate`, and its aggregates and grouping keys are rewritten to that
-node's output columns. A window used only in the clause's `ORDER BY` is carried
-through the projection as a passthrough column. Pinned by
-`cypher_read::window_execution_test` (`test_window_in_with*`,
-`test_window_after_aggregation_in_with`).
+The windows of a `WITH` or `RETURN` are planned by `ClauseWindows`
+(`planner/windows.rs`), wherever in an expression they stand. Each operand
+(argument, `PARTITION BY` or `ORDER BY` key) that is not a variable or a single
+constant is computed by a `Project` below the `LogicalPlan::Window` node, as a
+column `__window_operand_N`, so an operand can be any expression. The clause's
+own projection and `ORDER BY` read each window as the column the node computed,
+and the clause's `WHERE` and later clauses use its alias
+(`WITH n, ROW_NUMBER() OVER (...) AS rn WHERE rn <= 3` is top-N per group).
+A window that numbers rows is cast from DataFusion's `UInt64` to `Int64` above the
+operator: `UInt64` is the engine's type of ids, never of a value. `lag` and `lead`
+with a default of another type than their argument run over Cypher values, as the
+branches of a `CASE` do (`keep_type_of_default`); DataFusion casts the default.
+
+When the clause aggregates, the Window node runs over the output of the
+`Aggregate`: a window item is neither a grouping key nor an aggregate, the
+aggregates it reads (`count(*)` in `SUM(count(*)) OVER ()`) are added to the
+`Aggregate`, and aggregates and grouping keys around and inside the window become
+that node's columns. Whatever else such an item reads has no single value in a
+group and is refused (`AmbiguousAggregationExpression`). A subquery beside an
+aggregate (`count(*) + COUNT { .. }`) is no aggregate and is evaluated for each
+group; it may mention a variable only if that is a grouping key itself, not just
+one of its properties, and cannot stand beside a window there. A window in `ORDER BY`
+runs before the projection, so the aliases it names are replaced by their
+expressions; in a `WITH` its column passes through the projection. After a
+`DISTINCT` only a window that is also projected can be sorted on.
+
+`windows::refuse_misplaced` refuses a window anywhere else, before planning, with
+`SyntaxError: InvalidWindowFunction`: in another clause, in `WHERE`, `SKIP` or
+`LIMIT`, inside an aggregate or another window, and in the body of a
+comprehension, quantifier or `reduce`. `Expr::for_each_child` and `map_children`
+visit the keys of a window, so every analysis of an expression sees them. Pinned
+by `value_semantics::windows` and `cypher_read::window_execution_test`.
 
 ## Built-in Functions Reference
+
+**Unknown functions are refused at planning.** The DataFusion translator (`cypher_expr_to_df`) compiles a built-in as the function table says (`functions::compile`) and turns any other name into a placeholder UDF (`DummyUdf`) that `resolve_udfs` replaces with the UDF registered under it (plugin scalars of the session and instance registries, custom functions, the Cypher UDFs). A placeholder no registered UDF claims is refused there as `SyntaxError: UnknownFunction - Unknown function '<name as written>'` (`df_expr::unknown_function_error`). The placeholder accepts zero arguments: with `VariadicAny` alone a zero-argument call to an unknown name failed type coercion first, as "does not support zero arguments", and a call with arguments failed only when a row reached it (never, on an empty input). The codebase has no name-suggestion helper, so the error suggests nothing. Expressions evaluated a row at a time are not compiled through `resolve_udfs`: the property values of `CREATE` / `MERGE` patterns, `SET` values (with `MERGE`'s `ON CREATE` / `ON MATCH`), `FOREACH` lists and standalone `CALL` arguments. `Executor::check_row_evaluated_functions` (`executor/function_names.rs`), called by `Executor::execute` and on the first poll of `execute_stream`, collects every call in those positions of the logical plan and resolves it the same way before the statement runs: the built-ins of the table, whose number of arguments is checked too, then the Cypher UDFs of the shared template, plugin scalars in scope and `db.functions()` custom functions, and, for a name none of those claims, the full registry a statement session holds (`Executor::register_statement_functions`, shared with `create_datafusion_planner`). Before it, such a name was looked up only when a row reached the call, so over no rows or in a `CASE` branch no row took the statement succeeded (`accepted_inputs::row_evaluated_function_names`). EXPLAIN (the `EXPLAIN` keyword, through `execute_subplan`, and the builders' `explain()`, through `explain_ast_internal`) runs the same two checks without running the statement: `Executor::check_plan` calls `check_row_evaluated_functions` and, for a plan that is not DDL or admin, `plan_physical_only`, which builds the physical plan (with the mutation context when the plan writes and a writer is attached) and drops it. EXPLAIN used to build only the logical plan, so it explained a statement running refused (`accepted_inputs::explain_function_names`). A standalone `CALL` argument the constant evaluator (`evaluate_simple_expr`) does not cover (`CASE`, a list comprehension, `reduce`, `IN`, a predicate) is compiled by `plan_procedure_call` as a `RETURN` expression is and evaluated over one empty row (`GraphProcedureCallExec::with_compiled_arguments`); in-query arguments that read the row were already hoisted into a projection. Before it, `CALL p(CASE … END) YIELD …` failed with "Unsupported expression type for procedure argument" while the row engine and `RETURN` answered (`accepted_inputs::call_argument_functions`).
 
 ### Graph Introspection
 
@@ -3937,7 +4852,8 @@ writer features: every enforcing binary stamps `WRITER_FEATURES`
 `SchemaManager::loaded_writer_features` keeps what disk held), each snapshot
 manifest (`SnapshotManifest::writer_features`, stamped by
 `SnapshotManager::save_snapshot` -- the one choke point, since flushes clone
-the previous manifest) and each WAL segment (`WalSegment::writer_features`;
+the previous manifest; `content_uids_without_nulls`, which describes the stored
+rows, is carried over but never added) and each WAL segment (`WalSegment::writer_features`;
 `WriteAheadLog::without_writer_features` exists only to simulate an older
 binary in tests). After `replay_wal`, `UniInner` open calls
 `Writer::distrust_conformance_after_unmarked_writes(persist = !read_only)`:
@@ -4035,7 +4951,7 @@ Measured (debug, flushed, anchored `*1..3`): `{w: 0}` 172 ms → 9.7 ms at 20k
 nodes / 40k edges and 736 ms → 14.2 ms at 80k / 160k; `(b:N {x: 2})` 262 →
 10.0 ms and 1149 → 13.8 ms. `rows_scanned` 40,001 / 160,001 → 7 / 7.
 
-Map values compare with Cypher equality (`cypher_eq`), so `{w: 1.0}` matches
+Map values compare with Cypher equality (`semantics::equals`), so `{w: 1.0}` matches
 `w = 1` as `WHERE r.w = 1.0` does; structural `Value` equality returned no rows.
 A `$param` value is resolved from the query parameters; it used to be skipped,
 leaving no conditions, so the map matched every edge.
@@ -4247,7 +5163,7 @@ return a path of any length. Both are now enforced:
 
 ### shortestPath: a pair with no path
 
-Matches openCypher / Neo4j (a breaking change from the 4.1 series, where every no-path
+Matches openCypher (a breaking change from the 4.1 series, where every no-path
 pair was kept as a row with a NULL path, in mandatory and OPTIONAL MATCH alike):
 
 - **Mandatory `MATCH`** drops the pair. `GraphShortestPathExec` gets
@@ -4273,8 +5189,8 @@ pair was kept as a row with a NULL path, in mandatory and OPTIONAL MATCH alike):
   search toward a path that satisfies it. Mandatory: `WHERE length(p) > 2`
   drops a pair whose shortest path is shorter. OPTIONAL: that pair is
   null-extended (bound target) or, if no target passes, the entering row gets
-  one NULL row. Neo4j evaluates some path predicates during the search and can
-  return a longer path that passes; uni does not.
+  one NULL row. uni does not evaluate path predicates during the search, so it
+  never returns a longer path that passes.
 
 Pinned by `cypher_path::shortest_path_no_path` (hand-computed, both storage
 states, schema and schemaless) and the BFS oracle in
@@ -4375,7 +5291,7 @@ row. Its imports start the plan as one `LogicalPlan::OuterRow` leaf.
   as the enclosing query does. `ExistsExecExpr`, the comprehension subquery
   and `GraphApplyExec` bind. `GraphApplyExec` has no other path: its batched
   path (one sub-plan run with `$a._vid` as a list, joined back on that key)
-  required an `Apply` with an `input_filter` whose subquery was not a
+  required a pre-filtered `Apply` whose subquery was not a
   procedure call, which no planner path builds, and was removed.
   A node-yielding procedure called after another clause is typed from its
   real plan, not from `infer_logical_plan_schema`: its columns (`{n}._vid`,
@@ -4438,12 +5354,15 @@ vid). Three defects sat around it:
   as a column of a `Project` over the input that passes every in-scope
   variable through, and the call reads `__proc_arg_{clause}_{i}` by name. A
   call whose arguments are constants or bare variables keeps its plan shape.
-- **Post-`YIELD` predicates.** `push_predicates_to_apply` moved an input-only
-  conjunct into `Apply.input_filter`, a hand-written row-map evaluator. It now
-  becomes a `Filter` on the `Apply`'s input, evaluated by the engine
-  (`input_filter` is still honoured if set); the evaluator dropped a stored
-  `2` under `a.x = 2.0`. The walk down to the `Apply` no longer crosses a
-  `Limit` (the predicate ran before the rows a `LIMIT` keeps:
+- **Post-`YIELD` predicates.** `place_below_call` moves a conjunct that reads
+  only the call's input below the `Apply`: into the scan it filters, or as a
+  `Filter` on the input. Any shape moves whose variables can be listed and whose
+  functions are repeatable. Every name must be visible in the input: `MATCH
+  (label:C) WITH count(*) AS n CALL uni.schema.labels() YIELD label WHERE label =
+  'C'` names the call's result, not the dropped node. `Apply` has no filter of its
+  own any more: `Apply.input_filter` and its row-map evaluator, which dropped a
+  stored `2` under `a.x = 2.0`, are removed. The walk down to the `Apply` does not
+  cross a `Limit` (the predicate ran before the rows a `LIMIT` keeps:
   `CALL … YIELD … WITH a, c, echo ORDER BY a.id LIMIT 3 MATCH (a)-[:R]->(z)
   WHERE a.x > c.x` returned rows of a fourth `a` in the indexed schema), an
   `Aggregate`, or a `Project` that rebinds a name (below `WITH a.x AS a` the
@@ -4598,6 +5517,21 @@ output mode and listed every trail; in `Reachability` mode it now answers from
 the same distances (`reachable_endpoints`), falling back to the listing on the
 same condition.
 
+That listing is `TrailWalk`, a depth-first walk that holds only the trail it is on
+and hands trails over one at a time. A pass (`walk_rows`) ends at a batch's worth of
+trails (at least 1,024: a schemaless hop above reads its edges once per batch), in the middle of a source's if need be, and the next one resumes there, so
+a consumer that stops asking stops the walk. It charges the same `PathBudget` as the
+typed operator, reads the deadline per *step* rather than per trail (a walk toward
+a bound endpoint may find nothing for as long as it runs), and yields to the
+runtime every `WALK_STEPS_PER_POLL` steps. It used to list every trail of a source
+before emitting a row: a 14-vertex complete graph passed 16 GB and aborted the
+process. Trails come out depth first, not shortest first. The relationship's
+property map is decided once per edge, when the adjacency map is loaded and its
+vertices and edges are numbered (`HopGraph`).
+`cypher_path::schemaless_variable_length` compares the two operators on a store
+with one undeclared type, where `-[:E*]->` and `-[*]->` must return the same bag, and
+both against trails counted from the edge list.
+
 Enumeration is a backward depth-first walk from each accepting endpoint. The
 count is **not** bounded by the DAG's size: a DAG with 15,000 accepting entries
 over a cyclic graph holds combinatorially many distinct paths.
@@ -4638,8 +5572,9 @@ by a `FilterExec` above this operator.)
 
 ### How a LIMIT actually binds
 
-**Not by fetch pushdown.** `push_fetch_into_scan` descends only through
-`ProjectionExec`, and a variable-length pattern with a labelled endpoint always
+**Not by fetch pushdown.** The fetch pass (`df_graph::fetch_pushdown`) offers
+a scan the fetch only through `ProjectionExec`, and a variable-length pattern
+with a labelled endpoint always
 plans as
 
 ```
@@ -4692,10 +5627,15 @@ overwhelming majority of them, and an explicitly written bound is never reported
 because that is the user getting what they asked for.
 
 The typed traversal (`GraphVariableLengthTraverseExec`) and the schemaless one
-(`GraphVariableLengthTraverseMainStream`, both its trail enumeration `bfs` and
-its `reachable_endpoints` reachability path) report through the same
-`warn_default_hop_bound`; the schemaless `bfs` counts the trails that reached
-the ceiling with an admissible relationship left.
+(`GraphVariableLengthTraverseMainStream`, both its `TrailWalk` and its
+`reachable_endpoints` reachability path) report through the same
+`warn_default_hop_bound`; the schemaless walk counts the trails that reached
+the ceiling with an admissible relationship left, once a source is exhausted.
+
+The typed operator's automaton gives each hop a 16-bit state, so it holds
+`MAX_NFA_HOPS` = 65,534 hops. A larger upper bound is lowered to that
+(`HybridPhysicalPlanner::supported_hops`) and reported if it cut anything off; a
+larger *lower* bound is refused, since every path asked for is then out of reach.
 
 A bound written as `[*1..100]` is indistinguishable from `[*]` here — the "was
 it written" bit does not survive the `LogicalPlan` boundary — so such a query is
@@ -4804,7 +5744,7 @@ This bound preserves exact-path top-k after buffered mutations without relying
 on a fixed over-fetch factor. ANN recall remains approximate. Fork scanners
 receive the requested distance metric explicitly, including on flat scans.
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.vector.query(label, property, query_vector, k [, filter] [, threshold] [, options])
 YIELD node, vid, distance, score, rerank_score
@@ -4865,7 +5805,7 @@ ORDER BY score DESC
 
 `similar_to()` is a unified similarity scoring expression that can be used directly in `RETURN`, `WHERE`, and `ORDER BY` clauses — no `CALL`/`YIELD` boilerplate required.
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 similar_to(source, query [, options]) → Float
 ```
@@ -4880,7 +5820,7 @@ Uni provides two syntaxes for similarity search. They serve **different purposes
 |---|---|---|
 | `n.embedding ~= $query` | **Top-K index scan** — desugars to `uni.vector.query` procedure, returns nearest neighbors from the vector index | "Find the 10 most similar documents from millions" |
 | `similar_to(n.embedding, $q)` | **Per-row scoring** — evaluates inline within `MATCH`, scores each already-bound node | "Score this matched node's similarity" |
-| `similar_to([sources], [queries])` | **Hybrid fusion** — combines vector + FTS scores via RRF or weighted fusion in a single expression | "Rank by combined semantic + keyword relevance" |
+| `similar_to([sources], [queries])` | **Hybrid fusion** — combines vector + FTS scores by an equal-weight mean or weighted fusion in a single expression | "Rank by combined semantic + keyword relevance" |
 
 The `~=` operator is **vector-only** and cannot do FTS or hybrid search. For hybrid search, use `similar_to()` with multi-source arrays.
 
@@ -4937,8 +5877,7 @@ rows. The exec sorts its output by score descending (vid ascending on ties)
 because the `LIMIT`-sizing relies on it; the native path already did, a plugin
 `IndexHandle` need not.
 
-`replace_scan_with_knn` and `rewrite_target_reachable(RewriteTarget::Knn)` no
-longer descend `Limit`. They did, so `MATCH (n:N) WITH n LIMIT 5 WHERE n.emb ~= q`
+The KNN rewrite does not descend `Limit`. It did, so `MATCH (n:N) WITH n LIMIT 5 WHERE n.emb ~= q`
 became `Limit(5, VectorKnn)` — the 5 nearest neighbours of the whole label, not a
 selection among the 5 rows the `WITH` kept. A `~=` left in the predicate after
 step 1 is refused by `reject_unplanned_approx_eq` with an error naming
@@ -4946,7 +5885,7 @@ step 1 is refused by `reject_unplanned_approx_eq` with an error naming
 `ApproxEq (~=) not yet supported`.
 
 Under `WhereScope::Optional { created }` the KNN rewrite runs when the `~=`
-variable is in `created` and its scan is `optional` (`optional_scan_reachable`).
+variable is in `created` and its scan is `optional` (`Reader::OwnOptional`).
 The `VectorKnn` inherits `optional`, and `GraphVectorKnnExec` emits one all-NULL
 row (identity columns become nullable) when nothing qualifies; an inline
 property filter kept above it becomes a `Filter` with `optional_variables =
@@ -4960,11 +5899,10 @@ correlated sub-plan runs once per outer row.
 
 **Outer vector columns reach a subquery body.** `EXISTS { }` / `COUNT { }`
 bodies read outer values through `extract_row_params`, which decoded columns
-with `arrow_to_json_value`. That function had no arm for `FixedSizeList` (a
+with a converter of their own. It had no arm for `FixedSizeList` (a
 stored dense vector) and returned NULL for it, so `vector_similarity(a.emb, q)`
-on an outer `a` was always NULL inside the body and `EXISTS` always false. Any
-type it does not decode itself now goes to the storage layer's
-`arrow_to_value`.
+on an outer `a` was always NULL inside the body and `EXISTS` always false. They
+now go through `uni_common::arrow_value::cell_to_value`, like every other cell.
 
 ### Scoring Modes
 
@@ -5029,7 +5967,7 @@ RETURN d.title,
   similar_to([d.embedding, d.content], [$qvec, $qtxt]) AS score
 ORDER BY score DESC
 ```
-This uses RRF fusion by default, with proper BM25 score normalization (saturation to [0, 1]).
+This uses the equal-weight mean (`method: 'mean'`) by default, with proper BM25 score normalization (saturation to [0, 1]).
 
 **Incorrect — naive addition of two separate calls:**
 ```cypher
@@ -5045,10 +5983,32 @@ Adding raw scores mixes incompatible scales (cosine similarity [0, 1] vs unbound
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `method` | String | `'rrf'` | Fusion method: `'rrf'` or `'weighted'` |
-| `weights` | List\<Float\> | Equal | Per-source weights for weighted fusion (must sum to 1.0) |
-| `k` | Integer | `60` | RRF constant (higher = less weight to rank position) |
-| `fts_k` | Float | `1.0` | BM25 saturation constant: `score / (score + fts_k)` |
+| `method` | String | `'mean'` | Fusion method: `'mean'` (equal weights), `'weighted'`, or `'rrf'` (one source only) |
+| `weights` | List\<Float\> | — | Per-source weights; required with, and only with, `'weighted'` (must sum to 1.0) |
+| `fts_k` | Float > 0 | `1.0` | BM25 saturation constant: `score / (score + fts_k)`; only with a full-text source |
+
+The options are read once by `uni_query_functions::similar_to::parse_options`
+through `uni_common::options::OptionMap`: `method` selects which keys are read,
+and `finish()` refuses the rest (`k` included, which was never read), so a
+refusal is `UniError::InvalidArgument { arg: "similar_to" }`. Every evaluator
+calls it: `SimilarToExecExpr` (a literal or parameter map is checked at plan
+time by `check_constant_options` in `compile_similar_to`, a per-row map at each
+batch and refused if it varies by row), and the storage-free evaluators
+(`expr_eval`, `locy_eval`, the DataFusion UDF) through
+`eval_similar_to_pure_args`. `validate_options` checks weights against the
+number of sources and refuses `'rrf'` over several sources: a per-row score has
+no ranked list, so the old "RRF" was the mean under another name.
+
+`uni.search`, `uni.vector.query`, `uni.fts.query` and `uni.sparse.query`
+(`df_graph/search_procedures.rs`) read their options the same way. In
+`uni.search`, `parse_search_options` reads the keys of the chosen `method`
+(`Fusion`) and of the configured arms (`parse_search_arms`): ANN knobs only
+with a vector arm (passed to `vector_search` as `VectorQueryOpts`),
+`sparse_query` required exactly with a sparse arm, and two- vs three-way
+weighted fusion chosen from the configured sparse arm, never from the hits it
+returned. `parse_reranker_options` is shared by all four and reads the
+cross-encoder or the MaxSim keys, not both; the multi-vector and sparse paths
+now run the rerank stage too.
 
 ### Implementation
 
@@ -5182,7 +6142,7 @@ Quantization defaults **on** (8-bit) for compactness; set `quantize: false` when
 
 ### `uni.sparse.query`
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.sparse.query(label, property, query, k [, filter] [, threshold] [, options])
 YIELD vid, score, rerank_score
@@ -5227,7 +6187,7 @@ The query is **MVCC- and L0-aware**: candidates retrieved from the index are exa
 
 ## Full-Text Search
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.fts.query(label, property, search_term, k [, filter] [, threshold] [, options])
 YIELD node, vid, score, rerank_score
@@ -5247,11 +6207,13 @@ RETURN node.title, score
 CREATE FULLTEXT INDEX article_fts FOR (a:Article) ON EACH [a.content] OPTIONS {
   analyzer: 'standard', language: 'English', stemmer: true,
   stopwords: true, ascii_folding: true, lower_case: true,
-  max_token_length: 40, ngram_min: 2, ngram_max: 3
+  max_token_length: 40
 }
 ```
 
-`stemmer` is a bool and `stopwords` a bool or a list of stop words; the language comes from `language`. 18-language stemming and stop-words plus ngram tokenization (default `ngram_min` 3) are supported (`TokenizerConfig::Analyzer`); CJK requires dictionary files under `LANCE_LANGUAGE_MODEL_HOME`.
+`stemmer` is a bool and `stopwords` a bool or a list of stop words; the language comes from `language`. `QueryPlanner::parse_tokenizer_options` reads them through `OptionMap`, so a value of the wrong type, a `max_token_length` below 1, gram bounds on a tokenizer other than `ngram`, or both spellings of one option (`analyzer`/`tokenizer`, `stemmer`/`stem`, `stopwords`/`stop_words`) is refused with `InvalidArgument` before the index is declared; nothing falls back to a default. 18-language stemming and built-in stop words (every language has a list; `fts_analyzer::tests::every_language_drops_its_built_in_stop_words`) plus ngram tokenization (default `ngram_min` 3) are supported (`TokenizerConfig::Analyzer`); CJK requires dictionary files under `LANCE_LANGUAGE_MODEL_HOME`.
+
+One name, one index: unset options take `AnalyzerConfig::defaults_for(base)` (all filters on, except no stemming or stop words for n-grams; `max_token_length` unset keeps Lance's 40-byte default, `fts_analyzer::analyzer_to_params` no longer overrides it with "no limit"). Those are exactly the parameters the plain `TokenizerConfig::{Standard, Whitespace, Ngram}` build, so `OPTIONS {tokenizer: 'ngram'}` and the Python schema builder's `{"tokenizer": "ngram"}` (default 3..3 grams too) store different `TokenizerConfig` variants but the same Lance index (`fts_analyzer::tests::a_plain_tokenizer_equals_its_default_analyzer`).
 
 ### Unflushed rows in a search
 
@@ -5275,20 +6237,34 @@ search gives after a flush:
   append-only, and a search index matches every row version a vertex has. A
   hit on a superseded version is dropped by `keep_latest_row_versions`; without
   that, a filter matched a flushed vertex through a value it no longer has.
-  Dense and full-text search apply it in `vector_search` / `fts_search`,
-  multi-vector and MUVERA through `search_latest_row_versions` (which also
-  widens the fetch when dropped hits leave the answer short), and sparse
-  through `flushed_vids_passing_filter`. The version lookup is an indexed
+  Dense, full-text, multi-vector and MUVERA search go through
+  `search_latest_row_versions`, the only loop that widens a search: while
+  dropped hits leave fewer rows than wanted and the backend returned a full
+  page, it doubles the fetch, with no cap but the deadline. Text search stopped
+  at `8 * k` before, and 300 edited rows ranked above 20 matches hid them all.
+  A page of a multi-vector index can be short because a few documents with many
+  vectors filled it (`Page::Vectors`), so there it goes on until a larger fetch
+  finds no more documents. Sparse search uses `flushed_vids_passing_filter`. The version lookup is an indexed
   `_vid IN (…)` read unless the hits are at least a quarter of the table, when
   the two columns are read whole.
 - **Unflushed rows widen the flushed fetch.** Each unflushed vid of the label —
   live, tombstoned, or failing the filter — can displace one flushed hit: it is
-  dropped, or re-scored against its new value. Dense search fetches
-  `k + shadowed`; the two re-rank helpers fetch `retrieval_k +` the same count
+  dropped, or re-scored against its new value. Dense and text search fetch
+  `k + shadowed` (`shadowed_vids`); the two re-rank helpers fetch `retrieval_k +` the same count
   (`shadow_count`). With a fixed over-fetch a search returned fewer than `k`
-  rows, or none, when its best matches had unflushed updates or deletes. The
-  multi-vector fetch stops at `MULTIVECTOR_MAX_CANDIDATES`.
+  rows, or none, when its best matches had unflushed updates or deletes.
+- **A text search returns the best `k` stored rows, not `k` of each part.** Lance
+  searches the rows an index covers and the newer ones apart.
+  `lance_fts::search_with_unstored` cuts both together (`best_rows`): old
+  versions that filled the first part would otherwise leave the answer to weaker
+  rows of the second.
+- **A label with no published table is scored like any other.** While another
+  label is flushed and this one is not, `ReadCutBackend` answers with
+  `score_documents`: BM25, the index's analyzer and the full query syntax.
 - **`MULTIVECTOR_MAX_CANDIDATES` caps the flushed candidates, not the union.**
+  Neither does it cap the fetch, and a hit that is live in L0 takes no place
+  under it; else a thousand unflushed changes to the best matches left no
+  flushed candidate.
   Lance returns its hits best first, so truncating them sheds the weakest. The
   unflushed rows are unranked until the exact re-score; capping the union
   dropped an arbitrary share of them once a label had about a thousand
@@ -5362,9 +6338,9 @@ merges as for a declared property.
 
 - **Scoring.** A vector is scored with the same `compute_distance` (L2: no index
   can be declared on the property) and the same length guard as unflushed rows.
-  Text is scored by `compute_text_relevance`, the fraction of query tokens the
-  text holds. This is not BM25. A row therefore scores the same before and
-  after a flush, which BM25 over the flushed rows could not promise.
+  Text is scored by `score_documents`: BM25 over the visible rows of the label,
+  flushed and unflushed together, so a row scores the same before and after a
+  flush.
 - **Which rows count.** A vertex counts only if its latest row is live and
   still carries the label. The read filters on the label to find candidates,
   then re-reads all their rows. A label filter alone would also match the
@@ -5792,8 +6768,8 @@ two together. Its shape follows from Locy constraints worth knowing:
 ### Auto-embedding values are stored in declared form
 
 The writer fills an auto-embedded column as `Value::Vector` (dense) or a
-list of `Value::Vector` (multi-vector), the form `to_declared_form` gives a
-value written through Cypher. It used to insert lists of `Float`s. Reads
+list of `Value::Vector` (multi-vector), the form `DataType::declared_form`
+gives a value written through Cypher. It used to insert lists of `Float`s. Reads
 convert to the declared form, so nothing looked wrong, but the flush hashes
 the L0 property map into the content UID registered in the `UidIndex`
 (`compute_vertex_uid`, which renders a `Vector` as its width and a `List` as
@@ -5810,7 +6786,7 @@ stale UID-index entries until rewritten.
 The `uni.admin.*` and `uni.schema.create*` / `drop*` procedures are executor
 built-ins (`Executor::execute_procedure`), not plugin-registry entries, so a
 registry lookup cannot classify them. Their modes live in one table,
-`uni_query::BUILTIN_PROCEDURE_MODES` (`query/executor/procedure.rs`):
+`uni_query::BUILTIN_PROCEDURES` (`query/executor/procedure.rs`):
 `Dbms` for `compact`, `snapshot.create`, `snapshot.restore`,
 `snapshot.delete`, `verifyEdgeEndpoints`; `Schema` for the DDL procedures; `Read` for
 `compactionStatus` and `snapshot.list`. Three consumers read it:
@@ -5821,27 +6797,133 @@ registry lookup cannot classify them. Their modes live in one table,
   non-`Read` built-in. Before, all of them were "reads": `Session::query` ran
   `snapshot.restore()`, and a pinned session wrote the on-disk catalog through
   `uni.schema.dropLabel`.
-- The authorization verb: `transaction::statement_verb` maps the statement's
-  strongest procedure mode (`uni_query::strongest_procedure_mode`, ranking
-  `Read < Write < Schema < Dbms`) to `"dbms"` / `"schema"`, else
-  `classify_verb`. `Transaction::query` / `execute` / `prepare` use it;
-  `Session::run` authorizes an administrative statement as `"dbms"`.
-  Inside a transaction every entry point classifies through
-  `Transaction::authz_verb` (`"read"` for a pure read, else `statement_verb`)
-  and authorizes exactly once: `Transaction::execute` delegates to the
-  `query` body, which holds the only check on that path; the builders check in
-  `run_exec_guards`, prepared statements in `PreparedGuards::run`.
+- The authorization verbs: `uni_query::authz::statement_access` derives them
+  from the AST, in exhaustive matches over `Clause` and `SchemaCommand`
+  (`scripts/ci/exhaustive_fns.txt`): `read`, `write`, `schema`, `dbms`. A
+  statement needs every verb it uses and a policy is asked once for each; a
+  `write` covers what the same statement reads. `COPY` and `BACKUP` need
+  `dbms` beside `read` / `write`, because they read or write files with the
+  process's rights. `EXPLAIN` needs what the statement it plans needs. The
+  read-only check, `is_admin_statement` and `strongest_procedure_mode` read
+  the same walk. Never decide what a statement does from its text: the prefix
+  match this replaced (`classify_verb`) authorized `CREATE VECTOR INDEX`,
+  `ALTER LABEL`, `DROP EDGE TYPE`, `BACKUP` and `COPY` as plain writes.
+  Text that does not parse is refused, not judged.
+  Every entry point authorizes exactly once: `session::authorize_query` for
+  text (`Session::start_statement`, `Transaction::start_statement`), and
+  `authz::authorize_statement` for callers that hold an AST. A prepared
+  statement is classified at each execution, not at `prepare`, since a
+  procedure it calls may have been registered again with another mode; a plan
+  cache hit in a session rechecks the called procedures for the same reason.
+- What is not a statement: the typed writes of a transaction
+  (`bulk_insert_*`, `update_vertex_properties`, `delete_vertex_by_vid`,
+  `bulk_writer`, `appender`, through `BulkBackend::authorize`) ask for `write`
+  naming the label or edge type; `Session::fork` asks for `dbms` when it
+  creates a fork, `fork_schema().apply()` and `build_fork_local_index` for
+  `schema`, `Session::flush` for `write`, as the
+  `CHECKPOINT` statement does. A forked session keeps its parent's
+  principal. Methods of `Uni` itself (`schema()`, `load_schema`, `drop_fork`,
+  `promote_from_fork`, snapshots, compaction) have no principal and are not
+  judged: a handle to `Uni` is the embedding application's own authority.
+- A procedure's body: a call is authorized under the declared mode, so
+  `QueryProcedureHost::execute_inner_query` refuses a body that does more
+  than its mode (`authz::check_body_within_mode`), a trigger's more than
+  `Write`. `declareProcedure` / `declareTrigger` also authorize the body for
+  the declaring principal (`admit`), since it runs later without being judged
+  again. What a procedure's body does not show in its text is judged for the
+  caller when it runs; a trigger's action runs for no principal, so one whose text
+  does not show everything needs every label (`Judge::unattended_statement`). Cypher a caller passes as an argument (a projection's `nodeQuery` /
+  `edgeQuery`) runs through `execute_caller_query`, authorized as the
+  caller's own statement.
+- Only the engine makes elements. A node, relationship or path in a column is an
+  Arrow struct with the element fields or a value with an element's tag. A
+  `Value::Map` never is one, whatever its keys (`_vid`, `_labels`); parameters are
+  detached (`Value::detached`: an element becomes the map of its fields), and a
+  raw `Bytes` column whose marker an expression would lose is encoded first
+  (`raw_bytes_marker::encode_unmarked`). `SET`, `REMOVE`, `DELETE` and the endpoints
+  of `CREATE` and `MERGE` refuse anything else with a type error, so an id a user
+  makes up never reaches storage. Do not add a reader that takes `_vid` from a map.
+- A subquery body is planned apart from the statement around it, and both give
+  their unnamed elements the same names (`_anon_0`, `__rebound_r`). Such a name of
+  the outer row is never in scope for the body (`query::scope::is_made_up`); any
+  other is when the body mentions it, whatever it is spelled like.
+- Labels and edge types: `authz::Judge` builds every request. `fields_of` walks
+  the statement with the planner's scope code (`query::scope`: what each name is
+  bound to after each clause): an unlabelled pattern touches every label (`ANY`,
+  spelled out as `"*"` and the catalog's names) unless its variable is known to
+  hold an element an earlier, judged pattern bound. A dropped name, a loop
+  variable, a parameter and a name of open type (`VariableType::Imported`,
+  `Null`) are not known to. `auth/authz_generated.rs` checks the claim with random
+  statements: with a policy, a statement is refused or answers alike on two graphs
+  that differ in barred data only. Arguments of a procedure count by its declaration
+  (`ArgNames` / `GraphReads`, required fields; the executor built-ins have a
+  column in `BUILTIN_PROCEDURES`). An argument that is not a constant in the text
+  is judged when the call runs: `LogicalPlan::ProcedureCall::judged`
+  (`CallJudged`) records which are, from the AST, and `procedure_host::judge_call`
+  runs before either engine dispatches. A call a `ReplacementScanProvider`
+  replaced is `CallJudged::Rerouted`: the statement was judged by the name as
+  written, so nothing of the call counts as judged, an omitted argument included.
+  The planner judges its constants under the new name (`Judge::rerouted`, for
+  `EXPLAIN`), and `Judge::call` judges it whole at every run and refuses a target
+  that no longer only reads, because a cached plan outlives both the caller and
+  the declaration it was made for. The row executor evaluates the arguments once and
+  passes the judged values on. Any new
+  path that dispatches a `CALL` must go through `judge_call`.
+- What the text does not show: `fields_of`, `add_expr` and `add_match` collect
+  into `NamedInText`, which notes a computed argument, a stored projection, a
+  procedure name nothing declares (it can be rerouted) and a procedure that reads
+  what its signature does not list (`GraphReads::Unlisted`: declared bodies,
+  `uni.periodic.submit` / `iterate`, Python procedures). The names come out only
+  through `rest_judged_as_it_runs` (the statement runs for the same caller, so
+  `judge_call` judges the rest) or `or_everything` (nothing judges it again: every
+  label and edge type). A stored projection records `built_from` with the
+  second. Whoever takes a projection from the store does it through
+  `QueryProcedureHost::stored_projection`, which judges the entry taken. A name
+  that resolves to nothing (an index the catalog lacks, a non-string in a list of
+  labels, an endpoint without a known label) counts as every one, never as none.
+- Whose rights: the registries and principal are task-locals, which another task
+  or thread does not see, and a missing principal is the anonymous one.
+  `GraphExecutionContext` and `MutationContext` capture them where the statement is
+  planned; a sub-plan inherits its parent's. `GraphProcedureCallExec`, mutation
+  streams and subquery expressions run under the captured ones, because a
+  repartitioned input (`UNION`) is polled by a task of its own and an `EXISTS` /
+  `COUNT` / `COLLECT` body runs on a thread of its own. A new operator that calls
+  procedures or spawns must do the same.
+- Which policies: `Judge` asks the instance registry's, then the session
+  registry's, and any refusal wins. Never read `authz_policies()` of one registry
+  to decide; ask `Judge::is_active`. A forked session copies its parent's
+  session policies (`PluginRegistry::inherit_authz_policies`).
+- Spelling: requests carry a name as the statement writes it
+  (`AuthzFields::resource`), because lookups are exact (`Schema::resolve_label`,
+  `resolve_edge_type`, `edge_type_id_unified`). The two belong together: a lookup
+  that ignored case would read `Secret` for a policy asked about `secret`.
+  `check_source_patterns.py` (rule `name-lookup`) refuses another lookup.
+- Hints: an unknown name that differs from a known one only in case is reported
+  with it: `; did you mean `Paper`?` in an error (`Schema::label_hint`,
+  `edge_type_hint`), `QueryWarning::NameInOtherCase` on a read, pushed where the
+  physical plan is built (`warn_of_names_in_other_case`), so a cached plan warns
+  too. The suggested name goes through `uni_common::core::names::MayShow`, a
+  task-local `PluginContext::scope` installs from `Judge::may_show`: only a name the
+  caller may read. Where it is not installed (a spawned task) there is no hint.
+  Entry points of the database handle, which nothing judges, use
+  `names::unjudged`.
+- Edges given by vertex id carry the endpoints' stored labels: `bulk_insert_edges`
+  (`authorize_write_to`), `BulkTarget::Edges` for a `bulk_writer`, and
+  `Executor::authorize_imported_edges` for `COPY FROM`, once the file is read. An
+  endpoint without a label, or not found, counts as every label.
+- What a stream delivers: `Session::watch` passes each commit through
+  `session::visible_commits`, which asks per label at delivery. CDC outputs and
+  native triggers belong to the application and are not judged.
 - The principal: procedure capability gates read `CURRENT_PRINCIPAL`, a
   task-local, never the session. Every executing entry point must install it —
-  Cypher in a transaction via `Transaction::with_principal_scope`, Locy in a
-  transaction via `Transaction::with_locy_scope` (principal plus the instance
+  a transaction via `Transaction::with_plugin_scope` (principal plus the instance
   plugin registry, as `LocyBuilder::run` does), prepared statements from the
   principal captured at prepare time. A cursor executes after its builder
   returns, so `build_guarded_cursor` captures the principal and session plugin
   registry at build time and re-installs them around every poll.
 - Plugin procedures: the read-only predicate and the authorization verbs
   look a registered procedure's mode up with
-  `plugins::registered_procedure_mode`, which resolves a name as dispatch does
+  `PluginContext::procedure_mode`, which resolves a name as dispatch does
   (`ProcedureRegistry::resolve_user_procedure`): every namespace split, then
   the name without `uni.` under the built-in plugin namespaces. They used a
   last-dot `QName::parse`, which finds no first-dot registration
@@ -5860,8 +6942,7 @@ and `verifyEdgeEndpoints` refuse inside one), `UniError::ReadOnly` on a pinned
 session or a writer-less handle. A session-level Locy program and any `ASSUME`
 body refuse a Cypher command calling a `Schema`/`Dbms` procedure
 (`impl_locy::refuse_undeferrable_procedures`): their effect bypasses the
-overlay. Neo4j's procedure modes carry the same names; there, admin rights are a
-separate `@Admin` privilege (`dbms.listConfig`, `db.clearQueryCaches`), which
+overlay. Admin rights on a `Dbms` procedure are a separate privilege, which
 uni expresses as the `dbms` authorization verb.
 
 ### Locy authorization
@@ -5879,13 +6960,13 @@ prepared program keeps the one that prepared it); the resource path is the
 program text. A program makes one `read` request covering what it evaluates
 (rule bodies, goal queries, `EXPLAIN RULE`, `ABDUCE`, `CALIBRATE`/`VALIDATE`,
 read-only Cypher commands), when it evaluates anything, and one request per
-writing command under the verb Cypher gives that statement
-(`transaction::procedure_verb`, the core of `statement_verb`): `write` for a
+command for each other verb Cypher asks of that statement
+(`authz::statement_access`): `write` for a
 Cypher write and for `DERIVE`, `schema` / `dbms` for a command calling a
 `Schema` / `Dbms` procedure. The mutations of an `ASSUME` block count, as a
 Cypher write counts whether or not its transaction commits. Each request
 carries the labels / relationship types / properties / operations of the
-parts it covers (`session::AuthzFields`). `Transaction::apply` authorizes each
+parts it covers (`authz::AuthzFields`). `Transaction::apply` authorizes each
 statement of the `DerivedFactSet` it replays (`locy_authz::authorize_replay`,
 path `<locy-apply>`) before replaying any: the set is plain data, which another
 principal's session, or a caller by hand, may have built. Administrative and
@@ -5922,23 +7003,31 @@ YIELD status
 
 ### Declared Plugins (`uni.plugin.declare*`)
 
-Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The definitions are persisted (`_DeclaredPlugin` node + JSON sidecar) and survive restart. Cycle detection, dependency-missing detection, and drop-with-dependents protection are enforced.
+Define new extensions from inside Cypher (Uni's `apoc.custom` analogue). The definitions are persisted (`_DeclaredPlugin` node + JSON sidecar) and survive restart. A declaration or drop belongs to its transaction: a rollback undoes it. Cycle detection, dependency-missing detection, and drop-with-dependents protection are enforced.
 
 ```cypher
 // A scalar function whose body is Cypher:
 CALL uni.plugin.declareFunction(
-  'myco.discount', '(price: float, pct: float) -> float',
-  'cypher', 'RETURN price * (1.0 - pct)')
-// A procedure (WRITE mode requires Capability::ProcedureWrites):
-CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')
-CALL uni.plugin.declareAggregate('myco.wmean', ...)
+  'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
+// (qname, body, return_type, arg_names_json[, deps_json])
+// A procedure (WRITE, SCHEMA and DBMS modes require Capability::ProcedureWrites,
+// ProcedureSchema and ProcedureDbms). Its body reads the arguments as
+// parameters, and it yields one string column, `row_json`, per row of its body:
+CALL uni.plugin.declareProcedure('myco.settle',
+  'MATCH (a:Account) WHERE a.due <= $limit SET a.settled = true', 'WRITE', '[]', '[]', '["limit"]')
+// (qname, body, mode, yield_json[, deps_json[, arg_names_json]])
+CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')
+// (qname, init, update, finalize, return_type, arg_names_json)
 // 3.0.0: declareTrigger installs a REAL firing TriggerPlugin (was a no-op procedure).
-// Event filter: CREATE|UPDATE|DELETE [ON :Label | -[:Type]-] [WHEN pred] [ASYNC]; binds $vid/$label/$event_kind.
+// Event filter: [CREATE|UPDATE|DELETE] [ON :Label | -[:Type]-] [WHEN pred] [ASYNC] (no verbs = every
+// verb; a malformed filter is refused); binds $vid/$label/$event_kind.
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',
   'CREATE (:AuditLog {vid: $vid})')        // (qname, event_filter, body[, deps_json])
 CALL uni.plugin.listDeclared()              // enumerate declared extensions
 CALL uni.plugin.dropDeclared('myco.discount')
 ```
+
+A declaration belongs to its `declared_by`. `Declarations` (`uni-plugin-custom`, `declarations.rs`) is the one path to declare, replace and drop: the caller must be the declarer or have `dbms`, asked of the policies through the host's `DeclarationAuthority` (`PolicyAuthority` in `uni-plugin-host`); no principal is the declarer `anonymous`, and a trigger's action (`Principal::unattended`) `anonymous (unattended)`. The check covers every spelling of the name and is made once the name is claimed for the transaction, so it holds until that ends; a transaction that rolls back gives the name back to the declarer it had. Names built in or natively registered are refused (`Declarations::is_native`, `uni_query::is_callable_name`), at open too, where such a record is kept inactive and active records are replayed first. A failed replacement leaves the previous declaration installed. A declared scalar's local name is registered only when nothing else has it (`ScalarPluginFn::is_declared`).
 
 ### Background Job Procedures (`uni.periodic.*`)
 
@@ -5949,11 +7038,14 @@ CALL uni.periodic.schedule('uni.system.ttl_sweep', 'cron', '0 */5 * * * *')  // 
 CALL uni.periodic.cancel('uni.system.ttl_sweep')                              // yields true if a job was removed
 CALL uni.periodic.list()                                                      // one row per known job
 CALL uni.periodic.submit('MATCH (n:Stale) DETACH DELETE n')                   // run one write-mode batch now
-CALL uni.periodic.iterate('MATCH (n:Big) RETURN n', 'DETACH DELETE n', '{}')  // (query, mutating_query, options_json)
-CALL uni.periodic.commit()                                                    // sync sentinel (v1 no-op)
+CALL uni.periodic.iterate('MATCH (n:Big) RETURN n', 'DETACH DELETE n', '{"batchSize": 500}')
+  YIELD batches, total                                                        // (query, mutating_query, options_json)
+CALL uni.periodic.commit()                                                    // flush the scheduler's checkpoint buffer
 ```
 
-Schedule kinds: `once` / `periodic` / `cron` / `manual`. Built-in jobs: `uni.system.ttl_sweep` and `uni.system.compaction` are wired to real host hooks; `uni.system.statistics_refresh` is a stub pending a planner statistics API. A `CircuitBreaker` opens a job after 10 consecutive failures (30 s cooldown). The Rust API exposes `Uni::periodic_schedule` / `periodic_cancel` / `periodic_list`.
+`uni.periodic.iterate` runs the read-only driver `query` once and reads its whole result before any batch, so batches never change what it sees; then it runs `mutating_query` once per `batchSize` driver rows, each batch in its own transaction committed before the next. The statement is prefixed with `UNWIND $_batch AS _batch WITH _batch.<col> AS <col>, ...`, so every driver column is a variable of the same name in the mutating query (one row per driver row; an unaliased column such as `n.id` is bound as `` `n.id` ``), and `$_batch` is the batch as a list of maps. A column whose values are all nodes, or all relationships (nulls aside), is matched again by id in the batch's transaction (`BatchPlan`, over the parameter `$_batch_rows`), because a parameter holds values and never elements: the variable has the properties stored by then, and is null when the element is gone. Under an authorization policy (`SchedulerControl::has_authz_policy`) the match also names the labels all nodes of the column have, and the batch is judged by them; without one it does not, since a label's table has no index on `_vid`. Elements inside a list or map stay maps, which no clause can write to: return them as columns. Options (`OptionMap`, every other key refused): `batchSize` (positive integer, default 1000), `params` (map passed to both queries; `_batch` and `_batch_rows` are reserved), `parallel` (only `false`: concurrent batches are not implemented and `true` is refused). It yields `batches` (committed) and `total` (driver rows). A failing batch is rolled back and stops the run; batches before it stay committed. The error is the failing statement's own: a typed one (a constraint violation, an `AuthorizationDenied`, an `InvalidArgument`) reaches the caller as that `UniError` variant, carried as the cause of the procedure's `FnError`; an untyped one keeps the text naming the batch and how many committed before it. The batch number and committed count are also logged (`warn!`) with every failure. The batches run in fresh sessions outside the calling statement's transaction, so the caller's rollback does not undo them. Those sessions act as the caller: `uni.periodic.submit` and `uni.periodic.iterate` build a `CallerContext` from their `ProcedureContext` (principal, the calling session's plugin registry, the time left before the calling statement's deadline; both procedure call sites fill the last two through `caller_procedure_context`), and every `SchedulerControl` / `HostCypherExecutor` Cypher method takes one. `UniInnerCypherExecutor` opens the session with that principal (so every `AuthzPolicy` check, for the driver and for each batch, judges the caller; they used to run as the anonymous principal, so a caller denied a write could make it through these procedures), that session registry, and the time left as its query and transaction timeout (at most `UniConfig::query_timeout`); a passed deadline runs nothing. `CallerContext::system()` (no principal) is the database's own work: scheduled jobs and the plugin persistence mirror. The driver and batch statements go through `SchedulerControl::query_rows` / `submit_cypher_with_params`, `uni.periodic.submit` through `submit_cypher` (host: `HostCypherExecutor::query_read_cypher` / `execute_write_cypher_with_params` / `execute_write_cypher`), all of which fail when no executor is wired rather than report success. Both procedures return a stream that does the work on `uni_plugin::host::spawn_blocking` when it is polled (`blocking_batch_stream`), because the executor waits for each statement (`block_in_place`) and the thread of a single-threaded runtime cannot; a direct call on such a thread is refused (`on_blocking_thread`). `iterate` checks the calling statement's cancellation and deadline before each batch. A declared procedure's body needs no thread: its stream runs the inner query in the caller's poll. `uni.periodic.list` yields `consecutive_failures` as Int64; it was UInt32, which the procedure-output decoder refuses, so the procedure failed on every call.
+
+Schedule kinds: `once` / `periodic` / `cron` / `manual`. Built-in jobs: `uni.system.ttl_sweep` and `uni.system.compaction` are wired to real host hooks; `uni.system.statistics_refresh` counts, through `JobHost::refresh_statistics` (`StorageManager::refresh_missing_row_counts`), every declared label and edge type whose cached flushed row count (the cardinality cache EXPLAIN and scan sizing read, #260) a flush or compaction invalidated. A `CircuitBreaker` opens a job after 10 consecutive failures (30 s cooldown). The Rust API exposes `Uni::periodic_schedule` / `periodic_cancel` / `periodic_list`.
 
 ## Schema Introspection
 
@@ -6015,8 +7107,132 @@ DROP INDEX idx_name
 ```cypher
 CREATE CONSTRAINT email_unique ON (p:Person) ASSERT p.email IS UNIQUE
 CREATE CONSTRAINT product_sku_key ON (p:Product) ASSERT p.sku IS KEY
-DROP CONSTRAINT constraint_name
+CREATE CONSTRAINT IF NOT EXISTS ON ()-[r:KNOWS]-() ASSERT EXISTS(r.since)
+DROP CONSTRAINT IF EXISTS constraint_name
 ```
+
+**Declaration.** Every surface that adds a constraint (Cypher `CREATE
+CONSTRAINT`, a `UNIQUE` property definition in `CREATE LABEL` / `CREATE EDGE
+TYPE` / `ALTER ... ADD PROPERTY`, `uni.schema.createLabel` /
+`createEdgeType` / `createConstraint`, `SchemaBuilder` `unique`,
+`Uni::load_schema`) does the same three steps:
+
+1. `Schema::name_new_constraint` validates and names it against the draft's
+   catalog: the target must be a declared, active label or edge type
+   (constraints on schemaless data were never enforced: the vertex path skips
+   undeclared labels and the uniqueness probe reads the label table); UNIQUE /
+   NODE KEY properties must be declared (the probe filters the typed column);
+   a CHECK must be in the evaluator's grammar
+   (`check_constraint::supported_property`). An unnamed constraint gets
+   `Constraint::derived_name` (`{target}_{props}_unique`, `_node_key`,
+   `{target}_{prop}_exists`, `_check`), or that name plus a stable FNV-1a
+   digest of the rule when a different rule holds it. The same rule already
+   recorded is `AlreadyRecorded` under `IF NOT EXISTS` (and for the builder,
+   the procedures and property definitions), an error otherwise.
+2. The DDL learns what its draft adds by a dry run (`dry_run_draft`, then
+   `Schema::constraints_added_in`) and calls
+   `Executor::prepare_constraint_declaration`: take the writer's declaration
+   lock, flush the targets' committed L0 (`flush_before_declaration`), and
+   check the existing rows (`check_constraint_holds`), read through Cypher and
+   judged by the write path's functions: `check_presence` for EXISTS, CHECK and
+   the members of a NODE KEY, `key_of` for keys, which are compared by hash
+   first and in full where hashes meet. A violation is
+   `UniError::Constraint` naming the constraint and a row. The flush matters
+   for enforcement afterwards: L0 rows written before the declaration carry no
+   key for it in `constraint_index` / `edge_constraint_index`, so the probe
+   could only see them once flushed.
+3. `SchemaManager::transact` publishes; the lock is released after it.
+
+A transaction open across the declaration validated its rows against the old
+schema. Its commit sees `validated_schema_version` stale, rebuilds the tx
+buffer's constraint keys (`rebuild_constraint_index`) and re-runs
+`validate_vertex_constraints` / `validate_edge_constraints` over every row it
+carries (`Writer::revalidate_constraints`), under `flush_lock`, before the WAL
+append.
+
+Constraint DDL on a forked session is refused up front
+(`refuse_constraint_ddl_on_fork`): the fork's merged catalog is never saved.
+
+**Enforcement.** `uni-store/src/runtime/constraints.rs` is the only place that
+says which key a row has and whether it is taken. Its callers are the row write
+(`Writer::write_vertex_row`, `write_edge_row`), the batch write
+(`insert_vertices_batch`), the bulk writer and appender
+(`BulkWriter::validate_batch_constraints`, with `validate_constraints` on), a
+relabel (`Writer::relabel_vertex`), WAL recovery (`rebuild_constraint_index`)
+and the declaration above.
+
+| Function | Answers |
+|---|---|
+| `serialize_constraint_key` | shape length, shape (owner, sorted property names), then the members' keys (`uni_common::semantics::push_key`) |
+| `check_row` | vector widths, NOT NULL, EXISTS, CHECK, NODE KEY presence, and the row's keys; an unknown constraint kind refuses the row |
+| `BatchCheck` | the same for many rows, plus repeats in the batch and in the load, with one probe per constraint |
+| `HorizonProbe::first_held_key`, `first_held_ext_id` | whether another live entity holds a key or `ext_id` |
+
+*Equality.* Two members are equal when `uni_common::semantics::equality_key` gives
+both one key. A member is compared in the form its column gives back
+(`stored_form`): `0.1` in a FLOAT32 column is the nearest `f32`. A key therefore
+does not change when its row is flushed. A row with an absent or null member has
+no key under UNIQUE; NODE KEY refuses it.
+
+*The probe has two steps.* First candidates, from the buffers' key indexes and
+then storage. The buffers come first: one that finishes flushing in between was
+seen there, and one that finished earlier is in storage. Each candidate is then
+read as it is now (`current_keys`: its labels, tombstones and unflushed changes
+included) and counts only if it still has an equal key. So a candidate source may
+name too many entities, never too few. "Cannot be expressed" used to be read as
+"not there", which let duplicates of dates and lists through.
+
+- A label whose key members are all String, Int, Float64 or Bool is asked by a
+  filter on its table, up to 1,024 keys a scan. `0.0` is asked for as a range,
+  because storage tells it from `-0.0`.
+- Any other key, and every edge key, is answered by `KeyCandidates`
+  (owned by `L0Manager`, so a fork has its own): sorted `(hash of the key, id)`
+  pairs, 16 bytes an entity. Edges need it because compaction folds their delta
+  rows away and leaves the properties only in the `props_json` blob of the main
+  edges table, which no filter can look into. A map is built by one scan, for
+  edge types at a writable open (`Writer::prepare_edge_keys`, primary and fork)
+  and otherwise at first use. It is extended by `L0Manager::complete_flush`,
+  before the buffer leaves the pending list, and by a bulk load around its
+  publish, both times while hidden (`BulkWriter::offer_held_keys`). A snapshot restore and a re-driven
+  bulk load drop all maps. Keys given up stay as stale candidates; a map with
+  more than twice its built size plus 2^20 entries is rebuilt.
+
+*The buffers' key indexes* (`constraint_index`, `edge_constraint_index`) hold one
+slot per constraint and entity (`KeySlot`): the key held, or `Vacant` for one
+given up by `SET`, `REMOVE` or a relabel. A commit merges the slots, so the main
+buffer learns that a key was given up. `L0Chain::key_holder` ignores an entry
+that a newer buffer gave up.
+
+*A bulk load and what commits beside it* (`crates/uni-store/src/runtime/load_keys.rs`).
+Neither sees the other before its commit, so each side's own check can pass. The
+writer's `LoadRegistry` compares their keys and `ext_id`s: a commit marks every
+open load that already accepted one of its keys (`committed`); the load claims
+its keys under `flush_lock` just before its commit point (`Writer::claim_load`)
+and is refused if one was taken; while it is claimed, and for a transaction that
+began before it was shown (`L0Buffer::loads_seen`), `check_commit` refuses the
+transaction. The refusal is `ConstraintConflict`, which a retry resolves into a
+success or a final `Constraint`. A load whose commit outcome is unknown keeps its
+claim until the process exits. Unvalidated loads enter no keys. Both sides
+compare with `ssi_enabled = false` too, unlike two transactions.
+
+*An edge and the deletion of its vertex* are kept apart by the same registry, with
+SSI on or off (`load_keys::Ends`). Neither writes what the other writes: an edge is
+not a write of its vertices, and a transaction's read set does not say that a vertex
+had no edge. While another transaction is open, a commit enters the ends of the edges
+it created, except those at its own new vertices, and the vertices it deleted, under
+a number of its own; it takes out the edges it deleted. `LoadsSeen::since` is that
+number when a transaction began. `check_commit` refuses, with `SerializationConflict`,
+a transaction that deletes a vertex with an edge entered since, unless it deletes that
+edge too, and one with an edge to a vertex deleted since. `DETACH DELETE` is treated
+as `DELETE` is: its pre-pass deletes the edges it finds, and the merge's cascade must
+not take another. Entries no open transaction needs are dropped at every doubling;
+above `MAX_ENDS` all are, and older transactions that would need them are refused.
+A commit that adds no edge and deletes nothing enters nothing. Writes
+straight to the main buffer (`tx_l0` of `None`, no API path) are not entered.
+
+Every constraint refusal is the typed `UniError::Constraint`, which reaches the
+caller as that variant through every boundary (see "Typed errors across
+boundaries").
 
 ### SHOW Commands
 
@@ -6065,7 +7281,8 @@ enforced.
 **Declared values are stored in their column's form** (wave P1, VEC).
 `DataType::accepts` admits lossless widenings (`Int` into a float column, a
 numeric `List` into `VECTOR` or a multi-vector column); the write path
-(`Executor::coerce_and_validate_property_value` → `to_declared_form`) now
+(`Executor::coerce_and_validate_property_value` → `DataType::declared_form`;
+every non-Cypher writer path through `Writer::put_in_declared_form`) now
 converts them before they reach L0, so a row reads the same before and after a
 flush (`Float`, `Vector`). L0 used to hold the literal (`Int`, `List[Int]`)
 until the flush. The `index` UDF indexes a `Value::Vector` like a list
@@ -6156,11 +7373,79 @@ each `ScanRequest`.
   CSR walks. `OperatorStats` has no per-operator rows-scanned field; a
   pre-scan's cost shows in its operator's `time_ms`.
 
+### Operator metrics: own time, and "unmeasured" is explicit
+
+`OperatorStats::actual_rows` is `Option<usize>` and `OperatorStats::time_ms` is
+`Option<f64>`. `collect_plan_metrics_inner` (`executor/core.rs`) copies
+`output_rows()` and `elapsed_compute()` as they are: an operator that registered
+no metric reads `None`, never 0, and one that ran and produced nothing reads
+`Some(0)`. `Display` for `OperatorStats` writes `unmeasured` for a `None`.
+
+**`MeteredStream` contract** (`uni_plugin::metered`, class K5). Every custom
+`ExecutionPlan`, `StorageScanExec` included:
+
+1. builds one `OperatorMeter::new(&self.metrics, partition)` per `execute`, and
+   returns that set from `fn metrics()`;
+2. passes every child stream through `meter.input(..)` before reading it,
+   including a child executed lazily inside an async block
+   (`collect_input_partitions` does this for an eager barrier);
+3. returns `meter.output(stream)` (the `MeteredStream`), which records output
+   rows on every batch and the operator's own time on every poll;
+4. charges work it drives on another task through `meter.future(..)`.
+
+The operator starts no timer and records no rows itself. Own time is measured
+by a thread-local frame stack: each metered poll opens a frame and, on return,
+adds its elapsed time to the enclosing frame. An input probe is a frame, so the
+output's frame learns how long its inputs took within the same poll and
+subtracts it; a probe reports only its total, so a subtree (DataFusion
+operators inside it included) is subtracted exactly once. Polls on another
+thread never meet the operator's frame and are not subtracted, because they did
+not run inside its poll. `time_ms` is therefore compute time, not wall time:
+time spent `Pending` is nobody's, and time spent waiting on a child is the
+child's. Sub-plans an operator plans and runs itself (a correlated `CALL`'s body
+per row in `GraphApplyExec`, a fixpoint's clause bodies in `FixpointExec`) are
+not its children and count as its own time.
+
+The measured offenders: `OptionalFilterExec` held its timer across its child's
+`poll_next`, and `GraphApplyExec` hid its input from `children()`; together
+their times summed to 107 ms against 85 ms of wall time. The eager barriers
+(`FoldExec`, `BestByExec`, `PriorityExec`, `VidLookupJoinExec`,
+`PropertyLookupJoinExec`, the mutation operators, `ForeachExec`) held a timer
+across `collect_accounted` of their input, and the mutation operators across
+every `await`, charging waits as well. Eight operators had no `metrics()` at all
+(#363 and the K5 audit) and read as 0 rows.
+
+**DataFusion figures known to be wrong** (`datafusion_time_is_wrong`).
+DataFusion 54.1's full `SortExec` (no `fetch`) drops its `elapsed_compute`
+timer before the deferred sort of the single-batch and concatenate paths runs,
+so it reports microseconds for a sort of tens of milliseconds (#364). Its
+metrics do not say which path ran, so every full sort's time is `None`; `TopK`
+sorts are timed and reported. 56.0.0 measures the sort where it runs
+(apache/datafusion#26242). `HashJoinExec`, `CrossJoinExec` and
+`NestedLoopJoinExec` hold their `build_time` timer across the poll that drains
+the build-side child, so their time contains the child's; their time is `None`
+too (56.0.0 fixes `CrossJoinExec`; `HashJoinExec` is unchanged there). The DataFusion-only repros
+`issue_364_datafusion_sortexec_elapsed_compute` and
+`datafusion_join_build_time_includes_the_build_child` pin the 54.x behaviour and
+fail once an upgrade changes it, which is when the matching exception goes.
+
+**Enforcement.** `check_source_patterns.py`'s `metered-operator` rule fails a
+non-test `impl ExecutionPlan for` whose impl block lacks `fn metrics(` or whose
+file builds no `OperatorMeter::new(`. The plan-shape helpers (`plan_ops`,
+`tx_plan_ops`, `locy_plan_ops`) run `plan_shape::assert_metrics_honest` on
+every profile they take (every row count measured, a pass-through operator's
+rows equal to its child's, the root's rows equal to the result's, operator
+times summed within the wall time), and
+`gate::proven_operator_proofs_check_metrics_honesty` requires every `Proven`
+operator's proof to go through one of them.
+
 ---
 
 # Part IX: Graph Algorithms
 
-Uni includes **37 native graph algorithms** (the `uni-algo` registry) organized by category, plus six built-ins authored as algorithm providers, all called as procedures via `CALL uni.algo.*` (the `uni.` prefix may be omitted). Arguments are positional: every native algorithm takes `(nodeLabels, relationshipTypes, ...)` first, then its own arguments in order; a map argument is not read as named options.
+Uni includes **37 native graph algorithms** (the `uni-algo` registry) organized by category, plus six built-ins authored as algorithm providers, all called as procedures via `CALL uni.algo.*` (the `uni.` prefix may be omitted). Two call shapes reach a native algorithm (`crates/uni-query/src/procedures_plugin/algo.rs`). Positional: `(nodeLabels, relationshipTypes, ...)` first, then the algorithm's own arguments in declared order, checked by `ProcedureSignature::validate_args`. Maps: `(graphRef, config)`, where `graphRef` is decoded by `uni_algo::parse_graph_ref_in` into a Native, Cypher or Named `ProjectionInput`, and `config` is read by `build_arg_vec` through a `uni_common::options::OptionMap`.
+
+**Inputs are consumed or refused.** `build_arg_vec` reads every algorithm-specific argument of the signature (required and optional) by name and type and refuses every other key (`OptionMap::finish`); `AlgoProcedure::refused_keys` gives a dedicated reason for keys callers plausibly pass (`write` / `writeProperty` on `labelPropagation`: algorithms are `ProcedureMode::Read` and write nothing). `parse_graph_ref_in` accepts only the keys of the variant it selects. The `graphRef` weight is routed to the argument `AlgoProcedure::weight_arg` names (`capacityProperty` for `fordFulkerson` / `maxFlow`) and refused when that is `None` or when the config gives the argument another value; with a Cypher graphRef only `weightColumn` carries weights, with a Named one only the stored projection does. `AlgoProcedure::reverse_adjacency` (from the adapter's `include_reverse`, or `direction` for `degreeCentrality`) decides whether the projection carries in-edges: a `graphRef` `includeReverse` that contradicts it is refused, and so is a named projection built without in-edges for an algorithm that reads them (PageRank pulls through in-edges and would otherwise score every node alike). Integer options go through `opt_u64` / `req_u64`, which refuse negative and non-integer values instead of falling back to a default. Every refusal is an `OptionError` (`InvalidOption:` tag), kept as the cause of the procedure's `FnError` (`FnError::with_cause`), which the API reports as `UniError::InvalidArgument`. The guest-algorithm resolver uses `parse_embedded_graph_ref`, since a guest's trailing config object carries its own options beside the graphRef keys.
 
 ## Algorithm Catalog
 
@@ -6189,7 +7474,7 @@ graph TB
 | `uni.algo.astar` | A* with heuristic guidance | Spatial routing |
 | `uni.algo.kShortestPaths` | K distinct shortest paths | Alternative routes |
 | `uni.algo.allSimplePaths` | All simple paths between nodes | Dependency analysis |
-| `uni.algo.allPairsShortestPath` | Floyd-Warshall for all pairs | Network diameter |
+| `uni.algo.allPairsShortestPath` | One BFS per source (hop counts), or one Dijkstra per source with `weightProperty`; `distance` is a Float | Network diameter |
 
 ### Centrality Algorithms
 
@@ -6296,6 +7581,13 @@ graph TB
 - Used for: PageRank, WCC, Louvain, betweenness, eigenvector, etc.
 - **Configuration**: `ProjectionBuilder` with `node_labels()`, `edge_types()`, `include_reverse()`, `build()`
 - **Size**: no projection-specific memory or vertex cap; the projection is built in full for the requested labels and edge types
+
+### Depth, weights and termination
+
+- A function that recurses once per vertex wraps each level in `on_growing_stack` (`algorithms/mod.rs`): a 200,000-node chain is an ordinary input.
+- `Distances` serves the all-pairs, metrics and harmonic searches: Dijkstra, on weights shifted by Bellman-Ford potentials when one is negative, or a `NegativeCycleError`. An algorithm that is undefined or wrong for a negative weight calls `require_non_negative_weights` first; its `Algorithm::Result` is then a `Result`.
+- Betweenness counts paths in `f64`, and in a type with a wider exponent once that overflows.
+- Procedures start an algorithm only through `procedure_template::run_blocking`, the one place a deadline or cancellation will be attached.
 
 ## Running Algorithms
 
@@ -6433,7 +7725,7 @@ CREATE RULE ruleName [PRIORITY n] AS
 
 Rules reference other rules using `IS`:
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="IS rule-reference forms listed as WHERE fragments, not a full rule" -->
 ```cypher
 // 1-arg form: single subject
 WHERE x IS reachable
@@ -6502,7 +7794,7 @@ A rule in a recursive stratum may only `FOLD` with an aggregate the compiler can
 
 Consequences:
 
-- `COUNT` and `COLLECT` are `monotone_join: true` in the builtin registry, so a recursive `FOLD n = COUNT(*)` or `FOLD xs = COLLECT(x)` **compiles**. Both are `has_top: false` — monotone but unbounded. The unboundedness only costs iterations for the aggregates the fixpoint loop actually tracks: `COUNT` overrides `update_step`, so its accumulator can keep changing and fail convergence condition (2) indefinitely, ending at `max_iterations`. `COLLECT` does not override `update_step`, so `AggregateTracker::update` skips it (the `CODE_UNKNOWN_FUNCTION` arm) and it is aggregated after the fixpoint via `LocyAggState::ingest` — it cannot itself keep the loop iterating. The iteration cap is the backstop, not a proof of termination.
+- `COUNT` and `COLLECT` are `monotone_join: true` in the builtin registry, so a recursive `FOLD n = COUNT(*)` or `FOLD xs = COLLECT(x)` **compiles**. Both are monotone but unbounded. The unboundedness only costs iterations for the aggregates the fixpoint loop actually tracks: `COUNT` overrides `update_step`, so its accumulator can keep changing and fail convergence condition (2) indefinitely, ending at `max_iterations`. `COLLECT` does not override `update_step`, so `AggregateTracker::update` skips it (the `CODE_UNKNOWN_FUNCTION` arm) and it is aggregated after the fixpoint via `LocyAggState::ingest` — it cannot itself keep the loop iterating. The iteration cap is the backstop, not a proof of termination.
 - `SUM` and `AVG` are `monotone_join: false` and remain rejected in recursion. Use `MSUM` (caller-asserted non-negative) when a recursive sum is genuinely wanted.
 - A plugin-registered aggregate declaring `monotone_join: true` works in a recursive stratum. That includes rules registered through `db.rules().register(...)` — the facade chains `RuleRegistry::with_plugin_registry` so registration compiles against the same aggregates queries see. It does **not** extend to reopening the database: `UniBuilder` has no plugin-registration hook (`Uni::add_plugin` is only reachable after open), and `build_locy_registry_from_persisted` runs immediately after `register_builtin_plugins` with a registry that holds builtins only. A persisted rule folding over a plugin aggregate therefore fails the open naming that rule, unless `skip_invalid_locy_rules(true)` is set — in which case it is dropped with a warning and must be re-registered after `add_plugin`. Rules folding over built-in aggregates reload normally.
 
@@ -6749,7 +8041,7 @@ CREATE RULE best_route AS
 
 Enables `LIMIT 1` optimization — the engine can prune suboptimal paths early during semi-naive evaluation.
 
-Criteria rank as Cypher's `ORDER BY` does. A CypherValue (`LargeBinary`) criterion column — a schemaless property, or a column mixing integers and floats — is sorted by its values' Cypher sort keys (`locy_best_by::order_column`, over `encode_cypher_sort_key`), not by its encoded bytes, which ranked every integer below every float and negatives above positives. A recursive rule selects among one iteration's candidates through the same `BestByExec`, and its merge against held facts (`merge_best_by` in `locy_fixpoint.rs`) compares through `order_column` too. That merge resolves each criterion by its column name (`SortCriterion::column`) in the facts' schema and refuses one the facts do not hold; it used the position and silently dropped one past the schema's end. A `QUERY`'s `ORDER BY`, `min`/`max` and `DISTINCT` likewise use Cypher's orderability (`cypher_value_order`) and equivalence (`canonical_cypher_value`): numbers by exact value, `1` and `1.0` one value, the first seen kept.
+Criteria rank as Cypher's `ORDER BY` does. A CypherValue (`LargeBinary`) criterion column — a schemaless property, or a column mixing integers and floats — is sorted by its values' Cypher sort keys (`locy_best_by::order_column`, over `encode_cypher_sort_key`), not by its encoded bytes, which ranked every integer below every float and negatives above positives. A recursive rule selects among one iteration's candidates through the same `BestByExec`, and its merge against held facts (`merge_best_by` in `locy_fixpoint.rs`) compares through `order_column` too. That merge resolves each criterion by its column name (`SortCriterion::column`) in the facts' schema and refuses one the facts do not hold; it used the position and silently dropped one past the schema's end. A `QUERY`'s `ORDER BY`, `min`/`max` and `DISTINCT` likewise use Cypher's orderability (`semantics::order_key`) and equivalence (`semantics::equivalence_key`): numbers by exact value, `1` and `1.0` one value, the first seen kept.
 
 `BEST BY` cannot be combined with a *declared lattice fold* — `MMAX`, `MMIN`, `MCOUNT`, `MNOR`, `MPROD`, `MSUM` — and the combination is rejected with `BestByWithMonotonicFold`. That guard is purely syntactic over those six spellings and is deliberately decoupled from the monotonicity oracle above: the oracle asks whether an aggregate is sound under a fixpoint, this asks whether the user wrote a lattice fold. It also runs for **every** rule, not just recursive ones. `BEST BY … FOLD MAX(x)` / `MIN` / `COUNT` / `COLLECT` are therefore legal, even though those aggregates are `monotone_join: true`.
 
@@ -6917,8 +8209,8 @@ Iteration n: deltaₙ = ∅ → fixpoint reached
 
 - **A linear clause** (one reference into its stratum) reads the referenced rule's latest **delta**, whether the reference is to its own rule or to the other rule of a mutually recursive stratum (R3 mutual). Every fact enters exactly one delta, every rule merges once per iteration, and every clause runs once per iteration in a fixed order, so between two merges of a rule each consumer runs exactly once: it meets each delta exactly once. Before P5 a cross-reference read the other rule's whole relation every iteration (`DerivedScanExec` 55/820 rows at chain length 20/80 for even/odd, against 20/80 now).
 - **A non-linear clause** (two or more references into its stratum, e.g. `a IS tc TO m, m IS tc TO b`, or `p :- q, q` with `q` in the stratum) gets one **exclusive** handle per reference (`DerivedScanEntry::exclusive`; the planner still mints the shared handle, which negation and provenance resolve to). The clause runs in k passes; pass i feeds scan i the **delta**, scans j < i the **old** facts (`FixpointState::old_facts`, full minus delta; `folded_old` for the folded view) and scans j > i the **full** facts. `F_new^k \ F_old^k` is exactly the disjoint union over i of `F_old^{<i} × Δ_i × F_new^{>i}`: a tuple of facts is joined in the pass of its *first* member from the latest delta, and in no other. So each derivation — and with it each per-path (`ALONG`) or `FOLD` contribution row, whose `__deriv_ref_*` identity is the tuple of referenced facts — is produced exactly once, at the evaluation where its last member arrived, which is when reading every position in full would first produce it. Merges are idempotent on a re-produced identical row, so the facts equal full feeding's; only the repetition is gone. A pass whose delta is empty is skipped (every stratum reference is an inner join), so the converging iteration does no join work; before P5 it re-joined the whole relation with itself. Measured on the non-linear TC probe (chains of 20, 2k / 8k nodes): `HashJoinExec` rows summed over the run 722,800 / 2,891,200 → 114,000 / 456,000 (exactly one row per derivation `(a, m, b)`), the converging iteration's 247k / 988k → 800 / 3,200. The old and full scans are still read in full per pass, so `DerivedScanExec` per iteration stays proportional to the relation (38,600 rows in the last iteration at 2k, as before): a hash join over an in-memory relation, not a persistent index.
-- **BEST BY** (R2): `merge_best_by`'s delta is the winners that are new for their KEY or strictly better, not the whole pruned set. On an exact tie the held row wins (origin is the last sort key), and a candidate whose rounded criteria equal the held row's keeps the held row, so the delta never churns between equals. A self-reference fed an unchanged row would only re-derive candidates it derived when that row entered; a superseded row's derivations were made while it was current, exactly as under full feeding. `DerivedScanExec` on a chain: 190/3,160 → 19/79 at length 20/80.
-- **BEST BY merge cost** (Wave C): `FixpointState::best_index` maps each KEY (rounded key view) to its held row (`batch`, `row`) and rounded criteria. A merge picks the best candidate per KEY (earliest on an exact tie), compares it with the held row through `make_comparator` on the exact criteria (held rows gathered with `interleave`), and admits it only when strictly better and its rounded criteria differ. A displaced row is filtered out of the one batch holding it; emptied batches are dropped and the tail batches merged binary-counter style (`compact_best_tail`), re-indexing only batches whose index changed. So a merge is O(candidates + rewritten batches), not O(facts · log facts); `row_dedup` is `None` for these states, since no BEST BY rule takes the whole-row dedup path.
+- **BEST BY** (R2): `merge_best_by`'s delta is the winners that are new for their KEY or strictly better, not the whole pruned set. On an exact tie the held row wins, and a candidate whose settled criteria equal the held row's keeps the held row, so the delta never churns between equals. A self-reference fed an unchanged row would only re-derive candidates it derived when that row entered; a superseded row's derivations were made while it was current, exactly as under full feeding. `DerivedScanExec` on a chain: 190/3,160 → 19/79 at length 20/80.
+- **BEST BY merge cost** (Wave C): `FixpointState::best_index` maps each KEY (settled key) to its held row (`batch`, `row`) and settled criteria. A merge picks the best candidate per KEY (on an exact tie by the remaining columns, then the spelling, as `BestByExec` does), compares it with the held row through `make_comparator` on the exact criteria (held rows gathered with `interleave`), and admits it only when strictly better and its settled criteria differ. A displaced row is filtered out of the one batch holding it; emptied batches are dropped and the tail batches merged binary-counter style (`compact_best_tail`), re-indexing only batches whose index changed. So a merge is O(candidates + rewritten batches), not O(facts · log facts); `seen` stays empty for these states, since no BEST BY rule takes the whole-row dedup path.
 - **The folded view.** A rule serving the **`Folded`** view keeps a full per-KEY snapshot — an aggregate is a whole-relation quantity — so for those rules the fixpoint has settled when no KEY has been added *and* no value has moved, not merely when the delta is empty. A reference fed by delta reads only the snapshot rows that are new or changed since the previous snapshot (`FoldViewState::folded_delta`, compared exactly over every column): contributions are replaced on the derivation key, so an unchanged row would only re-derive contributions already held, and a changed row is re-fed so every value-dependent contribution is recomputed (issue #301; the argument is at `update_derived_scan_handles`). It applies to a cross-reference as much as to a self-reference: the consumer meets each snapshot change once.
 - **BEST BY ranks after IS NOT.** A non-FOLD clause's body used to carry its own `LocyBestBy`, an early prune per KEY; the fixpoint applies `IS NOT` (anti-join or complement) *after* the body, so a clause with a negation kept the best row, negation removed it, and the runner-up negation keeps was already gone (a silent wrong answer, under full and semi-naive feeding alike; found by the P5 oracle families). A clause with a negated reference no longer prunes in its body; the rule-level BEST BY ranks after negation.
 - **IS NOT** (R5): a negated reference always targets a lower stratum (cyclic negation is a compile error), so its facts are fixed while the stratum iterates. `locy_complement::NegationIndexCache` builds each banned-key set / probability map once per fixpoint and reuses it while the handle still holds the very batches it was built from (column `Arc` identity; the cache keeps its source batches alive so an address cannot be reused). Each build is reported as `LocyIsNotBuild` with the negated facts it read: 202 rows over a whole run at chain length 20 and 80, against 202 per iteration before.
@@ -6966,7 +8258,7 @@ What writes: a DERIVE with `affected > 0` (footprint = union of `query_footprint
 
 Write targets: `tx.locy` writes into the transaction's L0 (commit is the caller's). Every collecting (session-level) evaluation runs against an ephemeral overlay L0 (`writer.create_transaction_l0()`), created in `evaluate_compiled_capturing_inner` when the engine has none — `PreparedLocy` and the internal `InnerLocyBuilder` had none, so their DERIVE was invisible to later commands, their ASSUME failed to fork, and their Cypher write went straight to the shared L0. A session program's Cypher write is collected into the `DerivedFactSet` next to the DERIVE output, in program order, so `tx.apply` replays the whole program in one transaction. A collected DERIVE whose bound endpoints include a node the program created (id at or above the allocator's `current_vid` at program start and present in the overlay; `CollectedDeriveOutput::bound_vids`) is refused: the replay re-creates that node under a new id, and the DERIVE's id-matched statement would silently match nothing.
 
-**Prepared in a transaction (Wave P1).** `Transaction::prepare_locy` binds the `PreparedLocy` to the transaction (`PreparedTxBinding`: its L0, its live snapshot slot) and its cancel scope; every execution builds the engine `tx.locy` builds (`tx_l0_override` = `locy_l0` = the transaction's L0, `collect_derive = false`, the current read snapshot). It used to build a session-style engine: no transaction L0 (its reads missed the transaction's own writes), no snapshot (a concurrent commit leaked in), the default cancel scope, and collected writes. A session-prepared program is unchanged.
+**Prepared in a transaction (Wave P1).** `Transaction::prepare_locy` binds the `PreparedLocy` to the transaction (its `TxGate`: L0, live snapshot slot and transaction state) and its cancel scope; every execution builds the engine `tx.locy` builds (`tx_l0_override` = `locy_l0` = the transaction's L0, `collect_derive = false`, the current read snapshot). It used to build a session-style engine: no transaction L0 (its reads missed the transaction's own writes), no snapshot (a concurrent commit leaked in), the default cancel scope, and collected writes. A session-prepared program is unchanged.
 
 **Parameters reach every command and the replay (Wave P1).** `NativeExecutionAdapter::execute_cypher_read` runs a dispatched Cypher command with the program's `params` (it passed none, so after the program's first write a `$param` read failed as unresolved and a `$param` write stored NULL) and under the program's cancel scope on every branch. `DerivedFactSet::mutation_params` (hidden) holds the program's params, and `Transaction::replay_facts` replays `mutation_queries` with them.
 
@@ -7004,9 +8296,16 @@ Iterates over the named rule's facts in the current state, applies the WHERE fil
 "What facts would need to be true for this conclusion to hold?"
 
 ```locy
-ABDUCE compromised WHERE target.name = 'ServerA' RETURN assumptions
-ABDUCE NOT safe WHERE node.name = 'Gateway' RETURN required_conditions
+ABDUCE compromised WHERE target.name = 'ServerA'
+ABDUCE NOT safe WHERE node.name = 'Gateway'
 ```
+
+ABDUCE and EXPLAIN RULE take no `RETURN`. The grammar keeps `abduce_return_clause` and
+`explain_rule_return_clause` only so `locy_walker::build_rule_query_header` can recognise a
+trailing `RETURN ...` and refuse it with a `ParseError` naming the remedy; without the rule,
+`locy_statement_block`'s Cypher fallback would read the `RETURN` as a separate Cypher statement
+or fail with an opaque grammar error. `AbduceQuery` and `ExplainRule` have no `return_clause`
+field, since neither result (candidate modifications, a derivation tree) has rows.
 
 Three-phase pipeline: (1) build derivation tree via EXPLAIN, (2) extract candidate modifications (edge removals, property changes, edge additions), (3) validate each candidate by savepoint → mutate → re-evaluate the strata the candidate can affect (the rest reused, see *Incremental re-evaluation* under ASSUME) → check if conclusion holds → rollback. Each candidate is a single modification; the result lists them validated first, then by ascending cost, truncated to `max_abduce_results`.
 
@@ -7017,7 +8316,7 @@ Three-phase pipeline: (1) build derivation tree via EXPLAIN, (2) extract candida
 Show the inference chain:
 
 ```locy
-EXPLAIN RULE risk_score WHERE account.id = 'ACC-001' RETURN derivation
+EXPLAIN RULE risk_score WHERE account.id = 'ACC-001'
 ```
 
 **Proof weights and top-k retention (Wave P1).** Every recorded derivation (`ProvenanceAnnotation`) carries `proof_probability`, its weight: the row's own pre-fold PROB value (the `MNOR`/`MPROD` fold's input column, else the rule's PROB column; `locy_fixpoint::derivation_weight_column`), which is its local weight times every probability it referenced. A leaf, referencing nothing, weighs its own PROB value; a rule without a PROB column falls back to the product of its references' probabilities, each carried on its `ProofTerm::prob` (`RefTerm::prob`), or `None`. Before, the weight came from `ProvenanceStore::base_fact_probs`, keyed by each recorded row's provenance hash under a literal `"PROB"` column and looked up by the support terms' `base_fact_id` (a referenced fact's KEY hash): the keys never matched, so every weight was `None`. Under `top_k_proofs > 0` a derivation is recorded under its *fact* (`locy_explain::top_k_fact_hash`: rule + KEY hash), so the fact's derivations compete; `record_top_k` keeps the `k` heaviest (stable on ties) and replaces a derivation recorded again by a recursive refinement (`ProvenanceAnnotation::derivation`, the per-derivation row hash). It used to key by the derivation's own row hash, so `k = 1` kept every derivation of a fact. `TopKProofAccumulator` groups proofs by fact the same way, with base variables interned per referenced `(rule, fact)`, so `TopKPruningCrossedDependency` is computed on real weights over a fact's competing proofs. `ProvenanceStore::all_entries` returns every retained derivation (one per key outside top-k). The synthetic EXPLAIN root carries no weight. Guards: `locy_proof_probability` (hand-computed 0.9 / 0.4 / 0.3 / 0.7), TCK `monotonic/TopKProofs.feature`.
@@ -7041,7 +8340,7 @@ Executes within a savepoint: applies mutations, re-evaluates the strata in the m
 
 **ABDUCE and EXPLAIN RULE in an ASSUME body (Wave P1).** Both run against the hypothetical state; the compile-time ban (`AssumeBodyCommandNotAllowed`, 4.2-unreleased) is gone. Three pieces make them answer as the same command does at the top level in a transaction that applied the mutations:
 - *Provenance in every evaluation.* `CompiledProgram::needs_provenance_tracker` looks inside ASSUME bodies (their commands and their own rules, recursively). When it holds, the adapter (`NativeExecutionAdapter::records_provenance`) gives every hypothetical re-evaluation (`re_evaluate_strata_reusing`) a fresh `ProvenanceStore` and reuses no stratum, as the top-level sequenced re-derivation already did. `ReEvaluation` and `CommandFacts` carry the state's tracker and approximate groups, and a body `EXPLAIN RULE` passes them to `explain_rule`, so it takes Mode A from the hypothetical derivations. The same tracker is what `exact_probability`'s shared-proof correction runs on: without it a body `QUERY` read the independence value (0.484375 against the exact 0.46875 for the five-edge diamond in `locy_assume_explain_abduce`), a silent wrong answer.
-- *Provenance by need.* `needs_provenance_tracker` is the compile-time upper bound, not the decision. `evaluate_compiled_capturing_inner` plans the program with provenance and then drops the tracker, re-planning without it, when nothing can use one: no `EXPLAIN RULE` anywhere (`CompiledProgram::reads_derivations`), `top_k_proofs == 0`, default inference (`exact_probability` off and an `AddMultProb` / `MaxMinProb` semiring), no ASSUME body with rules of its own that need a tracker, and `locy_planner::program_can_share_proofs(plan)` false — no clause carries a row event (`LocyClausePlan::row_event`: its fold factor reads a node or relationship property, so two rows can rest on one event) and no reference names a probabilistic fact in a lineage column (`PositiveProbRef::key_column`, `NegatedLineageRef`). Every derivation row is then its own independent event reading no probabilistic fact, and `LineageStore::correct` would return every value unchanged and warn of nothing. Such a program runs as one without a fold does, stratum reuse included. When a tracker is kept only for lineage it is `ProvenanceStore::lineage_only()`: `record_provenance` / `record_provenance_nonrecursive` are skipped (`records_annotations`), since only `EXPLAIN RULE` Mode A reads the annotations and top-k retention prunes them; re-evaluations create the same kind (`fresh_like`). On the entity-resolution program (`MNOR` over a rule without a `PROB` column, 209,757 pre-fold facts) the first pass's rule evaluation went 7.4 s to 2.0 s (debug). Guards: `locy_cost_by_need`.
+- *Provenance by need.* Under exact or top-k inference a tracker is attached whenever a rule has a PROB column (`CompiledProgram::derives_probabilities`, ASSUME bodies included): the facts of a rule without a fold are corrected from their lineage too, and a program with no `MNOR`/`MPROD` fold used to run without one, so exact mode returned its independence values. Otherwise `needs_provenance_tracker` is the compile-time upper bound, not the decision. `evaluate_compiled_capturing_inner` plans the program with provenance and then drops the tracker, re-planning without it, when nothing can use one: no `EXPLAIN RULE` anywhere (`CompiledProgram::reads_derivations`), `top_k_proofs == 0`, default inference (`exact_probability` off and an `AddMultProb` / `MaxMinProb` semiring), no ASSUME body with rules of its own that need a tracker, and `locy_planner::program_can_share_proofs(plan)` false — no clause carries a row event (`LocyClausePlan::row_event`: its fold factor reads a node or relationship property, so two rows can rest on one event) and no reference names a probabilistic fact in a lineage column (`PositiveProbRef::key_column`, `NegatedLineageRef`). Every derivation row is then its own independent event reading no probabilistic fact, and `LineageStore::correct` would return every value unchanged and warn of nothing. Such a program runs as one without a fold does, stratum reuse included. When a tracker is kept only for lineage it is `ProvenanceStore::lineage_only()`: `record_provenance` / `record_provenance_nonrecursive` are skipped (`records_annotations`), since only `EXPLAIN RULE` Mode A reads the annotations and top-k retention prunes them; re-evaluations create the same kind (`fresh_like`). On the entity-resolution program (`MNOR` over a rule without a `PROB` column, 209,757 pre-fold facts) the first pass's rule evaluation went 7.4 s to 2.0 s (debug). Guards: `locy_cost_by_need`.
 - *Entity lookups read the current state.* `NativeExecutionAdapter::state_ctx` is the one context for reads of the current state (active Locy L0, the hypothetical overlay inside ASSUME/ABDUCE, over the pinned snapshot), used by `execute_pattern`, the re-evaluation's hydration, and `lookup_ctx` (EXPLAIN's annotation hydration). `lookup_ctx` used the fixpoint context's L0, so an entity a hypothetical mutation created stayed a raw id, a body EXPLAIN's WHERE naming it matched nothing, and the tree fell back to Mode B.
 - *ABDUCE validates against the body's programs.* `locy_abduce::evaluate_abduce_with` takes a `SequencePrograms` (the parent's strata, and the body's program when the body has rules); `validate_modification` re-derives with `derive_command_facts` when there is a body program, so a body rule is validated as derived, not found empty in every candidate state. `evaluate_abduce` is the top-level wrapper (`body: None`, the previous path).
 
@@ -7103,7 +8402,6 @@ LocyConfig {
     strict_probability_domain: bool, // Error instead of clamp for values outside [0,1]
     probability_epsilon: f64,       // MPROD log-space threshold (default: 1e-15)
     top_k_proofs: usize,           // Top-k proof filtering (0 = unlimited)
-    top_k_proofs_training: Option<usize>, // Override top_k_proofs during training
     params: HashMap<String, Value>, // Parameters bound to $name references in rules/queries
     exact_probability: bool,        // Enable BDD-based exact evaluation for shared proofs
     max_bdd_variables: usize,       // Per-group BDD variable cap before fallback
@@ -7116,6 +8414,30 @@ LocyConfig {
     returned_rules: ReturnedRules,  // All (default) | Nothing | Only(names): facts the result carries
 }
 ```
+
+### Neural models: the calibration contract
+
+`CREATE MODEL ... CALIBRATION <method>` is checked, not applied. A method name carries no fitted
+parameters, so the declaration asserts that the classifier registered under the model's name is
+served through a fitted calibrator of that method (`NeuralClassifier::get_calibrator`, set by
+`CalibratedClassifier`). `uni_locy::check_declared_calibrations(&CompiledProgram, &ClassifierRegistry)`
+enforces it for every model a compiled rule invokes (the program's strata and every ASSUME
+body's), comparing `Calibrator::method()` with the declared method and, for `conformal(alpha)`,
+the alpha on the calibrator's `confidence_band` source. It runs in
+`LocyEngine::evaluate_compiled_capturing_inner`, before the goal-directed rewrite and the plan
+build: the session, transaction, prepared and lazy-derive paths all pass through it, and ASSUME
+bodies, ABDUCE validation and sequenced re-derivation run under the configuration it checked. It
+fails with
+`LocyError::ModelCalibrationNotRegistered`, mapped to `UniError::ModelCalibrationNotRegistered`
+(Python `UniModelCalibrationNotRegisteredError`). CALIBRATE-only use is exempt: `CALIBRATE` fits on
+the base classifier's raw outputs (`raw_and_calibrated().0`), so it needs no calibrator. `CALIBRATE`
+fits and reports; registering the wrapped classifier for a later evaluation is the caller's step, which
+keeps an evaluation reproducible from its configuration. `dirichlet` is refused at compile time in
+both places (multi-class; the classifier contract is one probability per row), and `OUTPUT LABEL` /
+`OUTPUT VECTOR` likewise (`ModelOutputTypeUnsupported`). `ModelInvocationCache` keys on
+`(model, Calibrator::fingerprint, input hash)`, so a shared cache never serves a value computed under
+another calibrator. `VERSION` is copied to `ModelInvocation::model_version` and onto every
+`NeuralProvenance` EXPLAIN reports.
 
 ### Runtime Diagnostics
 
@@ -7259,9 +8581,11 @@ Deletion retires owned keys through reverse maps; graph edge deletion updates
 adjacency positions with swap removal rather than repeatedly filtering a hub's
 whole vector. Neighbor iteration order is unspecified.
 
-The whole step (lock acquisition included) is bounded by
-`UniConfig.commit_timeout` (default 5 s); exceeding it returns
-`UniError::CommitTimeout`. If a concurrent snapshot pins the current L0
+Only the wait for the writer's `flush_lock` is bounded, by
+`UniConfig.commit_timeout` (default 5 s); exceeding it returns the retriable
+`UniError::CommitTimeout`. Once the lock is held the step runs to completion:
+timing it out past the durable point would report a commit that is already
+visible. If a concurrent snapshot pins the current L0
 generation, the committer clones it aside ("clone-on-freeze") rather than
 mutating the pinned view.
 
@@ -7269,7 +8593,8 @@ mutating the pinned view.
 
 Conflicting commits fail fast. Wrap contended read-modify-write logic in a
 retry helper — `is_retriable()` classifies `SerializationConflict`,
-`ConstraintConflict`, and `CommitTimeout` as transient:
+`ConstraintConflict`, `TransactionConflict`, `CommitTimeout`, `LockTimeout` and
+`StoreRestored` as transient:
 
 ```rust
 // Re-runs the whole transaction body on a retriable conflict
@@ -7333,6 +8658,20 @@ SET c.n = c.n + 1
 
 `FOR UPDATE` requires SSI; with `ssi_enabled = false` it is a no-op (a
 `tracing::warn!` is emitted when a query requests it).
+
+### Transaction Gate
+
+`TxGate` (`crates/uni/src/api/tx_gate.rs`) is the state a transaction shares
+with every handle prepared in it: whether it takes statements, how many are
+running, its private L0 and its `FOR UPDATE` locks. Every statement runs
+through `TxGate::run`, or holds the `Statement` permit `enter` returns, which is
+the only way a prepared handle reaches the L0. A failed Cypher statement makes
+the transaction rollback-only; a failed Locy program does, and any statement
+whose future was dropped, only if the L0 changed since it started. `commit` stops new
+statements and waits for the running ones before it reads the L0;
+`rollback` and drop cancel them, and they return `TransactionAlreadyCompleted`.
+A cursor over a write is gated per batch, since it runs after the call that
+opened it returned; a read cursor is not, and still answers from its snapshot.
 
 ### CRDT Carve-Out
 
@@ -7530,6 +8869,13 @@ commit landed between DERIVE evaluation and apply, it returns
 bound the gap with `.max_version_gap(n)`. DERIVE inside `tx.locy()` does
 not need this check — its reads are in the transaction's read-set.
 
+`ApplyResult::facts_unmatched` counts the changes that did nothing because their
+`MATCH` found no row in the transaction's snapshot, and `warnings` says so. Only a
+statement that left the buffer's `mutation_count` as it was is asked
+(`match_counts` in `transaction.rs`: its clauses before the first write, with
+`RETURN count(*)`), so an ordinary replay runs no extra query, and a `MERGE` that
+found its match counts as applied.
+
 ## Session API
 
 Sessions are the primary read scope. Create via `db.session()` (sync, infallible).
@@ -7712,13 +9058,9 @@ green, because `map_to_schemaless_output_schema` re-resolves every projected
 property and the labels from L0 by vid and tombstones are filtered after the
 merge; it is kept so the scan does not depend on that overlay. A `WHERE`
 conjunct is pushed into the undeclared label's `ScanMainByLabels` as it is
-into `Scan` and `ScanAll` (`rewrite_target_reachable`, `optional_scan_reachable`,
-`push_predicate_to_scan`); `finalize_schemaless_scan` applies the filter in
-full above the scan, so this is the inline `(a:E {uid: $s})` form. The
-cross-product arm of `push_predicate_to_scan` picks its side with
-`find_scan_label_id`, which does not see a `ScanMainByLabels`; it now also asks
-`rewrite_target_reachable`, or the predicate went to the side not binding the
-variable and was lost (measured with that check removed: 2,000 rows for 1).
+into `Scan` and `ScanAll` (`QueryPlanner::place`); `finalize_schemaless_scan`
+applies the filter in full above the scan, so this is the inline
+`(a:E {uid: $s})` form.
 Unflushed lookup: `V → ≤ 1` at 2k and 8k, label-less, undeclared-label inline
 and undeclared-label `WHERE` (was `V` for the last); label-less write loop
 worst statement `2099 → ≤ 2` at 2k.
@@ -7732,7 +9074,7 @@ buffer: 1.24 ms and 5.3 ms. The walk itself stays, for the reason given above.
 
 ## Write Throttling
 
-When flush generations accumulate faster than compaction folds them, write throttling slows and then stops writers. The count is `CompactionStatus::l1_runs`: every flush that writes something adds one — a flush of an empty L0 (`!L0Buffer::holds_flushable_data()`) appends no fragment and is not counted, because back-to-back idle flushes (a `flush()` loop, or the auto-flush timer while a transaction keeps its writes private) otherwise pushed the count past the hard limit and stalled the transaction's next write for seconds (#311 follow-up, `bugs::issue_311_tx_index_rekey::issue_311_idle_flushes_do_not_throttle_a_transaction`) — and a completed full compaction pass (`StorageManager::run_full_pass`, run by the background task and by the manual `StorageManager::compact` / `CALL uni.admin.compact()`) subtracts the count it read when it started. It used to set the count to 0, which erased flushes that landed while the pass ran (wave P1, T2). The scoped `compact_label` / `compact_edge_type` fold no deltas and leave the count alone. `Writer::check_write_pressure` runs at the top of every vertex/edge insert and delete. It is charged once per statement or bulk batch (wave P1, T3): every Cypher statement on a transaction (`execute_internal_with_tx_l0`, the profile and AST variants) and every `Transaction::bulk_insert_*` call opens an `l0::StatementScope` on the transaction buffer; the first write in the scope waits and marks the buffer admitted (`L0Buffer::note_write_admitted`), and the scope's later writes skip the wait. The scope closes on drop, including when a timeout or cancellation drops the statement future. A write outside any scope (a direct `Writer` call, `tx_l0 = None`) is charged per call, as before. Before this a four-row `UNWIND … CREATE` waited four budgets, a two-node one-edge `CREATE` three, and `bulk_insert_edges` of three edges three (`storage::write_backpressure_test::soft_band_charges_once_per_statement_or_batch`).
+When flush generations accumulate faster than compaction folds them, write throttling slows and then stops writers. The count is `CompactionStatus::l1_runs`: every flush that writes something adds one — a flush of an empty L0 (`!L0Buffer::holds_flushable_data()`) appends no fragment and is not counted, because back-to-back idle flushes (a `flush()` loop, or the auto-flush timer while a transaction keeps its writes private) otherwise pushed the count past the hard limit and stalled the transaction's next write for seconds (#311 follow-up, `bugs::issue_311_tx_index_rekey::issue_311_idle_flushes_do_not_throttle_a_transaction`) — and a completed full compaction pass (`StorageManager::run_full_pass`, run by the background task and by the manual `StorageManager::compact` / `CALL uni.admin.compact()`) subtracts the count it read when it started. It used to set the count to 0, which erased flushes that landed while the pass ran (wave P1, T2). The scoped `compact_label` / `compact_edge_type` fold no deltas and leave the count alone. `Writer::check_write_pressure` runs at the top of every vertex/edge insert and delete. It is charged once per statement or bulk batch (wave P1, T3): every Cypher statement on a transaction (the terminals of `api/statement.rs`) and every `Transaction::bulk_insert_*` call opens an `l0::StatementScope` on the transaction buffer; the first write in the scope waits and marks the buffer admitted (`L0Buffer::note_write_admitted`), and the scope's later writes skip the wait. The scope closes on drop, including when a timeout or cancellation drops the statement future. A write outside any scope (a direct `Writer` call, `tx_l0 = None`) is charged per call, as before. Before this a four-row `UNWIND … CREATE` waited four budgets, a two-node one-edge `CREATE` three, and `bulk_insert_edges` of three edges three (`storage::write_backpressure_test::soft_band_charges_once_per_statement_or_batch`).
 
 ```mermaid
 graph LR
@@ -7768,7 +9110,7 @@ The soft band used to be one uninterruptible sleep of the full curve: 40.96 s at
 
 **Deadlines and cancellation.** The writer holds no statement deadline. Both bands wait in ordinary `tokio` sleeps, and the executor enforces `query_timeout` and cancellation by racing the statement future and dropping it, so either band ends at the caller's deadline with the typed `UniError::Timeout`. Writes that reach the writer outside a statement (`Transaction::bulk_insert_vertices`, `bulk_insert_vertices_labeled`, `bulk_insert_edges`, `update_vertex_properties`, `delete_vertex_by_vid`) are bounded by `query_timeout` through `Transaction::bounded_write` (wave P1, T5); before, a bulk insert in the hard band was still blocked after 4 s where a `CREATE` timed out at its 1 s deadline. A batch cut short this way leaves the transaction rollback-only.
 
-**Compaction disabled** (wave P1, T6). With `compaction.enabled = false` nothing lowers the count, so `wait_for_write_pressure` does not wait in the soft band and refuses a write at `hard_limit` at once with `UniError::WriteStalled { l1_runs, hard_limit }`, whose message names `CALL uni.admin.compact()`. It used to poll until the statement deadline and fail with `Timeout`. The typed error crosses the executor's string boundary through `UniError::write_stalled_from_message`.
+**Compaction disabled** (wave P1, T6). With `compaction.enabled = false` nothing lowers the count, so `wait_for_write_pressure` does not wait in the soft band and refuses a write at `hard_limit` at once with `UniError::WriteStalled { l1_runs, hard_limit }`, whose message names `CALL uni.admin.compact()`. It used to poll until the statement deadline and fail with `Timeout`. The typed error crosses the executor as an error source (`UniError::recover`).
 
 **Metrics** (wave P1, T4). `DatabaseMetrics::write_throttle_pressure` is `writer::write_throttle_pressure(throttle, compaction_enabled, l1_runs)`: 0 below `soft_limit`, `(l1_runs − soft_limit + 1) / (hard_limit − soft_limit + 1)` in the soft band (0 with compaction disabled, where the band does not wait), 1 at `hard_limit`. `write_throttle_waits`, `write_throttle_wait_time` and `writes_stalled` come from `Writer::write_throttle_stats`; a wait is recorded by a drop guard, so one cut short by a deadline counts too. Prometheus: `uni_write_throttle_waits_total`, `uni_write_throttle_wait_seconds` (histogram), `uni_write_stalled_total`.
 
@@ -7781,14 +9123,20 @@ Triggers react to mutations. A `TriggerPlugin` (see [Part XVII](#part-xvii-plugi
 - **Phase** (`TriggerPhase`) decides *when* a trigger fires: `BeforeMutation`, `AfterMutation`, `BeforeCommit`, or `AfterCommit`. A trigger that returns `Reject { reason }` from a *before* phase **aborts the commit** — this is how triggers enforce invariants.
 - **Fire mode** (`FireMode`) decides *how* it runs: `Synchronous` (blocks the writer), `Async` (spawned on the runtime, never blocks the commit), or `EventualConsistency` (best-effort through a durable retry queue).
 - **Outcome** (`TriggerOutcome`): `Continue` (allow), `Reject { reason }` (abort, before-phase only), or `Defer { until }` (re-enqueue for later).
-- The mutation payload is an Arrow `MutationBatch` with columns `event_kind | vid_or_eid | label | property | old_value | new_value`; event kinds are bit-flags (`NODE_CREATE` … `LABEL_REMOVED`).
-- `old_value` is the entity's user property map, whether the pre-image came from the L0 chain or from storage (`PreExistingProbe::extend_with_l1`): declared columns and `ext_id`, plus the undeclared properties unpacked from `overflow_json`; no `_`-prefixed storage column and never the blob. The L1 probe used to copy every column, so a flushed vertex's pre-image carried `overflow_json` (its undeclared properties nested under it), `_deleted`, `_uid`, `_created_at` and `_updated_at` (`triggers::trigger_dispatch::update_pre_image_matches_between_l0_and_flushed_vertex`).
+- The mutation payload is an Arrow `MutationBatch` with columns `event_kind | vid_or_eid | label | changed_properties | old_value | new_value | properties_new | properties_old`, one row per entity and label; event kinds are bit-flags (`NODE_CREATE` … `LABEL_REMOVED`).
+- `old_value` is the entity's user property map in the CypherValue codec (`cypher_value_codec::decode`; it was JSON, which lost dates, bytes, NaN and vectors), whether the pre-image came from the L0 chain or from storage (`PreExistingProbe::extend_with_l1`): declared columns and `ext_id`, plus the undeclared properties unpacked from `overflow_json`; no `_`-prefixed storage column and never the blob. The L1 probe used to copy every column, so a flushed vertex's pre-image carried `overflow_json` (its undeclared properties nested under it), `_deleted`, `_uid`, `_created_at` and `_updated_at` (`triggers::trigger_dispatch::update_pre_image_matches_between_l0_and_flushed_vertex`).
+- `TriggerSubscription::properties` is honoured (it was ignored): `RouteEntry::selects` takes an update only when a listed property's value differs from the pre-image. `MutationEvents::from_l0_with_probe` compares the two states once per written entity (`changed_properties`; null is absent, CRDTs compare as states). Comparing the row's keys would not do: every write stores the whole row. Creates, deletes and relabels pass (`triggers::trigger_properties`).
+- `new_value` is the state the commit leaves (`L0Buffer::{vertex_row_over, edge_row_over}`: the transaction's row, its CRDTs merged with the pre-image as the commit merges them, removed properties left out) and `changed_properties` (`List<Utf8>`) what differs between it and `old_value`; they replaced an always-null column and an always-empty `property`. A row is encoded once and shared by the vertex's label rows (`Arc<[u8]>`). `from_l0_with_probe` takes the router (`only_for`) unless CDC is active, and skips a write no route selects before it copies, compares or encodes anything: the built-in `:_AuditMe` trigger makes every commit reach it. A bulk load decodes `props_json` only of the rows `TriggerRouter::{wants_created_vertex, wants_created_edge}` take. A deferral that an earlier release persisted has the old columns; `in_current_schema` converts it on load, with `changed_properties` null (`triggers::trigger_states`).
+- The stored vertex pre-image is read with `PropertyManager::get_batch_vertex_props_for_label`, as a query would read it. The probe had its own scan, which took whichever stored version of a vertex came back first, counted a deleted row as existing, and found no vertex of an undeclared label, so its update was reported as a create.
+- A flushed vertex its label's table does not hold as live is read from the main vertices table (`PropertyManager::get_batch_vertex_props_from_main_table`): it has no label (`pending_l1_candidates` answers `None`), an undeclared one, or one the transaction gave it. A label lost and given back is the last case with a tombstone in the label's table, which must not count as an answer (`triggers::trigger_dispatch::{a_flushed_vertex_outside_a_label_table_has_a_pre_image, a_vertex_given_a_label_back_has_a_pre_image}`).
+- Event rows are in a fixed order (vertex writes, vertex deletes, relabels, edge writes, edge deletes, each by id); they came in hash-map order.
+- A pre-image read that fails refuses the commit (it runs before the commit point). It used to be logged, and the write announced as a create: the update trigger did not fire, a create trigger did, and CDC recorded a create (`failed_lookup_resilience::injected::a_commit_whose_pre_images_cannot_be_read_is_refused_resilience`).
 - The vertex pre-image read (`PreExistingProbe::extend_with_l1`) runs only for vertices whose node event rows something can receive (wave Q): CDC, or a route `TriggerRouter::wants_node_events_for` matches for a `NODE_CREATE` / `NODE_UPDATE` / `NODE_DELETE` row under one of the vertex's labels in the transaction (the rows' labels; an empty label when it has none). `pending_l1_candidates` also leaves out `L0Buffer::created_vertices` (created through `L0Buffer::insert_vertex_with_labels`, allocator-fresh). Before, the built-in node trigger on one label made it run for every vertex of every commit. Measured with the probe's `uni::trigger_probe` debug event (`triggers::trigger_vertex_probe_cost`, debug build, loaded 22-core box), no user trigger: 1M-vertex `SET` on flushed vertices 18.0 s, 1M creates beside 1M flushed 53.9 s, now not run (commit 67.5 s -> 13.3 s); with a node trigger on the label, 1M creates beside flushed 34.4 s -> not run, while the `SET` (18.2 s -> 18.1 s) still reads, as it must. At 100k: 0.73-1.07 s per arm -> not run.
 - Edge pre-images come from `PreExistingProbe::extend_edges_with_committed_state`: every EID the transaction writes or deletes (minus those the committed L0 chain shows deleted, and minus `L0Buffer::created_edges` -- edges the transaction created through `L0Buffer::insert_edge` have allocator-fresh ids and no committed state) is read through `PropertyManager::get_batch_edge_props` with a `QueryContext` over the committed L0 chain (pending-flush, then current; never the tx buffer) and the `_all_props` wildcard, so the pre-image is the edge's committed state, L0 over L1, in one batched lookup per commit. `from_l0_chain` alone saw only edges still in L0 and only the newest buffer's row, so a flushed edge was `EDGE_CREATE` with no pre-image on its next update and an `EDGE_DELETE` with none. Edge-delete rows resolve the type name from the tombstone's type id, like writes (`triggers::trigger_edge_pre_image`).
-- Edge delta replay (`PropertyManager::replay_edge_delta_rows`, shared by the single-EID read and `get_batch_edge_props_for_type`, the mutation prefetch) treats the newest live delta row as the edge's whole state (CRDT columns still join across versions) and includes `overflow_json`. Every delta row is a whole row: every edge write, including a `SET` under `partial_lance_writes`, flushes as a full-row Append (`Writer::insert_edge_partial_full` delegates to `update_edge`). The partial edge MergeInsert was removed: keyed on `eid` over an append log it failed on two source rows for one edge, dropped edges never flushed before (`WhenNotMatched::DoNothing`), and rewrote every logged row of the edge to one `_version`, tying the replay (`cypher_write::partial_lance_edge_state`).
+- Edge delta replay (`PropertyManager::replay_edge_delta_rows`, shared by the single-EID read and `get_batch_edge_props_for_type`, the mutation prefetch) treats the newest live delta row as the edge's whole state (CRDT columns still join across versions, back to the last row that has none; see "Removing a CRDT") and includes `overflow_json`. Every delta row is a whole row: every edge write, including a `SET` under `partial_lance_writes`, flushes as a full-row Append (`Writer::insert_edge_partial_full` delegates to `update_edge`). The partial edge MergeInsert was removed: keyed on `eid` over an append log it failed on two source rows for one edge, dropped edges never flushed before (`WhenNotMatched::DoNothing`), and rewrote every logged row of the edge to one `_version`, tying the replay (`cypher_write::partial_lance_edge_state`).
 - Vertex rows are whole rows too (wave P1, VPK): `Writer::insert_vertex_partial_full` and `insert_vertex_partial` store a full row through `update_vertex_with_labels`, and `L0Buffer::vertex_partial_keys`, the flush's per-label partial batch, `VertexDataset::build_partial_record_batch` / `merge_insert_batch`, the partial constraint validator and `l0_visibility::has_partial_vertex_keys` are gone. The partial path was reachable only through the writer's non-transactional entry points (the commit merge never carried `vertex_partial_keys`), and there, with the flag on, it was wrong: a `MergeInsert` keyed on `_vid` updates every stored version of the vertex, so properties removed earlier in the flush window came back after the flush (A), a property removed in an earlier flushed row came back after compaction (B), and a vertex created and updated in one window had no row to match and was gone after the flush (C). Measured on df777cb3e by `cypher_write::partial_lance_vertex_state` (4 of 8 failed; the Cypher arms passed because they never reached the path). `uni_partial_writes_total` counted calls that the commit merge then discarded, and is no longer emitted. `partial_lance_writes` is inert.
 
-Triggers can be declared from Cypher via `CALL uni.plugin.declareTrigger(...)` (see Part VIII) or registered as a compiled `TriggerPlugin`.
+Triggers can be declared from Cypher via `CALL uni.plugin.declareTrigger(...)` (see Part VIII) or registered as a compiled `TriggerPlugin`. Either way the predicate is compiled when the trigger is installed, and refused there if it does not compile (see [Surface Traits Reference](#surface-traits-reference)).
 
 ## Transaction Best Practices
 
@@ -7837,16 +9185,18 @@ graph TB
     end
 
     subgraph "LabelSnapshot"
-        LS[version: u32<br/>count: u64<br/>lance_version: u64 always 0]
+        LS[version: u32<br/>count: u64]
     end
 
     subgraph "EdgeSnapshot"
-        ES[version: u32<br/>count: u64<br/>lance_version: u64 always 0]
+        ES[version: u32<br/>count: u64]
     end
 
     VTX --> LS
     EDG --> ES
 ```
+
+The per-entity entries carry counters only. They used to carry a `lance_version`, always written 0, which three readers (the algorithm projection, `uni.algo.shortestPath`, the Locy neighbour aggregator) passed to `warm_adjacency` as a row-`_version` ceiling: a Lance dataset version in a row-version slot, so a stamped value would have hidden rows. The field is gone (an older manifest's key is ignored on read); the Lance versions a manifest's readers read are `tables`, and a pinned view warms its adjacency at `StorageManager::snapshot_version_hwm()`, as `ensure_adjacency_warmed` does.
 
 ### Manifest Fields
 
@@ -7880,6 +9230,7 @@ catalog/
 ├── restore_points/
 │   └── {snapshot_id}.json          // RestorePoint of an explicit snapshot (versions + catalog)
 ├── restore_intent.json             // Present only while a restore is under way
+├── property_change_intent.json     // Present only while a property is renamed or dropped
 ├── latest                          // File containing latest snapshot_id
 └── named_snapshots.json            // { "name" → "snapshot_id" } map
 ```
@@ -7958,8 +9309,8 @@ prevent). Pinned versions are kept for as long as the tag exists.
 runs (`restore_in_progress`, checked before taking `flush_lock`, so it refuses
 rather than queues), while a restore intent is on disk, and while a fork's
 `parent_snapshot_id` is the snapshot; an id with neither manifest nor restore
-point is `UniError::SnapshotNotFound` (tagged display, recovered on the
-procedure path by `snapshot_not_found_from_message`). Under `flush_lock`, in an
+point is `UniError::SnapshotNotFound` (tagged display; it reaches a
+procedure's caller as that variant, carried as an error source). Under `flush_lock`, in an
 order that converges when re-run: remove the tag from every recorded table
 (`StorageBackend::delete_table_tag`, idempotent) and index dataset
 (`restore::release_restore_point`), delete the restore point, remove the
@@ -7972,8 +9323,8 @@ whereas the opposite order would leak the tags forever.
 **`Writer::restore_snapshot`.** Refused on a fork, while the fork registry
 holds any entry (`UniError::RestoreBlockedByForks`, any status: Active, Pending
 or Tombstoned), while any transaction holds a version pin
-(`PinnedVersions::distinct_pinned`), while a bulk load is publishing, and (in
-the procedure) inside a transaction. Forks block it because the rewind covers
+(`PinnedVersions::distinct_pinned`) or a bulk load is publishing (both
+`UniError::RestoreBlocked`), and (in the procedure) inside a transaction. Forks block it because the rewind covers
 primary's tables and the shared `UidIndex` but not fork branches, so a fork
 would keep rows cut from the pre-restore primary and lose UID entries it
 registered after the snapshot. Fork creation captures its fork point under
@@ -8011,14 +9362,17 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
    verifications after the snapshot's `created_at`, widens every property table
    to what that catalog declares (a safety net for a DDL caught between its
    in-memory change and its widening), saves the catalog and fsyncs it.
-   Property renames and drops are catalog-only, so rewinding the catalog undoes
-   them against the rolled-back columns.
-5. Publish the new manifest as `latest` (fsynced) and cache it.
-6. Drop in-memory state: `AdjacencyManager::reset` (Main CSRs, overlay, frozen
-   segments and shadow CSR -- flushed edges stay in the overlay until a
-   compaction, so dropping the Main CSR alone kept serving removed edges),
-   `StorageManager::reload_vid_labels_index` (in place; a stale entry made a
-   traversal's target-label check reject a relabelled vertex), the property,
+   A property renamed or dropped since is back in both: that change rewrote the
+   tables and the catalog, and both are rewound.
+5. Publish the new manifest as `latest` (fsynced) and cache it. The labels of the
+   rewound vertices replace the `VidLabelsIndex` in the same step; a stale entry
+   made a traversal's target-label check reject a relabelled vertex.
+6. Drop in-memory state: `AdjacencyManager::reset`, under the lock of the bulk
+   gate and with a new gate epoch (`BulkVisibilityGate::supersede`), so that a
+   warm which read the old tables cannot install its CSR afterwards (Main CSRs,
+   overlay, frozen segments and shadow CSR -- flushed edges stay in the overlay
+   until a compaction, so dropping the Main CSR alone kept serving removed
+   edges), the property,
    backend and cardinality caches. `CommitRegistry::fence` clears the OCC log,
    advances the sequence by two and keeps one empty entry, so any transaction
    whose read sequence predates the restore fails its commit check with
@@ -8028,8 +9382,49 @@ and `flush_lock`, taken in that order (a build takes neither of the others):
    `last_built_at` (`indexes_needing_rebuild`; empty when catalog and index
    list were captured together, as they now are). Clear the intent.
 
-Schema DDL takes none of the restore's locks, so a DDL can run across a
-restore. What keeps the catalog file consistent with the handle is that
+**One state at a time** (`storage/store_state.rs`). Tables, labels, edges, caches
+and the catalog are replaced one after another, and a statement reads them one
+after another too. `StoreStates`, shared by every manager of the database, numbers
+the states; the number is odd from the storing of the intent (step 3) to the end
+of step 7.
+
+| What | Against a restore |
+|---|---|
+| Statement, cursor, Locy program | waits (`settled`) while the number is odd, within its deadline; one that began before fails its end check, a cursor that of the next batch, with `UniError::StoreRestored`. Two atomic loads, no lock |
+| Transaction | stamped at begin (`L0Buffer::state_seen`); each statement, and the commit under `flush_lock`, compares the stamp |
+| Flush, commit, `create_snapshot`, `delete_snapshot` | `flush_lock` |
+| Background and `rebuild` index builds | `index_build_gate` |
+| Compaction | `pause_compaction` |
+| Schema and index DDL (builders, `load_schema`, Cypher, `uni.schema.*`) | `begin_change`: waits for the restore, which waits for it |
+| Bulk load | `begin_load`, before its commit point: refused with `StoreRestored` if it began before the restore. Held until it is finalized, by the commit or by the re-drive; a restore then fails with `RestoreBlocked` |
+| Fork creation | waits, then compares the number and `restore_epoch` after `begin_create` |
+| Read-only handle | the number moves with the read cut when `SnapshotManifest::restores` changed. In between it is odd, while the handle forgets the commits it replayed from the WAL (`StoreStates::on_leaving`), and the catalog is read again |
+| View of a flush's manifest | stamped when it is made (`StorageManager::history_seen`), since it reads the live tables; a view of an explicit snapshot reads tagged versions and needs none |
+
+The rename or drop of a property (`Writer::change_property`) replaces the state in
+the same way and has the turn of a restore.
+
+A snapshot is not offered to a statement that began before: an autocommit
+statement holds none, and keeping the old cut, labels and CSRs for it would need
+a pin per statement. A cache is filled only if the number is still the one the
+value was read under (`PropertyManager::cache_put`, `CardinalityCache::put_if`).
+A restore that fails once the number is odd leaves it odd: every read and write of
+the handle then fails with `WriterFenced`, since the next open finds the intent and
+rewinds again.
+
+**The caller may leave** (`uni-store/src/runtime/attended.rs`). A restore and the
+change of a property are asked for by a statement or a future, and either can be
+dropped at any `await`: a deadline, `session.cancel()`, a canceled task. Both run as
+a task on the process-wide runtime (`attended`), which knows whether its `Caller`
+still waits. The waits for the turn and the locks, and the look at the rows, end when
+the caller leaves (`Caller::while_waiting`); the flush before the replacement is not
+interrupted. `Caller::begin` makes the number odd unless the caller has left, one
+before the other; from there on the task goes on to its end. The caller got its
+timeout or `Cancelled` error, and whoever comes next waits and reads the new state.
+The task holds `flush_lock`, so the last flush of a shutdown waits for it, and it is
+tracked (`Writer::set_task_tracker`) like the other background tasks.
+
+What keeps the catalog file consistent with the handle is that
 `SchemaManager::save` is ordered: it holds `save_order` (a
 `tokio::sync::Mutex<()>` on the manager) from reading the in-memory catalog
 until its object-store write returns, so writes land in the order their
@@ -8166,6 +9561,14 @@ version (`storage::versioned_read_after_delete`, both declared and schemaless):
   transaction-local ones, so the filter compares like with like. The
   transaction's own unflushed edges come from its tx_l0 overlay, unfiltered
   (`ssi_edge_pinning`).
+- **A pinned view overlays the L0 chain it was pinned at.** A flush writes one
+  row per edge at its *latest* version, so an edge that was unflushed at the
+  pin and updated or deleted after it is stored only above the pin.
+  `SnapshotView::pin_storage` hands the view the frozen `main` and `extra`
+  buffers of the snapshot; `StorageManager::neighbors` adds their live edges
+  and removes their tombstones, and source discovery reads them too. These
+  buffers never change after the snapshot, so they hold exactly the unflushed
+  edges the transaction saw when it began (`ssi_edge_history`).
 - **The `ext_id` map takes each vertex's newest row.**
   `StorageManager::get_vertex_ext_ids` kept the first row it met per VID across
   fragments, so after an `ext_id` was deleted and reused it could resolve to a
@@ -8219,7 +9622,14 @@ graph TB
 
 ## Automatic Semantic Compaction
 
-Tier 2 compaction now runs **automatically** in the background loop. The background task polls at `check_interval`, updates compaction status (L1 run count, total size, oldest age), and evaluates three trigger types in priority order:
+**Which row of a vertex wins.** `RowRank` (`uni_store::storage`) orders a vertex's
+rows by version, then tombstone over live row, then content UID, and the greatest
+row is kept whole: every stored row is a full row, so nothing is laid over
+anything (CRDTs excepted, which fold in version order). `compact_vertices` and the
+pass that registers content UIDs (`register_missing_uids_of`) both use it. A tie
+of versions used to be decided by the order of the rows in the table.
+
+Tier 2 compaction now runs **automatically** in the background loop. The background task polls at `check_interval`, and is also woken by the flush that brings `l1_runs` to `max_l1_runs` (`StorageManager::note_flush_generation` notifies `compaction_wake`); each check updates compaction status (L1 run count, total size, oldest age) and evaluates three trigger types in priority order. The wake exists because the write throttle waits on this pass: with only the timer, a store flushing every few milliseconds crossed `throttle.soft_limit` and `hard_limit` long before the next tick and every write stalled until it (seconds per statement, in batches).
 
 | Trigger | Condition | Priority | Description |
 |---|---|---|---|
@@ -8238,7 +9648,7 @@ The first matching trigger fires a compaction task. After semantic compaction co
 | `compaction.max_l1_size_bytes` | `256 MB` | L1 size trigger (BySize) |
 | `compaction.max_l1_age` | `1 hour` | L1 age trigger (ByAge) |
 | `compaction.check_interval` | `10s` | Background check frequency |
-| `compaction.worker_threads` | `1` | Compaction parallelism |
+| `compaction.worker_threads` | `1` | Deprecated; only `1` is accepted (compaction is one background task), any other value is refused at build |
 | `max_compaction_rows` | `5,000,000` | OOM guard: max rows in memory |
 
 ## Concurrency
@@ -8306,6 +9716,8 @@ graph TB
 Both packages provide **synchronous** and **asynchronous** APIs. The sync API uses `Uni`/`Session`/`Transaction`; the async API uses `AsyncUni`/`AsyncSession`/`AsyncTransaction`.
 
 ## uni-db (PyO3 Core Bindings)
+
+**Locks and the interpreter.** State that Python threads share lives in `Shared<T>` (`src/shared.rs`): it releases the interpreter lock, takes its own, runs the operation and releases it before taking the interpreter lock back, and it hands out no guard. A guard held across that hand-over deadlocks the interpreter. Cancellation goes through a `SessionCancelHandle` captured when the session is wrapped, never through the locked session, which the query to cancel holds. Seconds are converted only by `convert::duration_from_seconds`, and a statement's deadline is computed only by `uni_common::deadline::deadline_after`, which takes `Duration::MAX` as no limit. `check_source_patterns.py` enforces these (`binding-lock`, `cancel-lock`, `raw-seconds`), and that a `Notified` is enabled before the condition it guards is read (`notify-order`).
 
 ### Database Connection
 
@@ -8466,7 +9878,6 @@ with session.tx() as tx:
     writer = tx.bulk_writer() \
         .batch_size(50000) \
         .defer_vector_indexes(True) \
-        .defer_scalar_indexes(True) \
         .build()
 
     # Insert vertices
@@ -8603,6 +10014,8 @@ class WeightedMean:
 def expand(...):
     ...
 
+# Type names: float, int, string, bool, and (not vectorized) date, localtime, time,
+# localdatetime, datetime, duration.
 # vectorized=True crosses the GIL once per Arrow RecordBatch (one batch in, one array out)
 # instead of once per row — prefer it for hot paths.
 
@@ -8612,6 +10025,13 @@ db.load_rhai_plugin(open("geo.rhai").read(), grants=["ScalarFn"])
 db.load_python_plugin(open("geo.py").read(), "ai.dragonscale.geo", grants=["ScalarFn"])
 db.load_wasm_component(open("geo.wasm", "rb").read(), grants=["ScalarFn"])
 db.load_wasm_extism(open("geo_extism.wasm", "rb").read(), grants=["ScalarFn"])
+
+# Every instance-scoped load creates a registry entry; loading an installed id is refused.
+db.plugins()                         # [(plugin_id, generation, state)], state lowercase, e.g. "active"
+db.remove_plugin("ai.dragonscale.geo")
+# AsyncUni: await db.plugins() / await db.remove_plugin(plugin_id).
+# Refusals raise UniPluginError (a UniError) with .plugin and .reason (snake_case tag);
+# subclasses UniPluginInitError, UniPluginInUseError, UniPluginDependencyError, UniPluginAbiError.
 ```
 
 ### Async API
@@ -9025,13 +10445,13 @@ graph TB
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `cache_size` | `usize` | 1 GB | Adjacency cache size in bytes |
+| `cache_size` | `usize` | 1 GB | Byte budget for retained (unleased) adjacency CSRs, shared by forks and pinned views, and separately for cached property values (see Adjacency Cache Budget) |
 | `parallelism` | `usize` | CPU count | DataFusion `target_partitions` (partitions per plan) |
 | `batch_size` | `usize` | 1,024 | Rows per page a query cursor hands back; does not affect execution |
 | `execution_batch_size` | `Option<usize>` | `None` (8,192) | DataFusion `batch_size`: rows per batch inside the engine. Result-neutral; smaller values bound per-batch memory and LIMIT granularity at some throughput cost |
-| `max_frontier_size` | `usize` | 1,000,000 | Max vertices in traversal frontier |
+| `max_frontier_size` | `usize` | 1,000,000 | Max vertices in one variable-length BFS frontier; past it the search stops with an "incomplete" warning (was hard-coded at 500,000 and the field ignored) |
 | `query_timeout` | `Duration` | 30s | Per-query timeout |
-| `commit_timeout` | `Duration` | 5s | Max wall time of one commit before it aborts with `CommitTimeout` |
+| `commit_timeout` | `Duration` | 5s | Max wait for the writer's flush lock before a commit fails with the retriable `CommitTimeout`; the commit's own work is not time-bounded |
 | `ssi_enabled` | `bool` | `true` | Serializable snapshot isolation and OCC; `false` reverts to last-writer-wins |
 | `read_cut_refresh` | `Option<Duration>` | `None` (0 locally, 1s on an object store) | How often a read-only handle re-reads `catalog/latest` at query start |
 | `max_query_memory` | `usize` | 1 GB | Per-query memory limit |
@@ -9102,6 +10522,46 @@ ceiling, so no successful query can witness one. Each sets a ceiling below what
 the operator holds, requires a refusal naming it, and pairs that with a higher
 ceiling asserting the answer is unchanged.
 
+### Statement limits outside the operators
+
+The pool sees what operators reserve, and the deadline is checked where a
+stream yields. Three things a caller controls reach neither, so
+`uni_common::statement_limits` holds the running statement's deadline,
+cancellation and memory budget where any code can ask for them:
+
+- **Planning and other synchronous work.** `run_statement` / `run_program`
+  (`api/statement_stack.rs`) install the limits before parsing. Expression
+  planning, `reduce` and the graph algorithms (`uni_algo::algo::interrupt`,
+  which stops an infallible algorithm by unwinding to its caller) call
+  `check()`. The planner's own type lookup, `df_expr::type_of`, is linear;
+  `Expr::get_type` is quadratic in depth.
+- **Outputs an argument sizes.** `range`, `lpad`, `rpad`, `replace`,
+  algorithm steps and plugin columns call `reserve(bytes)` or
+  `reserve_elements(count, size)` *before* they allocate. A function whose
+  result is as large as an argument asks must do the same; the text functions
+  DataFusion supplies are overridden by name (`sized.rs`; `replace` is in
+  `functions.rs`).
+- **Nesting.** A `Value` nests at most `MAX_VALUE_DEPTH` (200) levels.
+  Parameters are checked before hooks and planning, every encoding is checked
+  when it is decoded, and `refuse_handle` checks what is written.
+
+**The nested encoding.** Releases before 7.0.0 wrote each child of a list or map as an array of
+integers, which doubled its size at every level. A child that itself nests
+three levels or more is now a msgpack `bin`; a shallower one keeps the array,
+so a value of up to three levels has the bytes it always had. `decode` reads both. Statements compare encoded bytes, so the
+vertex scans rewrite an old encoding as they read it
+(`columnar_scan::with_current_encodings`); stored rows are not rewritten.
+Content UIDs hash the value, not its encoding.
+
+### Statement and filter text
+
+No statement is built from a value: values are bound. A name goes through
+`uni_common::cypher_text::quote_identifier`, an expression through
+`Expr::to_source`, a caller's storage filter through `FilterExpr::from_text`,
+which parses it as one expression. `check_source_patterns.py` (rule
+`query-text`) lists the sites that format a statement, with what makes each
+safe.
+
 ### Per-statement overrides, and what `PROFILE` measures
 
 Every Cypher terminal carries a crate-private `QueryOverrides { timeout,
@@ -9150,6 +10610,83 @@ invisible, exactly as they are to `max_query_memory`. Per-operator
 consumers that do not map one-to-one onto plan nodes. The runtime environment's
 disk manager and caches come from one process-wide base, so a query pays for a
 pool and two `Arc`s rather than a fresh disk manager.
+
+### Ordering contract: no order survives a hash aggregate
+
+**A plan may not assume any row order from a hash aggregate.** `DISTINCT` is
+lowered to one (`plan_equivalence_distinct`: an `AggregateExec` in `Single`
+mode grouping on every column), and so is grouped aggregation. While its hash
+table fits in memory it happens to emit groups in first-seen order, which is
+why a sort placed *below* it looked correct in every test. Under a memory
+limit it spills, and it merges the spilled runs back **sorted by group key**.
+DataFusion promises no output order for this operator, so this is not a
+DataFusion defect; a plan that relied on the order was wrong.
+
+The `DISTINCT … ORDER BY` plan did rely on it (`Limit → Distinct → Project →
+Sort`). With 50k rows and `max_query_memory` 12 MiB, `RETURN DISTINCT
+i.seq % 7 AS g, i.seq AS k ORDER BY k DESC LIMIT 10` answered `[0, 7, 14, …]`,
+with no error and no warning (RFC `rfc_class_remediation_test_framework_2026_12_19.md`
+§2 K4). The sort now runs **above** the `Distinct`, for both `RETURN DISTINCT`
+and `WITH DISTINCT`: `Distinct → Sort → Limit`. The sort reads the
+deduplicated rows, where only the projected columns exist, so
+`order_by_over_projection_output` (`planner.rs`) rewrites each item to read
+them: an alias, or a sub-expression that repeats a projected expression
+(`WITH DISTINCT a.name AS name ORDER BY a.name`), becomes a reference to that
+projection's output column. Anything left over must itself be a projected
+column. `RETURN DISTINCT` already refused the rest (`UndefinedVariable`,
+TCK `ReturnOrderBy2` [13]); `WITH DISTINCT` used to accept `ORDER BY` on a
+variable the projection dropped (`WITH DISTINCT a.name AS name ORDER BY
+a.age`), sorting rows that DISTINCT then collapsed, and now refuses it the same
+way, as openCypher does. A side effect: the sort now sits directly under the
+`Limit`, so the fetch pass pushes the fetch into it and `RETURN DISTINCT … ORDER
+BY … LIMIT n` keeps `n` rows in a `TopK` instead of sorting every group. With
+`SKIP` (#361) and through `WITH DISTINCT … ORDER BY … LIMIT` the same pass now
+applies; see "Fetch pushdown is one pass over the finished plan".
+
+Grouped aggregation was already planned the right way round (`Aggregate →
+Sort → Project`), and an order consumed by `collect` or `UNWIND` after a
+sort was measured correct under caps below the query's unlimited peak. The
+guards are
+`crates/uni/tests/common/bugs/distinct_order_by_spill.rs` (the reported shapes
+at a ladder of fixed limits) and `order_by_memory_limit.rs`, which runs a
+corpus of the TCK's `ORDER BY` shapes at fractions of each query's unlimited
+peak and requires the unlimited answer, exactly, from every capped run that
+succeeds. A cap below DataFusion's `sort_spill_reservation_bytes` (10 MiB by
+default) refuses any sort that would have to spill, so a sort-spill shape is
+only exercised when its peak is well above that; and since the result itself
+counts against `max_query_memory`, the corpus keeps answers small (`SKIP` to the
+last rows, which also keeps the sort from becoming a `TopK`).
+
+### Fetch pushdown is one pass over the finished plan
+
+`df_graph::fetch_pushdown::push_fetch_down` runs once over every finished
+physical plan, after `insert_deadline_guards` (`HybridPhysicalPlanner::finish_physical`).
+From each `GlobalLimitExec { skip, fetch }` or `LocalLimitExec { fetch }` it
+walks down through operators that keep every row in order (`ProjectionExec`,
+`DeadlineGuardExec`, `ReadSetRecordingExec`, `CoalesceBatchesExec`) and sets
+`fetch = skip + fetch` (the smaller, if the sort had one) on the first
+`SortExec`; a bare `GraphScanExec` reached through projections alone gets the
+same fetch (#239). The limit stays on top for the offset and the final cut. A
+total of zero (DataFusion's `TopK` asserts `k > 0`) or one that overflows
+`usize` is not pushed. It replaced a push inside `plan_limit`, which returned
+early for `SKIP` (#361: `ORDER BY k SKIP 64 LIMIT 65` sorted 4,096 rows, peak
+11.0 MB against 0.61 MB for `LIMIT 129`) and had a pushdown-free copy in
+`plan_internal_with_aliases` (`WITH … ORDER BY … LIMIT`). Running over the
+physical plan also means a `$param` count deferred by `prepare` is already
+resolved. A `TopK` cannot spill (#213's standing risk), so under a bounded
+memory pool a sort takes the fetch only when `skip + fetch` is at most the
+session's `batch_size` (`SortFetchBound`); a larger total keeps the external
+sort, which spills. DataFusion 54's `TopK` keeps whole input batches holding a
+candidate and compacts only past `2k` rows, and emitting copies the `k` rows
+once more, so it holds about `3k` rows plus the batch being inserted: within
+`batch_size`, about four batches, the order a full sort holds before it can
+spill. #213 measured the `TopK` gain as a small-`k` effect (a `k` of 400,000
+ran at the same speed without the fetch). Before the bound, `ORDER BY k SKIP
+90000 LIMIT 10` over 100,000 rows of ~250 bytes failed with
+`ResourcesExhausted` at `TopK[0]` under a 24 MiB pool, where the spilling sort
+answers (`bugs::issues_360_361_optimizer::a_large_skip_under_low_memory_keeps_the_spilling_sort`).
+With an unbounded pool (`max_query_memory = 0`) every fetch is pushed. A scan
+fetch is never bounded: it reads fewer rows and holds nothing.
 
 ### Traversal budgets: which limit actually stops a runaway path query
 
@@ -9238,8 +10775,8 @@ entirely inside one poll, so only a check of their own can stop them:
   through `with_new_children`.
 - **Inner queries.** A declared procedure's body and a Cypher graph projection's
   `nodeQuery` / `edgeQuery` run through `QueryProcedureHost::execute_inner_query`.
-  A declared procedure does this under `block_in_place`, so the caller's timer
-  cannot fire at all. The inner `Executor` inherits the host's clock
+  It runs in the caller's poll, so the caller's timer fires only when it waits.
+  The inner `Executor` inherits the host's clock
   (`Executor::inherit_deadline`) and token; without them it ran on a fresh
   `query_timeout` and ignored cancellation. A host built from components (the
   simple executor's `CALL` dispatch and its graph-projection resolver) gets the
@@ -9302,7 +10839,7 @@ Python: `UniBuilder.in_memory().strict_schema(True).build()` or `.config({"stric
 | `max_l1_size_bytes` | `u64` | 256 MB | L1 aggregate size trigger |
 | `max_l1_age` | `Duration` | 1 hour | L1 age trigger (ByAge) |
 | `check_interval` | `Duration` | 10s | Background check frequency |
-| `worker_threads` | `usize` | 1 | Compaction worker threads |
+| `worker_threads` | `usize` | 1 | Deprecated; only `1` is accepted, any other value fails `Uni` build with `InvalidArgument` |
 | `frozen_segments_compact_threshold` | `usize` | 2 | Frozen overlay segments before CSR compact |
 
 #### Tuning for ingest-heavy workloads (issue #55)
@@ -9436,6 +10973,11 @@ Security configuration for file I/O operations (BACKUP, COPY, EXPORT):
 Prevents CWE-22 (path traversal) attacks in server mode. The executor reads
 it from its `UniConfig` (`Executor::validate_path`); before Wave P0 it read a
 separate field nothing set, so the sandbox was never enforced.
+`FileSandboxConfig::validate_path` resolves links (`uni_common::confined::resolve`,
+which refuses a dangling one) and `COPY` opens the result with
+`confined::read` / `write`, which follow none. `BACKUP` checks its destination
+the same way but writes by path, so a directory of the destination replaced
+while the copy runs is followed.
 
 ### IndexRebuildConfig
 
@@ -9517,7 +11059,6 @@ let db = Uni::open("s3://prod-bucket/graph")
         auto_flush_threshold: 50000,
         compaction: CompactionConfig {
             max_l1_runs: 8,
-            worker_threads: 2,
             ..Default::default()
         },
         object_store: ObjectStoreConfig {
@@ -9547,10 +11088,10 @@ A hybrid store has one host, and commits not yet flushed live only in its local 
 Plugins are **not** configured through `UniConfig` — there is no `PluginConfig` struct. A plugin's privileges and resource envelope are set per load through its **capability grant set** and **manifest verification**:
 
 - **Host grants.** Each `load_*` call (and `uni plugin install --grants …`, and Python `grants=…`) supplies the capabilities the host is willing to grant. The plugin's *effective* set is `declared ∩ granted`; anything denied is reported back (sandboxed loaders expose `denied_capabilities`) and the corresponding host functions are not linked. Grant the minimum — `[ScalarFn]` is enough for a pure-compute fn.
-- **Resource quotas** ride on the same capability mechanism: `FuelPerCall(n)`, `WallClockMillisPerCall(n)`, `MemoryBytes(n)`, `ConcurrentInstances(n)`, `MaxResultRows(n)`.
-- **Trust.** `verify_hash_pin` checks a Blake3 `hash` in the manifest; `verify_signed_manifest` performs Ed25519 verification against a `TrustRoot` (Ed25519 verification is **always compiled in** — a non-optional dependency, no feature flag). The host policy — `SignaturePolicy ∈ { Disabled, WarnIfUnsigned, RequireSigned }` plus the trust root of allowed keys — is configured via `Uni::open(...).plugin_trust(PluginTrustConfig { signature_policy, trust_root })`, a builder-level runtime object (`TrustRoot` is neither `Clone` nor `Serialize`, so it can't live in `UniConfig`). The default is `Disabled` + empty root — accept everything, as before. It is **enforced today on the compile-time `add_plugin` path**: under `RequireSigned`, an unsigned manifest or an untrusted key is rejected. The sandboxed/scripted loader manifest formats (`ComponentManifest`, `ExtismPluginManifest`, …) do **not yet carry signature fields**, so enforcing the policy on WASM/Extism/Rhai/Python *loads* is the remaining plugin-signing work (tracked follow-up — the deferred Phase-D signing subsystem); for those, hash-pinning recorded at install is the durable control.
+- **Resource quotas** ride on the same capability mechanism: `FuelPerCall(n)`, `WallClockMillisPerCall(n)`, `MemoryBytes(n)`, `MaxOutputBytes(n)`, `MaxCallDepth(n)`, `ConcurrentInstances(n)`, `MaxResultRows(n)`.
+- **Trust.** `verify_hash_pin` checks a Blake3 `hash` in the manifest; `verify_signed_manifest` performs Ed25519 verification against a `TrustRoot` (Ed25519 verification is **always compiled in** — a non-optional dependency, no feature flag). The host policy — `SignaturePolicy ∈ { Disabled, WarnIfUnsigned, RequireSigned }` plus the trust root of allowed keys — is configured via `Uni::open(...).plugin_trust(PluginTrustConfig { signature_policy, trust_root })`, a builder-level runtime object (`TrustRoot` is neither `Clone` nor `Serialize`, so it can't live in `UniConfig`). The default is `Disabled` + empty root — accept everything, as before. It is **enforced today on the compile-time `add_plugin` path**: under `RequireSigned`, an unsigned manifest or an untrusted key is rejected. Trust is the first install check; the ABI, scope, duplicate-id, dependency, manifest-consistency and `init()` steps follow (see [Plugin Lifecycle & Teardown](#plugin-lifecycle--teardown)). The sandboxed/scripted loader manifest formats (`ComponentManifest`, `ExtismPluginManifest`, …) do **not yet carry signature fields**, so enforcing the policy on WASM/Extism/Rhai/Python *loads* is the remaining plugin-signing work (tracked follow-up — the deferred Phase-D signing subsystem); for those, hash-pinning recorded at install is the durable control.
 
-There is intentionally **no global `PluginConfig` for grants or resource limits** — those are per-plugin capabilities resolved at load time (least privilege), not instance-wide defaults. The one instance-wide knob is the host **trust** policy (`plugin_trust`, above). See [Part XVII: Plugin Framework](#part-xvii-plugin-framework) for the capability model and manifest shape.
+Grants are per-plugin capabilities resolved at load time (least privilege), not instance-wide defaults. Two knobs are instance-wide: the host **trust** policy (`plugin_trust`, above) and `UniConfig::plugin_limits`, the default and the ceiling of the limits of every guest load. See [Part XVII: Plugin Framework](#part-xvii-plugin-framework) for the capability model and manifest shape.
 
 ---
 
@@ -9589,7 +11130,7 @@ Phase 1 shipped read-only forks. Phase 2 made forks writable. Phase 3 enabled ne
 A fork's on-disk presence spans several artifacts:
 
 - **Lance branch tree.** Each fork has one Lance branch per Lance dataset it owns. The branches sit under `<dataset>.lance/_refs/branches/{branch_name}.json` and chain to their parent via Lance's `base_paths`. A primary-rooted fork's branches chain to `main`; a nested fork's branches chain to *the parent fork's branch* (see "Fork Trees and Read Resolution" below).
-- **Per-fork allocator** at `catalog/forks/{fork_id}/id_allocator.json`. Bootstrapped from primary's VID/EID high-water-mark at fork creation so the fork's ID streams don't collide with primary's pre-existing rows that the fork reads through `base_paths`.
+- **Per-fork allocator** at `catalog/forks/{fork_id}/id_allocator.json`. Bootstrapped from primary's VID/EID high-water-mark at fork creation so the fork's ID streams don't collide with primary's pre-existing rows that the fork reads through `base_paths`. At fork open it gets the primary's ID floor (`writer_factory::id_floor`): the fork point's marks and those of the fork's latest manifest, the ids in the tables the fork reads when the file is missing, and after the WAL replay the ids in L0. A fork whose file was lost used to start at 0 and overwrite its own rows.
 - **Per-fork WAL stream** at `wal_forks/{fork_id}/`. Each commit on the fork appends WAL entries here; replay runs at `at_fork` time on session open. The flat `wal_forks/` prefix (not `wal/forks/`) avoids collision with primary's WAL listing under recursive `ObjectStore::list`.
 - **Per-fork schema overlay** at `catalog/fork_schemas/{fork_id}.json`. A `SchemaDelta` storing added labels, added edge types, added properties, and the names of schemaless edge types the fork interned; merged onto primary's schema at session open time to produce the fork's merged `SchemaManager`. Empty by default; populated through `Session::fork_schema()` under strict-schema mode (or implicitly through `BranchedBackend` dynamic-branch materialization under schemaless mode).
 - **Registry entry** in `catalog/fork_registry.json`. A `BTreeMap<String, ForkInfo>` keyed by name, holding `(id, name, parent_fork_id, parent_snapshot_id, schema_version_at_creation, datasets: BTreeMap<dataset → branch>, status, ttl_expires_at)`.
@@ -9603,10 +11144,21 @@ Both create and drop run as durable two-phase commits so a crash anywhere in the
 
 1. Capture parent state: snapshot id at fork-point, schema version at fork-point. Per-fork `IdAllocator` is bootstrapped from primary's HWM.
 2. `ForkRegistryHandle::begin_create(info)` writes the entry to `catalog/fork_registry.json` with `status: Pending`.
-3. For every Lance dataset that exists on disk at fork-point — `vertices`, `edges`, every `vertices_{label}`, every `deltas_{type}_{fwd,bwd}` and `adjacency_{type}_{fwd,bwd}` — call `lance_branch::create_branch(uri, fork_branch_name, parent_v)`. For nested forks, route through `create_branch_from` against the parent fork's branch (see below).
+3. For every Lance dataset that exists on disk at fork-point — `vertices`, `edges`, every `vertices_{label}`, every `deltas_{type}_{fwd,bwd}` and `adjacency_{type}_{fwd,bwd}` — call `lance_branch::create_branch(uri, fork_branch_name, parent_v)`. For nested forks, route through `create_branch_from` against the parent fork's branch (see below). `create_branch` pins `parent_v` first (see *Pins*).
 4. `ForkRegistryHandle::finish_create(name, datasets)` flips status to `Active` and persists the dataset→branch map.
 
 If step 3 fails part-way, the registry entry stays in `Pending` and a best-effort `rollback_create` runs. On next process boot, `recover_forks` (`crates/uni-store/src/fork/recovery.rs`) walks all `Pending` entries and rolls them back idempotently.
+
+**Memory follows the store.** `begin_create`, `finish_create` and
+`register_dataset_branch` change a draft of the registry, write it, and only then
+replace the cached one, so an entry whose write failed is not listed and its name
+is free. `rollback_create`, `begin_drop` and `finish_drop` keep their effect in
+memory when the write fails: they only take away, and the next open completes
+them. When `finish_create` fails, the create rolls the entry back first and
+deletes the branches only if that succeeded, since the failed write may have
+reached the store. A branch left by a failed `register_dataset_branch` is deleted
+and created again by the fork's next write to that table
+(`BranchedBackend::ensure_branch_for_new`).
 
 **Capturing the fork point.** Steps 1–2 need the parent's VID/EID allocator
 high-water marks, its MVCC version HWM, and each dataset's Lance version.
@@ -9641,9 +11193,18 @@ through it fail. A simulation fork comes from a writable handle.
 
 1. Refuse if `holder_count > 0` (live forked sessions), `inflight_tx_count > 0` (open transactions), `list_children(id)` is non-empty (Phase 3 nested-fork guard; surfaces `ForkHasChildren`), or any tag is pinned on one of the fork's branches (surfaces `ForkTagged { name, tags }`: Lance refuses to delete a tagged branch even forced, so a drop that went ahead would tombstone the fork and then fail at step 3).
 2. `ForkRegistryHandle::begin_drop(name)` writes `catalog/fork_tombstones/{id}.json` and flips the registry entry to `Tombstoned`.
-3. Walk the dataset→branch map and call `lance_branch::delete_branch(uri, branch)` for each. If any delete fails, the drop returns `UniError::ForkLifecycle { stage: "delete_branch" }` and leaves the fork Tombstoned; recovery (`delete_all_branches` + `finish_drop` on the next open) completes it. Recovery calls `finish_drop` only when every branch delete succeeded: otherwise it leaves the fork Tombstoned (tombstone included, the only record of the branches), logs the tags pinning the branch that failed, and the next open retries.
+3. Call `lance_branch::delete_branch(uri, branch)`, which also removes the pin, for each branch of `recovery::branches_to_delete`: the dataset→branch map, and the branch the fork would have on every other table on disk, since a crash between making a branch and registering it leaves one the map lacks. If any delete fails, the drop returns `UniError::ForkLifecycle { stage: "delete_branch" }` and leaves the fork Tombstoned; recovery (`delete_all_branches` + `finish_drop` on the next open) completes it. Recovery calls `finish_drop` only when every branch delete succeeded: otherwise it leaves the fork Tombstoned (tombstone included, the only record of the branches), logs the tags pinning the branch that failed, and the next open retries.
 4. `ForkRegistryHandle::finish_drop(&info)` removes the registry entry, deletes the tombstone, deletes the schema overlay.
 5. If a crash occurs between steps 2 and 4, `recover_forks` walks all `Tombstoned` entries on next open and finishes the drop.
+
+**Pins: what a fork reads of main stays.** A branch is a shallow clone: its files on main are named by a `base_path`, the address main had when the branch was made. Lance's version cleanup keeps files a branch reads only if that text equals the address of the dataset being cleaned, and does not see a branch between its clone and its record. So every branch off main has a *pin*: a Lance tag on main, named `fork::pin_name(branch)` (the branch's name, cut where no tag can have it), at the version the branch starts from. Cleanup never deletes a tagged version.
+
+- `create_branch` makes the pin before the branch, and accepts one left at the same version by a crash; one at another version is `RefConflict`. `delete_branch` removes it after the branch, also when the branch is gone already. A nested fork's files on main are covered by its ancestor's pin.
+- `StorageBackend::hold_cleanup` stops the cleanup step of `optimize_table` while a fork is made: `create_fork_2pc` holds it from before the capture until the branches exist, `ensure_branch_for_new` from before it reads the version. A cleanup that began before spares the published version and later ones, so the captured one too.
+- `RefLocks`, a mutex per dataset address, covers listing and deleting refs, cleanup included. Lance lists refs and then reads each, so parallel drops failed on refs that went in between.
+- `recovery::pin_fork_points` runs at a writable open while `ForkRegistryFile::fork_points_pinned` is unset, before background compaction starts. It pins every branch of main, removes pins of forks that neither the registry nor a branch knows, keeps and logs branches that no registered fork owns, and logs those whose version is gone. It moves a pin of a fork's branch that stands at another version than the branch records: an older release made that branch again. A store without a registry file starts with the flag set. Releases before 7.0.0 drop the field when they write the registry, so the pass runs again after them.
+- `LanceDbBackend::prune_old_versions` skips a table, with a warning, while a branch has no pin (its own or its ancestor's) and a base path that is not the table's own address: the net under all of the above.
+- Failpoints: `fork::branch-after-pin`, `fork::branch-before-unpin`, `fork::pin-pass-after-pin`, `fork::pin-pass-before-mark`; tests in `crates/uni/tests/common/fork/fork_point_pins*.rs`.
 
 The recovery driver is idempotent — running it twice is a no-op the second time. Tests at `crates/uni-store/tests/common/fork_recovery/recovery_fork_create_fault.rs` and `crates/uni/tests/common/fork/fork_nested_recovery.rs` exercise both crash windows.
 
@@ -9698,6 +11259,20 @@ Phase 4a bolts a small operational layer onto the substrate so forks can be used
 **Budget.** `UniConfig::max_forks: Option<usize>` caps total fork count enforced at `ForkRegistryHandle::begin_create`. Counts include `Active + Pending + Tombstoned` — tombstoned forks still hold branch state on disk until recovery completes, so counting them prevents create/drop churn from slipping past the cap. Hitting the cap surfaces `UniError::ForkBudgetExceeded { current, max }` at the API layer.
 
 **Tags.** `Uni::tag_fork(name, tag)` first flushes the fork, so its L0 rows are in the tagged versions and a fork whose writes were only buffered has branched its datasets; a fork with no branched datasets even then fails with `ForkLifecycle { stage: "tag" }`. It then walks the fork's `(dataset → branch)` map and creates one Lance tag per dataset, named `fork_{fork_id}_{tag}_{dataset}`. Lance tags are dataset-wide, not per branch, so the fork id keeps two forks' tags of the same name apart, and every tag operation keeps only the tags whose `TagContents.branch` is one of the fork's branches (`ForkBranching::list_tags` returns it as `BranchTag::branch`). Tags written by earlier releases as `fork_{tag}_{dataset}` are still read, listed and untagged. Each tag pins the branch's version at that point — subsequent fork writes do not move the tag. Lance's compaction retention sweep preserves any version referenced by an active tag. A tag also pins its branch: Lance refuses to delete a branch a tag references, even with force, so `drop_fork` refuses a tagged fork up front with `ForkTagged` (see the drop steps). `Uni::untag_fork` is idempotent per-dataset (missing tags are no-ops). `Uni::list_fork_tags` deduplicates the user-visible tag names by stripping the namespace prefix.
+
+**Checking what a fork inherited.** Lance records the place of an inherited file as an absolute address: a base path in the branch's manifest. A store that was moved, copied with a file tool, or lost a file therefore breaks its forks and not its primary graph. `Uni::check_forks` (`uni fork check`, Python `check_forks`) runs `ForkBranching::inspect_branch` on every table of a fork. For the newest version of the branch it lists each folder the branch reads from once, looks for the data files, deletion files and indexes that live fragments need, and compares each base path with the table's directory: by device and inode (canonical path on Windows), by address on an object store. The result is a `ForkState` per table; a fork has the worst.
+
+| Base path | Files | Pin | State |
+|---|---|---|---|
+| Does not exist | - | - | `Moved` |
+| Another directory | any | - | `Copied` |
+| This table | missing | - | `Damaged` |
+| This table, other text | there | no | `AtRisk` |
+| This table | there | yes, or same text | `Sound` |
+
+No fork is refused up front. `BranchedBackend` passes the failure of every read of a branch, the errors of a stream's items included, through `BranchRead::explain`. If the error may mean a missing file, it inspects the table, and a finding replaces the error by `UniError::ForkDamaged`; without a finding the error stays. An open that fails does the same for the whole fork (`fork_check::explain_failed_open`). Reads of a copied store fail nowhere, so opening an existing fork again compares the base path of `vertices` and warns.
+
+**Indexes a nested fork inherited.** Releases before 5.0.0 recorded the immediate parent as the place of every inherited index, while its files stay where it was built. On a fork of a fork, text and vector search failed with "Not found". `UniInner::at_fork` runs `ForkBranching::repair_inherited_indexes` when a nested fork is opened again from a writable handle: an index whose folder is empty is looked for under the other base paths, and one commit per table corrects all entries. A failed listing is an error, never an empty folder. A failed repair is logged and the fork opens. A read-only handle corrects nothing.
 
 **Cancellation parent → child.** `Session::new_forked` stores `parent_token.child_token()` instead of a fresh `CancellationToken`. Cancelling a parent session fires every descendant's token; cancelling a child does not affect the parent. Sibling forks under the same parent are independent. This matches spec §4.6.
 
@@ -9826,7 +11401,9 @@ it the helper hashes a content scan of the label on primary instead.
 The index also holds flushed rows only, so the UIDs it does not resolve
 are looked up again by the same content scan, which reads primary's L0:
 otherwise a vertex primary committed after the fork point and has not
-flushed was promoted a second time.
+flushed was promoted a second time. On a store with rows of 6.x the scan
+reads the whole label, since such a row may be registered under a UID that
+also covered its nulls and the engine's columns.
 
 **Schema growth interaction.** Promote does *not* auto-declare
 labels or edge types. A target declared on primary is inserted as
@@ -9852,7 +11429,25 @@ interned (after each fork commit and after its WAL replay, through
 them with fresh ids, and WAL replay (`Writer::remap_replayed_edge_types`)
 re-derives each replayed `InsertEdge` / `DeleteEdge` type id from the
 record's `edge_type_name` (primary included; its open saves the catalog
-when replay interned a name). Schemaless edge types are also fork
+when replay interned a name). A schemaless name is *provisional* from
+the moment the per-row write path interns it until an edge of its type is
+committed: a transaction's commit publishes the types of the edges it merges
+(`Writer::commit_transaction_l0_sequenced`, after the merge and outside the
+buffer locks), a write outside a transaction publishes on landing in main L0
+(`write_edge_row`), and replay (`get_or_assign_committed_edge_type_id`) and
+`with_overlay` publish what they restore. A provisional name keeps its id in
+memory, so a concurrent transaction that resolved the same id commits under it,
+but it is not listed (`SchemalessEdgeTypeRegistry::names`,
+`SchemaManager::schemaless_edge_type_names`, and so not recorded in a fork's
+overlay) and not saved (the registry's `Serialize` writes published names and
+the id counter). A rolled-back transaction's names therefore never reach the
+catalog. They are not deleted on rollback: another open transaction may hold the
+id, and deleting the name would orphan its edges. Fork creation lists
+provisional names too (`all_names`) when it validates names and picks the
+datasets to branch, because a transaction on the parent may commit one after
+the fork point (#366 K1;
+`bugs::issue_366_catalog_draft::issue_366_catalog_rolled_back_schemaless_edge_type_not_persisted`,
+`..._shared_schemaless_edge_type_survives_other_tx_rollback`). Schemaless edge types are also fork
 candidate datasets (`fork_candidate_dataset_names`), so their
 `deltas_*` / `adjacency_*` tables are branched at the fork point like a
 declared type's. A reopened fork's writer resumes its version floor from
@@ -9913,6 +11508,33 @@ pins the supported shapes:
   real; the mechanism named was not. It is projection, not
   read-merge — and it was never fork-specific: primary wedged too,
   which is what #249 reported.
+- **Declaring, on primary, a label the fork wrote schemalessly**:
+  migrated when the fork is next opened. The fork's rows of a
+  schemaless label live only in its branch of the main vertex table.
+  Primary's declaration backfills primary's label table (#304) and adds
+  the label to the schema every fork merges on open, so a reopened fork
+  reads the label from its label table, where it has no rows: its label
+  table is unbranched and reads empty, and the fork's rows looked lost.
+  `UniInner::at_fork` therefore finds the labels created at or after the
+  fork's `created_at` whose label table the fork has no branch of
+  (`labels_awaiting_fork_backfill`) and, on a writable open, copies the
+  fork's rows into its own branch of each label table
+  (`migrate_post_fork_labels` → `Writer::backfill_declared_label`),
+  exactly as the declaration does on primary. The backfill is idempotent
+  and appends only to the fork's private branch tip
+  (`BranchedBackend::ensure_branch_for_new` starts it empty), so no
+  primary row written after the fork point leaks in. A label with a
+  branch was declared when the fork's rows were flushed, or was already
+  backfilled.
+
+  A read-only fork view writes nothing and cannot backfill, so
+  `read_post_fork_labels_schemaless` removes those labels (and their
+  properties, indexes and label constraints) from the view's own merged
+  schema, which is never saved: the view reads them as schemaless labels
+  are read, from the main table and L0 by label name, which is where the
+  fork's rows are. The next writable open migrates them. Pinned by
+  `fault_model::tests::pr_trace_fork_keeps_schemaless_rows_after_primary_declares_label`,
+  `..._read_only_reopen`, and `fork::fork_post_fork_declaration`.
 
 Tagged historical primary states (via `Uni::tag_fork`) are also
 unaffected by primary schema evolution — the tagged Lance commit
@@ -9939,7 +11561,7 @@ Carve-outs that have surfaced in user questions and are explicitly out of scope 
 
 # Part XVII: Plugin Framework
 
-Uni's extensibility is a single registry-backed plugin framework. Every extension — a scalar function, an aggregate, a Locy aggregate, a procedure, a storage backend, an index kind, a CRDT, a graph algorithm, a hook, a trigger, an auth provider — implements one of the surface traits in the foundation crate `uni-plugin`, is described by a `PluginManifest`, registers through a `PluginRegistrar`, and is resolved at call time from a shared `PluginRegistry`. The framework replaced roughly five separate ad-hoc registries (the old `CustomFunctionRegistry`, the closed `FoldAggKind` enum, the hardcoded procedure-dispatch match, the algorithm registry, and hardcoded index/storage dispatch) with one path. Built-in functionality is *dogfooded* through that same path: the built-in vector index is one `IndexKindProvider` among many, the Lance backend is one per-label `Storage` registration, and the Locy `MNOR`/`MPROD` aggregates are `LocyAggregate` registrations. If the framework cannot express a built-in, the framework is wrong and we fix the framework — that is the integrity invariant.
+Uni's extensibility is a single registry-backed plugin framework. Every extension — a scalar function, an aggregate, a Locy aggregate, a procedure, a per-label storage provider, a physical optimizer rule, a CRDT, a graph algorithm, a hook, a trigger, an auth provider — implements one of the surface traits in the foundation crate `uni-plugin`, is described by a `PluginManifest`, registers through a `PluginRegistrar`, and is resolved at call time from a shared `PluginRegistry`. The framework replaced roughly five separate ad-hoc registries (the old `CustomFunctionRegistry`, the closed `FoldAggKind` enum, the hardcoded procedure-dispatch match, the algorithm registry, and hardcoded index/storage dispatch) with one path. Built-in functionality goes through that same path: the five CRDTs are `CrdtKindProvider` registrations, the APOC procedures are procedure registrations, and the Locy `MNOR`/`MPROD` aggregates are `LocyAggregate` registrations, each installed through the same lifecycle (manifest checks, `init()`, atomic commit). The vector index and Lance storage are native, not registrations; index kinds, collations and logical types are refused at registration (see [Surface Traits Reference](#surface-traits-reference)). If the framework cannot express a built-in, the framework is wrong and we fix the framework — that is the integrity invariant.
 
 ```mermaid
 graph TB
@@ -9966,7 +11588,7 @@ graph TB
 
 ## What Is the Plugin Framework?
 
-The unit of extension is a **plugin**: a type implementing the `Plugin` trait (`crates/uni-plugin/src/plugin.rs`), which exposes a `manifest(&self) -> &PluginManifest` and a `register(&self, r: &mut PluginRegistrar) -> Result<(), PluginError>`. Inside `register`, the plugin calls one registrar method per extension it provides. The registrar validates each call against the plugin's *effective capabilities* and its qualified-name namespace, stages the registration, and — only if every call in the batch succeeds — atomically commits them to the registry via `commit_to_registry`. A capability mismatch fails the whole `register()` call; partial registration is never observable.
+The unit of extension is a **plugin**: a type implementing the `Plugin` trait (`crates/uni-plugin/src/plugin.rs`), which exposes a `manifest(&self) -> &PluginManifest` and a `register(&self, r: &mut PluginRegistrar) -> Result<(), PluginError>`. Inside `register`, the plugin calls one registrar method per extension it provides. The registrar validates each call against the plugin's *effective capabilities* and its qualified-name namespace, stages the registration, and — only if every call in the batch succeeds, the manifest agrees with what was staged, and the plugin's `init()` returns `Ok` — atomically commits them to the registry via `commit_to_registry`. A capability mismatch fails the whole `register()` call; partial registration is never observable. The full install order, refusal reasons and teardown contract are in [Plugin Lifecycle & Teardown](#plugin-lifecycle--teardown).
 
 Names are `QName { namespace: SmolStr, local: SmolStr }` (`crates/uni-plugin/src/qname.rs`) — reverse-DNS plugin id plus a local name, e.g. `ai.dragonscale.geo` × `haversine`. The registry is consulted by the executor, planner, and writer through point-lookups; there are zero hardcoded dispatch arms left (the mechanical invariant: `grep` for `enum FoldAggKind` or a `match name { "MIN" | "MAX" | ... }` in `crates/uni-query/src/query/df_graph/` returns nothing).
 
@@ -9989,8 +11611,24 @@ The foundation crate is `uni-plugin` (traits, manifest, capability, registry, re
 **Host-import surfaces** (gate which host services the plugin may call):
 `Network { allow }`, `Filesystem { read, write }`, `HostQuery { read_only, scopes }`, `Kms { key_ids }`, `Secret { ids }`, `Lock { granularity }` (where `LockGranularity ∈ {Nodes, Edges, Both, Global}`), `Config { keys }`, `PluginStorage`. `HostQuery` additionally gates the GraphCompute data-read `project` kernel (the CSR topology snapshot).
 
+**Allow-lists** (`crates/uni-plugin/src/allow.rs`, `url_pattern.rs`). The lists in these variants are `AllowList<P>`: either everything or a list of patterns, with an empty list meaning nothing. A caller asks `admits`/`is_everything`; no code path may read an empty list as unrestricted. `P` is `UrlPattern`, `PathPattern`, `ScopePattern` or `IdPattern`; parsing is fallible and happens at deserialization, so a bad pattern refuses the manifest. `Pattern::meet` must never admit what one input refuses (`tests/it/capability_grants.rs` checks it with generated patterns). `CapabilitySet::intersect(guest, host)` meets lists, takes the lower quota and keeps host-only quotas; `restrict` joins two host-side sets and keeps quotas of either.
+
+**Checked value = used value.** `CapabilitySet::permit_url` parses with the `url` crate (reqwest's parser) and returns a `PermittedUrl`, the only type `HttpEgress` accepts. Paths go through `uni_common::confined`: `resolve` (follows links, refuses dangling ones), the caller's allow-list check, then `read`/`write`, which walk from `/` with `openat` and `O_NOFOLLOW`. The Rhai file functions and sandboxed `COPY` use it.
+
+**Call-time capabilities of algorithms.** `PluginRegistrar::limit_call_capabilities` narrows what `algorithm()` stores in `AlgorithmEntry` to the loader's `declared ∩ host_grants`; every loader calls it before registering entries.
+
 **Resource quotas:**
-`MemoryBytes(u64)`, `TotalMemoryBytes(u64)`, `FuelPerCall(u64)`, `WallClockMillisPerCall(u64)`, `ConcurrentInstances(u32)`, `MaxResultRows(u64)`, and the GraphCompute-specific `GraphComputeWork(u64)` (native-work budget) and `GraphComputeArenaBytes(u64)` (per-session handle-memory arena) — both fail-closed.
+`MemoryBytes(u64)`, `TotalMemoryBytes(u64)`, `FuelPerCall(u64)`, `WallClockMillisPerCall(u64)`, `MaxOutputBytes(u64)`, `MaxCallDepth(u32)`, `ConcurrentInstances(u32)`, `MaxResultRows(u64)`, and the GraphCompute-specific `GraphComputeWork(u64)` (native-work budget) and `GraphComputeArenaBytes(u64)` (per-session handle-memory arena) — both fail-closed.
+
+**Guest limits** (`uni_plugin::limits`): one policy for every loader.
+
+- `GuestLimits::resolve(runtime, plugin, grants, declared, declared_caps)` turns the host's quotas and the manifest's numbers into the limits in force. The host's quota replaces the runtime's default (`GuestRuntime::defaults`); the manifest may lower it and is refused above it (`PluginRefusal::LimitAboveHost`). A limit the runtime cannot enforce (`GuestRuntime::enforces`) or a zero fails the load. `within_policy` first holds the grants to `UniConfig::plugin_limits`, as `UniConfig::plugin_runtime_limits` changes them for the runtime. A database-wide limit the runtime cannot enforce refuses the load until it is lifted there, and the message says how.
+- `GuestLimits::begin` opens a `GuestCall` around each piece of guest code, `uni_manifest()` and a Python module body included. It takes a place among `max_concurrent_calls`, waiting for one if it must, and captures the deadline and the statement's `StatementLimits`. `StopCheck::must_stop` answers for both.
+- Waiting for a place (`limits/places.rs`) is first come, first served, bounded by `call_timeout` and the statement. It must never hold up what a running call needs. A worker of a multi-threaded runtime moves its tasks on with `block_in_place`. A call inside another call of the plugin fails at once when no place is free, because the outer call holds one. `uni_common::open_calls` knows what a call is inside of: from the thread, or from the `StatementLimits`, which note the open calls when they are made and travel with the statement to every thread. They also note a single-threaded runtime the statement needs, on which a wait would block it. Do not hold the interpreter's lock, or any lock a guest may need, when calling `begin`.
+- Who asks: the Rhai progress callback every 64 operations; the wasmtime epoch callback; for Extism and Python, which offer no callback, the `uni_plugin::watchdog::Watchdog` thread, which cancels the Extism call or injects `KeyboardInterrupt`. One thread per runtime, started by the first call and asleep while no call is watched.
+- Extism runs a module's start function and initializer before it starts the clock, and `CancelHandle` does not reach them. Fuel would, but the counter is compiled into the whole module. So `uni_plugin_extism`'s `start` module turns that code into the exports `uni:start` and `uni:initialize`, and `lease` calls them on each new instance as part of the call; fuel is counted only when `fuel_per_call` is set. A module it cannot change (`hs_init` takes arguments) is metered. Whoever builds an instance outside of `lease` must call `start::run` first. `cargo bench -p uni-plugin-extism --bench call_metering` has the cost of the counter.
+- After the guest returns, `GuestCall::check` gives the statement's own `Timeout` or `Cancelled` first, then `PluginLimitExceeded`. The error travels as the cause of an `FnError`, so `UniError::recover` finds it. Keep the cause when mapping an `FnError`.
+- A new loader must open a `GuestCall` for everything it runs, and a new limit must be added to `PluginLimits`, `grant_limits`, `Quotas` and `enforces`; the first two are destructured, so they fail to compile until it is.
 
 The **effective** capability set is `declared ∩ granted`, computed by `CapabilitySet::intersect` (`capability.rs`): every declared capability whose *variant* matches a granted one is retained (`contains_variant`); where the same variant carries different attenuations on each side, both are kept and the runtime enforces each. Denial is not silent — a registrar call that needs a capability absent from the effective set fails with `PluginError::CapabilityRequired`, and the sandboxed loaders surface a `denied_capabilities` list in their load outcome.
 
@@ -10020,10 +11658,17 @@ let effective = declared.intersect(&granted);
 | `provides` | `ProvidedSurfaces` | declared surface inventory |
 | `docs`, `metadata` | `String`, `BTreeMap` | free-form |
 
-- **ABI range.** `AbiRange::parse` (`manifest.rs`) delegates to semver `VersionReq`, so `^1`, `^2`, `>=1, <99` all parse; `matches(host_major)` probes whether a host major satisfies the range. The framework keys multi-version linking off the *major* (see [§XVII.13](#hot-reload--multi-version-abi)).
+- **ABI range.** `AbiRange::parse` (`manifest.rs`) delegates to semver `VersionReq`, so `^1`, `^2`, `>=1, <99` all parse; `matches(host_major)` probes whether a host major satisfies the range. `add_plugin` refuses a range that matches none of `uni_plugin::HOST_ABI_MAJORS` (currently `[1]`) with `AbiUnsupported`.
+- **Scope.** `add_plugin` accepts only `Scope::Instance`; a `Session` manifest is refused (`ScopeUnsupported`). A Python plugin is loaded for one session with `Session::add_python_plugin`.
+- **Dependencies.** Every non-optional `depends_on` entry must already be installed at a version satisfying `version_req` (`DependencyMissing`). There is no batch install, so dependency cycles cannot form. The framework keys multi-version linking off the *major* (see [§XVII.13](#hot-reload--multi-version-abi)).
 - **Hash pinning.** `verify_hash_pin` (`crates/uni-plugin/src/verify.rs`) checks `manifest.hash == blake3(payload).to_hex()`. Unconditional, always available.
 - **Signed manifests.** `verify_signed_manifest` / `verify_ed25519` perform real Ed25519 verification (`ed25519_dalek`) against a `TrustRoot`. Signing is a security primitive, so `ed25519-dalek` is a **non-optional dependency** — verification is always compiled in (there is no `ed25519` feature flag to disable it), and a signed manifest covers the whole manifest.
-- **`ProvidedSurfaces`** enumerates what `register()` will populate (`scalar_fns`, `aggregate_fns`, `window_fns`, `procedures`, `locy_aggregates`, `locy_predicates`, `algorithms`, `storage_backends`, `index_kinds`, `crdt_kinds`, `logical_types` as name lists; `hooks` / `triggers` / `background_jobs` as bools) — used by the host to validate and route before registration runs.
+- **`ProvidedSurfaces`** enumerates what `register()` will populate (`scalar_fns`, `aggregate_fns`, `window_fns`, `procedures`, `locy_aggregates`, `locy_predicates`, `algorithms`, `storage_backends`, `index_kinds`, `crdt_kinds`, `logical_types` as name lists; `hooks` / `triggers` / `background_jobs` as bools).
+- **Manifest vs registrations** (checked at install for native plugins and built-ins, after `register()` stages and before `init()`; a violation is `ManifestMismatch`):
+  - `side_effects = ReadOnly` admits only Read-mode procedures whose own `side_effects` is read-only; `Writes` admits graph-writing procedures but not ones declaring external I/O; `ExternalIo` admits all.
+  - `determinism = Pure` admits only `Immutable` scalar / aggregate / window functions; `SessionScoped` admits `Immutable` and `Stable`; `Nondeterministic` admits all.
+  - A non-empty `provides` must list exactly what `register()` registers, per surface, by local name. Entries in `storage_backends`, `connectors`, `index_kinds` or `logical_types` are refused, since no plugin can register those. An empty `provides` is not checked.
+- **Procedure `side_effects`** (`ProcedureSignature::side_effects`). `ProcedureMode` decides whether a procedure gets a writer, so `PluginRegistrar::procedure` refuses `Read` mode with `SideEffects::Writes` (`PluginError::ProcedureSignatureInvalid`); `Write`/`Schema`/`Dbms` imply writes whatever `side_effects` says. `ExternalIo` is the one fact beyond the mode: `refuse_undeferrable_procedures` (`crates/uni/src/api/impl_locy.rs`) refuses a Cypher command calling such a procedure (`uni_query::called_procedures`, any depth; `plugins::registered_procedure_side_effects`) in an `ASSUME` body and in a session-level Locy program, beside the `Schema`/`Dbms` refusal there: both contexts discard or defer what commands do, and an external effect is immediate. `apoc.create.uuid*` are `ReadOnly` (nondeterministic, not external I/O).
 
 ## Five Loaders — the Loader Matrix
 
@@ -10034,14 +11679,14 @@ All five loaders converge on `PluginRegistrar`; the execution layer is loader-ag
 | Crate | `uni-plugin-builtin` / `-apoc-core` | `uni-plugin-wasm` | `uni-plugin-extism` | `uni-plugin-rhai` | `uni-plugin-pyo3` |
 | Sandbox | none (trusted) | wasmtime + WIT | extism host-fn ABI | Rhai engine | none (trusted) |
 | Boundary | native trait | WIT bindings (Arrow IPC) | Arrow IPC / JSON over linear memory | `rhai::Engine` | PyCapsule (Arrow C Data Interface) |
-| Surfaces shipped | **all 22** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** |
+| Surfaces shipped | every accepted surface | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** | scalar / aggregate / procedure / **algorithm** |
 | Vectorized scalars | n/a | row/IPC-batch | row/IPC-batch | row | **yes** (`vectorized=True`) |
 | Cap. gating | compile-time | structural (linker omits imports) | runtime (host-fn filter) | runtime (engine factory) | manifest + runtime |
 | Parity tier | reference | byte-identical | byte-identical | ≤ 4 ULP | ≤ 4 ULP |
-| Reload | full | epoch-fenced | epoch-fenced | full | session-scope unregister |
+| Reload | full (`Uni::reload`) | remove + reload artifact | remove + reload artifact | remove + reload artifact | remove + reload artifact; session-scope unregister |
 | Parity test | (reference) | `loaders/m6_cross_abi_parity.rs` | (same) | `loaders/m7_rhai_cross_loader_parity.rs` | `loaders/m8_pyo3_cross_loader_parity.rs` |
 
-> **Note:** Only the Rust path can author all 22 extension surfaces. As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 only; CM/Extism are IPC-batch, Rhai is row-mode.
+> **Note:** Only the Rust path can author the in-process extension surfaces (three of the 22 — index kind, collation, logical type — are refused at registration for every loader). As of 3.0.0 the four non-Rust loaders author **scalar, aggregate, procedure, and graph algorithms** — the WASM Component Model now defines *four* WIT worlds (`scalar-plugin`, `aggregate-plugin`, `procedure-plugin`, and `algorithm-plugin` in `crates/uni-plugin-wasm/wit/world.wit`, the last importing both the `host-graph` interface and the typed `host-arena` interface); Extism, Rhai, and PyO3 carry the matching GraphCompute host surface (`graph_compute` + `adapter_algorithm`). Guest graph algorithms drive the coarse GraphCompute kernels over opaque handles, and may grow their own mutable structure through the `graph-arena@1` kernels (see [§GraphCompute — Guest-Authorable Graph Algorithms](#graphcompute--guest-authorable-graph-algorithms)). The remaining surfaces are compile-time-Rust-only. Vectorized scalar evaluation is implemented for PyO3 and for Rhai scalars declared `vectorized` (Rhai's default is row mode); CM/Extism are IPC-batch.
 
 ## Loading a Plugin (Host API)
 
@@ -10060,6 +11705,8 @@ uni.load_wasm_extism(&ExtismLoader::new(),  &bytes, &host_grants, &registrar_cap
 uni.load_rhai_plugin(&RhaiLoader::new(),    script,  &registrar_caps)?;
 uni.load_python_plugin(py, &loader,         module_src, module_name, &registrar_caps)?;
 ```
+
+Every `load_*` call creates a registry entry under the manifest's id, so `Uni::plugins()` / `Uni::plugin(id)` list guest plugins and `Uni::remove_plugin` unloads them; loading an id already installed is refused (`AlreadyInstalled`). Guests export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a native object (`GuestReload`): remove it and load the new artifact.
 
 > **Note:** There is no single shared `LoadOutcome` type — each loader crate defines its own with the same conceptual fields. `add_plugin` returns `Result<()>` (the typed plugin self-reports through its manifest). The `load_*` methods are gated behind the `wasm-plugins`, `extism-plugins`, `rhai-plugins`, and `pyo3-plugins` features respectively.
 
@@ -10089,6 +11736,13 @@ class WeightedMean: ...
 def expand(...): ...
 # Session-scoped equivalents exist on `session` (@session.scalar_fn / aggregate_fn /
 # procedure), and shadow the global registry for the session's lifetime.
+
+# Registry entries and removal (AsyncUni: await db.plugins() / await db.remove_plugin(id)):
+db.plugins()                    # [(plugin_id, generation, state)], state lowercase, e.g. "active"
+db.remove_plugin("ai.example.geo")
+# Refusals raise UniPluginError(UniError) with .plugin and .reason (snake_case tag);
+# subclasses: UniPluginInitError, UniPluginInUseError, UniPluginDependencyError, UniPluginAbiError.
+# A call over a limit raises UniPluginLimitError (a UniError) with .plugin and .limit.
 ```
 
 ### CLI
@@ -10110,44 +11764,58 @@ Cross-loader byte-parity is a real test: `crates/uni/tests/common/loaders/m6_cro
 
 ## Surface Traits Reference
 
-Every surface trait lives in `crates/uni-plugin/src/traits/`, is `Send + Sync + 'static`, and speaks Arrow at the boundary. The registrable provider traits, with their real names (several differ from older docs — `LogicalTypeProvider` not "TypePlugin", `CollationProvider` not "Collation", `OptimizerRuleProvider` for planner extension). **3.0.0 removed four registrable-but-never-dispatched traits** — `PregelProgramProvider`, `OperatorProvider`, the plugin-level `StorageBackend` (the per-label `Storage` surface is retained), and `Connector` (its `AuthProvider` / `AuthzPolicy` siblings are retained) — see [§What's Not in the Plugin Framework](#whats-not-in-the-plugin-framework-current-scope):
+Every surface trait lives in `crates/uni-plugin/src/traits/`, is `Send + Sync + 'static`, and speaks Arrow at the boundary. The registrable provider traits, with their real names (several differ from older docs — `LogicalTypeProvider` not "TypePlugin", `CollationProvider` not "Collation", `OptimizerRuleProvider` for planner extension). Three of them — `IndexKindProvider`, `CollationProvider`, `LogicalTypeProvider` — are refused at registration: `PluginRegistrar::index_kind`, `::collation` and `::logical_type` always fail with `SurfaceUnsupported` (after the capability check), because no DDL, comparison, sort, cast or schema path consults them. Their types, and the built-in collation, logical-type and exact-KNN implementations, stay exported for direct use; to serve a vector index through a plugin, register an `IndexHandle` with `PluginRegistry::register_index_handle`. **3.0.0 removed four registrable-but-never-dispatched traits** — `PregelProgramProvider`, `OperatorProvider`, the plugin-level `StorageBackend` (the per-label `Storage` surface is retained), and `Connector` (its `AuthProvider` / `AuthzPolicy` siblings are retained) — see [§What's Not in the Plugin Framework](#whats-not-in-the-plugin-framework-current-scope):
 
 | Surface | Trait (file) | Key method(s) | Built-in impls shipped |
 |---|---|---|---|
 | Scalar fn | `ScalarPluginFn` (scalar.rs) | `signature`, `invoke` | APOC-core + examples |
-| Aggregate | `AggregatePluginFn` + `PluginAccumulator` (aggregate.rs) | `create_accumulator`; `update_batch`/`merge_batch`/`evaluate` | — |
+| Aggregate | `AggregatePluginFn` + `PluginAccumulator` (aggregate.rs) | `create_accumulator`; `update_rows` (host entry; default forwards to `update_batch`, refuses a column-less batch)/`merge_batch`/`evaluate`. A zero-argument aggregate is called by DataFusion with one row-marker literal (`PluginAggregateUdaf::call_args`), dropped before `update_rows(&[], rows)`; arguments to it are refused at planning | — |
 | Window fn | `WindowPluginFn` (window.rs) | `evaluate` | — |
 | Procedure | `ProcedurePlugin` + `ProcedureHost` (procedure.rs) | `signature`, `invoke` | 38 APOC + schema/algo/search |
 | Locy aggregate | `LocyAggregate` + `LocyAggState` (locy.rs) | `semilattice`, `create`, `ingest_indices`, `finalize` | **10** (MIN/MAX/SUM/MSUM/COUNT/COUNTALL/AVG/COLLECT/MNOR/MPROD) |
 | Locy predicate | `LocyPredicate` (locy.rs) | `evaluate` (1:1 row filter) | — |
 | Locy generator | `LocyGenerator` (locy.rs) | `signature`, `generate` (1:N table-valued binding) | — |
-| Optimizer rule | `OptimizerRuleProvider` (operator.rs) | `rule` (logical), `physical_rule` | pushdown negotiation |
+| Optimizer rule | `OptimizerRuleProvider` (operator.rs) | `physical_rule`, `precedence`, `schema_check` (physical only; `rule` deprecated) | — (`PushdownNegotiationRule` is exported, not registered) |
 | Pushdown markers | `SupportsFilter/Projection/Limit/TopN/AggregatePushdown` (pushdown.rs) | negotiation | (5 markers) |
-| Index kind | `IndexKindProvider` + `IndexBuild`/`IndexHandle` (index.rs) | `kind`, `build`, `open` | vector index |
-| Storage | `Storage` (storage.rs) | per-label async read / write | — (Lance is the built-in storage engine, not a registered `Storage` plugin) |
+| Index kind | `IndexKindProvider` + `IndexBuild`/`IndexHandle` (index.rs) | `kind`, `build`, `open` | — (refused at registration) |
+| Storage | `Storage` (storage.rs) | per-label async read (writes to the label are refused) | — (Lance is the built-in storage engine, not a registered `Storage` plugin) |
 | Algorithm | `AlgorithmProvider` + `AlgorithmHost` (algorithm.rs) | `signature`, `run(AlgorithmContext)` | 37 native + 6 provider-authored built-ins + guest-authored |
 | GraphCompute / GraphView | `AlgorithmProvider` + `AlgorithmHost::project → GraphView` (algorithm.rs) | typed `AlgorithmSignature { args, slices }`; `AlgoSession` kernels over handles | `uni.algo.gcpagerank` / `gcwalks` / `gcoverlap` |
 | CRDT | `CrdtKindProvider` + `CrdtState` (crdt.rs) | `kind`, `empty`, `from_persisted` | 5 (LWW/OR-Set/G-Counter/MV-Register/RGA) |
-| Hook | `SessionHook` (hook.rs) | `on_parse`/`on_analyze`/`on_plan`/`on_execute_start` | phased + legacy bridge |
+| Hook | `SessionHook` (hook.rs) | `on_parse`/`on_execute_start`/`on_abort` (`on_analyze`/`on_plan` deprecated, never called) | phased + legacy bridge |
 | Trigger | `TriggerPlugin` (trigger.rs) | `subscription`, `fire`, `on_deferred` | — |
 | Background job | `BackgroundJobProvider` + `JobHost` (background.rs) | `definition`, `execute` | ttl_sweep / compaction / statistics_refresh |
-| Logical type | `LogicalTypeProvider` (types.rs) | `name`, `arrow_type`, `from_literal` | 5 (uri / geo.point / email / ipv4 / ipv6) |
-| Collation | `CollationProvider` (collation.rs) | `name`, `compare`, `normalize` | 5 (ascii ×2, unicode ×2, natural) |
+| Logical type | `LogicalTypeProvider` (types.rs) | `name`, `arrow_type`, `from_literal` | — (refused at registration) |
+| Collation | `CollationProvider` (collation.rs) | `name`, `compare`, `normalize` | — (refused at registration) |
 | Auth | `AuthProvider` (connector.rs) | `authenticate` | — |
 | Authz | `AuthzPolicy` (connector.rs) | `check` | — |
 | CDC output | `CdcOutputProvider` + `CdcStream` (cdc.rs) | `name`, `start` (+ `resumes_from_checkpoint`, default `true`) | — (opt-in `memory`, not persisted, via `MemoryCdcPlugin`) |
 | Catalog | `CatalogProvider` + `CatalogTable` (catalog.rs) | `list_labels`, `resolve_label` | — |
 | Replacement scan | `ReplacementScanProvider` (catalog.rs) | — | — |
 
+**A name is the graph's or a plugin's, never both.** Reads of a label or edge type the schema does not declare go to the catalog that resolves it, or (labels, with the session's setting on) to a replacement scan's table, so a row stored under such a name would never be read. One function refuses the write, `uni_common::core::name_claims::refuse_claimed`, through the `NameClaims` trait `PluginRegistry` implements; a declared name passes without a question. It asks the providers, not the virtual ids earlier reads allocated, so the answer does not depend on who read first, and it asks replacement scans whatever `set_replacement_scans` is. The planner calls it for the names of `CREATE`, `MERGE` and `SET` (with `FOREACH` and `CALL` bodies, and the statements Locy `DERIVE` builds); `SchemaManager::refuse_claimed` serves what is not planned: `SchemaManager::transact` (all DDL) before storage is widened, the fork schema builder, constraint declarations before their row check, bulk inserts, the bulk writer, `COPY FROM` and promote. A provider may be remote, so it is asked once per name and statement: `PlannerEnv::free_names` keeps what was found free, shared by the environments of all subqueries and by the statements of one Locy program or replay. The other direction is `PluginRegistry::watch_schema`: a catalog that resolves a name primary or an open fork declares is refused at registration (`PluginError::NameDeclared`). A replacement scan is not, since it is a fallback and declared names win. Plans, cached or prepared, and the compiled form of prepared Locy programs are reused only under the same `PlanVersion`: the schema version with the `PluginRegistry::revision` of the database's registry and of the session's, which every registration and removal changes and no two registries that hold anything share (sessions share the plan cache of their transactions).
+
+**Aggregate-ness is resolved per statement.** Whether a Cypher call `ns.f(x)` is an aggregate is decided by resolving it in the statement's plugin registries, the session's then the instance's (`uni_query::find_plugin_aggregate` / `is_plugin_aggregate`, the lookup the physical planner also uses to build the `PluginAggregateUdaf`). `uni_cypher::ast::Expr::is_aggregate` takes that answer from its caller as a closure; built-in aggregates come from `uni_cypher::is_builtin_aggregate_name`. The planner's free functions read it from the task-local scope, and every planning entry point (`QueryPlanner::plan_with_typed_scope`, `plan_pattern_scoped`, `plan_pattern_from_anchor`, `plan_where_clause`, the decorrelation pre-pass) installs the instance registry with `with_planning_instance` when the entry point did not. The Locy compiler takes it as an `AggregateOracle` (`PluginContext::is_plugin_aggregate`). There used to be a process-wide name set (`uni_cypher::plugin_aggregates`) that install paths filled: an aggregate committed straight through a `PluginRegistrar` onto `session.plugin_registry()` was never published and planned as an unknown function, and a name one database or session published routed as an aggregate in every other, so a scalar of that name there failed as "Unsupported aggregate function" (`accepted_inputs::aggregate_routing_scope`).
+
+**Trigger predicates are compiled where the trigger is installed.** `uni_plugin_host::triggers::check_predicate` compiles a `predicate_source` as the commit path's `TriggerRouter` does: Cypher UDFs plus the registry's plugin scalars, and a placeholder no UDF claims refused as `SyntaxError: UnknownFunction` (it used to be left in place and fail only when an event reached it). `PluginRegistrar::staged_triggers` exposes a registration's triggers; `with_loading_registrar`, `add_plugin` and `reload` check them right after the commit (so a predicate may call a scalar the same plugin registers) and take the plugin back out on failure, with `PluginRefused` (`PluginRefusal::TriggerPredicate`). `uni.plugin.declareTrigger` calls `TriggerBodySynthesizer::check` before installing or persisting; a restart's replay does not (plugins added after open are not registered yet), and the router compiles every predicate again at commit (`triggers::trigger_declared`). The compile registers the database's `db.functions()` custom functions before the plugin scalars, the order a query's session registers them, so a predicate may call any function a query may: `TriggerRouter::from_registry_with_queue` and `check_predicate` take the `CustomFunctionRegistry`, and `CypherTriggerSynthesizer::with_custom_functions` hands the host's to the declaration check (`UniInner::custom_functions`, created before the built-in plugins are registered so both share it).
+
+**One value-conversion contract at every plugin boundary** (`crates/uni-plugin/src/convert.rs`). Every value crossing into or out of a plugin or user function goes through `uni_plugin::convert`, whatever the surface and the loader. `conversion(declared, actual)` classifies a pair of Arrow types: `Identity`; `Widen` (a cast every value survives: an integer to a wider integer of compatible sign, an integer of at most 53 bits to `Float64` (24 to `Float32`), `Float16`/`Float32` to `Float64`, any string type to another, any binary type to another, a NULL column); `Checked` (any other numeric pair: cast with `safe: false`, cast back and compared, the first value that does not survive is a `TypeError`); `Decode` (the `CypherValue` transport `LargeBinary`, decoded per value and converted the same way); `Refused`. A column of only NULLs converts to a NULL column of the declared type. Errors name the callee (`Callee`: plugin function, declared function, plugin aggregate, declared aggregate, plugin window function, procedure, Locy predicate, Locy generator) and the slot (`Slot`: argument n, named argument, the result, output `x`): `TypeError: InvalidArgumentValue` / `InvalidReturnValue` for a value the declared type cannot represent exactly, `InvalidArgumentType` / `InvalidReturnType` for a type that never converts, and `SyntaxError: InvalidArgumentType` from `check_arg_types` when argument types are known at planning. `CypherValue`, `Vector` and undeclared slots pass through. The engine reads its own `Binary` columns as CRDTs and its `UInt64` columns as ids, while a plugin means bytes and a number (`CellType::plugin`), so an output of either type, or of a list or struct holding one, is carried as a `LargeBinary` column of encoded values: `convert::engine_type` gives the planned type and `convert::engine_column` the column, for scalar, aggregate and window results, FOLD aggregates, generator outputs and procedure yields (identity yields keep their `UInt64`). An unsigned number past `i64::MAX`, also inside a list or struct, is refused with `TypeError: InvalidReturnValue`, never turned into a float. The boundaries: plugin scalars (`PluginScalarUdf`: `return_type` checks argument types, `invoke_with_args` converts arguments and the result; `invoke_plugin_scalar_row` the same for the row evaluator, standalone `CALL` arguments and Locy), plugin aggregates (`PluginAggregateUdaf::return_type` checks, the accumulator adapter converts `update_batch` arguments and the `evaluate` result), window functions (`PluginWindowUdwf::field` checks, `evaluate_all` converts arguments and the result), Locy predicates (`PluginPredicateUdf` and `locy_eval::invoke_locy_predicate`), Locy generators (`plan_locy_generate` refuses a never-converting argument type, `LocyGenerateExec` converts arguments and outputs where it used a truncating `arrow::compute::cast`), Locy FOLD finalized values (`locy_fold::compute_fold_aggregate`, into `output_type_for_input`), procedures (`procedure_call::procedure_args_to_columnar`, shared by the vectorized and the row engine, converts each argument declared `Primitive(T)` from its Cypher value with `value_to_declared`; `QueryPlanner::check_procedure_argument_literals` refuses a literal of a never-converting type at planning; `convert_procedure_batch` converts every yield column the signature declares, on both engines; `build_typed_column` builds the built-in procedures' numeric and boolean columns under the contract, where a mismatched value used to become NULL), functions and aggregates declared from Cypher (`DeclaredScalarFn` and `DeclaredAggregateFn` convert each body value with `value_to_declared`: an `int` result of `5 / 2.0` used to be truncated to 2, a `string` result stringified, a boolean read as 0 or 1), the Rhai aggregate and procedure result builders and the Python result builders (`py_to_declared`), which truncated, NULLed or rounded, and the `db.functions()` adapter (`ValueRowFn`), which read an argument of any other Arrow type as its display text and now reads it as the value it holds. Before this, only plugin-scalar arguments were converted (W15); procedure arguments reached the plugin unconverted (`CALL p(2)` on a `Float64` argument failed "got Int64"). Declarations that claimed a type they did not hold now declare `CypherValue`: `uni.plugin.declareFunction` / `declareAggregate` arguments, the algorithm adapters' list, map, node, relationship, path and untyped arguments (`algo::algo_arg_type`), `uni.create.vNode` / `vEdge` and `uni.graph.project` value arguments, and `uni.number.toString`'s `value` (formatted exactly as an integer or a float). Pinned by `accepted_inputs::plugin_boundary_conversion` and `accepted_inputs::plugin_scalar_argument_widening`.
+
+**Optimizer rules are physical only.** uni lowers Cypher and Locy into its own logical plan and hand-builds the DataFusion physical `ExecutionPlan` tree in `HybridPhysicalPlanner` (`crates/uni-query/src/query/df_planner.rs`); no DataFusion logical or physical optimizer pass (`create_physical_plan`, `SessionState::optimize`) ever runs. So `PluginRegistrar::optimizer_rule` refuses a provider whose `phase()` is `Logical` or `Both`, or a `Physical` provider whose `physical_rule()` is `None`, with `PluginError::SurfaceUnsupported` (surfaced as `PluginRefused` / `SurfaceUnsupported`). Registered physical rules run in `HybridPhysicalPlanner::finish_physical` on every finished physical plan — the statement plan and every execution-time sub-plan (correlated subquery bodies, Locy clause bodies), PROFILE's plan, and EXPLAIN's: EXPLAIN builds the physical plan to refuse what running would refuse (`Executor::check_plan`), so the rules run there too (a rule that breaks the schema fails EXPLAIN as it fails the query), then drops it and renders the logical plan, which no rule changes — in ascending `precedence()` (registration order among equals), **before** deadline guards (`deadline_guard::insert_deadline_guards`) and fetch pushdown (`df_graph::fetch_pushdown`), so both see the operators a rule inserts. A rule may not change the plan's column names or types; when its `schema_check()` is `true` it may not change the schema at all; a violation fails the query with an error naming the rule. An operator a rule inserts that is not metered shows as unmeasured (`None`) in PROFILE. The built-in pushdown-negotiation rule is not registered; `PushdownNegotiationRule` / `PushdownAwareTable` stay exported for use in an embedder's own DataFusion `SessionContext`.
+
+**Hooks.** `SessionHook::on_execute_start` runs once per statement, after parse and logical planning and right before execution — Cypher through a session, transaction or prepared statement, plan-cache hits, cursors and PROFILE; once per Locy program; not for EXPLAIN, and not when parse or planning fails. `HookOutcome::Reject` stops the statement with `UniError::HookRejected`. `on_abort` runs once when a transaction ends without committing, with `ctx.reason` = `"rollback"`, `"dropped without commit"` or `"commit failed: <error>"`. `on_analyze` and `on_plan` are deprecated and never called (their contexts carry only the session id).
+
+**Label storage.** Reads of a label registered through `PluginRegistrar::label_storage` come from the plugin. Writes to such a label (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, and bulk `insert_vertices`) are refused with `UniError::InvalidArgument` naming the label, because a row written to native storage would never be read back once flushed; write through the plugin's own store.
+
 **CDC checkpoints** (`crates/uni-plugin-host/src/cdc_runtime.rs`). After a stream accepts a commit, the driver task queues the stream's `checkpoint()` LSN with a per-runtime writer task, which persists `<data_path>/_system/cdc_checkpoints.json` on the blocking pool — never inline on the executor, where its two `fsync`s once stalled whole `current_thread` runtimes for the duration of a slow disk flush. The writer keeps only the latest LSN per provider and runs one write at a time, so a stale checkpoint never overwrites a newer one; the persisted LSN may lag (coalesced or failed writes ⇒ after a restart the provider is started from an LSN older than the last commit it received; the runtime itself never re-sends history, so only a provider that replays from `from_lsn` out of its own log sees those commits twice) but never runs ahead of a delivered commit, and shutdown waits for queued writes. Providers whose `resumes_from_checkpoint()` is `false` (they ignore `from_lsn`, like the built-in `memory` provider) are not persisted. **No CDC provider is registered by default.** The runtime starts a stream for every registered provider and the transaction commit path extracts per-row mutation events whenever any CDC output is registered (`transaction.rs`, `cdc_active`); the in-memory `memory` provider keeps every batch it receives until shutdown, so registering it by default made every database retain every commit (≈9.9 KB of RSS per small commit, measured over 20k commits). It is opt-in: `db.add_plugin(uni_plugin_builtin::extras::MemoryCdcPlugin::with_provider(p.clone()))`, then read `p.delivered()`.
 
 **Commit announcement order** (`crates/uni-store/src/runtime/publish_sequencer.rs`). The `CommitNotification` every watcher and the CDC runtime consume is sent after the writer's `flush_lock` is released, because building it awaits post-commit work. The order is fixed under the lock instead: `Writer::commit_transaction_l0_sequenced` returns the commit's own version (read from the main buffer under its write lock, right after the merge) and a `PublishTicket` issued by the writer's `PublishSequencer`, and `Transaction::commit` sends the notification through `ticket.publish(..)`. The sequencer releases announcements strictly in ticket order: one that is not yet due is buffered (nothing waits) and sent by whichever caller completes the gap; a ticket dropped unpublished (error, panic, cancellation after the commit point) releases its slot, announcing its *abandon announcement* (`PublishTicket::on_abandon`) in its place if one was set. `Transaction::commit` sets one through `commit_transaction_l0_sequenced`'s `on_abandon` argument, at the moment the ticket is issued (so it also covers the rest of the writer's call): a `CommitNotification` for the commit's version with `mutations_failed: true`, on which CDC halts (#233) and watchers still learn of the commit. Before this, a `commit()` future dropped at the post-commit `save_if_dirty().await` released the slot silently and CDC checkpointed past the commit (`triggers::bulk_events_delivery_resilience::transaction_abandoned_after_commit_point_halts_cdc_not_a_hole_resilience`, seam `commit::abandon-after-commit-point`). Internal commits that never announce (`commit_transaction_l0_with_lock_timeout`) pass `None` and still release silently. Before this, `Transaction::commit` re-read `current_version` after the lock was released and sent directly, so a commit landing in between lent its version to the earlier one and could be announced first: with commit A paused after its commit point (`commit::before-notify` failpoint) and B committed meanwhile, A returned version 3 = B's, and watch and CDC both saw `[3, 3]` (`triggers::commit_order_resilience`). `CdcBatch::lsn_end` therefore never decreases across deliveries. `Writer::sequence_announcement` takes a ticket and the current version under `flush_lock` for writes that become visible elsewhere (bulk loads).
 
-**Announcing commits recovered from the WAL** (`crates/uni/src/api/wal_recovery.rs`). A commit is durable at its WAL flush and announced after `flush_lock` is released, so a process can die with a durable commit nobody heard of: before this, `replay_wal` restored it into L0 with no `CommitNotification` and no trigger, and CDC, which persists only each provider's acknowledged LSN, never noticed the hole. Four pieces close it. (1) *The announced mark.* `PublishSequencer::issue_at(lsn)` tags a ticket with its commit's WAL LSN (`commit_transaction_l0_sequenced` passes `wal_lsn`); releasing the slot (published or dropped) raises an `AtomicU64` shared with the `WriteAheadLog` (`PublishSequencer::with_announced_mark(wal.announced_mark())`, wired in `Writer::new_with_config`), after the announcement runs. Every segment stamps the mark as of its write (`WalSegment::announced_through`), so the mark at open is `max(manifest wal_high_water_mark, every replayed segment's announced_through)`. The commit's own segment is written before it is announced, so the last commit before a close is recorded only by a later segment: `WriteAheadLog::seal` writes an empty segment carrying the mark (a no-op when no segment lags it), called from `Uni::shutdown_in_place` and from `Drop for UniInner` (on the IO runtime; skipped for temporary databases). (2) *Commit spans.* A declared trigger's after-commit action writes straight into main L0 and the WAL buffer, never announced as a commit, and those mutations ride in whatever segment flushes next. The commit path now collects its mutations and appends them with `WriteAheadLog::append_commit`, which records a `CommitSpan { start, len }` in the segment (`WalSegment::commits`; spans shift correctly when a failed flush restores its batch), so recovery announces exactly the commit's writes. (3) *The flush barrier.* A flush that moves an unannounced commit into L1 truncates its segment, after which nothing can announce it; and its pre-image is gone from the WAL-free state. `Writer::flush_l0_rotate`, the one place an L0 is captured for L1 (every caller holds `flush_lock`), first waits on `PublishSequencer::wait_released` for every issued ticket (bounded by `ANNOUNCEMENT_RELEASE_TIMEOUT` = 30 s, then the flush fails and the data stays durable in the WAL). Tickets are issued only under `flush_lock`, and holders release them without taking it, so the wait sees a fixed set. The commit's own post-commit auto-flush therefore moved out of `commit_transaction_l0_sequenced` into `Writer::flush_after_commit`, which `Transaction::commit` runs after its publish (and `commit_transaction_l0_with_lock_timeout` after dropping its ticket); otherwise it would wait for its own ticket. So every segment at or below the manifest's mark was announced. (4) *Replay that announces.* `wal_recovery::replay_wal` drives `Writer::begin_wal_replay` / `apply_replayed_mutations` / `finish_wal_replay` one segment at a time; for each span in a segment above the mark it replays the span into a scratch `L0Buffer`, builds its `MutationEvents` with `commit_events::extract` (the same probe and classification `Transaction::commit` uses, now shared) against main L0 plus L1 *before* applying it, takes a ticket with `Writer::sequence_recovered_commit(lsn)` (so a flush during the rest of the open waits for it), then applies it; `causal_version` / `version` are the L0 versions around the span. `wal_recovery::deliver_recovered_commits` publishes them (tx id `wal-recovery-<lsn>`, session `wal-recovery`) and dispatches after-phase triggers through the same write-enabled host as bulk loads, just before `deliver_recovered_loads` in `UniBuilder::build` and in `ForkBuilder::build` (`UniInner::at_fork` returns the fork's recovered commits). Consumers and limits are those of open-time bulk delivery; a read-only open replays without announcing. Delivery is at least once (a crash between an announcement and the next segment re-announces it). Pinned by `triggers::wal_recovery_announce_resilience` (crash at `commit::before-notify`; a flush started in that window; an update recovered as an update; no re-announcement after drop or shutdown).
+**Announcing commits recovered from the WAL** (`crates/uni/src/api/wal_recovery.rs`). A commit is durable at its WAL flush and announced after `flush_lock` is released, so a process can die with a durable commit nobody heard of: before this, `replay_wal` restored it into L0 with no `CommitNotification` and no trigger, and CDC, which persists only each provider's acknowledged LSN, never noticed the hole. Four pieces close it. (1) *The announced mark.* `PublishSequencer::issue_at(lsn)` tags a ticket with its commit's WAL LSN (`commit_transaction_l0_sequenced` passes `wal_lsn`); releasing the slot (published or dropped) raises an `AtomicU64` shared with the `WriteAheadLog` (`PublishSequencer::with_announced_mark(wal.announced_mark())`, wired in `Writer::new_with_config`), after the announcement runs. Every segment stamps the mark as of its write (`WalSegment::announced_through`), so the mark at open is `max(manifest wal_high_water_mark, every replayed segment's announced_through)`. The commit's own segment is written before it is announced, so the last commit before a close is recorded only by a later segment: `WriteAheadLog::seal` writes an empty segment carrying the mark (a no-op when no segment lags it), called from `Uni::shutdown_in_place` and from `Drop for UniInner` (on the IO runtime; skipped for temporary databases). (2) *Commit spans.* A declared trigger's after-commit action writes straight into main L0 and the WAL buffer, never announced as a commit, and those mutations ride in whatever segment flushes next. The commit path now collects its mutations and appends them with `WriteAheadLog::append_commit`, which records a `CommitSpan { start, len }` in the segment (`WalSegment::commits`; spans shift correctly when a failed flush restores its batch), so recovery announces exactly the commit's writes. (3) *The flush barrier.* A flush that moves an unannounced commit into L1 truncates its segment, after which nothing can announce it; and its pre-image is gone from the WAL-free state. `Writer::flush_l0_rotate`, the one place an L0 is captured for L1 (every caller holds `flush_lock`), first waits on `PublishSequencer::wait_released` for every issued ticket (bounded by `ANNOUNCEMENT_RELEASE_TIMEOUT` = 30 s, then the flush fails and the data stays durable in the WAL). Tickets are issued only under `flush_lock`, and holders release them without taking it, so the wait sees a fixed set. The commit's own post-commit auto-flush therefore moved out of `commit_transaction_l0_sequenced` into `Writer::flush_after_commit`, which `Transaction::commit` runs after its publish (and `commit_transaction_l0_with_lock_timeout` after dropping its ticket); otherwise it would wait for its own ticket. So every segment at or below the manifest's mark was announced. (4) *Replay that announces.* `wal_recovery::replay_wal` drives `Writer::begin_wal_replay` / `apply_replayed_mutations` / `finish_wal_replay` one segment at a time; for each span in a segment above the mark it replays the span into a scratch `L0Buffer`, builds its `MutationEvents` with `commit_events::extract` (the same probe and classification `Transaction::commit` uses, now shared) against main L0 plus L1 *before* applying it, takes a ticket with `Writer::sequence_recovered_commit(lsn)` (so a flush during the rest of the open waits for it), then applies it; `causal_version` / `version` are the L0 versions around the span. `wal_recovery::deliver_recovered_commits` publishes them (tx id `wal-recovery-<lsn>`, session `wal-recovery`) and dispatches after-phase triggers through the same write-enabled host as bulk loads, just before `deliver_recovered_loads` in `UniBuilder::build` and in `ForkBuilder::build` (`UniInner::at_fork` returns the fork's recovered commits). Consumers and limits are those of open-time bulk delivery; a read-only open replays without announcing. Delivery is at least once (a crash between an announcement and the next segment re-announces it). A pre-image that cannot be read fails the replay, and so the open. Pinned by `triggers::wal_recovery_announce_resilience` (crash at `commit::before-notify`; a flush started in that window; an update recovered as an update; no re-announcement after drop or shutdown). Both routers recovery builds (event extraction in `replay_wal`, dispatch in `deliver_recovered_commits`) use `TriggerRouter::for_recovered_commits`: a trigger whose predicate does not compile at open (it calls a `db.functions()` function or a plugin scalar registered only on the open handle) is left out and named with its compile error, instead of failing the router, which had dropped every trigger's fire for every recovered commit. Bulk loads use the same router once they are visible (`bulk_events::announce`), and a load recovered at open records its skips there too, as one commit. A live commit still fails when a predicate does not compile; a recovered one cannot, being durable. Each skipped trigger is logged at error level and recorded in `UniInner::recovery_trigger_skips` (`Uni::recovery_trigger_skips`, Python `recovery_trigger_skips()`) with the number of recovered commits it missed. `UniBuilder::function` registers a custom function before the open, so a predicate calling it compiles during recovery (`wal_recovery_announce_resilience::crash::a_trigger_calling_a_*`).
 
 **CDC capture decision** (`CommitNotification::cdc_active`). A commit extracts CDC rows only when a CDC output is registered as it decides (`Transaction::commit`'s `cdc_active`; a bulk load's mutation stream). The notification now records that decision. `CdcRuntime::deliver_commit` discovers new providers at each notification; on one with `cdc_active == false`, a provider discovered there starts *after* it (no delivery, no checkpoint), and a stream already running halts (its provider was not registered at the commit, so the rows are a hole in its feed). Before, the new provider was handed an empty batch with the commit's LSN range and checkpointed past rows it never received.
 
-**Bulk-load events** (`crates/uni-bulk/src/events.rs`, `crates/uni/src/api/bulk_events.rs`). A bulk load bypasses the transaction buffer, so the commit path's event extraction never saw it. `BulkBackend::events` (a `BulkEventSink`, `DbBulkEventSink` over a weak `UniInner`) closes that: after `show_load` in `BulkWriter::commit` (and in `Redrive::finish` for a load completed in the background) the writer hands a `VisibleLoad` to the sink, which takes a ticket via `sequence_announcement`, publishes one `CommitNotification` (`causal_version` = the load's `write_version`, `version` = the current version, `tx_id` = load id, `session_id` `"bulk-load"`), then reads the load back from the main vertex and edge tables filtered on `_version = write_version` (no other write uses a reserved bulk version) through `LoadEventReader`, at most `BULK_EVENT_CHUNK_ROWS` (4096) rows per chunk (the scan runs on the process-wide IO runtime through `ScanFeed`: Lance spawns a scan's fragment reads on the runtime polling it, so a scan polled after that runtime shuts down can fail or stall: Lance 11 panicked with `JoinError::Cancelled`, and Lance 13 can instead propagate a decoder task-cancellation error, pinned by `uni-store`'s `lance_scan_polled_after_its_runtime_is_dropped_fails_in_lance`; the delivery task runs on whatever runtime ran the load's `commit`), building `MutationEvents::creates` rows (`NODE_CREATE` per vertex label, `EDGE_CREATE` per edge; `props_json` decoded only when a predicate references properties). Each chunk goes to `TriggerRouter::dispatch_after` and, when a CDC output is registered, to a CDC *mutation stream*: `CdcRuntime::open_mutation_stream` registers a bounded (`MUTATION_STREAM_DEPTH` = 4) channel whose id rides on `CommitNotification::mutation_stream`; the driver, on reaching that notification, delivers each chunk as a `CdcBatch` with the load's LSN range and checkpoints once after the sender's `finish`. A stream that closes unfinished, or is missing, halts every stream (the gap stays visible). The runtime drops all pending receivers on `Lagged` and on stop, so a sender never waits on a stream nothing reads. Synchronous before-phase triggers cannot be honoured after the commit point: `BulkWriter::check_before_triggers` asks `TriggerRouter::synchronous_before_trigger_for` (event kind + label / edge type; predicates count as matching) before staging a label's or edge type's rows and again at the top of `commit` (then discarding the load), and refuses with `UniError::BulkLoadBlockedByTrigger` unless `skip_before_triggers(true)`. The sink is driven from a task of its own (`BulkWriter::publish_events` spawns `sink.publish` on a task tracked like the re-drive, and `commit` awaits a oneshot), so dropping `commit()` drops only the wait: before, a drop at `sequence_announcement` announced nothing (and leaked the mutation stream's receiver, which the sink opened first; it now takes the ticket before opening the stream), and a drop mid-stream left triggers short and halted every CDC stream (`triggers::bulk_events_delivery_resilience`). Only after-phase triggers that select a row of the load (`TriggerRouter::wants_after_event` for `NODE_CREATE` per label, `EDGE_CREATE` per edge type) cause the read-back; the built-in `_AuditMe` trigger used to cause it for every load. The delivery holds no strong `UniInner`: it subscribes to the view's shutdown signal before checking `ShutdownHandle::is_signalled`, and stops between chunks or while CDC back-pressures, returning `EventDelivery::Interrupted`; the dropped sender halts CDC (its checkpoint stays before the load), and the load's marker is kept -- `finalize` writes it `Committed` with `events_pending`, `Redrive::finish` leaves it `Active` -- so the next open delivers the load again. **Open-time delivery.** `finalize` promotes the marker to `Committed` only after the delivery, so a marker recovery finds `Active` (or `Committed` with `events_pending`) is a load whose events are not known delivered: `recover_interrupted_bulk_load` rewrites it `Committed` + `events_pending` (with `rows`, recorded at the commit point) and returns it as a `RecoveredLoad` (sorted by `write_version`; edge types from the marker's tables). `UniBuilder::build` hands them to `bulk_events::deliver_recovered_loads` after the `UniInner` exists, which announces each (tickets taken before `build` returns, so ahead of every user commit), finishes at once the markers of loads nothing consumes, and streams the rest on a tracked task, calling `finish_recovered_load_events` (receipt + delete, or just clearing `events_pending` when a read-only open left the endpoint check due) after each. `check_recovered_bulk_endpoints` leaves an `events_pending` marker for that call. A crash before it re-delivers at the next open: at least once. The consumers are those present during `build`: built-in triggers and declared triggers (reactivated by `register_builtin_plugins`, before recovery); `UniBuilder` has no plugin hook, so CDC outputs and plugin triggers, which register after `build` returns, never see an open-time delivery. A read-only open has no writer and delivers nothing; the markers wait. A marker of a release that did not record `version` cannot be read back and is not delivered. A fork's recovery runs in `UniInner::at_fork`, which returns its loads for `ForkBuilder::build` to deliver once the fork inner is shared. Forks have no CDC runtime (`UniInner::cdc_runtime` is `None` on derived inners), so a fork's load reaches triggers only.
+**Bulk-load events** (`crates/uni-bulk/src/events.rs`, `crates/uni/src/api/bulk_events.rs`). A bulk load bypasses the transaction buffer, so the commit path's event extraction never saw it. `BulkBackend::events` (a `BulkEventSink`, `DbBulkEventSink` over a weak `UniInner`) closes that: after `show_load` in `BulkWriter::commit` (and in `Redrive::finish` for a load completed in the background) the writer hands a `VisibleLoad` to the sink, which takes a ticket via `sequence_announcement`, publishes one `CommitNotification` (`causal_version` = the load's `write_version`, `version` = the current version, `tx_id` = load id, `session_id` `"bulk-load"`), then reads the load back from the main vertex and edge tables filtered on `_version = write_version` (no other write uses a reserved bulk version) through `LoadEventReader`, at most `BULK_EVENT_CHUNK_ROWS` (4096) rows per chunk (the scan runs on the process-wide IO runtime through `ScanFeed`: Lance spawns a scan's fragment reads on the runtime polling it, so a scan polled after that runtime shuts down can fail or stall: Lance 11 panicked with `JoinError::Cancelled`, and Lance 13 can instead propagate a decoder task-cancellation error, pinned by `uni-store`'s `lance_scan_polled_after_its_runtime_is_dropped_fails_in_lance`; the delivery task runs on whatever runtime ran the load's `commit`), building `MutationEvents::creates` rows (`NODE_CREATE` per vertex label, `EDGE_CREATE` per edge; `props_json` decoded only for rows a trigger takes, or for every row with a CDC output). Each chunk goes to `TriggerRouter::dispatch_after` and, when a CDC output is registered, to a CDC *mutation stream*: `CdcRuntime::open_mutation_stream` registers a bounded (`MUTATION_STREAM_DEPTH` = 4) channel whose id rides on `CommitNotification::mutation_stream`; the driver, on reaching that notification, delivers each chunk as a `CdcBatch` with the load's LSN range and checkpoints once after the sender's `finish`. A stream that closes unfinished, or is missing, halts every stream (the gap stays visible). The runtime drops all pending receivers on `Lagged` and on stop, so a sender never waits on a stream nothing reads. Synchronous before-phase triggers cannot be honoured after the commit point: `BulkWriter::check_before_triggers` asks `TriggerRouter::synchronous_before_trigger_for` (event kind + label / edge type; predicates count as matching) before staging a label's or edge type's rows and again at the top of `commit` (then discarding the load), and refuses with `UniError::BulkLoadBlockedByTrigger` unless `skip_before_triggers(true)`. The sink is driven from a task of its own (`BulkWriter::publish_events` spawns `sink.publish` on a task tracked like the re-drive, and `commit` awaits a oneshot), so dropping `commit()` drops only the wait: before, a drop at `sequence_announcement` announced nothing (and leaked the mutation stream's receiver, which the sink opened first; it now takes the ticket before opening the stream), and a drop mid-stream left triggers short and halted every CDC stream (`triggers::bulk_events_delivery_resilience`). Only after-phase triggers that select a row of the load (`TriggerRouter::wants_after_event` for `NODE_CREATE` per label, `EDGE_CREATE` per edge type) cause the read-back; the built-in `_AuditMe` trigger used to cause it for every load. The delivery holds no strong `UniInner`: it subscribes to the view's shutdown signal before checking `ShutdownHandle::is_signalled`, and stops between chunks or while CDC back-pressures, returning `EventDelivery::Interrupted`; the dropped sender halts CDC (its checkpoint stays before the load), and the load's marker is kept -- `finalize` writes it `Committed` with `events_pending`, `Redrive::finish` leaves it `Active` -- so the next open delivers the load again. **Open-time delivery.** `finalize` promotes the marker to `Committed` only after the delivery, so a marker recovery finds `Active` (or `Committed` with `events_pending`) is a load whose events are not known delivered: `recover_interrupted_bulk_load` rewrites it `Committed` + `events_pending` (with `rows`, recorded at the commit point) and returns it as a `RecoveredLoad` (sorted by `write_version`; edge types from the marker's tables). `UniBuilder::build` hands them to `bulk_events::deliver_recovered_loads` after the `UniInner` exists, which announces each (tickets taken before `build` returns, so ahead of every user commit), finishes at once the markers of loads nothing consumes, and streams the rest on a tracked task, calling `finish_recovered_load_events` (receipt + delete, or just clearing `events_pending` when a read-only open left the endpoint check due) after each. `check_recovered_bulk_endpoints` leaves an `events_pending` marker for that call. A crash before it re-delivers at the next open: at least once. The consumers are those present during `build`: built-in triggers and declared triggers (reactivated by `register_builtin_plugins`, before recovery); `UniBuilder` has no plugin hook, so CDC outputs and plugin triggers, which register after `build` returns, never see an open-time delivery. A read-only open has no writer and delivers nothing; the markers wait. A marker of a release that did not record `version` cannot be read back and is not delivered. A fork's recovery runs in `UniInner::at_fork`, which returns its loads for `ForkBuilder::build` to deliver once the fork inner is shared. Forks have no CDC runtime (`UniInner::cdc_runtime` is `None` on derived inners), so a fork's load reaches triggers only.
 
 The authoritative *surface count* is `SurfaceKind`'s **22 variants** (`crates/uni-plugin/src/surfaces/mod.rs`); the `Capability` enum gates them with **26 extension variants** (3.0.0 removed `Connector` and added `LocyGenerator` + `GraphCompute`).
 
@@ -10162,6 +11830,7 @@ The authoritative *surface count* is `SurfaceKind`'s **22 variants** (`crates/un
 A guest implements **`AlgorithmProvider`** (`crates/uni-plugin/src/traits/algorithm.rs`):
 
 - **`signature() -> &AlgorithmSignature`** — declares `output_fields` (Arrow), `docs`, typed positional `args: Vec<NamedArgType>` (arity- and type-checked, default-filled at call time via `coerce_config_json`), and required host kernel-slices. A guest loader's manifest `args` are now populated into this signature and genuinely validated — they were previously parsed then silently ignored, so a guest got no arity/type checking. The manifest arg-type vocabulary (shared by all loaders via `adapter_common::arrow_types::arg_type_from_token`) covers the primitives plus **`value`/`cypherValue`** (accepts a scalar *or* an array — a variable-length seed set) and **`list`/`array`** (array-shaped). A guest therefore declares one `value`-typed argument and passes a Cypher list as a single argument — `CALL myco.spread([1,2,3,4], {nodeLabels:['N'],edgeTypes:['E']})` — instead of generating the plugin per-arity and padding unused slots with a `-1` sentinel. The trailing projection-config object is an implicit optional final argument (`NamedArgType::projection_config`), so it never counts against the declared arity. Required host kernel-slices `slices: Vec<SliceReq>` (checked at registration via `check_slices`; the host implements **`graph-compute@1`** — the read-only kernels over a projection — and **`graph-arena@1`** — mutable session-local structure; `HOST_CAPABILITY_SLICES`). A guest declaring a slice the host lacks fails registration with a typed `0x86A` rather than trapping later on an unknown op.
+- **Output shape** (`graph_compute::output`, one rule for the four loaders). Yields that are all `string` make a record: the guest returns one row (a string, a map, or the same as JSON from WASM and Extism) and may not emit. Any other yields are per vertex and are emitted. A mix, a repeated yield or a `nodeId` that is not `int` is refused at load. A bad record is `0x869`; its bytes are charged to the session's arena, `0x864` past the cap.
 - **`run(ctx: AlgorithmContext) -> SendableRecordBatchStream`** — the control loop. `AlgorithmContext { config_json, host }` gives the parsed args and the `AlgorithmHost`.
 
 The guest builds a graph and drives kernels through an **`AlgoSession`** (the kernel session; `crates/uni-plugin-builtin/src/algorithms/graph_compute/session.rs`). JSON kernel requests are dispatched by `GraphComputeRegistry` (`KernelRequest` / `KernelResponse`), so the same coarse kernel catalog is reachable from any loader.
@@ -10188,9 +11857,10 @@ The read-only **`GraphView`** (topology accessors `vertex_count` / `edge_count` 
 ### Determinism, budgets & safety
 
 - **Deterministic** — deterministic CSR ordering and fixed-order reductions give bitwise-reproducible results across thread counts.
+- **Leased epochs** — the 16-bit epoch in a handle is an `EpochLease` owned by the session and returned when it ends. Leases go round, so an epoch is reused only after all others; `next_session_epoch` fails closed (0x86B) only with 65,535 sessions open at once.
 - **Fail-closed budgets** — a native-work budget (`Capability::GraphComputeWork`, tracked by `AlgoSession::work_spent_units` / `work_budget_units`, and readable by a guest through the zero-charge `work_budget` / `work_spent` / `work_remaining` kernels) and a per-session handle-memory budget (`Capability::GraphComputeArenaBytes`, `bytes_live` / `live_handles` — note this is the *value-arena byte cap*, distinct from the `HandleKind::Arena` graph arena, which is charged against it) are enforced and fail-closed. The work budget resolves through one helper, `WorkBudget::resolve`: an explicit `GraphComputeWork` grant is **authoritative and replaces** the size-derived default `min(10_000·(|V|+|E|+1), 1e9)` (which applies only when ungranted) — in either direction. A grant that authorizes more native work is a real authorization to review — not a clamp that can only lower the default.
 - **Non-convergence is a hard error** — `GraphComputeIncomplete` with distinct Exhausted / IterationLimit / Timeout reasons (never a silent partial).
-- **Bounded guest loops** — Rhai `catch_unwind`, a Python `KeyboardInterrupt` watchdog, and WASM/Extism epoch interruption stop a runaway guest.
+- **Bounded guest loops** — every loader runs its guest under `uni_plugin::limits`: the Rhai progress callback, the wasmtime epoch, and a watchdog for Extism and Python stop a runaway guest, at its own time limit and with its statement. `catch_unwind` isolates a panicking kernel.
 
 ### Capability gating
 
@@ -10200,6 +11870,7 @@ The read-only **`GraphView`** (topology accessors `vertex_count` / `edge_count` 
 
 The `GraphProjectionSpec` boundary is **fail-loud and L0-consistent**: a projection either returns the graph the guest asked for or errors — it never silently hands back a plausible-but-wrong one (the "no silent drop" discipline applied to the compute boundary).
 
+- **Strict projection keys.** `GraphProjectionSpec::from_config_object` (`crates/uni-plugin/src/traits/algorithm.rs`) reads the projection keys of the trailing config object through `uni_common::options::OptionMap` and returns `Result`: Native / Cypher / Named mode is chosen by the keys present, each mode reads only its own keys, values are typed (a single string still scopes as a one-element list, #233), and `edgeTypes` with `relationshipTypes` is refused. Keys outside `CONFIG_KEYS` are the algorithm's and are left to its signature. Every caller (`ProjectionPlan::take_from_args` for the four guest loaders, `scopes_from_config_object` per scope, `gcpagerank`) maps the refusal into an `FnError` whose text keeps the `InvalidOption:` tag, so the API reports `UniError::InvalidArgument`.
 - **Scoped-or-loud (⚠️ breaking).** A projection naming neither `nodeLabels` nor `edgeTypes` no longer silently pulls in *every* declared label/edge-type. It **fails loud unless the caller opts into the whole graph with `projectAll: true`**. This closes a silent-corruption default: an index-keyed kernel (`sample_edges`, anything keyed on CSR position) over an unscoped projection would shift edge indices as unrelated data — a coexisting MCTS `:MCTSNode` / `:PARENT` search tree, say — entered the CSR, yielding non-deterministic, un-oracle-able numbers with no error. **Migration:** name the labels/edge-types you want (recommended), or pass `{projectAll: true}`. First-party `uni.algo.gc*` providers set `projectAll` internally, preserving their whole-graph default; third-party guests must scope or opt in.
 - **Named emit mismatch.** `emit` rejects a bad column at the guest's `emit` call rather than letting the opaque Arrow "all columns must have the same length" detonate far downstream in the loader's batch assembly. Identity is checked first — a column whose `Origin` is not the primary projection is named as coming from a different projection — then length (`emit column length N != projected input node count M`). Identity subsumes most length faults now that every value is tagged, since a wrong-length column almost always also has a wrong origin.
 - **Index space is a value property, not a session property.** Tensors, vertex sets, edge sets, walk matrices and pair lists all carry the projection (or arena) their slots are keyed to, and every kernel that mixes two of them, or one of them with a graph, rejects a mismatch with `0x862`. The kernels that egress vertex ids (`emit`, `topk`, `arg_extreme`, `emit_walks`, `emit_pairs`) translate slots through the value's own projection, so a second bound graph cannot silently borrow the first one's vids. This is the invariant that makes more than one projection per session safe to expose.
@@ -10214,18 +11885,49 @@ Three GraphCompute `CALL` procedures dogfood the guest surface end-to-end: **`un
 
 ### Loader surfaces
 
-The WASM Component Model adds an **`algorithm-plugin`** WIT world importing **two** capability-gated interfaces: `host-graph` (`graph-call: func(req: string) -> result<string, fn-error>` — one generic entrypoint carrying the whole catalog as JSON) and `host-arena` (typed component functions carrying handles as `u64` and scalars directly). The typed interface exists because JSON costs ~2 µs per crossing against a batched kernel's microseconds of native work — a 32× tax at batch granularity — while a typed crossing costs ~134 ns. It is strictly **additive**: a guest built before it existed imports only `host-graph` and is unaffected, which is why the prebuilt component fixtures still instantiate unchanged. Extism, Rhai, and PyO3 each carry the matching `graph_compute` host surface + `adapter_algorithm`; Extism reaches the arena kernels through the JSON path (reachable, not yet typed). Design: `docs/proposals/graphcompute_plugin_api_2026-07-10.md` and `docs/proposals/guest_stateful_compute_2026-07-20.md`.
+The WASM Component Model adds an **`algorithm-plugin`** WIT world importing **two** capability-gated interfaces: `host-graph` (`graph-call: func(req: string) -> result<string, fn-error>` — one generic entrypoint carrying the whole catalog as JSON) and `host-arena` (typed component functions carrying handles as `u64` and scalars directly). The typed interface exists because JSON costs ~2 µs per crossing against a batched kernel's microseconds of native work — a 32× tax at batch granularity — while a typed crossing costs ~134 ns. It is strictly **additive**: a guest built before it existed imports only `host-graph` and is unaffected, which is why the prebuilt component fixtures still instantiate unchanged. Extism, Rhai, and PyO3 each carry the matching `graph_compute` host surface + `adapter_algorithm`; Extism reaches the arena kernels through the JSON path (reachable, not yet typed). A guest's failure leaves every `adapter_algorithm` as the `FnError` the loader's scalar and procedure adapters build, carried through the result stream as `DataFusionError::External(Box<FnError>)` (so it reads `plugin fn error (code=..)` like a procedure's): WASM through `adapter_common::guest_call_to_fn_err`, Extism through `adapter_common::call_export`, Rhai through `adapter_algorithm::guest_failure` (a thrown `#{code, message, retryable}` map; `graph_compute::rt` throws a kernel error as that map), PyO3 through its `guest_failure` (an exception's `code` / `retryable` attributes; `graph_compute::kernel_err` sets them on a kernel error). Codes `>= 0x100` pass through; anything else is `CODE_GUEST_FAILED` (Rhai's exhausted operations and WASM's fuel or time are `CODE_RESOURCE_LIMIT`). The `GraphComputeIncomplete` classification from host-side budget state runs first and is unchanged. Design: `docs/proposals/graphcompute_plugin_api_2026-07-10.md` and `docs/proposals/guest_stateful_compute_2026-07-20.md`.
 
 ## The PluginRegistry — Read Side
 
 `PluginRegistry` (`crates/uni-plugin/src/registry.rs`) backs all reads. It uses two storage strategies:
 
-- **Keyed point-lookups via `DashMap`** for surfaces addressed by name/key: `scalar_fn(&QName)`, `aggregate(&QName)`, `procedure(&QName)` / `procedure_with_arity(&QName, usize)` / `procedure_overloads(&QName)`, `locy_aggregate(&QName)`, `index_kind(&IndexKind)`, `storage_backend(&str)` (scheme), `crdt_kind(&CrdtKind)`.
-- **Append/list surfaces via `ArcSwap<Vec<…>>`** for collections consulted in bulk — truly wait-free reads: `triggers()`, `auth_providers()`, `authz_policies()`, hooks, connectors, optimizer rules, background jobs. A reader gets a consistent `Arc` snapshot; a reload swaps a new `Arc` in without blocking readers.
+- **Keyed point-lookups via `DashMap`** for surfaces addressed by name/key: `scalar_fn(&QName)`, `aggregate(&QName)`, `procedure(&QName)` / `procedure_with_arity(&QName, usize)` / `procedure_overloads(&QName)`, `locy_aggregate(&QName)`, `crdt_kind(&CrdtKind)`, `index_handle(&str)` (handles registered with `register_index_handle`). The `index_kind(&IndexKind)` and `storage_backend(&str)` lookups never return an entry, since nothing can register one.
+- **Append/list surfaces via `ArcSwap<Vec<…>>`** for collections consulted in bulk — truly wait-free reads: `triggers()`, `auth_providers()`, `authz_policies()`, hooks, physical optimizer rules, background jobs. A reader gets a consistent `Arc` snapshot; a reload swaps a new `Arc` in without blocking readers.
 
-`remove_plugin(&PluginId)` clears every registration a plugin owns across all surfaces (tracked per-plugin), the basis for hot-reload and unload.
+`PluginRegistry::remove_plugin(&PluginId)` clears every registration a plugin owns across all surfaces (tracked per-plugin), the basis for hot-reload and unload. The host-level `Uni::remove_plugin` / `Uni::reload` add the lifecycle checks around it (below).
+
+## Plugin Lifecycle & Teardown
+
+**Install** (`Uni::add_plugin`), in order; the first failing step refuses the plugin and installs nothing:
+
+1. Trust policy (signature).
+2. ABI: the manifest's `abi` range must match a `HOST_ABI_MAJORS` entry (`AbiUnsupported`).
+3. Scope: must be `Instance` (`ScopeUnsupported`).
+4. Duplicate id: refused while a plugin with that id is installed (`AlreadyInstalled`); use `Uni::reload(handle, plugin)` or `remove_plugin` first.
+5. Dependencies: every non-optional `depends_on` installed at a matching version (`DependencyMissing`).
+6. `register()` stages registrations.
+7. Manifest `side_effects` / `determinism` / `provides` checked against the staged set (`ManifestMismatch`).
+8. `Plugin::init(&PluginInitContext)` — the context carries `effective_caps`, `plugin_id` and `host_abi_major`, and no database handle; nothing of the plugin is visible yet. A failing `init` (`InitFailed`) commits nothing.
+9. Atomic commit. If the commit fails after a successful `init`, the plugin's `shutdown()` runs.
+
+Refusals are `UniError::PluginRefused { plugin, reason: PluginRefusal, message }`, reasons `AlreadyInstalled`, `NotInstalled`, `AbiUnsupported`, `ScopeUnsupported`, `DependencyMissing`, `InUse`, `InitFailed`, `SurfaceUnsupported`, `ManifestMismatch`, `GuestReload`, `TriggerPredicate`, `LimitAboveHost`; `PluginRefusal::as_str()` gives the snake_case tag the Python `UniPluginError.reason` carries.
+
+**Remove** (`Uni::remove_plugin`): `NotInstalled` for an unknown id; `InUse` while another installed plugin lists it as a non-optional dependency. Otherwise the footprint is evicted, in-flight references drain, and `shutdown()` runs.
+
+**Reload** (`Uni::reload(handle, new)`): the new plugin passes the install checks (its version must also satisfy installed dependents' `version_req`, else `InUse`); its `register()` is staged and its `init()` runs while the old instance still serves. Then the old footprint is evicted, the new registrations commit, the CRDT compatibility check runs, in-flight references drain, the old instance's `shutdown()` runs, and the generation bumps. Every refusal leaves the old plugin installed, registered and `Active` under its old generation; a new instance whose `init()` succeeded is shut down. A guest-loaded plugin cannot be reloaded with a native object (`GuestReload`).
+
+**Teardown.** `Plugin::shutdown()` is called exactly once per successful `init()`. At database teardown — `Uni::shutdown` / `shutdown_in_place`, or the drop of the last handle to the primary database — `UniInner::shutdown_plugins` shuts the installed plugins down in reverse install order, then the built-in plugins (initialized at build, not listed by `Uni::plugins()`) last. Each call is panic-contained (a panic is logged and teardown continues), and the step is idempotent: a second teardown finds nothing to shut down, and after teardown `Uni::plugins()` is empty. Only the primary database runs it: dropping a fork or snapshot view, which shares the primary's plugin set, does not shut plugins down. The installed-plugin map and its lifecycle operations live behind `PluginAdmin`.
 
 Call sites consult the registry directly. The procedure dispatcher (`crates/uni-query/src/query/executor/procedure.rs`) collapses to a resolve-or-fallback: `resolve_user_procedure` maps a dotted call name (`uni.text.toUpper`) onto a registry entry — exact `ns.local` first, then stripping the `uni.` prefix and trying the `["uni","builtin","apoc-core","custom"]` namespaces — and invokes the entry if found. The M4 cutover removed the hardcoded dispatch match; `procedure_call.rs::execute_procedure` is now `if registry.resolve(...) { invoke } else { tck_mock_fallback }`.
+
+### The call contract (`uni_plugin::call`)
+
+One module decides what a declared signature means for a call, for every loader and both engines:
+
+- **Count.** `Arity` is read from the declared types or named arguments; `check_count` and its variants give `SyntaxError: InvalidNumberOfArguments` with the signature. The planner calls it, so `EXPLAIN` refuses too, and the row engine calls it again. `omitted_arguments` fills declared defaults.
+- **Nulls.** `invoke_scalar` calls a propagating function with the rows that have no null and answers null for the rest; `skip_null_rows` drops them for an aggregate; `any_null` makes a propagating procedure yield nothing.
+- **Outputs.** `uni_plugin::convert` checks the type of a result, and the procedure operator that every yield the query reads is a column of it.
+- **Every field is read.** `consumed_inputs.txt` lists the signature structs, and the `discarded-field` rule refuses `let _ = &value.field;`. Remove a field with no reader; do not document it as reserved.
 
 ## Declared Plugins (`uni.plugin.declare*`)
 
@@ -10233,10 +11935,13 @@ The meta-plugin path — Uni's analogue of `apoc.custom` — lets users define n
 
 ```cypher
 CALL uni.plugin.declareFunction(
-  'myco.discount', '(price: float, pct: float) -> float',
-  'cypher', 'RETURN price * (1.0 - pct)')
-CALL uni.plugin.declareProcedure('myco.reindex', '...', 'cypher', '...')  // WRITE mode needs Capability::ProcedureWrites
-CALL uni.plugin.declareAggregate('myco.wmean', ...)
+  'myco.discount', '$price * (1.0 - $pct)', 'float', '["price", "pct"]')
+// (qname, body, return_type, arg_names_json[, deps_json])
+CALL uni.plugin.declareProcedure('myco.settle',
+  'MATCH (a:Account) WHERE a.due <= $limit SET a.settled = true', 'WRITE', '[]', '[]', '["limit"]')
+  // (qname, body, mode, yield_json[, deps_json[, arg_names_json]]); yields row_json;
+  // WRITE mode needs Capability::ProcedureWrites
+CALL uni.plugin.declareAggregate('myco.sumSquares', '0', '$state + ($x * $x)', '$state', 'int', '["x"]')  // (qname, init, update, finalize, return_type, arg_names_json)
 CALL uni.plugin.declareTrigger('myco.audit', 'CREATE ON :Account',
   'CREATE (:AuditLog {vid: $vid})')        // (qname, event_filter, body[, deps_json])
 CALL uni.plugin.listDeclared()
@@ -10244,7 +11949,9 @@ CALL uni.plugin.dropDeclared('myco.discount')
 ```
 
 - **Integrity.** `uni-plugin-custom` performs dependency-missing detection, cycle detection (`CustomError::DependencyCycle` raised on insert), and drop-with-dependents protection (cascade/leaves-first removal).
-- **Persistence.** Declarations are durable: a dual-write via `LazyCypherSink` (`crates/uni-plugin-host/src/persistence.rs`) materializes a `_DeclaredPlugin` system-label node (`MERGE (p:_DeclaredPlugin {qname:…})`) *and* a JSON sidecar, so declared extensions survive restart and re-register at startup. (Note: `crates/uni/src/persistence.rs` is a thin re-export of the host crate's module.)
+- **Persistence.** Declarations are durable: the JSON sidecar (`SystemLabelPersistence`, `crates/uni-plugin-host/src/persistence.rs`) is what startup reads; a `_DeclaredPlugin` node shows the declaration to `MATCH`.
+- **A declaration is an effect of its transaction** (`uni_plugin::host::effects`). `PluginContext::effects` carries the transaction's `TransactionEffects`; `uni.plugin.declare*` registers the plugin and adds a `Change` (`uni-plugin-custom/src/declarations.rs`). `commit_inner` writes the graph records into the transaction itself, writes the sidecar (`prepare`) just before the commit point, and settles with `commit()`; an abort or a drop calls `rollback()`, which restores the previous declaration in the registry, the store and the sidecar. A name with an uncommitted change is refused to any other transaction (0xB0B). Other sessions can call the plugin before the commit. A crash between the sidecar write and the commit point leaves the declaration without the rest of its transaction.
+- **The record is an internal write.** `Transaction::write_system_record` runs fixed statement text with the key and properties bound, for no principal and past the policies and hooks, so nothing a caller declares is read as Cypher. A declaration on a fork publishes its record on primary after the commit, in a transaction of its own and best effort, as the scheduler's `_BackgroundJob` records are. (Note: `crates/uni/src/persistence.rs` is a thin re-export of the host crate's module.)
 
 ## Background Jobs & Scheduler
 
@@ -10253,10 +11960,13 @@ The scheduler (M11) drives durable, recurring maintenance:
 - **`Schedule`** (`crates/uni-plugin/src/traits/background.rs`): `Once(SystemTime)`, `Periodic(Duration)`, `Cron(SmolStr)`, `Manual`.
 - **`BackgroundJobProvider`**: `execute(ctx) -> Result<JobOutcome, FnError>`, where `JobOutcome ∈ { Done, DoneAndReschedule(Duration), Failed { reason, retry } }`.
 - **`SchedulerHost`** (`crates/uni-plugin-host/src/scheduler.rs`): tokio-backed, polls every `DEFAULT_TICK_INTERVAL` (100 ms), and starts one tracked task per due run whose lifecycle writes and `execute` all run on `spawn_blocking`, so shutdown waits for in-flight runs (see "Background-task rules").
+  `schedule` and `cancel` write the sidecar first and change the running set only once that succeeded (errors `0x2330`, `0x2331`).
+- **`LocyRulePersister`** (`crates/uni/src/api/locy_rule_catalog.rs`): owns `catalog/locy_rules.json`. `register`, `remove` and `clear` on the database's registry go through `transact`: the change is made on a copy, written with a compare-and-swap from the version last read or written, and only then installed. A lost swap trips the write fence; a write that failed without a verdict is remembered and adopted if it is found stored.
 - **Cypher API:** `uni.periodic.{schedule, cancel, list, submit, iterate, commit}`. **Rust API:** `Uni::periodic_schedule`, `Uni::periodic_cancel`, `Uni::periodic_list`.
-- **Built-in jobs** (`uni.system.*`): `ttl_sweep` (real — runs `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` via a host hook), `compaction` (real — `host.compact_storage()`), `statistics_refresh` (a tracing stub pending a planner statistics API).
-- **Persistence:** `SystemLabelSchedulerPersistence` dual-writes `<data_path>/_system/background_jobs.json` and `_BackgroundJob` graph nodes.
-- **Resilience:** a `CircuitBreaker` (`crates/uni-plugin/src/circuit_breaker.rs`) opens after 10 consecutive failures and cools down for 30 s with a half-open probe.
+- **Built-in jobs** (`uni.system.*`): `ttl_sweep` (real — runs `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` via a host hook), `compaction` (real — `host.compact_storage()`), `statistics_refresh` (real — `host.refresh_statistics()` recounts every declared label and edge type missing from the cardinality cache).
+- **Persistence:** `SystemLabelSchedulerPersistence` dual-writes `<data_path>/_system/background_jobs.json` and `_BackgroundJob` graph nodes. At open, `Scheduler::restore_job` re-evaluates each persisted schedule from now on, except that a `Once` or `Manual` job whose run succeeded (`Idle`) stays listed and does not fire again; one that failed, or whose run a crash or a shutdown cut short, does. Scheduling a job anew resets its status.
+- **Resilience:** a `CircuitBreaker` (`crates/uni-plugin/src/circuit_breaker.rs`) opens after 10 consecutive failures and cools down for 30 s with a half-open probe. A run fails when `execute` returns `Err` *or* `Ok(JobOutcome::Failed { .. })` (`run_job`; the latter used to count as a success, for the breaker and for the persisted `success` flag).
+- **Nothing ran is a failure.** `SchedulerJobHost::execute_write_cypher` with no executor wired returns an error (0xD13), as do the `JobHost` defaults (`execute_write_cypher` 0xD10, `compact_storage` 0xD14); the built-in `ttl_sweep` / `compaction` jobs report `Failed { retry: true }` when no `JobHost` is attached. Each used to report success with nothing done.
 
 ## Triggers
 
@@ -10266,16 +11976,17 @@ The scheduler (M11) drives durable, recurring maintenance:
 - **`TriggerContext`** now carries an owned `Option<Arc<dyn ProcedureHost>>` (**3.0.0 breaking ABI change**; `with_host()` / `host()` accessors, `new()` defaults to `None`). This host handle is what lets a declared trigger execute its Cypher action body — recompile custom `TriggerPlugin` implementors against 3.0.0.
 - **`TriggerPhase`**: `BeforeMutation`, `AfterMutation`, `BeforeCommit`, `AfterCommit`. Independently, **`FireMode`** ∈ `{ Synchronous, Async, EventualConsistency }` controls whether firing blocks the writer, runs on the runtime's blocking pool as a task tracked by the database's shutdown handle, or is batched. As of 3.0.0 `EventualConsistency` is a **real batched queue** (coalescing per-trigger events, draining on interval/size thresholds through a `BackgroundJobProvider`) rather than an alias for `Async` — tune with `UniConfig::ec_flush_interval` (default 1 s) and `ec_flush_threshold` (default 10,000).
 - **`TriggerOutcome`**: `Continue`, `Reject { reason }` (aborts the commit when fired in a *before* phase), `Defer { until }` (re-enqueue).
-- **`MutationBatch`** wraps an Arrow `RecordBatch` (`events: Arc<RecordBatch>`) with columns `event_kind | vid_or_eid | label | property | old_value | new_value`; event kinds are `TriggerEventMask` bit-constants (`NODE_CREATE` … `LABEL_REMOVED`).
+- **`MutationBatch`** wraps an Arrow `RecordBatch` (`events: Arc<RecordBatch>`) with columns `event_kind | vid_or_eid | label | changed_properties | old_value | new_value | properties_new | properties_old`; event kinds are `TriggerEventMask` bit-constants (`NODE_CREATE` … `LABEL_REMOVED`).
 - **Label / edge-type selectors** (`TriggerSubscription::labels` / `edge_types`) are bare names; a leading `:` (the Cypher form, `":Customer"`) is accepted and stripped where `TriggerRouter::from_registry_with_queue` turns subscriptions into routes (`normalize_selectors`). Routes compare exactly against the bare label an event row carries, so before this a colon-prefixed selector matched nothing — including the built-in `LabelAuditTrigger`, which subscribed to `":_AuditMe"` and never fired. It now ships `"_AuditMe"`. Declared triggers already stripped the colon from `ON :Label`. Since the built-in now matches, an `_AuditMe` commit pays the vertex pre-image probe its `NODE_UPDATE` / `NODE_DELETE` routes ask for (`wants_node_events_for`); commits that touch no `_AuditMe` vertex are unaffected.
-- **`uni.plugin.declareTrigger`** now installs a real firing `TriggerPlugin` (previously a callable procedure that never fired). Declared triggers take an event filter (`CREATE|UPDATE|DELETE [ON :Label | -[:Type]-] [WHEN pred] [ASYNC]`), bind `$vid` / `$label` / `$event_kind`, run their declared Cypher action body, and replay across restart.
+- **`uni.plugin.declareTrigger`** now installs a real firing `TriggerPlugin` (previously a callable procedure that never fired). Declared triggers take an event filter (`[CREATE|UPDATE|DELETE] [ON :Label | -[:Type]-] [WHEN pred] [ASYNC]`; no verbs means every verb, and a malformed filter is refused at declaration), bind `$vid` / `$label` / `$event_kind`, run their declared Cypher action body, and replay across restart.
 
 ## Hot Reload & Multi-Version ABI
 
 A captured `Arc<dyn ScalarPluginFn>` keeps serving its version while a post-reload registry lookup returns the new one — long-running queries finish on the version they began with (the arc-swap invariant, tested in `crates/uni/tests/common/reload/hot_reload_consistency.rs`).
 
-- **`LifecycleState`** (`crates/uni-plugin/src/lifecycle.rs`): `Loaded → Linked → Initialized → Active → Draining → Removed`.
-- **`EpochFencedReload`**: `begin_drain` / `wait_for_drain` / `finalize` — drains in-flight invocations before swapping.
+- **`LifecycleState`** (`crates/uni-plugin/src/lifecycle.rs`): `Loaded → Linked → Initialized → Active → Draining → Removed`. A refused reload leaves the old plugin `Active`.
+- **`EpochFencedReload`**: `begin_drain` / `finalize`. Nothing waits for running statements: each holds its own `Arc` of the old provider and finishes on it, and `Plugin::shutdown(&self)` may run meanwhile.
+- **Component exports follow the declared worlds** (`crates/uni-plugin-wasm/src/loader.rs`): the loader reads `manifest` and `register` through the dynamic component API (`ControlInstance`), not a world's bindings, so a component need export only the worlds its `register` declares entries of. Each world's pool is built at its first entry; `require_exports` refuses a declared world whose exports the component lacks (`WasmError::MissingExport`, naming the entry and the exports). The scalar world's bindings used to read both, so every component needed an `invoke-scalar`. `LoadOutcome::pool` is `None` without scalars.
 - **`MultiVersionLinker`** (`crates/uni-plugin-wasm/src/multi_version.rs`): per-major wasmtime linker map keyed by `(host_major, caps_signature)`, so two ABI majors can coexist; `AbiRange` selects the linker.
 
 ## Observability
@@ -10306,7 +12017,7 @@ Probe ids are stability-tested (`conformance_probes_have_stable_ids`, in `crates
 | **Use CM/Extism for untrusted/polyglot code** | Capability-gated sandboxing; byte-identical parity with the Rust reference. |
 | **Declare minimum capabilities** | `[ScalarFn]` is enough for a pure-compute fn — fewer caps, smaller attack surface. |
 | **Mark determinism** | `determinism: Pure` lets the planner memoize. |
-| **Bound runaway scripts** | `FuelPerCall(N)` / `WallClockMillisPerCall(N)` for Rhai/WASM. |
+| **Bound runaway scripts** | `UniConfig::plugin_limits` for the database, `limits=` (Python) or quota capabilities (Rust) per load. |
 | **Batch in PyO3** | `@db.scalar_fn(vectorized=True)` crosses the GIL once per `RecordBatch`, not per row. |
 | **Sign & pin in production** | Ship a `hash` (Blake3) and an Ed25519 `signature`, and enable verification: the default `SignaturePolicy` is `Disabled` (`PluginTrustConfig`, set with `UniBuilder::plugin_trust`). |
 
@@ -10328,6 +12039,7 @@ Explicit deferrals, matching the proposal §19 scorecard (▶ in place / ⏳ pen
 - **`oci://…` install** (⏳) and **`extism://hub/…` install** (⏳) — M12.
 - **Component-Model capability-gated host-fn body** — the structural gating (linker omits host-fs/host-net/host-kms imports) is in place; an end-to-end `host-fs.read` body is the remaining half of criterion 6 (▶/⏳).
 - **GUC config parameters** (`config_param`, `SHOW`/`SET <plugin>.<name>`, `host.config_get`) — not implemented; tracked as criterion 29 (⏳), to be designed against the first plugin that needs a tunable.
+- **Index kinds, collations and logical types** — refused at registration (`SurfaceUnsupported`): no DDL, comparison, sort, cast or schema path consults them. **Logical optimizer rules** — refused; uni runs no DataFusion optimizer pass. **Writes to plugin-stored labels** — refused.
 - **Non-Rust authoring of surfaces beyond scalar/aggregate/procedure/algorithm** — as of 3.0.0 **graph algorithms are guest-authorable across all four non-Rust loaders** via GraphCompute. The remaining surfaces stay Rust-only: `operator`/`storage` are infeasible across the Component Model (in-process trait objects, `&Expr` trees, async streams), and a `crdt` WIT world is tractable but deferred. Criterion 30.
 - **Removed in 3.0.0 (breaking):** the `PregelProgramProvider`, `OperatorProvider`, plugin `StorageBackend`, and `Connector` traits — registrable but never dispatched — were removed, along with `Capability::Connector`, `SurfaceKind::Connector`, and the `Uni::start_connector` / `stop_connector` / `ConnectorLifecycle` API. Migrate to `AlgorithmProvider`/GraphCompute, `OptimizerRuleProvider`, the per-label `Storage` surface, and `CatalogProvider` / `ReplacementScanProvider` respectively (`AuthProvider` / `AuthzPolicy` are retained).
 - **Secrets WIT membrane** (`host-secrets`) and **plugin-side `host.span_*` OTel imports** — Phase D (▶).
@@ -10516,6 +12228,17 @@ under `crates/uni/tests/common/` that fails with the fix reverted.
   of 1 (`Graph6[6]`), then mapped with an oracle — `MATCH (a) OPTIONAL MATCH p`
   ≡ `MATCH (a) MATCH p` ⊎ `MATCH (a) WHERE NOT EXISTS { MATCH p }` padded with
   NULL (`bugs::optional_match_clause_close`).
+- `(n:A|B)` in an OPTIONAL clause is one optional scan per label, and each
+  label without nodes emits a NULL row, so such a clause counts as several
+  steps and is closed too.
+- A bound relationship or node walked again gets a temporary name
+  (`__rebound_<name>`), the same one in every clause. When an earlier clause
+  left that column below, the planner puts a `Project` of the variables in
+  scope before the next clause; otherwise a relationship matched a third time
+  was compared with the edge the second match walked, and matched every edge.
+  For the same reason only an unbound target's edge column counts for
+  relationship uniqueness: a bound target's names an earlier clause's edge
+  (`bugs::predicate_placement::a_later_clause_may_walk_the_same_relationship`).
 - Mutually recursive Locy rules keep their own facts: `FixpointExec` exposes
   each rule's output (`per_rule_output`), and a stratum's rules are sorted so
   their order is the same on every run (`locy::locy_mutual_recursion_per_rule_facts`).
@@ -10526,7 +12249,7 @@ under `crates/uni/tests/common/` that fails with the fix reverted.
   and, now, from a variable-length step variable's `List<Edge>` column
   (`UsedEdgeIds`, `collect_used_edge_columns`); an anonymous variable-length
   relationship in a clause with another relationship is given a hidden
-  `_anon_N` step variable so it has one (`name_anonymous_variable_length`),
+  `_anon_N` step variable so it has one (`name_anonymous_relationships`),
   which also keeps it off the reachability path. Before, a fixed hop after
   `-[*1..2]-` could walk back along an edge the variable-length hop had
   used: 221 rows where brute force gives 104 (`bugs::vlp_relationship_uniqueness`).
@@ -10580,8 +12303,14 @@ its compiled layout by name before building the inner batch
   every branch to a Cypher value when any branch is one.
 - `elementId(n)` reads the identity column as `id(n)` does; it had failed to
   plan on every MATCH-bound variable (`bugs::element_id_of_bound_variables`).
+  There is no `elementid` UDF: the physical expression compiler
+  (`compile_function_with_custom_args`) also compiles it as `id` cast to a
+  string, so an argument that is itself a custom expression
+  (`elementId(head([x IN ns | x]))`) no longer fails with "UDF 'elementid' not
+  found"; that compiler names any other unregistered function as
+  `UnknownFunction`.
 
-**`sum` over no non-null value is 0**, as in Cypher (Neo4j), not NULL as in
+**`sum` over no non-null value is 0**, as in Cypher, not NULL as in
 SQL. DataFusion's `sum` result is wrapped in `CASE WHEN … IS NULL THEN 0`
 (a zero of its type) in `plan_aggregate`'s renaming projection
 (`sum_of_nothing_is_zero`); `CypherSumAccumulator` returns `Int(0)`; the row
@@ -10590,7 +12319,7 @@ same wrap in `plan_window_functions`, and sums a float argument as Float64
 (it had cast every argument to Int64, truncating each float before adding).
 `min`/`max`/`avg` of nothing stay NULL (`bugs::sum_of_nothing_is_zero`).
 
-**`sum` and `avg` take numbers or durations, and nothing else** (Neo4j). One
+**`sum` and `avg` take numbers or durations, and nothing else**. One
 running total, `uni_query_functions::cypher_sum::CypherSum`, serves every
 evaluator: the `_cypher_sum` / `_cypher_avg` aggregates, the row executor's
 `Accumulator` and Locy's `QUERY` aggregates. Integers stay exact until one
@@ -10599,8 +12328,8 @@ average with the same division as `duration / n`; a string, a boolean, or
 numbers mixed with durations are a type error. Only a *float* column goes to
 DataFusion's own `sum`, and only a numeric column to its `avg`, grouped or in
 a window (`numeric_column_type`): DataFusion's integer `sum` wraps on
-overflow (`i64::MAX + 1` summed to `i64::MIN`), where Neo4j's `sum`
-(`overflowSafeAdd`) continues as a float — unlike `+`, which raises. So an
+overflow (`i64::MAX + 1` summed to `i64::MIN`), where Cypher's `sum`
+widens on overflow (`overflowSafeAdd`): it continues as a float — unlike `+`, which raises. So an
 integer column's `sum` is `_cypher_sum` too, and its result a Cypher value
 (`LargeBinary`), as a schemaless sum's always was; `infer_expr_type` in
 `df_graph/common.rs` types it so. `_cypher_sum` implements
@@ -10656,9 +12385,10 @@ with a negative id). Recognition still needs the `_labels` / edge markers, and
 `hydrate_entity_if_needed` never reads storage for an ephemeral id. A plugin
 procedure's plain `UInt64` *yield* is a value: it is planned as a Cypher value
 (`field_from_signature`) and converted at the boundary
-(`widen_unsigned_yields`) with `Value::from(u64)` — an integer while it fits,
-a float past `i64::MAX`. Read as `as i64`, `u64::MAX` was `-1`, compared below
-zero and summed negative (`bugs::uint64_values_do_not_wrap`).
+(`encode_yields`): an integer while it fits, and past `i64::MAX` a
+`TypeError: InvalidReturnValue` naming the procedure and the output. Read as
+`as i64`, `u64::MAX` was `-1`, compared below zero and summed negative; read as a
+float it lost digits (`bugs::uint64_values_do_not_wrap`).
 
 **A number is read strictly, or not at all.** `_cypher_number` reads a
 value as Float64: NULL stays NULL, every number is read, and anything else is
@@ -10674,16 +12404,17 @@ FOLD over strings or durations summed to 0.0 with `AVG` / `MNOR` NULL,
 recursive or not (`bugs::numeric_functions_take_numbers`,
 `locy::locy_fold_reads_numbers`). `sign()` returns an integer on every path.
 
-**One order of values: `ORDER BY`'s.** `encode_cypher_sort_key` defines it,
-and `cypher_value_order` compares two values by it. Cypher `min` / `max`
-use it, and so do Locy `MIN` / `MAX` / `MMIN` / `MMAX` over a Cypher-value
+**One order of values: `ORDER BY`'s.** `semantics::order_key` defines it, for
+`ORDER BY`, windows, `min` and `max` in both executors. Text is ordered by its
+characters, also text that looks like a date (#378). `cypher_value_order` compares
+two values by it. Columnar `min` / `max` use it, and so do Locy `MIN` / `MAX` / `MMIN` / `MMAX` over a Cypher-value
 column, through `FoldContext::order` (`uni-plugin`), which the host fills:
 the aggregate cannot depend on the query crate. Before, Cypher `min` / `max`
 ranked every pair of temporal values equal, answering whichever came first,
 and Locy compared encoded bytes (`MIN(-1, 1)` was 1, `MIN('b', 'aa')` was
-`'b'`). Durations sort by length, as Neo4j orders them: a month is
+`'b'`). Durations sort by total length: a month is
 30.436875 days, a day 24 hours; components break a tie. `<` between two
-durations is null, as in Neo4j (`bugs::duration_order`,
+durations that differ is null, and two equal ones satisfy `<=` and `>=` (`bugs::duration_order`,
 `locy::locy_fold_any_column_type`).
 
 **`min` / `max` over a DateTime or Time column return the value whole.**
@@ -10721,7 +12452,7 @@ loaded only the `_all_props` blob and compiled `x.id` to NULL
 **Locy keeps Cypher's semantics where the two overlap** (W4, found by the
 Locy↔Cypher relations of `metamorphic::dqp::topo`):
 - A derived fact is a row: a non-recursive rule's facts pass through
-  `dedup_fact_rows` (the fixpoint's own `RowDedupState` / scalar-key dedup)
+  `dedup_fact_rows` (the fixpoint's `SeenFacts`, comparing exactly)
   after its post-fixpoint chain. Only the recursive path deduplicated, so
   parallel edges derived one fact per edge (`locy::locy_facts_and_filters`).
   A rule with ALONG is the exception (`facts_are_per_path`): its facts are
@@ -10750,10 +12481,42 @@ path, and `ALONG`/`prev` through `eval_locy_binary_op`) calls the shared
 The copy had numeric-only `+` (`'a' + 'b'` failed with "numeric op requires
 number"), wrapping integer arithmetic (a panic in debug builds), no `=~`,
 two-valued list equality, ordered durations and NULL for `AND` over a
-non-boolean. Unary `-` uses `checked_neg` and negates durations. The only
+non-boolean. Unary `-` and `NOT` are `expr_eval::eval_unary_op` everywhere. The only
 Locy-side rule left is the compile-time one Cypher's planner applies
 (`planner::is_non_boolean_literal`): a number, string, list or map literal
 under `AND`/`OR`/`XOR`/`NOT` is a type error.
+
+**One table of functions.** `uni_query_functions::functions` has one entry for
+each built-in function: its names, number of arguments, kernel, batch form,
+result type and clock. Everything that asks about a function reads it: the
+translator (`compile`), the row walk (`Function::eval`), the constant folder of
+`pushdown.rs`, the types of rule and subquery columns (`result_type`), the check
+of row-evaluated calls and of declared bodies. A new function is one entry; the
+source rule `function-dispatch` refuses a second match over their names. A
+function of one number or one text runs one kernel in both forms: the row walk
+calls `Function::eval`, and the columnar plans a UDF made from the same entry,
+whose batch loop runs the kernel over native text and number columns and hands
+anything else row by row to `Function::eval`. The functions of DataFusion are
+taken out of the statement's session, so that a name nobody defined is unknown
+in every clause (`df_udfs::remove_library_functions`), and one of the same name
+is never meant: DataFusion's `trim` removes only spaces, its `log` is base 10,
+its `left` takes a negative count, and several answer `Utf8View`. `functions::check_arity` holds the number of arguments of every
+built-in, and all three dispatchers call it.
+
+*One translation of a call.* An argument DataFusion cannot plan (a
+comprehension, `reduce`, a subquery) is compiled by `expr_compiler`, and the
+call over it by `compile_over`: the standard translation of the call with a
+typed column in place of each such argument, which is then put back. Lists,
+maps and arithmetic over such operands go the same way. The compiler used to
+look the function up in the session by its lower-case name, which found the
+library's functions, not Cypher's. Only `created_at`, `updated_at`,
+`startNode` and `endNode`, whose translation reads the columns of a variable,
+are still looked up.
+
+*Text is `Utf8` in a plan.* A function result of type `Utf8View`, a plugin's or
+the library's, is cast to `Utf8` where the call is planned
+(`df_expr::coerce_scalar_function`, `expr_compiler`), because the kernels above
+it do not read the other type as text.
 
 **One definition of every binary operator (Wave C).** The shared
 `expr_eval::eval_binary_op` is the openCypher definition, and both Cypher
@@ -10772,10 +12535,10 @@ On the literal path, `translate_binary_op` lowers `^` to `_cypher_pow` and
 `=~` to `_cypher_regex`, for every operand pair: DataFusion's `regexp_match`
 and `~` operator find a match anywhere, where Cypher's `=~` matches the whole
 string (see "`=~` is a full match" below). `coerce_binary_expr` folds arithmetic with an
-untyped NULL beside a non-numeric operand to NULL, and routes temporal
-arithmetic to the `_cypher_*` arithmetic UDFs
-(`needs_cypher_temporal_arithmetic`). Only date/local datetime ± duration and
-duration ± duration stay on Arrow kernels. `build_cypher_plus` sends
+untyped NULL beside a non-numeric operand to NULL, and routes every
+arithmetic with a temporal operand to the `_cypher_*` arithmetic UDFs
+(`needs_cypher_temporal_arithmetic`), whose range checks are those of
+`uni_common::datetime`. `build_cypher_plus` sends
 `string + float/temporal` to `_cypher_add`. `coerce_logical_operands` sends a
 CypherValue or other non-boolean operand to `_cypher_and` / `_cypher_or`.
 
@@ -10795,9 +12558,9 @@ with no panic (`cypher_read::expression_value_semantics_test` pins each
 class).
 
 **`=~` is Java's `Pattern.matches`** (Wave P0). openCypher 9 dropped `=~`
-and the TCK has no scenario for it, so Neo4j is the reference: its
-`ValueBooleanLogic.regex` (and the interpreted `LiteralRegularExpression`)
-call `Pattern.compile(p).matcher(s).matches()` with no flags, on Java 21.
+and the TCK has no scenario for it, so the rule is stated here: `=~` uses
+whole-string match semantics, `Pattern.compile(p).matcher(s).matches()` with
+no flags, on Java 21 (matches the reference openCypher behaviour, measured).
 Every evaluator — `_cypher_regex` (vectorized for two strings, per row
 otherwise), the fallback executor and Locy (both through
 `expr_eval::eval_binary_op`) — compiles through
@@ -10870,15 +12633,14 @@ four stages:
   the cluster's only code point. Where Java's matcher itself throws on an
   input (`(?=ab)a\b{g}b` on `"ab"` leaves `last` at the input length), the
   match fails with `MatchError::JavaException` naming Java's exception
-  (`java.lang.StringIndexOutOfBoundsException`), as the query fails in
-  Neo4j.
+  (`java.lang.StringIndexOutOfBoundsException`), as a Java matcher would.
 
 **Unicode data.** Nothing consults the Rust toolchain's or `regex-syntax`'s
 Unicode version. `java_regex/ucd_tables.rs` and `java_regex/ucd_names.bin`
 are generated by `scripts/java_regex_oracle/regenerate_ucd_tables.sh`
 (`GenUcdTables.java`) from the output of JDK 21's public API (21.0.9,
-Unicode 15.0), the minimum JVM of the current Neo4j release (2026.09 lists
-"Java SE 21 and Java SE 25"): `Character.getType`, `UnicodeScript.of` and
+Unicode 15.0). The `=~` semantics are pinned to Java 21 and Unicode 15.0:
+`Character.getType`, `UnicodeScript.of` and
 the names `UnicodeScript.forName` accepts, `UnicodeBlock.of` and every
 `UnicodeBlock.forName` key, the `Character.isXxx` predicates behind
 `\p{java…}`, the emoji predicates, `toUpperCase`/`toLowerCase(int)`,
@@ -11050,16 +12812,39 @@ self-loops, cycles and a diamond; every reference query also runs twice.
   variable-length or quantified element they are refused, since they would
   apply per edge (`bugs::inline_element_where`).
 
-**Locy fixpoint rounding applies to keys, not values.** Dedup and
-change detection compare `float_key_view` — every Float64 rounded to an
-absolute 1e-12 — so noise from evaluation order compares equal and a value
-decaying around a cycle converges to 0; the facts keep their exact values. The
-rounding used to be applied to the stored rows, which turned every magnitude
-below 1e-12 into 0 (an ALONG product of 1e-7 × 1e-7 was stored as 0.0). A
-purely relative rounding was tried first and broke convergence on cyclic
-`MPROD` folds (`issue_162_cyclic_recursive_fold_terminates`). The hash anti-join
-path compares the key view with a candidate row index carried outside the join
-keys, and maps the survivors back to exact rows.
+**Locy facts are keyed by `uni_common::semantics`** (`df_graph/locy_keys.rs`).
+`KeyColumns` writes the equivalence key of some columns of a row, whatever
+their Arrow types, so an `Int64` 1, a `Float64` 1.0 and an encoded 1 are one
+key. Fact identity, KEY, FOLD groups, BEST BY, PRIORITY, the semi-naive delta,
+provenance and lineage all use it; `push` also says whether the row equals
+itself, which joins and `IS NOT` need (null and NaN match nothing). An engine
+id (`UInt64`) is an entity, never the integer. Before, `ScalarKey`, a
+`RowConverter`, a hash anti-join and `values_equal` each decided for
+themselves, and `1` and `1.0` were two facts.
+
+A merged fact shows the least spelling of the rows of one round
+(`KeyColumns::spelling`: the raw encodings in byte order, where the integer
+comes before the float), and keeps the spelling of its first round. The first
+round is a property of the program; the row order within one is not, so it
+decides nothing.
+
+**Locy fixpoint rounding applies to keys, not values.** A fixpoint's keys are
+`settled`: each float, also one inside a list, rounded to an absolute 1e-12,
+so noise from evaluation order compares equal and a value decaying around a
+cycle converges to 0; the facts keep their exact values. Above 8192 a float has
+no such digits and is left alone. The rounding used to be applied to the stored
+rows, which turned every magnitude below 1e-12 into 0 (an ALONG product of
+1e-7 × 1e-7 was stored as 0.0). A purely relative rounding was tried first and
+broke convergence on cyclic `MPROD` folds
+(`issue_162_cyclic_recursive_fold_terminates`). A rule without recursion has
+nothing to converge and compares exactly. Exact inference and the shared-lineage
+check (`locy_lineage`) match a derivation to its published fact by the same keys
+(`fact_columns`, on `FixpointRulePlan::recursive`), and record it under the KEY
+spelling the fact is published with, which is what references hash. They compared
+exactly at first, so a derivation the fixpoint had merged by rounding was missing
+from the fact's formula and its probability came out too low. A `BEST BY` fact that
+replaced one with another spelling is also recorded under the former hash, with the
+same event names.
 
 **A Locy command that does not write never changes what a later command reads (C-NONINTERFERENCE).** Commands run in sequence, so a `DERIVE` or a Cypher write does change what later commands read (see *Top-level commands are sequenced*); every other command does not. Each state's facts are published to `QUERY`, `EXPLAIN RULE`, `ABDUCE` and `ASSUME`
 body commands by shared reference (`&RowStore`), at the top
@@ -11379,6 +13164,33 @@ only its own count / sum / avg / min / max honour it, so every other aggregate
 aggregates) is wrapped in `distinct_udaf`, which folds the distinct argument
 tuples. `sum(DISTINCT e.w)` over a schemaless property used to sum every row.
 
+**One walk over an expression, and environments for the names in it.**
+`uni_query_functions::row_eval::eval` gives the value of an expression for one
+row. What a variable, a parameter or a column is, its `RowEnv` says: a fact of a
+rule (`locy_eval`), the outer values of a procedure's arguments
+(`df_graph::common`), a row of `UNWIND`, a row of a window, the arguments of a
+declared function (`uni-plugin-custom`). Five evaluators, each with functions and
+null rules of its own, were replaced by it. An expression that needs storage or a
+subquery is `Unsupported` there. `Executor::evaluate_expr` stays an asynchronous
+walk, because it waits for both, and answers each node with the functions of
+`row_eval::node`, as `eval` does. Its match is exhaustive
+(`scripts/ci/exhaustive_fns.txt`).
+
+**A condition is true, false, null or an error.** `AND`, `OR`, `XOR`, `NOT`, the
+branches of `CASE`, the `WHERE` of a comprehension and the predicate of a
+quantifier read a value through `uni_common::semantics::truth`: in a compiled
+expression a Boolean column is used as it is, and any other type goes through
+`_cv_to_bool` (`df_expr::as_condition`, `expr_compiler::as_condition`), which
+fails for the row that holds something else. The type is not judged when the
+statement is planned, so a row that never reaches the condition does not fail
+(`value_semantics::truth`, `value_semantics::one_evaluator`).
+
+**A statement has one clock.** `StatementLimits` carries the time it started,
+and `statement_limits::statement_time` reads it where no context is in reach. A
+nested plan has its parent's (`GraphExecutionContext::nested`), and a trigger
+that a statement fires the time of the event. Only the `realtime` functions call
+`Utc::now`.
+
 **Entity functions have one definition.** `id`, `elementId`, `type`, `labels`
 and `properties` live in `eval_scalar_function` (`eval_entity_function`),
 over a `Value::Node` / `Value::Edge` or an entity map, and `keys` accepts a
@@ -11519,7 +13331,7 @@ Quick reference of all anti-patterns from every chapter:
 
 ---
 
-*The Uni Black Book — Version 6.0.0*
+*The Uni Black Book — Version 7.0.0*
 *Generated from Uni DB codebase analysis*
 
 

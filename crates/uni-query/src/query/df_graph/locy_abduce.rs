@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use uni_common::cypher_text::quote_identifier;
 use uni_common::value::EntityRef;
 use uni_common::{Eid, Value, Vid};
 use uni_cypher::ast::{
@@ -31,6 +32,7 @@ use super::locy_eval::eval_condition;
 use super::locy_explain::explain_rule;
 use super::locy_sequence::SequencePrograms;
 use super::locy_traits::{LocyExecutionContext, StrataBaseline};
+use super::mutation_common::is_binding;
 
 /// Evaluate an ABDUCE query using a three-phase pipeline.
 pub async fn evaluate_abduce(
@@ -87,7 +89,6 @@ pub async fn evaluate_abduce_with(
     let explain_query = uni_cypher::locy_ast::ExplainRule {
         rule_name: query.rule_name.clone(),
         where_expr: query.where_expr.clone(),
-        return_clause: None,
     };
     // Without provenance, so the tree is built from the published facts with
     // its children (Mode B). Recorded provenance (Mode A) has no children, and
@@ -297,7 +298,7 @@ fn collect_evidence_candidates(
         let mut entity_bindings: Vec<(&String, &Value)> = node
             .bindings
             .iter()
-            .filter(|(key, _)| !key.contains('.') && !anonymous.contains(key))
+            .filter(|(key, _)| is_binding(&node.bindings, key) && !anonymous.contains(key))
             .collect();
         entity_bindings.sort_by(|a, b| a.0.cmp(b.0));
         for (key, value) in entity_bindings {
@@ -591,17 +592,13 @@ async fn enumerate_endpoints(
         tgt.push('_');
     }
     let node = |v: &str, labels: &LabelExpr| -> String {
-        let names: Vec<String> = labels
-            .names()
-            .iter()
-            .map(|l| format!("`{}`", l.replace('`', "``")))
-            .collect();
+        let names: Vec<String> = labels.names().iter().map(|l| quote_identifier(l)).collect();
         let labels = match labels {
             LabelExpr::Empty => String::new(),
             LabelExpr::Conjunction(_) => format!(":{}", names.join(":")),
             LabelExpr::Disjunction(_) => format!(":{}", names.join("|")),
         };
-        format!("(`{}`{labels})", v.replace('`', "``"))
+        format!("({}{labels})", quote_identifier(v))
     };
     let pattern = if self_loop {
         node(&src, &hop.source_labels)
@@ -612,12 +609,11 @@ async fn enumerate_endpoints(
             node(&tgt, &hop.target_labels)
         )
     };
-    let quoted = |v: &str| format!("`{}`", v.replace('`', "``"));
     let cypher = format!(
         "MATCH {pattern} RETURN id({s}) AS __abd_s, id({t}) AS __abd_t \
          ORDER BY __abd_s, __abd_t LIMIT {limit}",
-        s = quoted(&src),
-        t = quoted(if self_loop { &src } else { &tgt }),
+        s = quote_identifier(&src),
+        t = quote_identifier(if self_loop { &src } else { &tgt }),
     );
     let mut ast = uni_cypher::parse(&cypher).map_err(|e| LocyError::AbductionError {
         message: format!("ABDUCE endpoint enumeration failed to parse: {e}"),
@@ -702,7 +698,8 @@ async fn validate_modification(
         })?;
 
     // Execute the mutation
-    ctx.execute_mutation(mutation_query, HashMap::new()).await?;
+    ctx.execute_mutation(mutation_query, uni_common::Params::new())
+        .await?;
     stats.mutations_executed += 1;
 
     // Re-evaluate strata, reusing those the modification cannot affect.

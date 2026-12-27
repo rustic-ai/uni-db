@@ -5,13 +5,17 @@
 //! `Arc::clone()` of the old entry continue against the old version until
 //! their reference is dropped.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
+use uni_common::core::name_claims::NameClaims;
+use uni_common::core::names::NameKind;
+use uni_common::core::schema::SchemaManager;
 
 use crate::capability::CapabilitySet;
 use crate::errors::PluginError;
@@ -20,7 +24,9 @@ use crate::qname::QName;
 use crate::traits::aggregate::{AggSignature, AggregatePluginFn};
 use crate::traits::algorithm::AlgorithmProvider;
 use crate::traits::background::BackgroundJobProvider;
-use crate::traits::catalog::{CatalogProvider, ReplacementScanProvider};
+use crate::traits::catalog::{
+    CatalogProvider, Replacement, ReplacementRequest, ReplacementScanProvider,
+};
 use crate::traits::cdc::CdcOutputProvider;
 use crate::traits::collation::CollationProvider;
 use crate::traits::connector::{AuthProvider, AuthzPolicy};
@@ -559,6 +565,12 @@ pub struct PluginRegistry {
     /// VIRTUAL_EDGE_TYPE_ID_SENTINEL`. Same first-observation semantics.
     virtual_edge_types: Mutex<VirtualIdSpace<u32>>,
     per_plugin: RwLock<dashmap::DashMap<PluginId, PluginRecord>>,
+    /// The graph's own names, which no catalog may serve; see
+    /// [`Self::watch_schema`]. Weak: a schema manager outlives neither its
+    /// database nor its fork because of a plugin.
+    schemas: Mutex<Vec<Weak<SchemaManager>>>,
+    /// Identifies what is registered; see [`Self::revision`].
+    revision: AtomicU64,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -573,6 +585,34 @@ impl std::fmt::Debug for PluginRegistry {
             .field("hooks", &self.hooks.load().len())
             .field("plugins", &self.per_plugin.read().len())
             .finish()
+    }
+}
+
+impl NameClaims for PluginRegistry {
+    /// Asks every catalog, then for a label the replacement scans.
+    ///
+    /// The scans are asked whatever a session has set
+    /// `Session::set_replacement_scans` to. The setting decides what that
+    /// session's reads find; a row stored under a scan's label is one that
+    /// other sessions cannot read.
+    fn claims(&self, kind: NameKind, name: &str) -> bool {
+        match kind {
+            NameKind::Label => {
+                self.catalogs()
+                    .iter()
+                    .any(|catalog| catalog.resolve_label(name).is_some())
+                    || self
+                        .replacement_scans()
+                        .iter()
+                        .find_map(|scan| scan.replace(&ReplacementRequest::Label(name)))
+                        .is_some_and(|found| matches!(found, Replacement::CatalogTable(_)))
+            }
+            // A replacement scan is never asked for an edge type.
+            NameKind::EdgeType => self
+                .catalogs()
+                .iter()
+                .any(|catalog| catalog.resolve_edge_type(name).is_some()),
+        }
     }
 }
 
@@ -647,6 +687,78 @@ impl PluginRegistry {
             .iter()
             .map(|kv| Arc::clone(kv.value()))
             .collect()
+    }
+
+    /// Identifies what is registered: changes with every registration and
+    /// every removal, and is never the same for two registries that hold
+    /// anything. An empty one that never held a thing answers 0.
+    ///
+    /// A plan holds what the registry answered when it was made: whether a
+    /// label is a catalog's, whether a function aggregates. Read this before
+    /// planning, and reuse the plan only while it is the same.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Notes a change of what is registered, after it was made.
+    fn changed(&self) {
+        /// The last revision given to any registry of the process.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let next = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.revision.store(next, Ordering::Release);
+    }
+
+    /// Keeps catalogs from claiming a name `schema` declares.
+    ///
+    /// The database's schema and that of every open fork: what the graph
+    /// declares is read from the graph, so a catalog's table of that name
+    /// would never be read. A catalog registered from here on is refused if it
+    /// resolves one.
+    pub fn watch_schema(&self, schema: &Arc<SchemaManager>) {
+        let mut schemas = self.schemas.lock();
+        schemas.retain(|held| held.strong_count() > 0);
+        schemas.push(Arc::downgrade(schema));
+    }
+
+    /// Refuses `catalog` if it resolves a name a watched schema declares.
+    ///
+    /// Asks it once per name, however many schemas declare it.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::NameDeclared`] for the first such name.
+    pub(crate) fn refuse_declared_names(
+        &self,
+        catalog: &dyn CatalogProvider,
+    ) -> Result<(), PluginError> {
+        let schemas: Vec<_> = self
+            .schemas
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let schemas: Vec<_> = schemas.iter().map(|manager| manager.schema()).collect();
+        let labels: BTreeSet<&String> = schemas.iter().flat_map(|s| s.labels.keys()).collect();
+        let types: BTreeSet<&String> = schemas.iter().flat_map(|s| s.edge_types.keys()).collect();
+        let label = labels
+            .into_iter()
+            .find(|name| catalog.resolve_label(name).is_some())
+            .map(|name| (NameKind::Label, name));
+        let taken = label.or_else(|| {
+            types
+                .into_iter()
+                .find(|name| catalog.resolve_edge_type(name).is_some())
+                .map(|name| (NameKind::EdgeType, name))
+        });
+        match taken {
+            None => Ok(()),
+            Some((kind, name)) => Err(PluginError::NameDeclared {
+                catalog: catalog.name().to_owned(),
+                kind,
+                name: name.clone(),
+            }),
+        }
     }
 
     /// Look up a registered aggregate by qname.
@@ -915,6 +1027,26 @@ impl PluginRegistry {
         Self::project_append(&self.authz_policies)
     }
 
+    /// Add the authorization policies of `from`, as they are now, to this
+    /// registry.
+    ///
+    /// For a session opened from another one (a fork): the policies that
+    /// restrict the first restrict the second. They belong to no plugin of
+    /// this registry, so removing a plugin from it does not drop them.
+    pub fn inherit_authz_policies(&self, from: &Self) {
+        let inherited = from.authz_policies.load_full();
+        self.authz_policies.rcu(|current| {
+            current
+                .iter()
+                .cloned()
+                .chain(inherited.iter().map(|e| crate::surfaces::AppendEntry {
+                    plugin: PluginId::new("inherited-authz-policy"),
+                    provider: Arc::clone(&e.provider),
+                }))
+                .collect::<Vec<_>>()
+        });
+    }
+
     /// Snapshot the registered replacement-scan providers.
     #[must_use]
     pub fn replacement_scans(&self) -> Arc<Vec<Arc<dyn ReplacementScanProvider>>> {
@@ -933,7 +1065,8 @@ impl PluginRegistry {
     ///
     /// Returns the first preflight failure (e.g.
     /// [`PluginError::DuplicateRegistration`] or
-    /// [`PluginError::StorageSchemeConflict`]); nothing in the batch is
+    /// [`PluginError::StorageSchemeConflict`], or [`PluginError::NameDeclared`]
+    /// for a catalog of a name the graph declares); nothing in the batch is
     /// applied in that case.
     pub(crate) fn apply_pending(
         &self,
@@ -966,6 +1099,7 @@ impl PluginRegistry {
             .entry(plugin_id.clone())
             .or_default()
             .merge(record);
+        self.changed();
 
         Ok(())
     }
@@ -1035,6 +1169,56 @@ impl PluginRegistry {
                 <AggregateSurface as NamedUniqueOps>::remove(self, qname);
                 removed = true;
             }
+        }
+        if removed {
+            self.changed();
+        }
+        removed
+    }
+
+    /// Remove every arity of the procedure `plugin` registered under `qname`,
+    /// leaving the plugin's other surfaces intact. Returns whether there was
+    /// one.
+    pub fn remove_procedure(&self, plugin: &PluginId, qname: &QName) -> bool {
+        use crate::surfaces::{Discriminator, ProcedureSurface, VersionedOps};
+        let mut arities = Vec::new();
+        if let Some(mut record) = self.per_plugin.read().get_mut(plugin) {
+            record.procedures.retain(|(q, arity)| {
+                let keep = q != qname;
+                if !keep {
+                    arities.push(*arity);
+                }
+                keep
+            });
+        }
+        for arity in &arities {
+            <ProcedureSurface as VersionedOps>::remove(self, qname, Discriminator::Arity(*arity));
+        }
+        if !arities.is_empty() {
+            self.changed();
+        }
+        !arities.is_empty()
+    }
+
+    /// Remove the triggers `plugin` registered that `matches` picks, leaving
+    /// the plugin's other surfaces intact. Returns how many were removed.
+    pub fn remove_triggers(
+        &self,
+        plugin: &PluginId,
+        matches: impl Fn(&dyn TriggerPlugin) -> bool,
+    ) -> usize {
+        let mut removed = 0;
+        self.triggers.rcu(|current| {
+            let kept: Vec<_> = current
+                .iter()
+                .filter(|e| &e.plugin != plugin || !matches(e.provider.as_ref()))
+                .cloned()
+                .collect();
+            removed = current.len() - kept.len();
+            kept
+        });
+        if let Some(mut record) = self.per_plugin.read().get_mut(plugin) {
+            record.trigger_count = record.trigger_count.saturating_sub(removed);
         }
         removed
     }
@@ -1112,6 +1296,7 @@ impl PluginRegistry {
         <TriggerSurface as AppendOps>::remove_plugin(self, plugin);
         <ReplacementScanSurface as AppendOps>::remove_plugin(self, plugin);
         <BackgroundJobSurface as AppendOps>::remove_plugin(self, plugin);
+        self.changed();
     }
 }
 
@@ -1125,6 +1310,23 @@ mod tests {
         assert!(r.scalar_fn(&QName::builtin("anything")).is_none());
         assert!(r.procedure(&QName::builtin("anything")).is_none());
         assert_eq!(r.hooks().len(), 0);
+    }
+
+    #[test]
+    fn a_revision_is_of_one_registry_in_one_state() {
+        let (a, b) = (PluginRegistry::new(), PluginRegistry::new());
+        assert_eq!(a.revision(), b.revision(), "both hold nothing");
+        let caps = CapabilitySet::default();
+        let commit = |r: &PluginRegistry| {
+            crate::PluginRegistrar::new(PluginId::new("p"), &caps, r)
+                .commit_to_registry()
+                .expect("nothing clashes");
+            r.revision()
+        };
+        let (first, other, second) = (commit(&a), commit(&b), commit(&a));
+        a.remove_plugin(&PluginId::new("p"));
+        let seen = BTreeSet::from([0, first, other, second, a.revision()]);
+        assert_eq!(seen.len(), 5, "{seen:?}");
     }
 
     #[test]

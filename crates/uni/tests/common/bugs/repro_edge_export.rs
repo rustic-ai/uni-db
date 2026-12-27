@@ -45,9 +45,9 @@ async fn test_edge_export_failure() -> anyhow::Result<()> {
             .unwrap(),
     );
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // 2. Insert Data
     {
@@ -93,7 +93,7 @@ async fn test_edge_export_failure() -> anyhow::Result<()> {
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
             &prop_manager,
-            &HashMap::new(),
+            &Default::default(),
         )
         .await?;
     assert_eq!(res[0].get("count").unwrap(), &unival!(1));

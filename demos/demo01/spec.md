@@ -25,7 +25,7 @@
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                          │
 │   ┌──────────────┐    ┌──────────────┐    ┌──────────────┐              │
-│   │   Pinecone   │    │    Neo4j     │    │  MongoDB     │              │
+│   │   Pinecone   │    │   Graph DB   │    │  MongoDB     │              │
 │   │   (vectors)  │    │   (graph)    │    │  (documents) │              │
 │   └──────┬───────┘    └──────┬───────┘    └──────┬───────┘              │
 │          │                   │                   │                       │
@@ -43,7 +43,7 @@
 │   Reality:                                                               │
 │   1. Vector search in Pinecone → candidate IDs                          │
 │   2. Fetch documents from MongoDB → filter by venue                      │
-│   3. Graph traversal in Neo4j → citation chains                         │
+│   3. Graph traversal in graph DB → citation chains                      │
 │   4. Join results in application → pray IDs match                       │
 │   5. Handle partial failures → give up and show error                   │
 │                                                                          │
@@ -245,7 +245,7 @@ uni info s3://uni-demos/semantic-scholar/
 > 
 > This is a natural question. But in most architectures, it requires three systems:
 > - Pinecone for the semantic search
-> - Neo4j for the citation graph
+> - A graph database for the citation graph
 > - MongoDB for the venue metadata
 > 
 > And then 2,000 lines of glue code to stitch them together."
@@ -503,19 +503,19 @@ mongo_papers = list(mongo_db.papers.find({
 }))
 paper_ids = [p["_id"] for p in mongo_papers]
 
-# Step 3: Graph traversal in Neo4j
-neo4j_query = """
+# Step 3: Graph traversal in the graph database
+graph_query = """
     MATCH (p:Paper)-[:CITES*1..3]->(cited:Paper)
     WHERE p.id IN $paper_ids
     RETURN DISTINCT cited.id, cited.title, cited.citation_count
     ORDER BY cited.citation_count DESC
     LIMIT 15
 """
-neo4j_results = neo4j_session.run(neo4j_query, paper_ids=paper_ids)
+graph_results = other_db_session.run(graph_query, paper_ids=paper_ids)
 
 # Step 4: Join results (pray IDs match across systems)
 final_results = []
-for r in neo4j_results:
+for r in graph_results:
     paper = mongo_db.papers.find_one({"_id": r["cited.id"]})
     if paper:  # Might be missing due to sync lag
         final_results.append({...})
@@ -632,7 +632,7 @@ RETURN nodes(path), relationships(path), length(path)
 
 ### Comparison vs. Multi-System Architecture
 
-| Metric | Pinecone+Neo4j+Mongo | Uni |
+| Metric | Pinecone+GraphDB+Mongo | Uni |
 |--------|---------------------|-----|
 | Latency (p50) | 2.4s | 850ms |
 | Latency (p99) | 8.2s | 3.2s |

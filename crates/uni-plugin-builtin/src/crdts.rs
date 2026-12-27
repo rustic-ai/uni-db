@@ -63,6 +63,22 @@ struct LwwState {
     value: Option<String>,
 }
 
+/// The order an LWW register joins by: the timestamp, then the value.
+///
+/// Equal timestamps break on the value's serialized JSON bytes, the
+/// tie-break `uni_crdt::LWWRegister::merge` uses, so every replica keeps the
+/// same value whichever state it received first: the join is commutative,
+/// associative and idempotent. An absent value sorts below every present one,
+/// which keeps the empty register `(0, None)` the identity: a write at
+/// timestamp 0 is not lost to it.
+///
+/// Before, an equal timestamp kept whichever side was applied last, so two
+/// replicas merging `(5, "a")` and `(5, "b")` in opposite orders diverged.
+fn lww_key(ts: u64, value: Option<&String>) -> (u64, Option<Vec<u8>>) {
+    // Serializing a `String` to JSON cannot fail.
+    (ts, value.map(|v| serde_json::to_vec(v).unwrap_or_default()))
+}
+
 impl CrdtState for LwwState {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -70,16 +86,16 @@ impl CrdtState for LwwState {
     fn apply(&mut self, op: &CrdtOp) -> Result<(), FnError> {
         let (ts, value): (u64, Option<String>) = serde_json::from_slice(&op.bytes)
             .map_err(|e| FnError::new(0x801, format!("lww apply: {e}")))?;
-        if ts >= self.ts {
+        if lww_key(ts, value.as_ref()) > lww_key(self.ts, self.value.as_ref()) {
             self.ts = ts;
             self.value = value;
         }
         Ok(())
     }
     fn merge(&mut self, other: &dyn CrdtState) -> Result<(), FnError> {
-        // LWW merge: persist `other`'s (ts, value) and re-apply it. The
-        // `apply` path keeps whichever timestamp is greater-or-equal, so
-        // the later writer wins regardless of merge direction.
+        // LWW merge: persist `other`'s (ts, value) and re-apply it. `apply`
+        // keeps the greater of the two under `lww_key`, so the result does
+        // not depend on merge direction.
         let serialized = other.persist()?;
         self.apply(&CrdtOp { bytes: serialized })
     }
@@ -527,28 +543,16 @@ impl<T: RgaElement> CrdtState for TypedRgaState<T> {
                 elem,
                 timestamp,
             } => {
-                // Synthesize a one-node Rga via JSON round-trip — `Rga`'s
-                // `insert()` generates a fresh Uuid, which would diverge
-                // across replicas; the merge path is the convergent route.
-                // `serde_json::to_value` works for any `T: Serialize`, so
-                // the round-trip into `Rga<T>::deserialize` lands a valid
-                // one-node Rga.
-                let elem_value = serde_json::to_value(&elem)
-                    .map_err(|e| FnError::new(0x854, format!("typed-rga elem encode: {e}")))?;
-                let snippet = serde_json::json!({
-                    "nodes": {
-                        id.to_string(): {
-                            "id": id,
-                            "elem": elem_value,
-                            "origin_left": prev_id,
-                            "tombstone": false,
-                            "timestamp": timestamp,
-                        }
-                    }
-                });
-                let one: uni_crdt::Rga<T> = serde_json::from_value(snippet)
-                    .map_err(|e| FnError::new(0x855, format!("typed-rga insert encode: {e}")))?;
-                uni_crdt::CrdtMerge::merge(&mut self.inner, &one);
+                // `Rga::insert()` generates a fresh Uuid, which would diverge
+                // across replicas; `apply_insert` stores the op's own id. It
+                // refuses an unknown `prev_id` and an id reused for a
+                // different node, either of which would leave a node that
+                // `len()` counts but `to_vec()` never renders (or an origin
+                // cycle). The earlier route, a one-node Rga merged in, could
+                // not check either.
+                self.inner
+                    .apply_insert(id, prev_id, elem, timestamp)
+                    .map_err(|e| FnError::new(0x855, format!("typed-rga insert: {e}")))?;
             }
             TypedRgaOp::Delete { id } => {
                 self.inner.delete(id);
@@ -743,6 +747,85 @@ mod tests {
                 assert_eq!(vs, vec!["second".to_string()]);
             }
             other => panic!("expected Utf8, got {other:?}"),
+        }
+    }
+
+    /// Every LWW state over timestamps `0..3` and values `{None, "a", "b"}`.
+    fn lww_states() -> Vec<(u64, Option<String>)> {
+        let values = [None, Some("a".to_owned()), Some("b".to_owned())];
+        (0..3_u64)
+            .flat_map(|ts| values.iter().cloned().map(move |v| (ts, v)))
+            .collect()
+    }
+
+    fn lww_state(ts: u64, value: Option<String>) -> Box<dyn CrdtState> {
+        let mut s = LwwRegisterProvider.empty();
+        s.merge(&LwwState { ts, value }).unwrap();
+        s
+    }
+
+    /// `a ⊔ b`, as persisted bytes (the state's whole content).
+    fn lww_join(a: &(u64, Option<String>), b: &(u64, Option<String>)) -> Vec<u8> {
+        let mut x = lww_state(a.0, a.1.clone());
+        x.merge(lww_state(b.0, b.1.clone()).as_ref()).unwrap();
+        x.persist().unwrap()
+    }
+
+    fn lww_persisted(bytes: &[u8]) -> (u64, Option<String>) {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    /// The semilattice laws, exhaustively over a small domain that includes
+    /// equal timestamps with different values (the case the old
+    /// last-applied-wins merge got wrong) and the empty register.
+    #[test]
+    fn lww_merge_is_a_semilattice() {
+        let states = lww_states();
+        for a in &states {
+            assert_eq!(lww_persisted(&lww_join(a, a)), *a, "idempotence: {a:?}");
+            assert_eq!(
+                lww_persisted(&lww_join(a, &(0, None))),
+                *a,
+                "the empty register is the identity: {a:?}"
+            );
+            for b in &states {
+                assert_eq!(lww_join(a, b), lww_join(b, a), "commutativity: {a:?} {b:?}");
+                for c in &states {
+                    let ab = lww_persisted(&lww_join(a, b));
+                    let bc = lww_persisted(&lww_join(b, c));
+                    assert_eq!(
+                        lww_join(&ab, c),
+                        lww_join(a, &bc),
+                        "associativity: {a:?} {b:?} {c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The builtin register joins present values exactly as
+    /// `uni_crdt::LWWRegister` does, equal-timestamp tie-break included.
+    #[test]
+    fn lww_merge_matches_uni_crdt_lww_register() {
+        use uni_crdt::CrdtMerge;
+        for (ts_a, va) in [(1_u64, "a"), (1, "b"), (2, "a")] {
+            for (ts_b, vb) in [(1_u64, "a"), (1, "b"), (2, "b"), (0, "z")] {
+                let mut native =
+                    uni_crdt::LWWRegister::new(va.to_owned(), i64::try_from(ts_a).unwrap());
+                native.merge(&uni_crdt::LWWRegister::new(
+                    vb.to_owned(),
+                    i64::try_from(ts_b).unwrap(),
+                ));
+                let got = lww_persisted(&lww_join(
+                    &(ts_a, Some(va.to_owned())),
+                    &(ts_b, Some(vb.to_owned())),
+                ));
+                assert_eq!(
+                    got.1.as_deref(),
+                    Some(native.get().as_str()),
+                    "({ts_a}, {va}) ⊔ ({ts_b}, {vb})"
+                );
+            }
         }
     }
 

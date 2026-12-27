@@ -52,6 +52,7 @@ def test_retriable_exceptions_exported():
     assert uni_db.UniCommitTimeoutError in RETRIABLE_EXCEPTIONS
     assert uni_db.UniConstraintConflictError in RETRIABLE_EXCEPTIONS
     assert uni_db.UniLockTimeoutError in RETRIABLE_EXCEPTIONS
+    assert uni_db.UniStoreRestoredError in RETRIABLE_EXCEPTIONS
 
 
 def test_bare_conflict_raises_transaction_conflict(counter_db):

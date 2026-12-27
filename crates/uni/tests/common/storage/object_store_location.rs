@@ -882,8 +882,11 @@ async fn a_backup_to_a_local_directory_opens_as_a_store() -> Result<()> {
     assert_backup_opens(dest.to_str().unwrap()).await
 }
 
-/// `BACKUP TO … WITH {…}` parses and runs; an option that is not a string,
-/// number or boolean is refused before anything is copied.
+/// `BACKUP TO … WITH {…}`: an option that is not a string, number or boolean
+/// is refused before anything is copied, and so is any option for a local
+/// destination, which reads none; without options the backup runs. (The
+/// options an object-store destination takes are exercised against
+/// LocalStack in `hybrid_localstack_e2e`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_takes_destination_options() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -899,13 +902,22 @@ async fn a_backup_takes_destination_options() -> Result<()> {
         .expect_err("a list-valued option was accepted");
     assert!(err.to_string().contains("client_max_retries"), "{err}");
     assert!(!refused.exists(), "a refused backup copied something");
-    let dest = dir.path().join("backup");
-    let rows = db
+    // A local destination reads no storage option: options there are
+    // refused (they were accepted and dropped).
+    let err = db
         .session()
         .run(&format!(
             "BACKUP TO '{}' WITH {{client_max_retries: 2, allow_http: true}}",
-            dest.display()
+            refused.display()
         ))
+        .await
+        .expect_err("a local destination takes no options");
+    assert!(err.to_string().contains("local destination"), "{err}");
+    assert!(!refused.exists(), "a refused backup copied something");
+    let dest = dir.path().join("backup");
+    let rows = db
+        .session()
+        .run(&format!("BACKUP TO '{}'", dest.display()))
         .await?;
     assert_eq!(
         rows.rows()[0].value("status"),

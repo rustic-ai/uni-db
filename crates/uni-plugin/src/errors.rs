@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::capability::Capability;
 use crate::qname::QName;
+use uni_common::core::names::NameKind;
 
 /// Errors surfaced by the plugin framework itself.
 ///
@@ -62,6 +63,23 @@ pub enum PluginError {
     #[error("duplicate registration for qualified name {0}")]
     DuplicateRegistration(QName),
 
+    /// A catalog resolves a label or edge type the graph itself declares.
+    ///
+    /// Reads of the name go to the graph, so the catalog's table would never
+    /// be read.
+    #[error(
+        "catalog {catalog} claims the {kind} `{name}`, which the graph declares; \
+         rename it in the catalog"
+    )]
+    NameDeclared {
+        /// Name of the refused catalog.
+        catalog: String,
+        /// What the name stands for.
+        kind: NameKind,
+        /// The declared label or edge type.
+        name: String,
+    },
+
     /// A `depends_on` entry referenced a missing or version-incompatible plugin.
     #[error("plugin {dependent} depends on {dep_id} (req {req}); not satisfied")]
     DependencyMissing {
@@ -74,8 +92,49 @@ pub enum PluginError {
     },
 
     /// A cycle was detected in the dependency graph.
+    ///
+    /// `Uni::add_plugin` requires every non-optional dependency to be
+    /// installed already, so a cycle cannot form through it; the variant is
+    /// kept for batch-install loaders.
     #[error("dependency cycle in plugin graph: {0:?}")]
     DependencyCycle(Vec<String>),
+
+    /// A registration targeted a surface the host accepts no registrations
+    /// for, because nothing in the engine would ever consult it.
+    ///
+    /// Raised by the registrar at registration time, so the whole plugin is
+    /// refused rather than loaded with a registration that has no effect.
+    #[error("plugin {plugin}: {surface} registrations are not supported: {reason}")]
+    SurfaceUnsupported {
+        /// Plugin id whose `register()` made the registration.
+        plugin: String,
+        /// The refused surface (e.g. `"index kind"`).
+        surface: &'static str,
+        /// Why it is refused and what to register instead.
+        reason: String,
+    },
+
+    /// A procedure signature contradicts itself, so the engine could not
+    /// honour it as declared (a `Read`-mode procedure declaring
+    /// `SideEffects::Writes`: the mode, not the declaration, decides whether
+    /// it gets a writer).
+    #[error("procedure {procedure}: invalid signature: {reason}")]
+    ProcedureSignatureInvalid {
+        /// The procedure's qualified name.
+        procedure: String,
+        /// What contradicts what, and what to declare instead.
+        reason: String,
+    },
+
+    /// The manifest's `side_effects`, `determinism` or `provides` does not
+    /// match what the plugin's `register()` actually registered.
+    #[error("plugin {plugin}: manifest does not match its registrations: {message}")]
+    ManifestMismatch {
+        /// Plugin id whose manifest disagrees with its registrations.
+        plugin: String,
+        /// The first disagreement found, naming the field and registration.
+        message: String,
+    },
 
     /// The manifest's signature failed verification against the trust root.
     #[error("plugin manifest signature invalid: {0}")]
@@ -142,6 +201,13 @@ pub struct FnError {
     /// Whether the caller should retry the operation (e.g., transient
     /// network failure).
     pub retryable: bool,
+    /// The error this one reports, when it has one: kept as the
+    /// [`std::error::Error::source`] so a typed engine error (an
+    /// `AuthorizationDenied` from a statement the plugin ran, an
+    /// `InvalidArgument` from an option map) reaches the caller as its own
+    /// `UniError` variant instead of this error's text. Set with
+    /// [`FnError::with_cause`].
+    cause: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl FnError {
@@ -152,6 +218,7 @@ impl FnError {
             code,
             message: message.into(),
             retryable: false,
+            cause: None,
         }
     }
 
@@ -162,7 +229,48 @@ impl FnError {
             code,
             message: message.into(),
             retryable: true,
+            cause: None,
         }
+    }
+
+    /// Keeps `cause` as this error's source.
+    ///
+    /// The message stays what it was; the cause is what the API inspects to
+    /// report a typed engine error behind it with its own `UniError` variant
+    /// (`UniError::recover`). Pass the error the message was built from.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::UniError;
+    /// use uni_plugin::FnError;
+    ///
+    /// let inner = UniError::AuthorizationDenied { reason: "no".into() };
+    /// let err = FnError::new(0x100, format!("statement failed: {inner}")).with_cause(inner);
+    /// assert!(matches!(
+    ///     UniError::recover(&err),
+    ///     Some(UniError::AuthorizationDenied { .. })
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn with_cause<E>(mut self, cause: E) -> Self
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync + 'static>> + Send + Sync + 'static,
+    {
+        // An `anyhow::Error` goes through `uni_common::into_error_box`:
+        // anyhow's own boxing hides its object from the source chain.
+        let boxed = match uni_common::into_error_box(cause) {
+            Ok(boxed) => boxed,
+            Err(cause) => cause.into(),
+        };
+        self.cause = Some(std::sync::Arc::from(boxed));
+        self
+    }
+
+    /// The error this one reports, if [`Self::with_cause`] set one.
+    #[must_use]
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        self.cause.as_deref()
     }
 
     /// Framework-reserved code for "unknown function name at dispatch site".
@@ -175,6 +283,10 @@ impl FnError {
     pub const CODE_RESOURCE_LIMIT: u32 = 0x04;
     /// Framework-reserved code for "plugin attempted forbidden side effect".
     pub const CODE_FORBIDDEN: u32 = 0x05;
+    /// Framework-reserved code for "the guest call failed without a plugin
+    /// code": it trapped, ran out of fuel or time, or returned a code in the
+    /// reserved range `0..=0xFF`, which only the framework may use.
+    pub const CODE_GUEST_FAILED: u32 = 0x06;
 
     /// Convenience constructor for "unknown function" errors.
     #[must_use]
@@ -196,7 +308,30 @@ impl fmt::Display for FnError {
     }
 }
 
-impl std::error::Error for FnError {}
+impl std::error::Error for FnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// A plugin error as a DataFusion error, under `message`.
+///
+/// When the error carries a typed engine error ([`FnError::with_cause`]) it
+/// is kept as the source (`DataFusionError::External`), so the API reports
+/// its `UniError` variant; otherwise this is `DataFusionError::Execution`
+/// with `message`, as before.
+#[must_use]
+pub fn fn_error_to_datafusion(
+    message: impl Into<String>,
+    err: FnError,
+) -> datafusion::error::DataFusionError {
+    match uni_common::carry_boxed(message, Box::new(err)) {
+        uni_common::Carried::Typed(c) => datafusion::error::DataFusionError::External(Box::new(c)),
+        uni_common::Carried::Text(m) => datafusion::error::DataFusionError::Execution(m),
+    }
+}
 
 /// Errors produced by the hot-reload pipeline.
 ///
@@ -297,6 +432,24 @@ mod tests {
         let e = FnError::unknown_function("nope");
         assert_eq!(e.code, FnError::CODE_UNKNOWN_FUNCTION);
         assert!(e.message.contains("nope"));
+    }
+
+    /// A typed engine error kept as the cause is found through the
+    /// `FnError`, also when it arrives inside an `anyhow::Error`.
+    #[test]
+    fn fn_error_cause_keeps_the_typed_error() {
+        let denied = || uni_common::UniError::AuthorizationDenied {
+            reason: "no".into(),
+        };
+        let direct = FnError::new(0x100, "x").with_cause(denied());
+        let via_anyhow = FnError::new(0x100, "x").with_cause(anyhow::Error::new(denied()));
+        for e in [direct, via_anyhow] {
+            assert!(matches!(
+                uni_common::UniError::recover(&e),
+                Some(uni_common::UniError::AuthorizationDenied { .. })
+            ));
+        }
+        assert!(uni_common::UniError::recover(&FnError::new(0x100, "x")).is_none());
     }
 
     #[test]

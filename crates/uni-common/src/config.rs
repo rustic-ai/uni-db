@@ -10,7 +10,12 @@ pub struct CompactionConfig {
     /// Enable background compaction (default: true)
     pub enabled: bool,
 
-    /// Max uncompacted flush generations before triggering compaction (default: 8)
+    /// Max uncompacted flush generations before triggering compaction (default: 8).
+    ///
+    /// The flush that reaches it starts a pass at once rather than at the
+    /// next `check_interval` tick: the write throttle holds writes from
+    /// `throttle.soft_limit` generations on until a pass folds them, so keep
+    /// this below `throttle.soft_limit`.
     pub max_l1_runs: usize,
 
     /// Max L1 size in bytes before compaction (default: 256MB)
@@ -19,10 +24,19 @@ pub struct CompactionConfig {
     /// Max age of oldest L1 run before compaction (default: 1 hour)
     pub max_l1_age: Duration,
 
-    /// Background check interval (default: 10s)
+    /// Background check interval for the size and age triggers (default: 10s).
     pub check_interval: Duration,
 
-    /// Number of compaction worker threads (default: 1)
+    /// Deprecated, and only `1` is accepted: compaction runs as a single
+    /// background task, so there is no pool for this to size.
+    ///
+    /// Opening a database with any other value fails with
+    /// `UniError::InvalidArgument` naming `compaction.worker_threads`. The
+    /// field will be removed in 8.0.0; leave it at its default.
+    #[deprecated(
+        since = "7.0.0",
+        note = "compaction runs as a single background task; only 1 is accepted, and the field will be removed in 8.0.0"
+    )]
     pub worker_threads: usize,
 
     /// Number of frozen L0-csr overlay segments that must accumulate before
@@ -52,6 +66,10 @@ pub struct CompactionConfig {
 }
 
 impl Default for CompactionConfig {
+    #[expect(
+        deprecated,
+        reason = "the deprecated field still needs its one accepted value"
+    )]
     fn default() -> Self {
         Self {
             enabled: true,
@@ -120,6 +138,240 @@ impl Default for WriteThrottleConfig {
             hard_limit: 32,
             base_delay: Duration::from_millis(10),
         }
+    }
+}
+
+/// What one call into a guest plugin may use, whichever runtime runs it.
+///
+/// A guest plugin is one loaded from Rhai, WebAssembly (component or Extism)
+/// or Python source; a native Rust plugin runs unlimited. A field that is
+/// `None` leaves the runtime's own default in force, and a single load may then
+/// be given any value. A field that is set is both the default and the ceiling
+/// of every load: a load, or a plugin's manifest, may lower it and is refused
+/// when it asks for more. Zero is refused.
+///
+/// Not every runtime can enforce every limit. Loading a plugin whose runtime
+/// cannot enforce a limit that is set fails; it is never loaded without it.
+/// [`UniConfig::plugin_runtime_limits`] gives one runtime another limit, or
+/// lifts it there.
+///
+/// | limit | Rhai | WebAssembly | Python |
+/// |---|---|---|---|
+/// | `call_timeout` | 30 s | 30 s | 30 s |
+/// | `fuel_per_call` | 10 000 000 operations | not metered | refused |
+/// | `max_memory_bytes` | per value: 64 MiB of text, 4 Mi array and 1 Mi map entries | 1 GiB per instance | refused |
+/// | `max_output_bytes` | 1 GiB | 1 GiB | 1 GiB |
+/// | `max_call_depth` | 64 (also the most) | refused | refused |
+/// | `max_concurrent_calls` | not limited | number of cores, at least 16 | not limited |
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use uni_common::{PluginLimits, UniConfig};
+///
+/// let config = UniConfig {
+///     plugin_limits: PluginLimits {
+///         call_timeout: Some(Duration::from_secs(5)),
+///         ..PluginLimits::default()
+///     },
+///     ..UniConfig::default()
+/// };
+/// assert!(config.unsupported_option().is_none());
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginLimits {
+    /// Wall-clock time of one call. A call covers one batch of rows of a scalar
+    /// function or an aggregate, or one run of a procedure or an algorithm.
+    pub call_timeout: Option<Duration>,
+
+    /// Instructions of one call: Rhai operations of one script function call,
+    /// or WebAssembly fuel.
+    pub fuel_per_call: Option<u64>,
+
+    /// Memory of one plugin instance; for Rhai, of any one value.
+    pub max_memory_bytes: Option<u64>,
+
+    /// Bytes one call may return.
+    pub max_output_bytes: Option<u64>,
+
+    /// Script functions that may be active at once in one call.
+    pub max_call_depth: Option<u32>,
+
+    /// Calls of one plugin that may run at once. A call over it waits for
+    /// another to end, for as long as one call may run and while its statement
+    /// may. Only a call made inside another call of the same plugin fails at
+    /// once: the calls it would wait for may be waiting for it.
+    pub max_concurrent_calls: Option<u32>,
+}
+
+impl PluginLimits {
+    /// The first limit set to zero, by field name.
+    ///
+    /// Zero would mean "never run" to one runtime and "no limit" to another,
+    /// so no one accepts it.
+    #[must_use]
+    pub fn zero_limit(&self) -> Option<&'static str> {
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = self;
+        [
+            // Milliseconds are the unit every runtime takes.
+            (
+                "call_timeout",
+                call_timeout.is_some_and(|t| t.as_millis() == 0),
+            ),
+            ("fuel_per_call", *fuel_per_call == Some(0)),
+            ("max_memory_bytes", *max_memory_bytes == Some(0)),
+            ("max_output_bytes", *max_output_bytes == Some(0)),
+            ("max_call_depth", *max_call_depth == Some(0)),
+            ("max_concurrent_calls", *max_concurrent_calls == Some(0)),
+        ]
+        .into_iter()
+        .find_map(|(name, zero)| zero.then_some(name))
+    }
+}
+
+/// What one runtime does with one limit of [`PluginLimits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LimitOverride<T> {
+    /// The database-wide limit holds.
+    #[default]
+    Inherit,
+    /// The database-wide limit does not hold; the runtime's own default does,
+    /// and a load may be given any value.
+    Lift,
+    /// This limit holds instead of the database-wide one, as the default and
+    /// the ceiling of the runtime's loads. It may be higher.
+    Set(T),
+}
+
+impl<T: Copy> LimitOverride<T> {
+    /// A limit that is set, or lifted by `None`.
+    #[must_use]
+    pub fn set_or_lift(limit: Option<T>) -> Self {
+        limit.map_or(Self::Lift, Self::Set)
+    }
+
+    fn over(self, database: Option<T>) -> Option<T> {
+        match self {
+            Self::Inherit => database,
+            Self::Lift => None,
+            Self::Set(limit) => Some(limit),
+        }
+    }
+}
+
+/// How the plugins of one runtime differ from [`UniConfig::plugin_limits`].
+///
+/// The fields are those of [`PluginLimits`].
+///
+/// # Examples
+///
+/// Every plugin has a budget, except those of Python, which cannot count one:
+///
+/// ```
+/// use uni_common::{
+///     LimitOverride, PluginLimits, PluginRuntimeLimits, RuntimeLimits, UniConfig,
+/// };
+///
+/// let config = UniConfig {
+///     plugin_limits: PluginLimits {
+///         fuel_per_call: Some(50_000_000),
+///         ..PluginLimits::default()
+///     },
+///     plugin_runtime_limits: PluginRuntimeLimits {
+///         python: RuntimeLimits {
+///             fuel_per_call: LimitOverride::Lift,
+///             ..RuntimeLimits::default()
+///         },
+///         ..PluginRuntimeLimits::default()
+///     },
+///     ..UniConfig::default()
+/// };
+/// let python = config.plugin_runtime_limits.python.over(&config.plugin_limits);
+/// assert_eq!(python.fuel_per_call, None);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeLimits {
+    /// See [`PluginLimits::call_timeout`].
+    pub call_timeout: LimitOverride<Duration>,
+    /// See [`PluginLimits::fuel_per_call`].
+    pub fuel_per_call: LimitOverride<u64>,
+    /// See [`PluginLimits::max_memory_bytes`].
+    pub max_memory_bytes: LimitOverride<u64>,
+    /// See [`PluginLimits::max_output_bytes`].
+    pub max_output_bytes: LimitOverride<u64>,
+    /// See [`PluginLimits::max_call_depth`].
+    pub max_call_depth: LimitOverride<u32>,
+    /// See [`PluginLimits::max_concurrent_calls`].
+    pub max_concurrent_calls: LimitOverride<u32>,
+}
+
+impl RuntimeLimits {
+    /// The limits the runtime's plugins are held to in a database that limits
+    /// every plugin to `database`.
+    #[must_use]
+    pub fn over(&self, database: &PluginLimits) -> PluginLimits {
+        // Every field of both, so that a new limit cannot be left out.
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = *self;
+        PluginLimits {
+            call_timeout: call_timeout.over(database.call_timeout),
+            fuel_per_call: fuel_per_call.over(database.fuel_per_call),
+            max_memory_bytes: max_memory_bytes.over(database.max_memory_bytes),
+            max_output_bytes: max_output_bytes.over(database.max_output_bytes),
+            max_call_depth: max_call_depth.over(database.max_call_depth),
+            max_concurrent_calls: max_concurrent_calls.over(database.max_concurrent_calls),
+        }
+    }
+}
+
+/// Exceptions to [`UniConfig::plugin_limits`], by plugin runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginRuntimeLimits {
+    /// Rhai scripts.
+    pub rhai: RuntimeLimits,
+    /// WebAssembly components.
+    pub wasm: RuntimeLimits,
+    /// Extism modules.
+    pub extism: RuntimeLimits,
+    /// Python plugins.
+    pub python: RuntimeLimits,
+}
+
+impl PluginRuntimeLimits {
+    /// The first limit set to zero, as `runtime.limit`.
+    #[must_use]
+    pub fn zero_limit(&self) -> Option<String> {
+        let Self {
+            rhai,
+            wasm,
+            extism,
+            python,
+        } = self;
+        [
+            ("rhai", rhai),
+            ("wasm", wasm),
+            ("extism", extism),
+            ("python", python),
+        ]
+        .into_iter()
+        .find_map(|(runtime, limits)| {
+            let limit = limits.over(&PluginLimits::default()).zero_limit()?;
+            Some(format!("{runtime}.{limit}"))
+        })
     }
 }
 
@@ -206,15 +458,17 @@ pub enum DeploymentMode {
     Server,
 }
 
-/// HTTP server configuration.
+/// HTTP server configuration. **Deprecated, read by nothing.**
 ///
-/// Controls CORS, authentication, and other HTTP-related security settings.
-///
-/// # Security
-///
-/// **CWE-942 (Overly Permissive CORS)**, **CWE-306 (Missing Authentication)**:
-/// Production deployments should configure explicit `allowed_origins` and
-/// enable API key authentication.
+/// uni-db is embedded and runs no HTTP server: no code reads this type, so
+/// setting `api_key` or `allowed_origins` enforces nothing. An application
+/// relying on it got no authentication from uni-db (CWE-306). The type is
+/// kept so existing code still builds, and is removed in 8.0.0; enforce CORS
+/// and authentication in the server that embeds uni-db.
+#[deprecated(
+    since = "7.0.0",
+    note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 8.0.0. Enforce authentication in the server that embeds uni-db"
+)]
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     /// Allowed CORS origins.
@@ -227,6 +481,10 @@ pub struct ServerConfig {
     ///
     /// **CWE-942**: Using `["*"]` allows any website to make requests to
     /// your server, potentially exposing sensitive data.
+    #[deprecated(
+        since = "7.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 8.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub allowed_origins: Vec<String>,
 
     /// Optional API key for request authentication.
@@ -238,14 +496,23 @@ pub struct ServerConfig {
     ///
     /// **CWE-306**: Without authentication, any client can execute queries.
     /// Enable this for any deployment accessible beyond localhost.
+    #[deprecated(
+        since = "7.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 8.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub api_key: Option<String>,
 
     /// Whether to require API key for metrics endpoint.
     ///
     /// Default: false (metrics are public for observability tooling)
+    #[deprecated(
+        since = "7.0.0",
+        note = "unused: uni-db runs no HTTP server, so nothing reads this configuration and no CORS or API-key check is made; it will be removed in 8.0.0. Enforce authentication in the server that embeds uni-db"
+    )]
     pub require_auth_for_metrics: bool,
 }
 
+#[expect(deprecated, reason = "the deprecated type keeps its impls until 8.0.0")]
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -257,6 +524,7 @@ impl Default for ServerConfig {
     }
 }
 
+#[expect(deprecated, reason = "the deprecated type keeps its impls until 8.0.0")]
 impl ServerConfig {
     /// Create a permissive config for local development only.
     ///
@@ -390,8 +658,18 @@ impl FileSandboxConfig {
         !self.enabled || self.allowed_paths.is_empty()
     }
 
-    /// Validate that a path is within the allowed sandbox.
-    /// Returns Ok(canonical_path) if allowed, Err if not.
+    /// Checks that a path is within the allowed directories.
+    ///
+    /// Returns the real path, links followed; the file itself may not exist
+    /// yet. With the sandbox enabled, open it with [`crate::confined`], which
+    /// follows no link put in its place since. With the sandbox disabled every
+    /// path is returned as given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the path does not resolve (its directory does not
+    /// exist, or it is a link to a path that does not exist) or resolves
+    /// outside every allowed directory.
     pub fn validate_path(&self, path: &str) -> Result<PathBuf, String> {
         if !self.enabled {
             // Sandbox disabled - allow all paths
@@ -402,46 +680,16 @@ impl FileSandboxConfig {
             return Err("File sandbox is enabled but no allowed paths configured".to_string());
         }
 
-        // Resolve the path to canonical form to prevent traversal attacks
-        let input_path = Path::new(path);
+        let canonical = crate::confined::resolve(Path::new(path))
+            .map_err(|e| format!("Failed to resolve path '{path}': {e}"))?;
 
-        // For paths that don't exist yet (e.g., export destinations), we need to
-        // check their parent directory exists and is within allowed paths
-        let canonical = if input_path.exists() {
-            input_path
-                .canonicalize()
-                .map_err(|e| format!("Failed to canonicalize path: {}", e))?
-        } else {
-            // Path doesn't exist - check parent
-            let parent = input_path
-                .parent()
-                .ok_or_else(|| "Invalid path: no parent directory".to_string())?;
-            if !parent.exists() {
-                return Err(format!(
-                    "Parent directory does not exist: {}",
-                    parent.display()
-                ));
-            }
-            let canonical_parent = parent
-                .canonicalize()
-                .map_err(|e| format!("Failed to canonicalize parent: {}", e))?;
-            // Reconstruct with canonical parent + original filename
-            let filename = input_path
-                .file_name()
-                .ok_or_else(|| "Invalid path: no filename".to_string())?;
-            canonical_parent.join(filename)
-        };
-
-        // Check if the canonical path is within any allowed directory
         for allowed in &self.allowed_paths {
-            // Ensure allowed path is canonical too
-            let canonical_allowed = if allowed.exists() {
-                allowed.canonicalize().unwrap_or_else(|_| allowed.clone())
-            } else {
-                allowed.clone()
+            // A directory that does not resolve holds no file, and an empty
+            // path names none though every path starts with it.
+            let Ok(allowed) = allowed.canonicalize() else {
+                continue;
             };
-
-            if canonical.starts_with(&canonical_allowed) {
+            if canonical.starts_with(&allowed) {
                 return Ok(canonical);
             }
         }
@@ -453,12 +701,37 @@ impl FileSandboxConfig {
     }
 }
 
+/// How a read path treats a stored CRDT that fails to decode or validate.
+///
+/// Write paths always reject an invalid CRDT payload; this mode applies only
+/// to values already in storage (written before validation existed, or
+/// corrupted). See [`UniConfig::crdt_decode_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrdtDecodeMode {
+    /// Return a typed error (`Invalid` for a broken invariant,
+    /// `Serialization` for a payload that does not parse).
+    #[default]
+    Strict,
+    /// Quarantine: log a warning and return the stored value unchanged (as
+    /// generic JSON), or `NULL` when the bytes do not parse at all. Never
+    /// fabricates a value.
+    Lenient,
+}
+
 /// Default of [`UniConfig::vector_knn_default_k`].
 ///
 /// The `K` an unsized `~=` search used before it was configurable, kept so
 /// existing queries return the same rows. Large enough for interactive
 /// retrieval, small enough that hydrating every hit stays cheap.
 pub const DEFAULT_VECTOR_KNN_K: usize = 100;
+
+/// Labels of the records a database keeps in its own graph.
+///
+/// No user declares them, so the writer accepts them under
+/// [`UniConfig::strict_schema`]. The executor still refuses a statement of a
+/// caller that writes one there.
+pub const SYSTEM_LABELS: &[&str] = &["_DeclaredPlugin", "_BackgroundJob"];
 
 #[derive(Clone, Debug)]
 pub struct UniConfig {
@@ -537,11 +810,14 @@ pub struct UniConfig {
     /// Default query execution timeout (default: 30s)
     pub query_timeout: Duration,
 
-    /// Maximum wall time a transaction commit may take before it is aborted with
-    /// `CommitTimeout` (default: 5s). This guards against a commit blocking on the
-    /// writer/flush lock, but it also bounds the commit's own compute time — so
-    /// workloads that commit very large transactions in a single shot (bulk-history
-    /// backfills, or unoptimized debug builds) may need to raise it.
+    /// Maximum time a transaction commit waits for the writer's flush lock
+    /// (contention with another in-progress commit) before failing with the
+    /// retriable `CommitTimeout` (default: 5s).
+    ///
+    /// Only that wait is bounded. Once the lock is held, the commit's own work
+    /// (validation, the WAL write, merging into L0) runs to completion however
+    /// long it takes: cancelling it past the durable point would report a
+    /// timeout for a transaction that is already durable and visible.
     pub commit_timeout: Duration,
 
     /// Default maximum memory per query (default: 1GB)
@@ -838,6 +1114,21 @@ pub struct UniConfig {
     /// `4 ×` this cap is force-drained inline at enqueue time (back-pressure)
     /// so an in-flight commit's coalescing buffer can never grow unbounded.
     pub ec_flush_threshold: usize,
+
+    /// How property reads treat a stored CRDT that fails to decode or
+    /// validate (default: [`CrdtDecodeMode::Strict`], a typed error).
+    /// [`CrdtDecodeMode::Lenient`] quarantines it: logged, returned unchanged.
+    /// Writes always reject an invalid CRDT payload regardless of this.
+    pub crdt_decode_mode: CrdtDecodeMode,
+
+    /// Ceilings on one call into a guest plugin (default: none set, so each
+    /// runtime's own default applies). See [`PluginLimits`].
+    pub plugin_limits: PluginLimits,
+
+    /// Exceptions to `plugin_limits` for the plugins of one runtime (default:
+    /// none). A database-wide limit that a runtime cannot enforce refuses its
+    /// plugins until it is lifted here. See [`PluginRuntimeLimits`].
+    pub plugin_runtime_limits: PluginRuntimeLimits,
 }
 
 impl Default for UniConfig {
@@ -860,9 +1151,9 @@ impl Default for UniConfig {
             file_sandbox: FileSandboxConfig::default(),
             query_timeout: Duration::from_secs(30),
             commit_timeout: Duration::from_secs(5),
-            max_query_memory: 1024 * 1024 * 1024,       // 1GB
-            max_transaction_memory: 1024 * 1024 * 1024, // 1GB
-            max_compaction_rows: 5_000_000,             // 5M rows
+            max_query_memory: crate::statement_limits::DEFAULT_MAX_QUERY_MEMORY, // 1GB
+            max_transaction_memory: 1024 * 1024 * 1024,                          // 1GB
+            max_compaction_rows: 5_000_000,                                      // 5M rows
             regex_backtrack_limit: 10_000_000,
             max_recursive_cte_iterations: 1000,
             vector_knn_default_k: DEFAULT_VECTOR_KNN_K,
@@ -924,6 +1215,9 @@ impl Default for UniConfig {
             // auto-flush knobs so operators reason about them together.
             ec_flush_interval: Duration::from_secs(1),
             ec_flush_threshold: 10_000,
+            crdt_decode_mode: CrdtDecodeMode::Strict,
+            plugin_limits: PluginLimits::default(),
+            plugin_runtime_limits: PluginRuntimeLimits::default(),
         }
     }
 }
@@ -935,6 +1229,45 @@ impl UniConfig {
     /// opened with it: the option is a no-op, so repeating the warning on every
     /// open adds noise without adding information. Called when a database is
     /// opened.
+    /// The first setting this configuration holds that cannot be honoured, as
+    /// `(field, message)`; `None` when every setting can be.
+    ///
+    /// `Uni` build refuses the configuration with `UniError::InvalidArgument`
+    /// when this is `Some`: a `compaction.worker_threads` other than 1, or a
+    /// limit of `plugin_limits` or `plugin_runtime_limits` set to zero.
+    pub fn unsupported_option(&self) -> Option<(&'static str, String)> {
+        #[expect(deprecated, reason = "reads the deprecated field only to refuse it")]
+        let worker_threads = self.compaction.worker_threads;
+        if let Some(limit) = self.plugin_limits.zero_limit() {
+            return Some((
+                "plugin_limits",
+                format!(
+                    "plugin_limits.{limit} must be greater than zero; leave it unset for the \
+                     default of each plugin runtime"
+                ),
+            ));
+        }
+        if let Some(limit) = self.plugin_runtime_limits.zero_limit() {
+            return Some((
+                "plugin_runtime_limits",
+                format!(
+                    "plugin_runtime_limits.{limit} must be greater than zero; lift the limit to \
+                     leave the runtime its default"
+                ),
+            ));
+        }
+        (worker_threads != 1).then(|| {
+            (
+                "compaction.worker_threads",
+                format!(
+                    "compaction.worker_threads = {worker_threads} is not supported: compaction \
+                     runs as a single background task, so only 1 is accepted. Remove the \
+                     setting; the field is deprecated and will be removed."
+                ),
+            )
+        })
+    }
+
     pub fn warn_deprecated_options(&self) {
         static PARTIAL_LANCE_WRITES: std::sync::Once = std::sync::Once::new();
         #[expect(deprecated, reason = "reads the deprecated flag only to warn about it")]
@@ -1207,6 +1540,29 @@ mod security_tests {
             assert!(result.unwrap_err().contains("outside allowed sandbox"));
         }
 
+        /// A link to a file that does not exist yet passed as a new file, and
+        /// the write created its target.
+        #[cfg(unix)]
+        #[test]
+        fn a_dangling_link_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("in")).unwrap();
+            std::os::unix::fs::symlink(root.join("out.csv"), root.join("in/link.csv")).unwrap();
+            let config = FileSandboxConfig::sandboxed(vec![root.join("in")]);
+            let link = root.join("in/link.csv");
+            let checked = config.validate_path(link.to_str().unwrap());
+            assert!(checked.is_err(), "{checked:?}");
+        }
+
+        /// Every path starts with the empty path.
+        #[test]
+        fn an_empty_allowed_path_allows_nothing() {
+            let config = FileSandboxConfig::sandboxed(vec![PathBuf::new()]);
+            let checked = config.validate_path("/etc/hostname");
+            assert!(checked.is_err(), "{checked:?}");
+        }
+
         #[test]
         fn test_is_potentially_insecure() {
             // Disabled is insecure
@@ -1349,5 +1705,97 @@ mod cloud_config_tests {
             sas_token: None,
         };
         assert_eq!(cfg.to_url(), "az://cont");
+    }
+}
+
+#[cfg(test)]
+mod plugin_limit_tests {
+    use super::*;
+
+    #[test]
+    fn each_limit_of_zero_refuses_the_config() {
+        let zero = [
+            PluginLimits {
+                call_timeout: Some(Duration::from_micros(999)),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                fuel_per_call: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_memory_bytes: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_output_bytes: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_call_depth: Some(0),
+                ..PluginLimits::default()
+            },
+            PluginLimits {
+                max_concurrent_calls: Some(0),
+                ..PluginLimits::default()
+            },
+        ];
+        for plugin_limits in zero {
+            let limit = plugin_limits.zero_limit().expect("one limit is zero");
+            let config = UniConfig {
+                plugin_limits,
+                ..UniConfig::default()
+            };
+            let (field, message) = config.unsupported_option().expect("refused");
+            assert_eq!(field, "plugin_limits");
+            assert!(message.contains(limit), "{message}");
+        }
+        assert_eq!(PluginLimits::default().zero_limit(), None);
+
+        let config = UniConfig {
+            plugin_runtime_limits: PluginRuntimeLimits {
+                extism: RuntimeLimits {
+                    max_output_bytes: LimitOverride::Set(0),
+                    ..RuntimeLimits::default()
+                },
+                ..PluginRuntimeLimits::default()
+            },
+            ..UniConfig::default()
+        };
+        let (field, message) = config.unsupported_option().expect("refused");
+        assert_eq!(field, "plugin_runtime_limits");
+        assert!(message.contains("extism.max_output_bytes"), "{message}");
+    }
+
+    #[test]
+    fn a_runtime_inherits_lifts_or_replaces_each_limit() {
+        let database = PluginLimits {
+            call_timeout: Some(Duration::from_secs(5)),
+            fuel_per_call: Some(10),
+            max_memory_bytes: Some(20),
+            max_output_bytes: Some(30),
+            max_call_depth: Some(40),
+            max_concurrent_calls: None,
+        };
+        assert_eq!(RuntimeLimits::default().over(&database), database);
+        let runtime = RuntimeLimits {
+            call_timeout: LimitOverride::Set(Duration::from_secs(60)),
+            fuel_per_call: LimitOverride::Lift,
+            max_memory_bytes: LimitOverride::set_or_lift(None),
+            max_output_bytes: LimitOverride::set_or_lift(Some(31)),
+            max_call_depth: LimitOverride::Inherit,
+            max_concurrent_calls: LimitOverride::Set(2),
+        };
+        assert_eq!(
+            runtime.over(&database),
+            PluginLimits {
+                call_timeout: Some(Duration::from_secs(60)),
+                fuel_per_call: None,
+                max_memory_bytes: None,
+                max_output_bytes: Some(31),
+                max_call_depth: Some(40),
+                max_concurrent_calls: Some(2),
+            }
+        );
     }
 }

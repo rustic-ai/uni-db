@@ -252,8 +252,8 @@ async fn issue_304_fork_declared_label_keeps_flushed_nodes() -> Result<()> {
 }
 
 /// A NOT NULL property declared together with a label whose existing,
-/// schemaless rows lack it is recorded nullable (#249's contract), and the
-/// rows stay visible.
+/// schemaless rows lack it is stored nullable (#249's contract) and still
+/// declared NOT NULL for new writes, and the rows stay visible.
 #[tokio::test]
 async fn issue_304_not_null_on_schemaless_populated_label_is_recorded_nullable() -> Result<()> {
     let dir = TempDir::new().unwrap();
@@ -281,7 +281,14 @@ async fn issue_304_not_null_on_schemaless_populated_label_is_recorded_nullable()
         .iter()
         .find(|p| p.name == "json")
         .expect("json declared");
-    assert!(json.nullable, "rows without `json` exist; must be nullable");
+    assert!(
+        db.schema_manager().schema().properties["Repository"]["json"].nullable,
+        "rows without `json` exist; the stored column must be nullable"
+    );
+    assert!(
+        !json.nullable,
+        "introspection reports the declaration new writes are held to"
+    );
     assert_eq!(count(&db, REPO_COUNT).await?, 2);
     db.flush().await?;
     let db = reopen(db, path).await?;

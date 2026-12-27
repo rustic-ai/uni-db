@@ -13,7 +13,7 @@
 //! may share a key, so the join that uses it must re-check the original
 //! equality on every candidate pair. Above 2^53 an integer is keyed through
 //! the float it rounds to, so `2^53 + 1` and `2^53 (float)` share a bucket
-//! although `cypher_eq` compares them exactly and finds them unequal; the
+//! although Cypher compares them exactly and finds them unequal; the
 //! re-check separates them, and the join answers exactly what a filter over
 //! the cross product answers.
 //!
@@ -46,7 +46,8 @@ const TAG_OTHER: u8 = 0x0D;
 
 /// Encode `value` as a hash-join bucket key, or `None` for `null`.
 ///
-/// Equal values (under `cypher_eq`, and under Arrow's native equality for the
+/// Equal values (under
+/// [`uni_common::semantics::equals`], and under Arrow's native equality for the
 /// same value) always produce equal keys. Unequal values may collide, so a
 /// join keyed on this must re-check the original predicate. See the module
 /// documentation for why the key is deliberately coarse.
@@ -187,8 +188,11 @@ fn encode_to_buf(value: &Value, buf: &mut Vec<u8>) {
         }
         Value::Map(map) => {
             buf.push(TAG_MAP);
-            push_len(map.len(), buf);
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            // A point equals another whatever `z: null` either carries, and a
+            // null entry makes any other map equal to nothing.
+            let mut entries: Vec<(&String, &Value)> =
+                map.iter().filter(|(_, v)| !v.is_null()).collect();
+            push_len(entries.len(), buf);
             entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
             for (k, v) in entries {
                 push_len(k.len(), buf);
@@ -211,6 +215,19 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use uni_common::TemporalValue;
+    use uni_common::semantics::equals;
+
+    /// A 2-D point, with the `z` it may carry.
+    fn point(z: Option<Value>) -> Value {
+        let mut map = HashMap::from([
+            ("type".to_string(), Value::String("Point".into())),
+            ("crs".to_string(), Value::String("cartesian".into())),
+            ("x".to_string(), Value::Float(1.0)),
+            ("y".to_string(), Value::Float(2.0)),
+        ]);
+        map.extend(z.map(|z| ("z".to_string(), z)));
+        Value::Map(map)
+    }
 
     /// A corpus spanning every kind the key distinguishes, including the
     /// numeric edge cases where Cypher equality stops being transitive.
@@ -255,6 +272,8 @@ mod tests {
                 ("b".to_string(), Value::String("x".into())),
             ])),
             Value::Map(HashMap::from([("_vid".to_string(), Value::Int(7))])),
+            point(None),
+            point(Some(Value::Null)),
             Value::Temporal(TemporalValue::Date {
                 days_since_epoch: 1,
             }),
@@ -296,7 +315,7 @@ mod tests {
         let mut checked = 0;
         for l in &values {
             for r in &values {
-                if cypher_eq(l, r) == Some(true) {
+                if equals(l, r) == Some(true) {
                     checked += 1;
                     assert_eq!(
                         encode_cypher_join_key(l),
@@ -330,23 +349,31 @@ mod tests {
         assert_eq!(key(Value::Null), None);
     }
 
+    /// Two values that are equal and written differently share a key.
+    #[test]
+    fn a_point_is_keyed_without_an_absent_coordinate() {
+        let (flat, null_z) = (point(None), point(Some(Value::Null)));
+        assert_eq!(equals(&flat, &null_z), Some(true));
+        assert_eq!(
+            encode_cypher_join_key(&flat),
+            encode_cypher_join_key(&null_z)
+        );
+    }
+
     /// Integers above 2^53 that round to the same float share a bucket with
     /// it although none of them is equal to another; the re-check is what
     /// keeps them apart.
     #[test]
     fn integers_that_round_to_one_float_share_a_bucket() {
         let big = 1_i64 << 53;
-        assert_eq!(
-            cypher_eq(&Value::Int(big + 1), &Value::Int(big)),
-            Some(false)
-        );
+        assert_eq!(equals(&Value::Int(big + 1), &Value::Int(big)), Some(false));
         // Exact: `2^53 + 1` is not the float `2^53`.
         assert_eq!(
-            cypher_eq(&Value::Int(big + 1), &Value::Float(big as f64)),
+            equals(&Value::Int(big + 1), &Value::Float(big as f64)),
             Some(false)
         );
         assert_eq!(
-            cypher_eq(&Value::Int(big), &Value::Float(big as f64)),
+            equals(&Value::Int(big), &Value::Float(big as f64)),
             Some(true)
         );
         assert_eq!(

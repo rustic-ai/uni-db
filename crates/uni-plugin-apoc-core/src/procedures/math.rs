@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.math.*` analogue — numeric helpers beyond core Cypher built-ins.
 //!
-//! Mirrors Neo4j's `apoc.math.*` namespace. Lives in `uni-plugin-apoc-core`
+//! Mirrors APOC's `apoc.math.*` namespace. Lives in `uni-plugin-apoc-core`
 //! because these are perf-critical (called per row in numeric workloads)
 //! and operate on primitive f64 values with no host integration needed.
 //!
@@ -36,10 +36,10 @@ fn nullary_int_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Int64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -48,10 +48,10 @@ fn nullary_float_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -61,22 +61,24 @@ fn round_sig(docs: &str) -> ProcedureSignature {
         args: vec![
             NamedArgType {
                 name: smol_str::SmolStr::new("value"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Float64),
                 default: None,
                 doc: "Value to round.".to_owned(),
             },
             NamedArgType {
                 name: smol_str::SmolStr::new("precision"),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Int64),
                 default: None,
                 doc: "Number of decimal places.".to_owned(),
             },
         ],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -85,15 +87,16 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("x"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Float64),
             default: None,
             doc: "Input value.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Float64, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }

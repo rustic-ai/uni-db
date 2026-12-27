@@ -67,13 +67,9 @@ fn do_http(ctx: &HostSvcCtx, req: HttpReq, traceparent: Option<&str>) -> Result<
         traceparent,
     )
     .map_err(|e| match e {
-        HttpPolicyError::NotAllowed => FnError::new(
-            0xC20,
-            format!(
-                "uni.http: url `{}` not in granted Network allow-list",
-                req.url
-            ),
-        ),
+        HttpPolicyError::NotAllowed(refusal) => {
+            FnError::new(0xC20, format!("uni.http: url `{}` {refusal}", req.url))
+        }
         HttpPolicyError::NoEgress => FnError::new(0xC21, "uni.http: no HTTP egress configured"),
         HttpPolicyError::Transport(err) => err,
         HttpPolicyError::Status(status) => FnError::new(
@@ -151,7 +147,7 @@ mod tests {
     impl HttpEgress for RecordingHttp {
         fn get(
             &self,
-            url: &str,
+            url: &uni_plugin::PermittedUrl,
             _t: Duration,
             _m: usize,
             tp: Option<&str>,
@@ -164,7 +160,7 @@ mod tests {
         }
         fn post(
             &self,
-            url: &str,
+            url: &uni_plugin::PermittedUrl,
             body: &[u8],
             _t: Duration,
             _m: usize,
@@ -180,7 +176,7 @@ mod tests {
 
     fn net_caps(pattern: &str) -> CapabilitySet {
         CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec![pattern.into()],
+            allow: uni_plugin::AllowList::only([pattern]).unwrap(),
         }])
     }
 

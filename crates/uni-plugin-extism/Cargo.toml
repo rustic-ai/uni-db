@@ -34,23 +34,34 @@ futures = { workspace = true }
 # so embedders that only want the trait surface (e.g., for compile-time
 # Rust-only plugins) can opt out.
 #
-# VERSION SYNC: extism pins a specific wasmtime major (1.41 → wasmtime 49).
+# VERSION SYNC: extism pins a specific wasmtime major (1.42 → wasmtime 50).
 # Keep wasmtime/wasmtime-wasi in crates/uni-plugin-wasm on that same major —
 # a mismatch links two wasmtime copies into every uni-db binary. When bumping
 # extism, bump uni-plugin-wasm's wasmtime to extism's wasmtime major in the
-# same change. The 1.41 floor is load-bearing: 1.30 resolves wasmtime 43,
-# which carries RUSTSEC advisories with no 43.x backport (see deny.toml).
-extism = { version = "1.41", optional = true }
+# same change. The 1.42 floor is load-bearing: 1.41 resolves wasmtime 49,
+# which carries RUSTSEC-2026-0633..0643 and 0646..0648 with no 49.x backport
+# (see deny.toml).
+extism = { version = "1.42", optional = true }
+# Move a guest's start code into the timed part of a call (`src/start.rs`). The
+# versions wasmtime 50 uses, so that they add no crate to the build.
+wasm-encoder = { version = "0.261", optional = true }
+wasmparser = { version = "0.261", optional = true }
 
 [features]
 default = ["extism-runtime"]
-extism-runtime = ["dep:extism"]
+extism-runtime = ["dep:extism", "dep:wasm-encoder", "dep:wasmparser"]
 # Turns on real OTel trace-context extraction in `uni-plugin` so the host-fn
 # dispatch injects a live W3C `traceparent`; gates the positive injection test
 # (`host_svc::net::tests::dispatch_injects_active_traceparent`). Default-off.
 otel = ["uni-plugin/otel"]
 
+[[bench]]
+name = "call_metering"
+harness = false
+required-features = ["extism-runtime"]
+
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true }
 # `wat` assembles minimal valid WASM from text for instantiation tests
 # without committing binary fixtures.

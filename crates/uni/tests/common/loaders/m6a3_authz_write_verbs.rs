@@ -130,14 +130,27 @@ async fn dbms_admin_classified_as_dbms() -> anyhow::Result<()> {
 
     let session = db.session();
     let tx = session.tx().await?;
-    let _ = tx.execute("CREATE USER alice SET PASSWORD 'x'").await;
+    let _ = tx.execute("VACUUM").await;
     tx.rollback();
 
     let verbs = seen.lock().unwrap().clone();
     assert!(
         verbs.contains(&"dbms".to_owned()),
-        "CREATE USER should classify as `dbms`. Verbs seen: {verbs:?}"
+        "VACUUM should classify as `dbms`. Verbs seen: {verbs:?}"
     );
+
+    // User management is not in the grammar, so its text has no verb: it is
+    // refused without asking the policy. It used to be judged as `dbms` by
+    // its first words, and then failed to parse.
+    seen.lock().unwrap().clear();
+    let tx = session.tx().await?;
+    let err = tx
+        .execute("CREATE USER alice SET PASSWORD 'x'")
+        .await
+        .expect_err("CREATE USER does not parse");
+    assert!(matches!(err, UniError::Parse { .. }), "{err:?}");
+    tx.rollback();
+    assert!(seen.lock().unwrap().is_empty());
     Ok(())
 }
 

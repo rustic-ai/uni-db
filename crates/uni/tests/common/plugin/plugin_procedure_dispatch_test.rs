@@ -33,6 +33,7 @@ async fn call_uni_system_echo_routes_through_plugin_path() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_and_routes_through_apoc_core_plugin() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -49,6 +50,7 @@ async fn call_uni_bitwise_and_routes_through_apoc_core_plugin() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_or_returns_expected_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -61,6 +63,7 @@ async fn call_uni_bitwise_or_returns_expected_value() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_xor_returns_expected_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -73,6 +76,7 @@ async fn call_uni_bitwise_xor_returns_expected_value() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_not_returns_expected_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -85,6 +89,7 @@ async fn call_uni_bitwise_not_returns_expected_value() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_shift_left_returns_expected_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -97,6 +102,7 @@ async fn call_uni_bitwise_shift_left_returns_expected_value() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_bitwise_shift_right_returns_expected_value() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -113,6 +119,7 @@ async fn call_uni_bitwise_shift_right_returns_expected_value() -> Result<()> {
 // uni.create.* — ApocCorePlugin synthesizers
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_create_uuid_returns_36_char_string() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -130,6 +137,7 @@ async fn call_uni_create_uuid_returns_36_char_string() -> Result<()> {
 // uni.text.* — extended procedures (trim, contains, length)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_trim() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -142,6 +150,7 @@ async fn call_uni_text_trim() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_contains_true() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -154,6 +163,7 @@ async fn call_uni_text_contains_true() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_repeat() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -166,6 +176,7 @@ async fn call_uni_text_repeat() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_index_of_found() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -178,6 +189,7 @@ async fn call_uni_text_index_of_found() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_index_of_not_found() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -190,6 +202,7 @@ async fn call_uni_text_index_of_not_found() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_length() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -207,6 +220,7 @@ async fn call_uni_text_length() -> Result<()> {
 // uni.convert.* — ApocCorePlugin type conversions
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_convert_to_integer_from_float() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -219,6 +233,7 @@ async fn call_uni_convert_to_integer_from_float() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_convert_to_boolean_from_int() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -235,6 +250,7 @@ async fn call_uni_convert_to_boolean_from_int() -> Result<()> {
 // uni.number.* — additional ApocCorePlugin procedures
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_number_parse_int_valid() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -247,6 +263,7 @@ async fn call_uni_number_parse_int_valid() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_number_to_string_formats() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -263,6 +280,7 @@ async fn call_uni_number_to_string_formats() -> Result<()> {
 // uni.math.* — additional ApocCorePlugin procedures
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_math_sigmoid_at_zero_is_half() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -275,6 +293,7 @@ async fn call_uni_math_sigmoid_at_zero_is_half() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_math_tanh_at_zero_is_zero() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -287,6 +306,7 @@ async fn call_uni_math_tanh_at_zero_is_zero() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_math_cosh_at_zero_is_one() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -303,6 +323,7 @@ async fn call_uni_math_cosh_at_zero_is_one() -> Result<()> {
 // uni.text.* — additional ApocCorePlugin procedures
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_to_upper_uppercases() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -315,6 +336,7 @@ async fn call_uni_text_to_upper_uppercases() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_to_lower_lowercases() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -327,6 +349,7 @@ async fn call_uni_text_to_lower_lowercases() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_replace_substitutes() -> Result<()> {
     let db = Uni::in_memory().build().await?;
@@ -339,6 +362,7 @@ async fn call_uni_text_replace_substitutes() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "apoc-core")]
 #[tokio::test]
 async fn call_uni_text_reverse_handles_unicode() -> Result<()> {
     let db = Uni::in_memory().build().await?;

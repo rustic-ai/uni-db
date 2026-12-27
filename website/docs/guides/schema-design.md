@@ -161,7 +161,7 @@ Use edge properties sparingly for relationship metadata:
 - Data specific to the relationship, not the connected vertices
 
 **When to Avoid Edge Properties:**
-- Frequently updated data (edges are immutable)
+- Data that every vertex query needs (edge properties are read only when the edge is traversed)
 - Large data (embeddings, documents)
 
 ---
@@ -177,7 +177,8 @@ Use edge properties sparingly for relationship metadata:
 | `Int64` | Large integers | timestamp_ms, big_count |
 | `Float64` | Decimal values | price, score |
 | `Bool` | Flags | is_published, is_retracted |
-| `Timestamp` | Date/time | created_at, published_at |
+| `Timestamp`, `DateTime` | Date/time, 1677-09-21 to 2262-04-11 | created_at, published_at |
+| `Date` | Calendar dates of any year | born_on, founded_on |
 | `Btic` | Temporal intervals with granularity | valid_period, event_when |
 | `Vector` | Embeddings | embedding, image_vector |
 | `List<T>` | Typed arrays | tags (`List<String>`), scores (`List<Float64>`) |
@@ -217,8 +218,8 @@ property named `overflow_json`, `_vid`, `_uid`, `_eid`, `_labels`,
 `_all_props`, `_score`, `_fwd`, `_deleted`, `_version`, `_created_at`,
 `_updated_at`, Lance's row columns (`_rowid`, `_rowaddr`, `_rowoffset`,
 `_row_created_at_version`, `_row_last_updated_at_version`), `__set_struct__`
-or `__with_passthrough__`, or one starting with `_gen_`, `__fde_` or
-`__alias_of__` — through `CREATE`, `SET`, `MERGE`, bulk insert, the bulk
+or `__with_passthrough__`, or one starting with `_gen_`, `__fde_`, `__jfts_`,
+`__key_` or `__alias_of__` — through `CREATE`, `SET`, `MERGE`, bulk insert, the bulk
 writer or the Python API — fails with
 `UniError::InvalidIdentifier` (Python: `UniInvalidIdentifierError`), declared
 label or not. Any other name is yours, including one that starts with `_`: an
@@ -236,6 +237,24 @@ with a schema error (through `CREATE LABEL`, `CREATE EDGE TYPE`,
 as an undeclared property, written with backticks in Cypher (`` n.`a.b` ``,
 `` n.`has``tick` ``). Spaces, keywords and other punctuation are fine in a
 declared name.
+
+**Case matters.** `Paper` and `paper` are two labels, and `KNOWS` and `knows`
+two relationship types, in queries, schema calls, bulk loads, procedures, forks
+and authorization policies. A read that names a known name in another case finds
+nothing of it and warns: ``There is no label `paper`; did you mean `Paper`?``.
+
+**Labels and relationship types may hold any character**, declared or not, written
+with backticks in Cypher (`` (:`Pull Request`) ``, `` -[:`IN/OUT`]-> ``). A name with
+whitespace, a control character, `/`, `\` or `?` is stored under an escaped file
+name. A name may have any length.
+
+**File names.** Some file systems ignore case, so only one spelling of a name is
+used for a file as it is: `Paper` for labels, `KNOWS` for relationship types and
+`title` for indexed properties. The table of any other name, such as
+`ResearchPaper` or `knows`, has a hash before its name
+(`c<hash>-vertices_ResearchPaper.lance`). A name too long for a file is cut after a
+longer hash (`h<hash>-vertices_…`). Tables written by releases before 7.0.0
+keep their files.
 
 ### Avoid Property Bloat
 
@@ -565,22 +584,14 @@ session.query("
 When an overflow property becomes frequently queried, migrate it to schema:
 
 ```rust
-// Step 1: Add property to schema
+// Declare the property; existing overflow values are promoted into the
+// typed column as part of this call, so no backfill is needed.
 db.schema()
     .label("Product")
-    .property("manufacturer", DataType::String)  // Promote from overflow
+    .property_nullable("manufacturer", DataType::String)
     .apply().await?;
 
-// Step 2: Backfill existing data (one-time operation)
-let tx = session.tx().await?;
-tx.execute("
-    MATCH (p:Product)
-    WHERE p.manufacturer IS NOT NULL
-    SET p.manufacturer = p.manufacturer
-").await?;
-tx.commit().await?;
-
-// Future writes automatically use typed column
+// Existing and future rows now use the typed column
 ```
 
 ### Edge Overflow Properties
@@ -631,6 +642,10 @@ MATCH (p:Person) RETURN p.city
 Plan indexes based on query patterns:
 
 ```cypher
+// The vector index needs a declared VECTOR(N) property
+// (on an existing label: ALTER LABEL Paper ADD PROPERTY embedding VECTOR(768))
+CREATE LABEL Paper (title STRING, year INT32, doi STRING, embedding VECTOR(768))
+
 // Vector index for similarity search
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
@@ -643,9 +658,23 @@ CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 CREATE INDEX paper_doi FOR (p:Paper) ON (p.doi)
 ```
 
-DDL selects the vector algorithm only; for metric choice or tuning, use the Rust/Python schema builders.
+DDL `OPTIONS` also set the metric and tuning parameters (`metric`, `m`, `ef_construction`, `partitions`, `sub_vectors`, `num_bits`, and the MUVERA keys), for example `OPTIONS { type: 'hnsw_sq', metric: 'l2', m: 32, ef_construction: 200 }`. See [Index Tuning](vector-search.md#index-tuning).
 
 Scalar indexes also work on `DATETIME`, `TIME`, `BTIC` and point properties, and on a key of a typed map (`ON (p.scores.recall)`); list, vector and JSON properties take their own index kinds. See [Indexing — Property Types](../concepts/indexing.md#property-types).
+
+### Declaring indexes with the schema builder or procedures
+
+`db.schema()...apply()`, `uni.schema.createIndex` and `uni.schema.createLabel`
+check each new index against the schema before anything is recorded: a vector
+index on a property that is not a declared `VECTOR(N)`, a vector metric or
+algorithm that has no ANN index, PQ `sub_vectors` that do not divide the
+dimension, an `ivf_rq` index on a dimension that is no multiple of 8, or an invalid full-text analyzer refuses the whole call, and none of
+its labels, properties or indexes is declared. A build that fails after the
+declaration was recorded (an I/O error, for example) returns the error and
+leaves the index listed as `FAILED`, or `STALE` for a vector index
+(`uni.schema.indexes`, `get_label_info`); the other indexes of the call are built.
+Rebuild it with `db.indexes().rebuild(label)` once the cause is fixed. A vector
+search keeps the declared metric meanwhile.
 
 ### Index Selection Guidelines
 
@@ -683,12 +712,42 @@ need to drop and recreate them.
 
 Three behaviours worth knowing:
 
-**A `NOT NULL` property on a populated label is recorded as nullable.** The
-builder's `property()` defaults to `NOT NULL`, but rows that already exist have
-no value for a property you are only now declaring, so the declaration is
-recorded as nullable and a warning is logged. `NOT NULL` is still enforced on
-every subsequent write. Use `property_nullable()` to say so explicitly and skip
-the warning.
+**A `NOT NULL` property on a populated label or edge type applies to new
+writes.** The builder's `property()` defaults to `NOT NULL`, but rows (or
+relationships) that already exist have no value for a property you are only now
+declaring. They keep reading `null`; every write after the declaration is held
+to it: creating a row without the property is refused with a constraint error,
+and so is an update that leaves an old row without it (supply the value in the
+same update, for example `SET n.name = 'x', n.age = coalesce(n.age, 0)`). This
+holds for every declaration surface: the builder, `ALTER ... ADD PROPERTY`,
+`load_schema`, and `CREATE EDGE TYPE` / `CREATE LABEL` (and their `uni.schema.*`
+procedures) over schemaless data, and it survives a reopen. Schema
+introspection reports such a property as not nullable. Two related cases: a
+fork created before the declaration is not held to it (the fork may hold rows
+written without it; promoting such a row to the primary is refused), and an
+open that replays committed WAL records lacking the value accepts those
+records, with a warning, while later writes are held to the declaration. An
+auto-embedded `NOT NULL` column is satisfied by its embedding, also with
+`defer_embeddings`, when the row has source text. Use `property_nullable()` to say so explicitly and skip the
+warning.
+
+**Catalogs saved by earlier releases.** Before this rule, a `NOT NULL` declared
+on a populated label or edge type was recorded as a plain nullable property,
+and nothing else recorded the declaration. Such a catalog cannot tell those
+properties from ones declared nullable, so they are not enforced on writes and
+the declaration cannot be recovered from it. The first open of such a catalog
+logs one warning naming every nullable property as a candidate (a writable
+open then records that it has warned; a read-only open warns each time).
+Re-apply your schema, with the builder's `apply()` or `load_schema`, to record
+the declarations again: from then on they hold every new write.
+
+**`NOT NULL` is enforced on edge types exactly as on labels.** A relationship
+written without a `NOT NULL` property of its type, or with it set to null, is
+refused (`UniError::Constraint`, Python `UniConstraintError`) on every write
+path: Cypher `CREATE`, `MERGE` (with `ON CREATE SET` / `ON MATCH SET`), `SET`,
+`REMOVE`, `COPY FROM`, `bulk_insert_edges`, the bulk writer, forks and promote.
+Because `property()` declares `NOT NULL`, declare an optional edge property with
+`property_nullable()`, or give it a `DEFAULT`.
 
 **Declaring a property that already has schemaless data keeps its values.**
 Properties you write without declaring are stored in an overflow blob (see
@@ -711,8 +770,13 @@ This promotion reads and rewrites the label's table once, so it is the one
 schema change whose cost scales with data size. Declaring properties up front
 avoids it entirely.
 
-**Dropping a property is safe too**, and equally does not rewrite data. The
-column stays on disk, unread, until the next compaction.
+**Renaming or dropping a property changes the stored rows.** The typed column is
+renamed or dropped without rewriting it, but every row is also kept with all its
+properties in one map, and those maps are rewritten. The cost grows with the
+number of rows of the label or relationship type, and other statements wait
+meanwhile. An index, constraint, generated column or fork that uses the property
+has to be dropped first; see
+[Alter Schema](cypher-querying.md#alter-schema).
 
 ### Deprecating Properties
 

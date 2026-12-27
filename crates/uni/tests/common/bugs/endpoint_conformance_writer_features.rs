@@ -133,15 +133,32 @@ fn older_binary_flush(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Strip `writer_features` from the latest manifest in place: the store's
-/// last flush was by an older binary, before any enforcing binary opened it.
-fn make_latest_manifest_legacy(root: &Path) -> Result<()> {
+/// Strip `endpoint_enforcement` alone from the latest manifest's writer
+/// features, keeping the others.
+///
+/// A manifest with no features at all also lacks `bulk_uid_index`, and a
+/// writable open then registers missing UIDs and publishes a marked successor
+/// (`StorageManager::register_missing_uids`), so the unmarked manifest would
+/// not stay latest. This isolates the endpoint check: the store reads as
+/// last flushed by a binary that did not enforce endpoints, and no open
+/// publishes over it.
+fn make_latest_manifest_unmarked_for_endpoints(root: &Path) -> Result<()> {
     let (path, mut body) = latest_manifest(root)?;
-    body.as_object_mut()
-        .context("manifest object")?
-        .remove("writer_features");
+    body.get_mut("writer_features")
+        .and_then(serde_json::Value::as_array_mut)
+        .context("writer_features array")?
+        .retain(|f| f.as_str() != Some("endpoint_enforcement"));
     std::fs::write(path, serde_json::to_vec_pretty(&body)?)?;
     Ok(())
+}
+
+/// Whether the latest manifest records endpoint enforcement.
+fn latest_manifest_enforces_endpoints(root: &Path) -> Result<bool> {
+    Ok(latest_manifest(root)?
+        .1
+        .get("writer_features")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("endpoint_enforcement"))))
 }
 
 /// Rewrite `edge_type`'s declared source labels in `catalog/schema.json`,
@@ -342,7 +359,7 @@ async fn endpoint_conformance_writer_features_preexisting_unmarked_manifest_is_a
         db.flush().await?;
         db.shutdown().await?;
     }
-    make_latest_manifest_legacy(dir.path())?;
+    make_latest_manifest_unmarked_for_endpoints(dir.path())?;
     // The first enforcing open declares `R` and crashes before any flush
     // (a clean shutdown would publish a marked manifest).
     let crashed = tempfile::tempdir()?;
@@ -355,7 +372,7 @@ async fn endpoint_conformance_writer_features_preexisting_unmarked_manifest_is_a
     }
     let dir = crashed;
     assert!(
-        !latest_manifest_is_marked(dir.path())?,
+        !latest_manifest_enforces_endpoints(dir.path())?,
         "nothing flushed: the legacy manifest is still latest"
     );
     {

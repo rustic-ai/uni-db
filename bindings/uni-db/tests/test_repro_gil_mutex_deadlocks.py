@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024-2026 Dragonscale Team
 #
-# Regression guards for correctness-scan region R13 — three GIL/std-Mutex
-# lock-order-inversion deadlocks in the PyO3 binding layer, now FIXED:
+# Regression guards for GIL/std-Mutex lock-order-inversion deadlocks in the
+# PyO3 binding layer, now FIXED. Correctness-scan region R13 found three:
 #
 #   [4] types.rs   PyPreparedQuery.execute  — outer Mutex removed (Arc handle),
 #                  so no lock is held across py.detach(block_on).
@@ -10,6 +10,11 @@
 #                  the await; close() signals a wakeup + is uncontended.
 #   [8] sync_api.rs QueryCursor.next_row    — cursor taken out by value for the
 #                  await, then written back (mirrors fetch_all).
+#
+# The writers had the same defect: BulkWriter, StreamingAppender and their async
+# twins held a mutex across the operation while other threads (and the event
+# loop, through the getters) waited for it with the GIL held. Their state now
+# lives in `shared.rs`'s `Shared`, which releases the GIL before it locks.
 #
 # Each defect used to FREEZE the whole interpreter, so every scenario runs in an
 # isolated subprocess. With the fix the child completes and prints
@@ -29,6 +34,8 @@ import textwrap
 import threading
 from dataclasses import dataclass
 
+import pytest
+
 # Deadlock manifests within a couple of seconds once the contended phase
 # starts; give generous headroom, then treat a timeout as the reproduction
 # signal.
@@ -45,7 +52,7 @@ class ChildResult:
     stderr: str
 
 
-def _run_child(src: str) -> ChildResult | None:
+def _run_child(src: str, hang_timeout: float = _HANG_TIMEOUT) -> ChildResult | None:
     """Run `src` in a subprocess; time it from its READY line.
 
     Returns the completed child, or None if it hung after READY (deadlock
@@ -88,7 +95,7 @@ def _run_child(src: str) -> ChildResult | None:
                 f"verdict): {''.join(err)}"
             )
         try:
-            proc.wait(timeout=_HANG_TIMEOUT)
+            proc.wait(timeout=hang_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -199,3 +206,188 @@ def test_shared_cursor_next_row_no_deadlock():
     # FIXED: next_row takes the cursor out by value for the await (holding no
     # mutex across block_on), so both fetchers make progress. (sync_api.rs)
     _assert_no_deadlock(result)
+
+
+# ---------------------------------------------------------------------------
+# Writers shared between threads, tasks and their own progress callback.
+#
+# Each child works for about 2 s on an unloaded machine. The operations flush,
+# so a busy one needs longer; a deadlock never ends.
+# ---------------------------------------------------------------------------
+_WRITER_HANG_TIMEOUT = 60.0
+
+_TWO_THREADS = """
+import threading, time
+import uni_db
+db = uni_db.UniBuilder.temporary().build()
+db.schema().label("P").property("k", "int").done().apply()
+tx = db.session().tx()
+w = {make}
+rows = [{{"k": i}} for i in range(200)]
+errors = []
+print("READY", flush=True)
+stop = time.monotonic() + 2.0
+def loop(op):
+    try:
+        while time.monotonic() < stop:
+            op()
+    except BaseException as e:
+        errors.append(repr(e))
+        raise
+ts = [threading.Thread(target=loop, args=(f,)) for f in (lambda: {op}, lambda: {op2})]
+for t in ts: t.start()
+for t in ts: t.join()
+assert not errors, errors
+print("DONE_NO_DEADLOCK")
+"""
+
+_BULK = "tx.bulk_writer().batch_size(100).build()"
+_APPENDER = 'tx.appender_builder("P").batch_size(10).build()'
+
+
+@pytest.mark.parametrize(
+    ("make", "op", "op2"),
+    [
+        (_BULK, 'w.insert_vertices("P", rows)', "w.stats()"),
+        (_BULK, 'w.insert_vertices("P", rows)', "w.touched_labels()"),
+        (_BULK, 'w.insert_vertices("P", rows)', 'w.insert_vertices("P", rows)'),
+        (_APPENDER, 'w.append({"k": 1})', 'w.append({"k": 1})'),
+        (_APPENDER, 'w.append({"k": 1})', "w.buffered_count()"),
+    ],
+    ids=[
+        "bulk-insert-and-stats",
+        "bulk-insert-and-touched-labels",
+        "bulk-two-inserts",
+        "appender-two-appends",
+        "appender-append-and-buffered-count",
+    ],
+)
+def test_two_threads_share_a_writer_without_deadlock(make, op, op2):
+    child = _TWO_THREADS.format(make=make, op=op, op2=op2)
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))
+
+
+def test_threads_sharing_a_writer_lose_no_rows():
+    """Calls on one writer run one after the other, each in full."""
+    child = """
+    import threading
+    import uni_db
+    db = uni_db.UniBuilder.temporary().build()
+    db.schema().label("P").property("k", "int").done().apply()
+    s = db.session()
+    tx = s.tx()
+    w = tx.bulk_writer().batch_size(50).build()
+    vids = []
+    print("READY", flush=True)
+    def load(base):
+        for i in range(5):
+            vids.extend(w.insert_vertices("P", [{"k": base + i}] * 40))
+    ts = [threading.Thread(target=load, args=(b,)) for b in (0, 100, 200)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    w.commit()
+    assert len(set(vids)) == 600, len(set(vids))
+    assert s.query("MATCH (p:P) RETURN count(p) AS c")[0]["c"] == 600
+    print("DONE_NO_DEADLOCK")
+    """
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))
+
+
+def test_progress_callback_calling_its_own_writer_is_refused():
+    """The callback runs inside the insert, so waiting for it would never end."""
+    child = """
+    import uni_db
+    db = uni_db.UniBuilder.temporary().build()
+    db.schema().label("P").property("k", "int").done().apply()
+    tx = db.session().tx()
+    seen = []
+    def progress(_p):
+        try:
+            w.stats()
+        except RuntimeError as e:
+            seen.append(str(e))
+    w = tx.bulk_writer().batch_size(10).on_progress(progress).build()
+    print("READY", flush=True)
+    w.insert_vertices("P", [{"k": i} for i in range(50)])
+    assert seen and all("same object" in m for m in seen), seen
+    w.stats()  # refused only while the insert runs
+    w.commit()
+    print("DONE_NO_DEADLOCK")
+    """
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))
+
+
+def test_progress_callback_error_is_reported_and_the_load_goes_on():
+    child = """
+    import sys
+    import uni_db
+    db = uni_db.UniBuilder.temporary().build()
+    db.schema().label("P").property("k", "int").done().apply()
+    s = db.session()
+    tx = s.tx()
+    reported = []
+    sys.unraisablehook = lambda u: reported.append(repr(u.exc_value))
+    def progress(_p):
+        raise ValueError("from the callback")
+    w = tx.bulk_writer().batch_size(10).on_progress(progress).build()
+    print("READY", flush=True)
+    w.insert_vertices("P", [{"k": i} for i in range(50)])
+    w.commit()
+    assert reported and "from the callback" in reported[0], reported
+    assert s.query("MATCH (p:P) RETURN count(p) AS c")[0]["c"] == 50
+    print("DONE_NO_DEADLOCK")
+    """
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))
+
+
+_ASYNC_WRITER = """
+import asyncio, time
+import uni_db
+async def main():
+    db = await uni_db.AsyncUni.temporary()
+    await db.schema().label("P").property("k", "int").apply()
+    s = db.session()
+    tx = await s.tx()
+    seen = []
+    def progress(_p):
+        {in_callback}
+    w = await tx.bulk_writer().batch_size(100).on_progress(progress).build()
+    rows = [{{"k": i}} for i in range(500)]
+    print("READY", flush=True)
+    async def load():
+        stop = time.monotonic() + 2.0
+        while time.monotonic() < stop:
+            await w.insert_vertices("P", rows)
+    task = asyncio.create_task(load())
+    while not task.done():
+        await asyncio.sleep(0)
+        {on_loop}
+    await task
+    {check}
+    await w.commit()
+asyncio.run(main())
+print("DONE_NO_DEADLOCK")
+"""
+
+
+@pytest.mark.parametrize(
+    "getter", ["w.stats()", "w.touched_labels()", "w.touched_edge_types()"]
+)
+def test_async_getter_during_an_insert_with_a_progress_callback(getter):
+    """The getter waits for the insert, whose callback needs the GIL."""
+    child = _ASYNC_WRITER.format(
+        in_callback="seen.append(1)", on_loop=getter, check="assert seen"
+    )
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))
+
+
+def test_async_progress_callback_calling_its_own_writer_is_refused():
+    child = _ASYNC_WRITER.format(
+        in_callback="""try:
+            w.stats()
+        except RuntimeError as e:
+            seen.append(str(e))""",
+        on_loop="await asyncio.sleep(0.05)",
+        check='assert seen and all("same object" in m for m in seen), seen',
+    )
+    _assert_no_deadlock(_run_child(child, _WRITER_HANG_TIMEOUT))

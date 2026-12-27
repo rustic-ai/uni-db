@@ -75,10 +75,10 @@ async fn setup() -> Result<(Uni, Session, Seen)> {
         ProcedureSignature {
             args: vec![],
             yields: vec![Field::new("who", DataType::Utf8, true)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "Yields the calling principal's id.".to_owned(),
         },
         Arc::new(WhoAmI {
@@ -86,10 +86,10 @@ async fn setup() -> Result<(Uni, Session, Seen)> {
             signature: ProcedureSignature {
                 args: vec![],
                 yields: vec![Field::new("who", DataType::Utf8, true)],
+                reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
                 side_effects: uni_plugin::SideEffects::ReadOnly,
-                retry_contract: None,
-                batch_input: None,
+                null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
                 docs: String::new(),
             },
         }),

@@ -78,6 +78,8 @@ impl ApocCorePlugin {
             depends_on: vec![],
             capabilities: Self::declared_capabilities(),
             determinism: Determinism::Pure,
+            // Every procedure reads only (`apoc.create.uuid*` are
+            // nondeterministic, which is not a side effect).
             side_effects: SideEffects::ReadOnly,
             scope: Scope::Instance,
             hash: None,

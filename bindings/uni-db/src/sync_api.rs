@@ -6,6 +6,7 @@
 use crate::builders::SchemaBuilder;
 use crate::convert;
 use crate::core;
+use crate::shared::Shared;
 use crate::types::*;
 use ::uni_db::Uni;
 use pyo3::prelude::*;
@@ -70,7 +71,7 @@ impl QueryCursor {
     /// Fetch a single row, or `None` if exhausted.
     fn fetch_one(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
         match self.next_row(py)? {
-            Some(row) => Ok(Some(convert::row_to_dict(py, &row)?.into())),
+            Some(row) => Ok(Some(convert::row_to_py(py, &row)?)),
             None => Ok(None),
         }
     }
@@ -78,10 +79,11 @@ impl QueryCursor {
     /// Fetch up to `n` rows.
     #[pyo3(signature = (n))]
     fn fetch_many(&self, py: Python, n: usize) -> PyResult<Vec<Py<PyAny>>> {
-        let mut result = Vec::with_capacity(n);
+        // Not `with_capacity(n)`: `n` is the caller's, and usually an upper bound.
+        let mut result = Vec::new();
         for _ in 0..n {
             match self.next_row(py)? {
-                Some(row) => result.push(convert::row_to_dict(py, &row)?.into()),
+                Some(row) => result.push(convert::row_to_py(py, &row)?),
                 None => break,
             }
         }
@@ -258,10 +260,7 @@ impl Transaction {
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.apply(dfs)))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(PyApplyResult {
-            facts_applied: result.facts_applied,
-            version_gap: result.version_gap,
-        })
+        Ok(convert::apply_result_to_py(result))
     }
 
     /// Access the transaction-scoped rule registry.
@@ -271,6 +270,7 @@ impl Transaction {
             registry: tx.rules().clone_registry_arc(),
             // Transaction-scoped rules are ephemeral.
             persister: None,
+            plugins: tx.rules().clone_plugin_context(),
         })
     }
 
@@ -309,7 +309,7 @@ impl Transaction {
             tx: slf,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -321,7 +321,7 @@ impl Transaction {
             tx: slf,
             cypher: cypher.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_memory: None,
             cancellation_token: None,
         }
@@ -333,7 +333,7 @@ impl Transaction {
             tx: slf,
             program: program.to_string(),
             params: HashMap::new(),
-            timeout_secs: None,
+            timeout: None,
             max_iterations: None,
             locy_config: None,
             cancellation_token: None,
@@ -416,8 +416,8 @@ impl Transaction {
     fn bulk_writer(slf: Py<Self>) -> TxBulkWriterBuilder {
         TxBulkWriterBuilder {
             tx: slf,
-            defer_vector_indexes: true,
-            defer_scalar_indexes: true,
+            defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             batch_size: None,
             async_indexes: false,
             validate_constraints: None,
@@ -435,7 +435,7 @@ impl Transaction {
             .build()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         Ok(crate::builders::StreamingAppender {
-            inner: std::sync::Mutex::new(Some(appender)),
+            inner: Shared::new(Some(appender)),
         })
     }
 
@@ -446,6 +446,7 @@ impl Transaction {
             label: label.to_string(),
             batch_size: None,
             defer_vector_indexes: None,
+            defer_scalar_indexes: None,
             max_buffer_size_bytes: None,
             skip_before_triggers: false,
         }
@@ -480,8 +481,8 @@ impl Transaction {
 #[pyclass(name = "TxBulkWriterBuilder")]
 pub struct TxBulkWriterBuilder {
     tx: Py<Transaction>,
-    defer_vector_indexes: bool,
-    defer_scalar_indexes: bool,
+    defer_vector_indexes: Option<bool>,
+    defer_scalar_indexes: Option<bool>,
     batch_size: Option<usize>,
     async_indexes: bool,
     validate_constraints: Option<bool>,
@@ -492,13 +493,17 @@ pub struct TxBulkWriterBuilder {
 
 #[pymethods]
 impl TxBulkWriterBuilder {
+    /// Defer the vector indexes of the loaded labels past commit (rebuilt
+    /// on the background worker), or with `False` rebuild them at commit.
+    /// Unset, follows `async_indexes`.
     fn defer_vector_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
-        slf.defer_vector_indexes = defer;
+        slf.defer_vector_indexes = Some(defer);
         slf
     }
 
+    /// As `defer_vector_indexes`, for every non-vector index.
     fn defer_scalar_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
-        slf.defer_scalar_indexes = defer;
+        slf.defer_scalar_indexes = Some(defer);
         slf
     }
 
@@ -544,10 +549,10 @@ impl TxBulkWriterBuilder {
         let tx = tx_ref.check_active()?;
         let mut builder = tx.bulk_writer();
         builder = builder
-            .defer_vector_indexes(self.defer_vector_indexes)
-            .defer_scalar_indexes(self.defer_scalar_indexes)
             .async_indexes(self.async_indexes)
             .skip_before_triggers(self.skip_before_triggers);
+        crate::apply_opt!(builder, self.defer_vector_indexes, defer_vector_indexes);
+        crate::apply_opt!(builder, self.defer_scalar_indexes, defer_scalar_indexes);
         crate::apply_opt!(builder, self.batch_size, batch_size);
         crate::apply_opt!(builder, self.validate_constraints, validate_constraints);
         crate::apply_opt!(builder, self.max_buffer_size_bytes, max_buffer_size_bytes);
@@ -559,7 +564,7 @@ impl TxBulkWriterBuilder {
             .map_err(crate::exceptions::anyhow_to_pyerr)?;
         let load_id = real_writer.load_id().to_string();
         Ok(crate::builders::BulkWriter {
-            inner: std::sync::Mutex::new(crate::builders::BulkWriterState::new(real_writer)),
+            inner: Shared::new(crate::builders::BulkWriterState::new(real_writer)),
             load_id,
         })
     }
@@ -576,6 +581,7 @@ pub struct TxAppenderBuilder {
     label: String,
     batch_size: Option<usize>,
     defer_vector_indexes: Option<bool>,
+    defer_scalar_indexes: Option<bool>,
     max_buffer_size_bytes: Option<usize>,
     skip_before_triggers: bool,
 }
@@ -587,8 +593,16 @@ impl TxAppenderBuilder {
         slf
     }
 
+    /// Defer the label's vector indexes past `finish()`; unset, they are
+    /// rebuilt before `finish()` returns.
     fn defer_vector_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
         slf.defer_vector_indexes = Some(defer);
+        slf
+    }
+
+    /// As `defer_vector_indexes`, for every non-vector index.
+    fn defer_scalar_indexes(mut slf: PyRefMut<'_, Self>, defer: bool) -> PyRefMut<'_, Self> {
+        slf.defer_scalar_indexes = Some(defer);
         slf
     }
 
@@ -617,12 +631,13 @@ impl TxAppenderBuilder {
             .skip_before_triggers(self.skip_before_triggers);
         crate::apply_opt!(builder, self.batch_size, batch_size);
         crate::apply_opt!(builder, self.defer_vector_indexes, defer_vector_indexes);
+        crate::apply_opt!(builder, self.defer_scalar_indexes, defer_scalar_indexes);
         crate::apply_opt!(builder, self.max_buffer_size_bytes, max_buffer_size_bytes);
         let appender = builder
             .build()
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         Ok(crate::builders::StreamingAppender {
-            inner: std::sync::Mutex::new(Some(appender)),
+            inner: Shared::new(Some(appender)),
         })
     }
 }
@@ -642,6 +657,7 @@ pub(crate) fn wasm_outcome_to_pydict(
     algorithms_registered: Vec<String>,
     effective_capabilities: Vec<String>,
     denied_capabilities: Vec<String>,
+    limits: &uni_common::PluginLimits,
 ) -> PyResult<Py<PyAny>> {
     let dict = pyo3::types::PyDict::new(py);
     dict.set_item("plugin_id", plugin_id)?;
@@ -652,6 +668,7 @@ pub(crate) fn wasm_outcome_to_pydict(
     dict.set_item("algorithms_registered", algorithms_registered)?;
     dict.set_item("effective_capabilities", effective_capabilities)?;
     dict.set_item("denied_capabilities", denied_capabilities)?;
+    dict.set_item("limits", crate::convert::plugin_limits_to_py(py, limits)?)?;
     Ok(dict.into())
 }
 
@@ -806,6 +823,7 @@ impl Database {
             pending_edge_types: Vec::new(),
             pending_properties: Vec::new(),
             pending_indexes: Vec::new(),
+            pending_constraints: Vec::new(),
         }
     }
 
@@ -923,17 +941,32 @@ impl Database {
     /// permission to call out, and the host's runtime enforcement
     /// (e.g., glob validation) is unchanged.
     ///
+    /// `limits` is a dict of what each call of the plugin may use, with the
+    /// keys of the `plugin_limits` config: `call_timeout` (seconds or a
+    /// `timedelta`), `fuel_per_call` (script operations), `max_memory_bytes`,
+    /// `max_output_bytes`, `max_call_depth` and `max_concurrent_calls`. One
+    /// left out has the runtime's default; the script's manifest may ask for
+    /// less and is refused when it asks for more. A quota named in `grants`
+    /// (`"FuelPerCall"`) stands for that default.
+    ///
     /// Returns a dict with keys `plugin_id`, `version`,
     /// `scalars_registered`, `aggregates_registered`,
-    /// `procedures_registered`, `denied_capabilities`.
-    #[pyo3(signature = (script, grants=None))]
+    /// `procedures_registered`, `denied_capabilities` and `limits` (those in
+    /// force).
+    #[pyo3(signature = (script, grants=None, limits=None))]
     fn load_rhai_plugin(
         &self,
         py: Python<'_>,
         script: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set_strict(grants)?;
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Rhai,
+            grants,
+            limits.as_ref(),
+        )?;
 
         let mut loader = uni_plugin_rhai::RhaiLoader::new();
         uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader);
@@ -955,6 +988,8 @@ impl Database {
             .map(|c| format!("{c:?}"))
             .collect();
         dict.set_item("denied_capabilities", denied)?;
+        let limits = outcome.runtime.limits.in_force();
+        dict.set_item("limits", crate::convert::plugin_limits_to_py(py, &limits)?)?;
         Ok(dict.into())
     }
 
@@ -969,19 +1004,27 @@ impl Database {
     ///
     /// Returns a dict with `plugin_id`, `version`, `scalars_registered`,
     /// `aggregates_registered`, `procedures_registered`, `algorithms_registered`,
-    /// `effective_capabilities`, `denied_capabilities`.
+    /// `effective_capabilities`, `denied_capabilities`, `limits`. `limits` is
+    /// as in [`Self::load_rhai_plugin`], except that WebAssembly cannot be held
+    /// to `max_call_depth`.
     #[cfg(feature = "wasm-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_component(
         &self,
         py: Python<'_>,
         wasm_bytes: &[u8],
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         // `cap_set` is the rich capability set derived from `grants` (names →
         // attenuated `Capability`; None → default scalar/agg/proc). It drives
         // both the registration gate and the guest host-fn grant set.
-        let cap_set = crate::builders::build_capability_set(grants);
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Wasm,
+            grants,
+            limits.as_ref(),
+        )?;
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
         // drive `host-graph` kernels can register; harmless for scalar-only
         // plugins (the registry is touched only when an algorithm is present).
@@ -1002,6 +1045,7 @@ impl Database {
             outcome.algorithms_registered,
             outcome.effective_capabilities,
             outcome.denied_capabilities,
+            &outcome.limits,
         )
     }
 
@@ -1013,14 +1057,20 @@ impl Database {
     /// implementations on the loader; this v1 wrapper covers surface-grant
     /// plugins (scalar / aggregate / procedure).
     #[cfg(feature = "extism-plugins")]
-    #[pyo3(signature = (wasm_bytes, grants=None))]
+    #[pyo3(signature = (wasm_bytes, grants=None, limits=None))]
     fn load_wasm_extism(
         &self,
         py: Python<'_>,
         wasm_bytes: &[u8],
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let cap_set = crate::builders::build_capability_set(grants);
+        let cap_set = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Extism,
+            grants,
+            limits.as_ref(),
+        )?;
         let mut loader = uni_plugin_extism::ExtismLoader::new();
         uni_plugin_extism::register_default_host_svc(&mut loader);
         // Wire a fresh GraphCompute registry so guest `algorithm` entries that
@@ -1042,6 +1092,7 @@ impl Database {
             outcome.algorithms_registered,
             outcome.effective_capabilities,
             outcome.denied_capabilities,
+            &outcome.limits,
         )
     }
 
@@ -1071,6 +1122,7 @@ impl Database {
         PyRuleRegistry {
             registry: self.inner.rules().clone_registry_arc(),
             persister: self.inner.rules().clone_persister_arc(),
+            plugins: self.inner.rules().clone_plugin_context(),
         }
     }
 
@@ -1157,6 +1209,30 @@ impl Database {
             Err(uni_common::UniError::ForkNotFound { .. }) => Ok(None),
             Err(e) => Err(crate::exceptions::uni_error_to_pyerr(e)),
         }
+    }
+
+    /// Check that forks find the files they inherited.
+    ///
+    /// Checks the fork `name`, or every active fork, and returns one
+    /// `ForkCheck` each, by name. Opens no fork, reads no rows and changes
+    /// nothing. Raises `UniForkNotFoundError` if there is no active fork
+    /// `name`.
+    #[pyo3(signature = (name = None))]
+    fn check_forks(
+        &self,
+        py: Python<'_>,
+        name: Option<&str>,
+    ) -> PyResult<Vec<crate::types::PyForkCheck>> {
+        py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.check_forks(name))
+        })
+        .map(|checks| {
+            checks
+                .into_iter()
+                .map(crate::types::PyForkCheck::from_rust)
+                .collect()
+        })
+        .map_err(crate::exceptions::uni_error_to_pyerr)
     }
 
     /// Drop a fork.
@@ -1336,27 +1412,69 @@ impl Database {
         self.inner.write_lease().map(convert::write_lease_to_py)
     }
 
+    /// The triggers that did not fire for the commits this open recovered
+    /// from the write-ahead log, each as a dict with `trigger`, `reason` and
+    /// `recovered_commits`.
+    fn recovery_trigger_skips(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.inner
+            .recovery_trigger_skips()
+            .into_iter()
+            .map(|skip| {
+                let d = pyo3::types::PyDict::new(py);
+                d.set_item("trigger", skip.trigger)?;
+                d.set_item("reason", skip.reason)?;
+                d.set_item("recovered_commits", skip.recovered_commits)?;
+                Ok(d.into_any().unbind())
+            })
+            .collect()
+    }
+
     /// Number of tracked background tasks currently attached to the database.
     fn background_task_count(&self) -> usize {
         self.inner.background_task_count()
     }
 
     /// Register a Python source plugin for all sessions of this database.
-    #[pyo3(signature = (module_src, module_name, grants=None))]
+    #[pyo3(signature = (module_src, module_name, grants=None, limits=None))]
     fn load_python_plugin(
         &self,
         py: Python<'_>,
         module_src: &str,
         module_name: &str,
         grants: Option<Vec<String>>,
+        limits: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let caps = crate::builders::build_capability_set(grants);
+        let caps = crate::builders::build_capability_set(
+            py,
+            uni_plugin::limits::GuestRuntime::Python,
+            grants,
+            limits.as_ref(),
+        )?;
         let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(module_name);
         let outcome = self
             .inner
             .load_python_plugin(py, &loader, module_src, module_name, &caps)
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
         crate::builders::load_outcome_to_pydict(py, &outcome)
+    }
+
+    /// The plugins installed on this database, in install order.
+    ///
+    /// Lists plugins loaded with ``load_python_plugin``, ``load_rhai_plugin``,
+    /// ``load_wasm_component`` and ``load_wasm_extism`` (and native plugins
+    /// installed from Rust), as ``(plugin_id, generation, state)`` tuples.
+    fn plugins(&self) -> Vec<(String, u64, String)> {
+        core::plugins_core(&self.inner)
+    }
+
+    /// Unload the installed plugin ``plugin_id``.
+    ///
+    /// Its functions and procedures stop resolving. Raises
+    /// ``UniPluginError`` (reason ``not_installed``) for an unknown id and
+    /// ``UniPluginInUseError`` while another installed plugin depends on it.
+    fn remove_plugin(&self, py: Python<'_>, plugin_id: &str) -> PyResult<()> {
+        py.detach(|| core::remove_plugin_core(&self.inner, plugin_id))
+            .map_err(crate::exceptions::uni_error_to_pyerr)
     }
 }
 
@@ -1621,14 +1739,23 @@ pub struct PyRuleRegistry {
     /// Durable persister; `Some` only for the database-level registry, so
     /// session-, transaction-, and fork-scoped registries stay ephemeral.
     pub(crate) persister: Option<std::sync::Arc<uni_db::LocyRulePersister>>,
+    /// The plugin registries rules are compiled against: the database's, or
+    /// a session's and then the database's, as that scope's queries resolve
+    /// plugins.
+    pub(crate) plugins: Option<uni_db::query_crate::PluginContext>,
 }
 
 impl PyRuleRegistry {
-    /// Builds the borrowed Rust facade, wiring the persister when present.
+    /// Builds the borrowed Rust facade, wiring the persister and plugin
+    /// context when present.
     fn facade(&self) -> uni_db::RuleRegistry<'_> {
-        match &self.persister {
+        let facade = match &self.persister {
             Some(persister) => uni_db::RuleRegistry::with_persister(&self.registry, persister),
             None => uni_db::RuleRegistry::new(&self.registry),
+        };
+        match &self.plugins {
+            Some(plugins) => facade.with_plugin_context(plugins.clone()),
+            None => facade,
         }
     }
 }

@@ -36,6 +36,19 @@ pub(crate) fn collect_for_update_keys(
     out
 }
 
+/// Whether `query` carries a `FOR UPDATE` hint the lock collection sees.
+pub(crate) fn locks_for_update(query: &Query) -> bool {
+    match query {
+        Query::Single(stmt) => stmt
+            .clauses
+            .iter()
+            .any(|c| matches!(c, Clause::Match(m) if m.for_update)),
+        Query::Union { left, right, .. } => locks_for_update(left) || locks_for_update(right),
+        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => locks_for_update(inner),
+        Query::Schema(_) => false,
+    }
+}
+
 fn collect_from_query(query: &Query, params: &HashMap<String, Value>, out: &mut ForUpdateKeys) {
     match query {
         Query::Single(stmt) => {

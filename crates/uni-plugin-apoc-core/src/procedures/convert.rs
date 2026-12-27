@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.convert.*` analogue — type conversions over Cypher primitives.
 //!
-//! Mirrors Neo4j's `apoc.convert.*` namespace. These overlap somewhat
+//! Mirrors APOC's `apoc.convert.*` namespace. These overlap somewhat
 //! with Cypher's built-in `toString`/`toInteger`/`toFloat`/`toBoolean`
 //! functions but are exposed as procedures (`CALL ... YIELD`) for
 //! parity and for the cases where users want explicit conversion
@@ -14,7 +14,7 @@
 //! Every argument is declared [`ArgType::CypherValue`], so a non-primitive
 //! (list, map, node, …) arrives as an opaque `LargeBinary` envelope rather
 //! than a typed `ScalarValue`. `convert.toString` decodes that envelope and
-//! renders the value the way Neo4j does (`[1, 2, 3]`, `{k: v}`); it used to
+//! renders the value the way APOC does (`[1, 2, 3]`, `{k: v}`); it used to
 //! fall through a catch-all and return NULL, turning real data into nulls in
 //! any ported query that stringified a collection.
 //!
@@ -41,39 +41,7 @@ use super::support::{
     nullable_string_result,
 };
 
-/// Decode the `LargeBinary` envelope a non-primitive Cypher value arrives in.
-///
-/// Two encoders reach a plugin today and both are live:
-///
-/// * the procedure CALL path (`uni-query`'s `procedure_call::value_to_columnar`)
-///   emits `serde_json` bytes, and
-/// * the scalar-function adapter (`executor::plugin_adapter`) emits the tagged
-///   `cypher_value_codec` encoding.
-///
-/// The two are unambiguous at the first byte — every codec tag is < 22, while
-/// every byte JSON can start a document with is >= `b'"'` (34) — so trying the
-/// codec first and falling back to JSON cannot mis-route a payload.
-fn decode_cypher_envelope(bytes: &[u8]) -> Result<Value, FnError> {
-    if let Ok(v) = uni_common::cypher_value_codec::decode(bytes) {
-        return Ok(v);
-    }
-    // The codec probe failing is routing, not an error — that is the whole
-    // point of the two-encoder sniff above. Both failing is different: the
-    // envelope came from one of our own encoders, so an undecodable one is
-    // internal corruption. Returning `None` here rendered it as NULL, which is
-    // exactly what a genuine NULL renders as, leaving the caller unable to tell
-    // an unreadable value from an absent one (#233 class).
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .map(Value::from)
-        .map_err(|e| {
-            FnError::new(
-                FnError::CODE_TYPE_COERCION,
-                format!("convert: argument envelope decodes as neither CypherValue nor JSON: {e}"),
-            )
-        })
-}
-
-/// Render a decoded Cypher value the way Neo4j's `apoc.convert.toString` does.
+/// Render a decoded Cypher value the way APOC's `apoc.convert.toString` does.
 ///
 /// [`Value`]'s `Display` is already Cypher-shaped — a list renders as
 /// `[1, 2, 3]` and a map as `{k: v}`, matching Java's `Collection::toString` —
@@ -98,15 +66,16 @@ fn build_sig(yields_type: DataType, arg_doc: &str, docs: &str) -> ProcedureSigna
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("value"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::CypherValue,
             default: None,
             doc: arg_doc.to_owned(),
         }],
         yields: vec![Field::new("result", yields_type, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -223,7 +192,9 @@ impl ProcedurePlugin for ConvertProc {
                     // opaque `LargeBinary` envelope. Decode and render rather
                     // than falling through to NULL.
                     ScalarValue::LargeBinary(Some(bytes)) => {
-                        render_cypher_value(&decode_cypher_envelope(&bytes)?)
+                        render_cypher_value(&uni_plugin::convert::argument_value(
+                            &ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(bytes))),
+                        )?)
                     }
                     _ => None,
                 };

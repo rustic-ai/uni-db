@@ -16,6 +16,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::HashMap;
 use std::sync::Arc;
+use uni_common::Value;
 use uni_common::core::id::{Eid, Vid};
 use uni_store::runtime::wal::{Mutation, WriteAheadLog};
 
@@ -1079,6 +1080,42 @@ async fn test_wal_legacy_raw_json_segment_replays() {
     }
 }
 
+/// A list in a segment of the first format is a list, whatever it holds: a
+/// list of small numbers used to be read as bytes.
+#[tokio::test]
+async fn test_wal_legacy_list_stays_a_list() {
+    let store = create_memory_store();
+    let wal = WriteAheadLog::new(store.clone(), Path::from("wal"));
+    wal.initialize().await.unwrap();
+    let legacy = serde_json::json!({
+        "lsn": 5,
+        "mutations": [{ "InsertVertex": {
+            "vid": 42,
+            "properties": { "l": [1, 2, 3], "m": { "x": [0] }, "f": [1, 2.5], "n": null }
+        } }]
+    });
+    store
+        .put(
+            &Path::from("wal/00000000000000000005_legacy.wal"),
+            bytes::Bytes::from(serde_json::to_vec(&legacy).unwrap()).into(),
+        )
+        .await
+        .unwrap();
+
+    let mutations = wal.replay_since(0).await.unwrap();
+    let Mutation::InsertVertex { properties, .. } = &mutations[0] else {
+        panic!("expected InsertVertex, got {:?}", mutations[0]);
+    };
+    let ints = |xs: &[i64]| Value::List(xs.iter().copied().map(Value::Int).collect());
+    assert_eq!(properties["l"], ints(&[1, 2, 3]));
+    assert_eq!(properties["m"].as_object().unwrap()["x"], ints(&[0]));
+    assert_eq!(
+        properties["f"],
+        Value::List(vec![Value::Int(1), Value::Float(2.5)])
+    );
+    assert!(properties["n"].is_null());
+}
+
 // ============================================================================
 // Bug #9 (Mechanism B): WAL recovery must rebuild the unique constraint_index
 // ============================================================================
@@ -1254,6 +1291,88 @@ async fn unique_constraint_survives_wal_recovery() {
         "duplicate of a WAL-recovered unique key must be rejected, but the insert succeeded \
          (Bug #9 Mechanism B: replay_wal never rebuilds constraint_index)"
     );
+}
+
+/// A WAL that holds a declared CRDT as JSON text replays it in its declared
+/// form, and leaves a payload that fails validation as written.
+///
+/// The write path used to store a Cypher-written CRDT as its JSON text, so
+/// WALs written then hold strings. Replayed unchanged, the recovered vertex
+/// read back as a string until the next flush and hashed into a content UID
+/// its flushed row never matched. An invalid payload is not refused at
+/// replay, which would make the WAL unopenable: the flush quarantines it.
+#[tokio::test]
+async fn replayed_crdt_text_is_restored_in_declared_form() -> Result<()> {
+    use object_store::local::LocalFileSystem;
+    use uni_common::Value;
+    use uni_common::config::UniConfig;
+    use uni_common::core::schema::{CrdtType, DataType, SchemaManager};
+    use uni_store::runtime::writer::Writer;
+    use uni_store::storage::manager::StorageManager;
+
+    const ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",1]]},"vv":{"a":1}}}"#;
+    const INVALID_ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",2]]},"vv":{"a":1}}}"#;
+
+    let config = UniConfig {
+        auto_flush_threshold: usize::MAX,
+        auto_flush_interval: None,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let storage_path = dir.path().join("storage");
+    std::fs::create_dir_all(&storage_path)?;
+    let storage_path = storage_path.to_string_lossy().into_owned();
+    let schema_store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let schema =
+        Arc::new(SchemaManager::load_from_store(schema_store, &Path::from("schema.json")).await?);
+    schema.add_label("Doc")?;
+    schema.add_property("Doc", "tags", DataType::Crdt(CrdtType::ORSet), true)?;
+    schema.save().await?;
+    let storage = Arc::new(
+        StorageManager::new_with_config(&storage_path, schema.clone(), config.clone()).await?,
+    );
+
+    // The records a WAL written before the declared-form rewrite holds.
+    let wal = Arc::new(
+        WriteAheadLog::new(storage.store(), Path::from("wal"))
+            .with_local_root(storage.local_fs_root()),
+    );
+    wal.initialize().await?;
+    for (vid, tags) in [(1, ORSET), (2, INVALID_ORSET)] {
+        wal.append(Mutation::InsertVertex {
+            vid: Vid::new(vid),
+            properties: HashMap::from([("tags".to_string(), Value::String(tags.to_string()))]),
+            labels: vec!["Doc".to_string()],
+            created_at: None,
+            updated_at: None,
+        })?;
+    }
+    wal.flush().await?;
+
+    let writer = Writer::new_with_config(storage, schema, 1, config, Some(wal), None, None).await?;
+    assert_eq!(writer.replay_wal(0).await?, 2);
+    let l0 = writer.l0_manager.get_current();
+    let guard = l0.read();
+    let tags = |vid: u64| {
+        guard
+            .vertex_properties
+            .get(&Vid::new(vid))
+            .and_then(|p| p.get("tags"))
+            .cloned()
+    };
+    let declared = Value::from(serde_json::to_value(uni_crdt::decode(ORSET)?.into_inner())?);
+    assert_eq!(
+        tags(1),
+        Some(declared),
+        "a valid CRDT is replayed as its map"
+    );
+    assert_eq!(
+        tags(2),
+        Some(Value::String(INVALID_ORSET.to_string())),
+        "an invalid CRDT is left for the flush to quarantine"
+    );
+    Ok(())
 }
 
 // ============================================================================

@@ -7,24 +7,24 @@
 //! the same KEY columns, it reduces non-key columns via their declared fold functions.
 
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_accounted, compute_plan_properties, concat_accounted,
-    extract_scalar_key, operator_reservation,
+    arrow_err, collect_accounted, compute_plan_properties, concat_accounted, operator_reservation,
 };
+use crate::query::df_graph::locy_keys::{KeyColumns, KeyIndex, RowGroups};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::scalar::ScalarValue;
 use futures::Stream;
 use smol_str::SmolStr;
-use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use uni_locy::SemiringKind;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::locy::{FoldContext, FoldSemiring, LocyAggregate};
 
 /// Plugin-aware resolution of an aggregate name to a [`uni_plugin::traits::locy::LocyAggregate`].
@@ -83,7 +83,28 @@ pub fn locy_monotonicity_verdict(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> Option<bool> {
-    is_monotonic_aggregate(registry, name).or_else(|| uni_locy::default_monotonicity_oracle(name))
+    locy_monotonicity_verdict_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// [`locy_monotonicity_verdict`] against explicit registries: `session`
+/// first, then `instance` ([`crate::resolve_plugin`]), then the built-in `M*`
+/// contract. The compile-time oracle of every Locy entry point goes through
+/// this (via [`crate::PluginContext::locy_monotonicity`]), so a compile run
+/// outside the statement's task-local scope sees the same registries as the
+/// evaluation.
+#[must_use]
+pub fn locy_monotonicity_verdict_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
+    name: &str,
+) -> Option<bool> {
+    resolve_locy_aggregate_in(session, instance, name)
+        .map(|e| e.aggregate.semilattice().monotone_join)
+        .or_else(|| uni_locy::default_monotonicity_oracle(name))
 }
 
 /// The direction a recursive `REQUIRE` bound over `name` is checked against.
@@ -99,16 +120,53 @@ pub fn locy_direction_verdict(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
 ) -> uni_common::locy::FoldDirection {
+    locy_direction_verdict_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// [`locy_direction_verdict`] against explicit registries, resolved as
+/// [`locy_monotonicity_verdict_in`] is.
+#[must_use]
+pub fn locy_direction_verdict_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
+    name: &str,
+) -> uni_common::locy::FoldDirection {
     use uni_common::locy::FoldDirection;
-    match resolve_locy_aggregate(registry, name).map(|e| e.aggregate.direction()) {
+    match resolve_locy_aggregate_in(session, instance, name).map(|e| e.aggregate.direction()) {
         Some(direction) if direction != FoldDirection::Unknown => direction,
         _ => uni_locy::default_direction_oracle(name),
     }
 }
 
+/// The Locy aggregate `name` resolves to: the session registry in scope (the
+/// task-local), then `registry`.
 #[must_use]
 pub fn resolve_locy_aggregate(
     registry: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::LocyAggregateEntry>> {
+    resolve_locy_aggregate_in(
+        crate::current_session_plugin_registry().as_deref(),
+        Some(registry),
+        name,
+    )
+}
+
+/// The Locy aggregate `name` resolves to in `session`, then `instance`
+/// ([`crate::resolve_plugin`]).
+///
+/// A built-in alias (`MMAX`, `NOR`, ...) resolves to its canonical built-in
+/// name; any other name is tried at every (namespace, local) split of the raw
+/// name, so a plugin-namespaced aggregate (`myplugin.MYAGG`) is reachable the
+/// way scalars and procedures are.
+#[must_use]
+pub fn resolve_locy_aggregate_in(
+    session: Option<&uni_plugin::PluginRegistry>,
+    instance: Option<&uni_plugin::PluginRegistry>,
     name: &str,
 ) -> Option<std::sync::Arc<uni_plugin::registry::LocyAggregateEntry>> {
     let canonical = match name.to_uppercase().as_str() {
@@ -119,39 +177,12 @@ pub fn resolve_locy_aggregate(
         "PROD" => "MPROD".to_owned(),
         other => other.to_owned(),
     };
-    let qname = uni_plugin::QName::builtin(canonical);
-    // M8.6 dual-consult: session-local first (if a Session has set the
-    // task-local via `scoped_with_session_plugin_registry`), then fall
-    // back to the caller-supplied (instance) registry. This makes
-    // session-scoped Locy aggregates visible without changing any
-    // caller of `resolve_locy_aggregate`.
-    if let Some(session_pr) = crate::current_session_plugin_registry()
-        && let Some(entry) = session_pr.locy_aggregate(&qname)
-    {
-        return Some(entry);
-    }
-    if let Some(entry) = registry.locy_aggregate(&qname) {
-        return Some(entry);
-    }
-    // P0.2: plugin-namespaced custom aggregate (e.g. `myplugin.MYAGG`).
-    // The `builtin` lookup above only matches the reserved builtin
-    // namespace, so a third-party aggregate registered under its own
-    // plugin id was previously stored-but-unreachable. Resolve it the
-    // same convention-agnostic way scalars/procedures do: try each
-    // (namespace, local) split of the RAW name — not the builtin
-    // alias-canonicalized form — against session-local then instance
-    // registry, first hit wins.
-    for cand in uni_plugin::QName::candidate_splits(name) {
-        if let Some(session_pr) = crate::current_session_plugin_registry()
-            && let Some(entry) = session_pr.locy_aggregate(&cand)
-        {
-            return Some(entry);
-        }
-        if let Some(entry) = registry.locy_aggregate(&cand) {
-            return Some(entry);
-        }
-    }
-    None
+    let builtin = uni_plugin::QName::builtin(canonical);
+    crate::resolve_plugin(session, instance, |r| {
+        r.locy_aggregate(&builtin).or_else(|| {
+            uni_plugin::QName::candidate_splits(name).find_map(|cand| r.locy_aggregate(&cand))
+        })
+    })
 }
 
 /// Returns a process-wide [`uni_plugin::PluginRegistry`] pre-populated with
@@ -306,7 +337,13 @@ impl FoldExec {
             } else {
                 DataType::Float64
             };
-            let output_type = binding.aggregate.output_type_for_input(&input_type);
+            let declared = binding.aggregate.output_type_for_input(&input_type);
+            // A type the aggregate takes over from its input is the engine's.
+            let output_type = if declared == binding.aggregate.output_type() {
+                uni_plugin::convert::engine_type(&declared)
+            } else {
+                declared
+            };
             fields.push(Arc::new(Field::new(
                 &binding.output_name,
                 output_type,
@@ -369,8 +406,8 @@ impl ExecutionPlan for FoldExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let fold_bindings = self.fold_bindings.clone();
         let strict = self.strict_probability_domain;
@@ -403,33 +440,21 @@ impl ExecutionPlan for FoldExec {
                 return Ok(RecordBatch::new_empty(output_schema));
             }
 
-            // Group by key columns → row indices, preserving insertion order
-            let mut groups: HashMap<Vec<ScalarKey>, Vec<usize>> = HashMap::new();
-            let mut ordered_keys: Vec<Vec<ScalarKey>> = Vec::new();
-            for row_idx in 0..batch.num_rows() {
-                let key = extract_scalar_key(&batch, &key_indices, row_idx);
-                let entry = groups.entry(key.clone());
-                if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
-                    ordered_keys.push(key);
-                }
-                entry.or_default().push(row_idx);
-            }
-
-            let num_groups = ordered_keys.len();
+            // Group by key columns → row indices, in the order groups appear
+            let groups = RowGroups::new(&KeyColumns::new(&batch, &key_indices), batch.num_rows())?;
 
             // Build output columns
             let mut output_columns: Vec<arrow_array::ArrayRef> = Vec::new();
 
-            // Key columns: take from first row of each group
+            // Key columns: the group's least spelling
+            let shown = arrow_array::UInt32Array::from(groups.shown);
+            let groups = groups.rows;
             for &ki in &key_indices {
                 if ki >= batch.num_columns() {
                     continue; // Skip invalid indices after schema reconciliation
                 }
                 let col = batch.column(ki);
-                let first_indices: Vec<u32> =
-                    ordered_keys.iter().map(|k| groups[k][0] as u32).collect();
-                let idx_array = arrow_array::UInt32Array::from(first_indices);
-                let taken = arrow::compute::take(col.as_ref(), &idx_array, None).map_err(|e| {
+                let taken = arrow::compute::take(col.as_ref(), &shown, None).map_err(|e| {
                     datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
                 })?;
                 output_columns.push(taken);
@@ -447,17 +472,18 @@ impl ExecutionPlan for FoldExec {
                     _ => FoldSemiring::AddMult,
                 },
                 // MIN / MAX over a Cypher value order it as `ORDER BY` does.
-                order: Some(uni_plugin::traits::locy::ValueOrder(
-                    crate::query::df_udfs::cypher_value_order,
-                )),
+                order: Some(uni_plugin::traits::locy::ValueOrder(fold_order)),
             };
 
             // Fold binding columns: compute aggregates per group via the
             // resolved `LocyAggregate` trait object.
             for binding in &fold_bindings {
-                let col: Arc<dyn Array> = if binding.name.as_str() == "COUNTALL" {
+                let (col, field): (Arc<dyn Array>, Field) = if binding.name.as_str() == "COUNTALL" {
                     // COUNTALL has no input column — the aggregate ignores it.
-                    Arc::new(arrow_array::Int64Array::from(vec![0i64; batch.num_rows()]))
+                    (
+                        Arc::new(arrow_array::Int64Array::from(vec![0i64; batch.num_rows()])),
+                        Field::new("*", DataType::Int64, false),
+                    )
                 } else {
                     // Resolve the aggregate input column. When the binding carries
                     // a column name (the FOLD variable), the planner always projects
@@ -492,20 +518,28 @@ impl ExecutionPlan for FoldExec {
                             batch.num_columns(),
                         ))
                     })?;
-                    Arc::clone(column)
+                    (
+                        Arc::clone(column),
+                        batch.schema_ref().field(resolved_idx).clone(),
+                    )
                 };
                 let distinct_groups = binding
                     .distinct
-                    .then(|| distinct_value_groups(col.as_ref(), &groups))
+                    .then(|| first_of_each_value(&col, &field, &groups))
                     .transpose()?;
+                let declared = output_schema
+                    .field(output_columns.len())
+                    .data_type()
+                    .clone();
                 let agg_col = compute_fold_aggregate(
                     col.as_ref(),
                     &binding.aggregate,
-                    FoldGroups {
-                        ordered_keys: &ordered_keys,
-                        groups: distinct_groups.as_ref().unwrap_or(&groups),
-                        num_groups,
+                    FoldOutput {
+                        aggregate: &binding.name,
+                        output: &binding.output_name,
+                        declared: &declared,
                     },
+                    distinct_groups.as_ref().unwrap_or(&groups),
                     &cx,
                 )?;
                 output_columns.push(agg_col);
@@ -514,11 +548,10 @@ impl ExecutionPlan for FoldExec {
             RecordBatch::try_new(output_schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(FoldStream {
+        Ok(meter.output(Box::pin(FoldStream {
             state: FoldStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -530,13 +563,12 @@ impl ExecutionPlan for FoldExec {
 // Aggregate computation
 // ---------------------------------------------------------------------------
 
-/// Per-key-group data threaded into `compute_fold_aggregate` —
-/// bundled to keep the aggregator's signature under the
-/// too-many-arguments threshold.
-struct FoldGroups<'a> {
-    ordered_keys: &'a [Vec<ScalarKey>],
-    groups: &'a HashMap<Vec<ScalarKey>, Vec<usize>>,
-    num_groups: usize,
+/// The order MIN and MAX rank Cypher values by: `ORDER BY`'s, with equivalent
+/// values ordered by their encodings, so that the one shown does not depend on
+/// the order of the rows.
+fn fold_order(a: &uni_common::Value, b: &uni_common::Value) -> std::cmp::Ordering {
+    use uni_common::cypher_value_codec::encode;
+    super::locy_eval::value_cmp(a, b).then_with(|| encode(a).cmp(&encode(b)))
 }
 
 /// Compute one fold-output column by dispatching through the resolved
@@ -560,49 +592,87 @@ struct FoldGroups<'a> {
 fn compute_fold_aggregate(
     col: &dyn Array,
     aggregate: &Arc<dyn LocyAggregate>,
-    groups_ctx: FoldGroups<'_>,
+    output: FoldOutput<'_>,
+    groups: &[Vec<usize>],
     cx: &FoldContext,
 ) -> DFResult<arrow_array::ArrayRef> {
-    let ordered_keys = groups_ctx.ordered_keys;
-    let groups = groups_ctx.groups;
-    let num_groups = groups_ctx.num_groups;
-
     // Generic trait dispatch: one aggregate state per key group.
-    let mut scalars: Vec<ScalarValue> = Vec::with_capacity(num_groups);
-    for key in ordered_keys {
+    let mut scalars: Vec<ScalarValue> = Vec::with_capacity(groups.len());
+    for rows in groups {
         let mut state = aggregate.create();
         state
-            .ingest_indices(col, &groups[key], cx)
+            .ingest_indices(col, rows, cx)
             .map_err(fn_error_to_df)?;
         scalars.push(state.finalize().map_err(fn_error_to_df)?);
     }
-    ScalarValue::iter_to_array(scalars)
+    if scalars.is_empty() {
+        return Ok(arrow_array::new_empty_array(output.declared));
+    }
+    let array = ScalarValue::iter_to_array(scalars)?;
+    let callee = uni_plugin::convert::Callee::new(
+        uni_plugin::convert::CalleeKind::Aggregate,
+        output.aggregate,
+    );
+    let own = aggregate.output_type();
+    if own != *output.declared && uni_plugin::convert::engine_type(&own) == *output.declared {
+        let array =
+            uni_plugin::convert::convert_output_array(&array, &own, output.output, &callee)?;
+        return uni_plugin::convert::engine_column(
+            &array,
+            &callee,
+            uni_plugin::convert::Slot::Output(output.output),
+        );
+    }
+    // The finalized values cross the plugin boundary into the column the
+    // aggregate declared (`output_type_for_input`): converted exactly, or a
+    // `TypeError` naming the aggregate (`uni_plugin::convert`).
+    if array.data_type() == output.declared || *output.declared == DataType::LargeBinary {
+        return Ok(array);
+    }
+    uni_plugin::convert::convert_output_array(&array, output.declared, output.output, &callee)
 }
 
-/// Keeps, per key group, the first row of each distinct input value.
+/// The FOLD output a [`compute_fold_aggregate`] call fills: the aggregate's
+/// name, the output column's name and the type of that column.
+struct FoldOutput<'a> {
+    aggregate: &'a str,
+    output: &'a str,
+    declared: &'a DataType,
+}
+
+/// Keeps, per key group, one row of each distinct input value: its least
+/// spelling.
 ///
 /// This is `DISTINCT` in a FOLD aggregate: the aggregate then sees each value
-/// once, as Cypher's `count(DISTINCT x)` does. NULL rows are kept, since every
-/// aggregate skips them anyway.
+/// once, as Cypher's `count(DISTINCT x)` does. One NULL row is
+/// kept, which every aggregate skips.
 ///
 /// # Errors
 ///
 /// Returns an error if a value cannot be read from `col`.
-fn distinct_value_groups(
-    col: &dyn Array,
-    groups: &HashMap<Vec<ScalarKey>, Vec<usize>>,
-) -> DFResult<HashMap<Vec<ScalarKey>, Vec<usize>>> {
+fn first_of_each_value(
+    col: &arrow_array::ArrayRef,
+    field: &Field,
+    groups: &[Vec<usize>],
+) -> DFResult<Vec<Vec<usize>>> {
+    let keys = KeyColumns::of(std::iter::once((col, field)));
+    let mut key = Vec::new();
     groups
         .iter()
-        .map(|(key, rows)| {
-            let mut seen = std::collections::HashSet::new();
-            let mut kept = Vec::with_capacity(rows.len());
+        .map(|rows| {
+            let mut seen = KeyIndex::default();
+            let mut kept: Vec<usize> = Vec::with_capacity(rows.len());
             for &row in rows {
-                if col.is_null(row) || seen.insert(ScalarValue::try_from_array(col, row)?) {
+                key.clear();
+                keys.push(row, &mut key)?;
+                let (value, new) = seen.insert(&key);
+                if new {
                     kept.push(row);
+                } else if keys.respells() && keys.spelling(row, &keys, kept[value])?.is_lt() {
+                    kept[value] = row;
                 }
             }
-            Ok((key.clone(), kept))
+            Ok(kept)
         })
         .collect()
 }
@@ -610,7 +680,8 @@ fn distinct_value_groups(
 /// Map a plugin [`FnError`](uni_plugin::FnError) to a DataFusion error,
 /// preserving the message so strict-domain text survives to the caller.
 fn fn_error_to_df(e: uni_plugin::FnError) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.message)
+    let message = e.message.clone();
+    uni_plugin::errors::fn_error_to_datafusion(message, e)
 }
 
 // ---------------------------------------------------------------------------
@@ -625,19 +696,15 @@ enum FoldStreamState {
 struct FoldStream {
     state: FoldStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for FoldStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             FoldStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = FoldStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }
@@ -2321,6 +2388,82 @@ mod tests {
                 _ => Ok(ScalarValue::Float64(None)),
             }
         }
+    }
+
+    /// Gives the bytes `[0xff, <rows of the group>]`, declared `Binary`.
+    #[derive(Debug)]
+    struct BlobAgg;
+
+    impl LocyAggregate for BlobAgg {
+        fn semilattice(&self) -> uni_plugin::traits::locy::Semilattice {
+            uni_plugin::traits::locy::Semilattice::NON_MONOTONE
+        }
+        fn output_type(&self) -> DataType {
+            DataType::Binary
+        }
+        fn create(&self) -> Box<dyn uni_plugin::traits::locy::LocyAggState> {
+            Box::new(BlobState(0))
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlobState(u8);
+
+    impl uni_plugin::traits::locy::LocyAggState for BlobState {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn ingest_indices(
+            &mut self,
+            _col: &dyn Array,
+            indices: &[usize],
+            _cx: &FoldContext,
+        ) -> Result<(), uni_plugin::FnError> {
+            self.0 += indices.len() as u8;
+            Ok(())
+        }
+        fn merge(
+            &mut self,
+            _other: &dyn uni_plugin::traits::locy::LocyAggState,
+        ) -> Result<(), uni_plugin::FnError> {
+            Ok(())
+        }
+        fn finalize(&self) -> Result<ScalarValue, uni_plugin::FnError> {
+            Ok(ScalarValue::Binary(Some(vec![0xff, self.0])))
+        }
+    }
+
+    /// The engine reads a `Binary` column as CRDTs, so an aggregate's bytes
+    /// are carried as encoded values.
+    #[tokio::test]
+    async fn bytes_of_a_user_defined_aggregate_are_values() {
+        let batch = make_test_batch(vec!["a", "a", "b"], vec![1.0, 5.0, 3.0]);
+        let binding = FoldBinding {
+            output_name: "r".into(),
+            name: SmolStr::new_static("BLOB"),
+            aggregate: Arc::new(BlobAgg),
+            input_col_index: 1,
+            input_col_name: Some("value".to_string()),
+            distinct: false,
+        };
+        let out = execute_fold(make_memory_exec(batch), vec![0], vec![binding]).await;
+        let values = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::LargeBinaryArray>()
+            .expect("encoded values");
+        let got: Vec<uni_common::Value> = values
+            .iter()
+            .map(|v| uni_common::cypher_value_codec::decode(v.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                uni_common::Value::Bytes(vec![0xff, 2]),
+                uni_common::Value::Bytes(vec![0xff, 1]),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -9,7 +9,8 @@
 //! - `src_vid`: Source vertex ID
 //! - `dst_vid`: Destination vertex ID
 //! - `type`: Edge type name
-//! - `props_json`: All properties as JSONB blob
+//! - `props_json`: All properties as one `uni_common::cypher_value_codec`
+//!   blob (a type tag byte plus MessagePack)
 //! - `_deleted`: Soft-delete flag
 //! - `_version`: MVCC version
 //! - `_created_at`: Creation timestamp
@@ -21,6 +22,7 @@ use crate::backend::types::{FilterExpr, Scalar, ScalarIndexType, ScanRequest};
 use crate::runtime::counters::QueryCounters;
 use crate::storage::arrow_convert::build_timestamp_column_from_eid_map;
 use crate::storage::bulk_gate::IntoRowVisibility;
+use crate::storage::supersedes;
 use anyhow::{Result, anyhow};
 use arrow_array::builder::{LargeBinaryBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt64Array};
@@ -141,7 +143,9 @@ impl MainEdgeDataset {
     /// when their property bags differ (multi-edge support).
     ///
     /// Property iteration is sorted by key for deterministic hashing
-    /// across machines and runs.
+    /// across machines and runs, and leaves out nulls and the engine's
+    /// columns, as a vertex's UID does (`uid_properties`). An edge's UID is
+    /// never stored, only computed for both sides of a comparison.
     pub fn compute_edge_uid(
         src_uid: &UniId,
         dst_uid: &UniId,
@@ -164,16 +168,11 @@ impl MainEdgeDataset {
         hasher.update(edge_type.as_bytes());
         hasher.update(b"\0");
 
-        // Properties sorted by key (matches compute_vertex_uid).
-        let mut sorted_keys: Vec<_> = props.keys().collect();
-        sorted_keys.sort();
-        for key in sorted_keys {
-            if let Some(val) = props.get(key) {
-                hasher.update(key.as_bytes());
-                hasher.update(b":");
-                hasher.update(val.to_string().as_bytes());
-                hasher.update(b"\0");
-            }
+        for (key, val) in crate::storage::vertex::uid_properties(props) {
+            hasher.update(key.as_bytes());
+            hasher.update(b":");
+            hasher.update(crate::storage::vertex::uid_value_rendering(val).as_bytes());
+            hasher.update(b"\0");
         }
 
         let result = hasher.finalize();
@@ -250,7 +249,7 @@ impl MainEdgeDataset {
         }
         columns.push(Arc::new(type_builder.finish()));
 
-        // props_json column (JSONB binary encoding).
+        // props_json column (`uni_common::cypher_value_codec` encoding).
         //
         // Encoded straight from the property map. This used to serialize to a
         // `serde_json::Value` and convert that back before encoding, which is
@@ -489,9 +488,10 @@ impl MainEdgeDataset {
                         ver_arr.value(i)
                     };
 
-                    if version >= best_version {
+                    let deleted = deleted_col.is_some_and(|d| d.value(i));
+                    if supersedes((version, deleted), (best_version, best_deleted)) {
                         best_version = version;
-                        best_deleted = deleted_col.is_some_and(|d| d.value(i));
+                        best_deleted = deleted;
                         best_props = if best_deleted {
                             Some(Properties::new())
                         } else {
@@ -508,7 +508,6 @@ impl MainEdgeDataset {
         Ok(best_props)
     }
 
-    /// Parse props_json from a LargeBinaryArray (JSONB) at the given index.
     /// Properties for many edges by EID, resolved in one scan per chunk.
     ///
     /// The batched counterpart of [`MainEdgeDataset::find_props_by_eid`]. Any
@@ -681,7 +680,7 @@ impl MainEdgeDataset {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
-                    if row_version >= entry.0 {
+                    if supersedes((row_version, deleted), (entry.0, entry.1)) {
                         entry.0 = row_version;
                         entry.1 = deleted;
                         entry.3 = updated;
@@ -825,7 +824,7 @@ impl MainEdgeDataset {
     ///
     /// Shared by both read strategies so the MVCC rule cannot drift between
     /// them: highest `_version` wins with tombstones in the contest, ties to the
-    /// later row.
+    /// tombstone ([`supersedes`]).
     ///
     /// # Errors
     ///
@@ -867,16 +866,14 @@ impl MainEdgeDataset {
                 ver_arr.value(i)
             };
 
-            // Strictly-older rows lose; `>=` keeps the singular form's
-            // tie-breaking, where the later row wins.
+            let deleted = deleted_col.is_some_and(|d| d.value(i));
             if best
                 .get(&eid)
-                .is_some_and(|(winning, _, _)| row_version < *winning)
+                .is_some_and(|(v, dead, _)| !supersedes((row_version, deleted), (*v, *dead)))
             {
                 continue;
             }
 
-            let deleted = deleted_col.is_some_and(|d| d.value(i));
             let props = if deleted {
                 Properties::new()
             } else {
@@ -1233,12 +1230,12 @@ impl MainEdgeDataset {
     /// `_version` row for each edge.
     ///
     /// Ties go to the tombstone: `version > best || (version == best && deleted)`.
-    /// Deliberately NOT the sibling's `version >= best` — that resolves a tie as
-    /// "last row scanned wins", and Lance guarantees no scan order, so the same
-    /// data could rank either way across fragments. Preferring the tombstone is
-    /// order-independent and errs in the safe direction: it can under-report a
-    /// live edge, never resurrect a deleted one. (`find_props_by_eid` still uses
-    /// the `>=` form and should be aligned in a follow-up, with its own test.)
+    /// Not `version >= best`: that resolves a tie as "last row scanned wins",
+    /// and Lance guarantees no scan order, so the same data could rank either
+    /// way across fragments. Preferring the tombstone is order-independent and
+    /// errs in the safe direction: it can under-report a live edge, never
+    /// resurrect a deleted one. Every reader of the table ranks this way (see
+    /// [`supersedes`]).
     ///
     /// A same-version live/dead pair is what a create-and-delete in one flush
     /// window produces; any other source of one would be a writer bug. So the
@@ -1523,8 +1520,8 @@ mod tests {
 
     /// #181: at equal `_version`, the tombstone wins — in either write order.
     ///
-    /// The sibling uses `version >= best`, i.e. last-row-scanned-wins, and Lance
-    /// guarantees no scan order. Ranking here is order-independent: a tie can
+    /// `version >= best` would mean last-row-scanned-wins, and Lance guarantees
+    /// no scan order. Ranking here is order-independent: a tie can
     /// only under-report, never resurrect.
     #[tokio::test]
     async fn test_type_scan_tie_prefers_the_tombstone() {

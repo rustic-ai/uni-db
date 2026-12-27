@@ -173,10 +173,7 @@ impl PhysicalExpr for QuantifierExecExpr {
         // Keep elements as CypherValue (LargeBinary) to match the compile-time schema.
         // The compiled predicate handles LargeBinary via CypherValue comparison/arithmetic UDFs.
         let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(
-                list_array.as_ref(),
-                &DataType::LargeBinary,
-            )?
+            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
         } else {
             list_array
         };
@@ -184,9 +181,8 @@ impl PhysicalExpr for QuantifierExecExpr {
         // --- Step 3: Normalize List → LargeList ---
         let list_array = if let DataType::List(field) = list_array.data_type() {
             let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Cast failed: {e}"))
-            })?
+            cast(&list_array, &target_type)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {e}"), e))?
         } else {
             list_array
         };
@@ -239,15 +235,11 @@ impl PhysicalExpr for QuantifierExecExpr {
         }
         let indices = indices_builder.finish();
 
-        let mut inner_columns = Vec::with_capacity(batch.num_columns() + 1);
-        for col in batch.columns() {
-            let taken = datafusion::arrow::compute::take(col, &indices, None).map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("Take failed: {e}"))
-            })?;
-            inner_columns.push(taken);
-        }
+        let mut inner_columns =
+            super::common::repeat_outer_columns(batch, &indices, &self.outer_refs)?;
 
         let mut inner_fields = batch.schema().fields().to_vec();
+        super::common::hide_columns_of(&mut inner_fields, &self.variable_name);
         let loop_field = Arc::new(Field::new(
             &self.variable_name,
             values.data_type().clone(),
@@ -271,29 +263,9 @@ impl PhysicalExpr for QuantifierExecExpr {
         let inner_batch = RecordBatch::try_new(inner_schema, inner_columns)?;
 
         // --- Step 5: Evaluate predicate and reduce ---
-        let pred_val = self.predicate.evaluate(&inner_batch).map_err(|e| {
-            let err_msg = e.to_string();
-            if err_msg.contains("Invalid arithmetic operation") {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "SyntaxError: InvalidArgumentType - {}",
-                    err_msg
-                ))
-            } else {
-                e
-            }
-        })?;
+        let pred_val = self.predicate.evaluate(&inner_batch)?;
         let pred_array = pred_val.into_array(inner_batch.num_rows())?;
-        let pred_array = cast(&pred_array, &DataType::Boolean).map_err(|e| {
-            let err_msg = e.to_string();
-            if err_msg.contains("Invalid arithmetic operation") {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "SyntaxError: InvalidArgumentType - {}",
-                    err_msg
-                ))
-            } else {
-                datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
-            }
-        })?;
+        let pred_array = cast(&pred_array, &DataType::Boolean)?;
         let pred_bools = pred_array
             .as_any()
             .downcast_ref::<BooleanArray>()

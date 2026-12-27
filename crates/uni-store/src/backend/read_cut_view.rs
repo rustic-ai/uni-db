@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 
 use super::branching::ForkBranching;
 use super::traits::{
-    RecordBatchStream, RecordedPublish, StagedAppend, StagedFilesHold, StorageBackend,
+    CleanupHold, RecordBatchStream, RecordedPublish, StagedAppend, StagedFilesHold, StorageBackend,
     TableWriteGuard,
 };
 use super::types::*;
@@ -106,7 +106,13 @@ impl StorageBackend for ReadCutBackend {
         self.inner.table_names().await
     }
 
+    /// A table the cut names exists. The inner backend remembers that a table
+    /// did not, and another handle may have created it since.
     async fn table_exists(&self, name: &str) -> Result<bool> {
+        let named = |cut: Published| cut.tables.contains_key(name);
+        if self.cut.view().is_some_and(named) {
+            return Ok(true);
+        }
         self.inner.table_exists(name).await
     }
 
@@ -217,6 +223,17 @@ impl StorageBackend for ReadCutBackend {
             .await
     }
 
+    async fn change_column(
+        &self,
+        table_name: &str,
+        column: &str,
+        renamed_to: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .change_column(table_name, column, renamed_to)
+            .await
+    }
+
     fn stages_invisibly(&self) -> bool {
         self.inner.stages_invisibly()
     }
@@ -243,6 +260,10 @@ impl StorageBackend for ReadCutBackend {
 
     fn hold_staged_files(&self, table_name: &str) -> StagedFilesHold {
         self.inner.hold_staged_files(table_name)
+    }
+
+    fn hold_cleanup(&self) -> CleanupHold {
+        self.inner.hold_cleanup()
     }
 
     fn staged_record(
@@ -403,13 +424,8 @@ impl StorageBackend for ReadCutBackend {
             }
             Reader::Unpublished => Ok(TextSearch {
                 stored: Vec::new(),
-                unstored: unstored
-                    .into_iter()
-                    .filter_map(|(id, text)| {
-                        let score = crate::storage::manager::compute_text_relevance(query, &text);
-                        (score > 0.0).then_some((id, score))
-                    })
-                    .collect(),
+                unstored: super::score_documents(column, query, unstored, analyzer, || Ok(()))
+                    .await?,
             }),
         }
     }

@@ -7,7 +7,7 @@
 //! This implementation treats the graph as undirected if `include_reverse` was used in projection.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct Bridges;
@@ -86,7 +86,7 @@ fn find_bridges(
         if disc[v as usize] != u32::MAX {
             low[u as usize] = std::cmp::min(low[u as usize], disc[v as usize]);
         } else {
-            find_bridges(v, u, graph, disc, low, time, bridges);
+            on_growing_stack(|| find_bridges(v, u, graph, disc, low, time, bridges));
             low[u as usize] = std::cmp::min(low[u as usize], low[v as usize]);
             if low[v as usize] > disc[u as usize] {
                 bridges.push((u, v));

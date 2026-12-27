@@ -96,17 +96,17 @@ bytes (the `allow()` shape-only path) is **rejected**, not waved through.
 
 ### Artifact hash-pinning
 
-`PluginTrustConfig::pinned_artifacts` is a set of Blake3 hex digests. Left empty
-(the default) pinning is off. When populated, every loader entry point that
-receives payload bytes — WASM component, Extism, Rhai, PyO3 — rejects a payload
-whose digest is not in the set, before it is instantiated and before any
-capability is granted.
+`PluginTrustConfig::pinned_artifacts` is an optional set of Blake3 hex digests.
+With `None` (the default) pinning is off. With a set, every loader entry point
+that receives payload bytes — WASM component, Extism, Rhai, PyO3 — rejects a
+payload whose digest is not in it, before it is instantiated and before any
+capability is granted. An empty set refuses every artifact.
 
 ```rust
 let mut trust = PluginTrustConfig::default();
-trust.pinned_artifacts.insert(
+trust.pinned_artifacts = Some(BTreeSet::from([
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
-);
+]));
 ```
 
 The pin is deliberately **external** to the artifact. A digest carried inside a
@@ -151,7 +151,7 @@ the `grants` argument is a list of capability *name* strings. Common grants:
 | `Algorithm` | Register graph algorithms |
 | `GraphCompute` | Drive the GraphCompute coarse kernels (guest-authored graph algorithms) |
 | `Filesystem` | Filesystem read/write host import |
-| `Network` | HTTP/TCP egress host import |
+| `Network` | HTTP egress host import |
 | `HostQuery` | Query back into the host session (also: project a graph for `GraphCompute`) |
 | `Kms` | KMS sign/verify host import |
 | `Secret` | Acquire named secret handles |
@@ -162,18 +162,100 @@ surfaces — is the single source of truth in `uni_plugin::Capability`; see the
 guest-authored graph algorithm needs the triple `Algorithm` + `GraphCompute` +
 `HostQuery`.
 
+### Allow-lists
+
+`Network`, `Filesystem`, `HostQuery`, `Kms`, `Secret` and `Config` carry lists of
+what they reach. An empty or omitted list reaches **nothing**; `["**"]` (or
+`["*"]`) alone reaches **everything**. The two are different values
+(`AllowList::nothing()` and `AllowList::everything()` in Rust), and a pattern that
+does not parse refuses the manifest or the grant.
+
+The effective list admits only what both the plugin's and the host's list admit.
+Two lists with nothing in common leave the capability in the effective set
+reaching nothing, and it is reported in `denied_capabilities`. When two patterns
+overlap without one containing the other (`*-eu` and `prod-*`), the overlap is not
+granted: write the narrower pattern on one side.
+
+```rust
+use uni_plugin::{AllowList, Capability, CapabilitySet};
+
+let grants = CapabilitySet::from_iter_of([
+    Capability::Network {
+        allow: AllowList::only(["https://api.example.com/v1/**"])?,
+    },
+    Capability::HostQuery {
+        read_only: true,
+        scopes: AllowList::only(["Person", "KNOWS"])?,
+    },
+]);
+```
+
+#### URL patterns
+
+`Network` patterns are written `scheme://host[:port][/path]`. A URL is parsed once,
+by the parser the HTTP client uses, and each part is matched on its own.
+
+| Part | Write | Matches |
+| --- | --- | --- |
+| Scheme | `http`, `https` | That scheme. No other scheme can be granted. |
+| Host | `api.example.com`, `10.0.0.1`, `[::1]` | That host. |
+| | `*.example.com`, `api-*.example.com` | `*` stays inside one label: `eu.example.com`, not `a.eu.example.com`. |
+| | `**.example.com` | One or more labels in front, not `example.com` itself. |
+| | `**` | Any host, addresses included. |
+| Port | nothing | The scheme's default port only. |
+| | `:8443`, `:*` | That port; any port. |
+| Path | nothing | `/` only. |
+| | `/v1/*/items` | `*` stays inside one segment. |
+| | `/v1/**` | Anything below `/v1/`. `**` must be the last segment. |
+
+- Hosts are compared after normalization: letter case, one final dot,
+  internationalized names, and every way to write an IPv4 address
+  (`0x7f.1` is `127.0.0.1`). A wildcard never matches an address.
+- Paths are compared after `.` and `..` are resolved. A URL whose path would gain a
+  `..` when decoded again (`..%2f`, `%252e%252e`) is refused, and `*` does not match a
+  segment holding an escaped `/`.
+- A URL with a user name or password is refused. The query string is not
+  matched.
+- Redirects are not followed; the plugin gets the redirect response.
+
+!!! warning "Names are not resolved"
+
+    The check is on the name, not on the address it resolves to. A permitted name
+    that resolves to a private or link-local address is requested, and so is one
+    whose address changes between two requests. Grant names whose DNS you trust,
+    and block private ranges in the network the process runs in if plugins must not
+    reach them. `**` as a host, and `["**"]`, include private addresses.
+
+#### Other patterns
+
+- **`Filesystem`** patterns are absolute paths. `*` stays inside one segment
+  (`/data/*.csv`) and a final `**` is everything below (`/data/**`). A path is matched
+  as written, then again after its links are followed, and is opened without
+  following any link, so one put in its place meanwhile is refused. A link to a path
+  that does not exist and anything but a regular file are refused. Hard links and
+  mounts inside the granted directory are not detected. On Windows only the last
+  part of the path is protected from being replaced during the call.
+- **`HostQuery` `scopes`** are prefixes of label and edge-type names, compared with
+  case: `Person` admits `Person` and `PersonArchive`. Under a list, a projection must
+  name both `nodeLabels` and `edgeTypes`, because leaving one out reads them all.
+- **`Kms`, `Secret`, `Config`** patterns are plain text where `*` matches any run of
+  characters.
+
 ### What is *not* grantable from a string
 
 Two classes of capability are deliberately unreachable through the `grants` list:
 
 - **Resource quotas** (`MemoryBytes`, `FuelPerCall`, `GraphComputeWork`, …) carry
-  a numeric value and are declared in the plugin **manifest's** `capabilities:`
-  list, never as a bare grant string.
+  a numeric value: set it with the `limits` of the load (see [Quotas](#quotas)), not
+  as a grant string. A bare name such as `"FuelPerCall"` is accepted only where the
+  runtime has a default for it, and stands for that default. A quota the host sets
+  holds for the plugin whether or not its manifest names it.
 - **Internal / first-party** capabilities (`Auth`, `Authz`, `Cdc`, `Catalog`,
   `PluginDeclare`) are never granted to a guest; only host code constructs them.
 
-Grant names are case- and separator-insensitive: `HostQuery` and `host-query`
-resolve identically. The strict load path (Rhai) raises on an unknown, quota, or
+Grant names are case-insensitive and accept the PascalCase variant name or the
+kebab-case tag: `HostQuery` and `host-query` resolve identically. Only `-` is
+folded, so `host_query` is an unknown name. The strict load path (Rhai) raises on an unknown, quota, or
 internal name; the lenient paths (the WASM and Extism methods, the Python
 source-string loader `load_python_plugin`, the decorator surface, and the CLI)
 drop it. Adding a new `Capability` variant is caught by
@@ -229,19 +311,347 @@ mechanism that keeps this surface from drifting.
     narrowed forms (specific path globs for `Filesystem`, URL globs for
     `Network`) are configured Rust-side.
 
+## Authorizing statements
+
+Trust and capabilities bound what a plugin may do. What a **user** may do is
+decided by the `AuthzPolicy` plugins you register: each is asked before a
+session's or transaction's statement runs, with the session's `Principal`
+(`Uni::session_with_credentials`, `Session::with_principal`), an action verb and
+the labels, relationship types and operations the statement names. Policies are
+registered from Rust. With none registered nothing is checked.
+
+A policy registered on the database (`Uni::plugin_registry`) judges every session. One
+registered on a session (`Session::plugin_registry`) judges that session as well:
+both are asked and any refusal wins, so a session policy can restrict the session
+further but never allow what the database's policies refuse. It applies to the session's
+statements, transactions, prepared statements, Locy programs and commit streams, also
+those already open, and a fork opened from the session starts with it. Other sessions
+are not affected.
+
+| Statement or operation | Verbs |
+| --- | --- |
+| `MATCH … RETURN`, `SHOW …`, a `READ` procedure, a Locy query | `read` |
+| `session.watch()` | `read`, for each label and edge type as a commit is delivered |
+| `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`, a `WRITE` procedure | `write` |
+| `bulk_insert_*`, `bulk_writer`, `appender`, `update_vertex_properties`, `delete_vertex_by_vid` | `write` |
+| `CHECKPOINT`, `Session::flush` (Python `session.flush()`) | `write` |
+| Locy `DERIVE` | `read` and `write` |
+| `uni.plugin.declare*`, `uni.periodic.*` | `write`, and what the body or statement they are given needs |
+| `CREATE` / `ALTER` / `DROP` of a label, edge type, index of any kind or constraint | `schema` |
+| `uni.schema.create*` / `drop*`, a `SCHEMA` procedure | `schema` |
+| `fork_schema()`, `build_fork_local_index` | `schema` |
+| `VACUUM`, `uni.admin.*`, a `DBMS` procedure | `dbms` |
+| `BACKUP`, `COPY … TO` | `read` and `dbms` |
+| `COPY … FROM` | `write` and `dbms` |
+| Creating a fork (opening one needs nothing) | `dbms` |
+| Loading a Python plugin into a session | `dbms` |
+| `EXPLAIN`, `.explain()` | what the statement it plans needs |
+| Methods of `Uni` itself | not judged |
+
+`uni.admin.compactionStatus` and `uni.admin.snapshot.list` are reads.
+
+- **A statement needs every verb it uses**, and the policy is asked once for
+  each. `COPY Person TO 'f.csv'` needs `read` and `dbms`; a `CREATE` followed by
+  `CALL uni.schema.createLabel(...)` needs `write` and `schema`. `write` covers
+  what the same statement reads.
+- **`EXPLAIN` and `.explain()` need what the statement needs**, though they do
+  not run it.
+- **Verbs come from the parsed statement.** Comments, casing, `UNION`,
+  `CALL { }` and parameters do not change them, and text that does not parse is
+  refused.
+- **A procedure counts as its declared mode**, and a declared procedure's body
+  may do no more than that mode. Declaring a procedure or trigger also needs the
+  rights its body uses, because the body later runs without being judged again; a
+  trigger also needs `read` on what its event filter names. A trigger whose action
+  names a label by an expression, or calls a declared or Python procedure, needs
+  every label, because the action runs for no principal.
+- **Labels are found wherever they are named**: in a pattern, as an argument
+  of `uni.vector.query`, `uni.fts.query`, `uni.search`, `uni.sparse.query`,
+  `uni.algo.*`, `uni.graph.project` or `uni.schema.*`, or behind the name of an
+  index, a constraint or a stored projection. One given by a parameter or an
+  expression is judged when the call runs, before the procedure starts, with the
+  path `CALL <procedure>`.
+- **A stored projection keeps the labels it was built from.** Using it needs them,
+  whoever built it. When its `nodeQuery` or `edgeQuery` does not show them all (a
+  computed label, another stored projection, a rerouted, declared or Python
+  procedure), using it needs every label and edge type. Write the labels in the
+  queries to share a projection with a restricted principal.
+- **Names are given as the statement writes them.** Case matters in labels and
+  edge types: `MATCH (s:secret)` reads vertices labelled `secret` and nothing of
+  `Secret`, and a policy sees `secret`. A rule for `Secret` says nothing about
+  `secret`; if both exist, list both. A "did you mean `Secret`?" hint is given only
+  to a principal that may read `Secret`.
+- **A rerouted call is judged as the procedure that runs.** When a
+  `ReplacementScanProvider` replaces an unknown procedure name, the policy is asked
+  about the replacement and its arguments, with the path `CALL <replacement>`,
+  before it starts. A label served by a provider is not in the catalog and is sent
+  as written.
+- **Loads of edges name the labels of the vertices they join**:
+  `bulk_insert_edges`, `bulk_writer().insert_edges` and `COPY … FROM` of an edge
+  type. A `COPY … FROM` is asked about those when it has read the file, before it
+  writes a row. A vertex without a label, or one that does not exist, counts as
+  every label.
+- **A pattern with no label touches every label.** `MATCH (n)`, `(:Doc)-->(x)`, a
+  variable-length path and an algorithm without `nodeLabels` send `"*"` and every
+  declared label (edge type). A principal barred from a label must name the labels
+  it reads. A policy that bars a label the schema does not declare must refuse
+  `"*"` itself.
+- **A variable narrows a pattern only while it holds a vertex or relationship of the
+  graph.** `MATCH (n:Doc) … EXISTS { (n)-[:LIKES]->(:Doc) }` reads `Doc`. A name a
+  `WITH` has dropped, a loop variable, a parameter, a value returned by a procedure
+  and a variable that may hold something else than an element do not narrow: the
+  pattern counts as every label or type. Repeat the label in the pattern, as in
+  `EXISTS { (n:Doc)-[:LIKES]->(:Doc) }`.
+- **`session.watch()` shows what the principal may read.** Names a policy refuses
+  are left out of a commit (`redacted` is then true, and `mutation_count` 0), and
+  a commit with nothing left is not delivered. CDC outputs and native triggers are
+  installed by the application and see every row.
+- **A procedure of your own** says what it reads: `ProcedureSignature::reads`, and
+  `NamedArgType::names` for each argument that names a label, an edge type or a
+  projection. Declare `GraphReads::Unlisted` when it runs Cypher or reads data the
+  signature does not list, and `Nothing` only when it reads none.
+- **Methods of the `Uni` handle are not judged** (`schema()`, `load_schema`,
+  snapshots, `drop_fork`, `promote_from_fork`): they have no principal. Give users
+  sessions, not the handle.
+
+A policy should deny verbs it does not know.
+
+`Resource::properties` lists only the keys of property maps written in a pattern
+(`MATCH (n:Doc {t: 1})`). It does not list `n.t`, so do not build a rule on it.
+
+An error can still tell a principal that something exists: `DELETE n` (without
+`DETACH`) fails when `n` has a relationship of any type, and `REMOVE n:Doc` when one
+requires the label. Neither names a type the principal may not read.
+
+The order of rows can do the same. Without `ORDER BY` it is not specified, and after an
+`OPTIONAL MATCH` it can differ when a node has a barred relationship, though the rows are the
+same. Add `ORDER BY` where that matters.
+
+### Declared procedures, functions and triggers
+
+What `uni.plugin.declare*` declares belongs to the principal that declared it
+(`declared_by` in `uni.plugin.listDeclared()`):
+
+- **Only the declarer, or a principal with `dbms`, may replace or drop it.**
+  Anyone else gets `AuthorizationDenied`. The replacement belongs to whoever
+  replaced it. With no policy registered everyone has `dbms`.
+- **A session without a principal is one declarer, `anonymous`**, not all of them.
+  A trigger's action is a different one, `anonymous (unattended)`.
+- **Names that differ in case only are one name.** Declare it again with the
+  spelling it has, or drop it first.
+- **Built-in and natively registered names cannot be declared**, by anyone and in
+  any case: everything under `uni.`, the built-in functions, and the functions and
+  procedures of loaded plugins.
+- **The part after the dot is a second name of a declared function** (`price()` for
+  `acme.price()`), unless a built-in, a native or another declared function has it.
+  Call it by its full name.
+
+**What you trust when you call someone else's declaration.** The body of a
+procedure runs with *your* rights, not its declarer's:
+
+- Its declarer, or a principal with `dbms`, can replace the body at any time.
+- The declarer needed the rights the body showed when it was declared. A label
+  computed when the body runs is judged then, for you. If you may read `Secret` and
+  the declarer may not, such a body can copy what you read to where the declarer
+  reads it.
+- A declared function or aggregate computes a value from its arguments; it reads
+  and writes nothing.
+
+So call only procedures of principals you trust with everything you may read and
+write. Have shared procedures declared by one administrative principal.
+
 ## Quotas
 
-Per-call resource limits are applied at load:
+Every call into a plugin loaded from Rhai, WebAssembly, Extism or Python runs
+under limits the host sets. Native Rust plugins are part of the process and are
+not limited.
 
-| Limit | Bounds |
+| Limit | Quota capability | Rhai | WASM, Extism | Python |
+| --- | --- | --- | --- | --- |
+| `call_timeout` | `WallClockMillisPerCall` | 30 s | 30 s | 30 s |
+| `fuel_per_call` | `FuelPerCall` | 10,000,000 operations | not metered | refused |
+| `max_memory_bytes` | `MemoryBytes` | per value: 64 MiB of text, 4,194,304 array entries, 1,048,576 map entries | 1 GiB per instance | refused |
+| `max_output_bytes` | `MaxOutputBytes` | 1 GiB | 1 GiB | 1 GiB |
+| `max_call_depth` | `MaxCallDepth` | 64, which is also the most | refused | refused |
+| `max_concurrent_calls` | `ConcurrentInstances` | not limited | the number of cores, at least 16 | not limited |
+
+The table shows what holds when nothing is set. "Refused" means that the runtime
+cannot enforce the limit: a load that sets it fails, so a limit is never accepted
+and then ignored. Zero is refused too.
+
+A call is one batch of rows of a scalar function or an aggregate, or one run of a
+procedure or algorithm. The operations of a Rhai script count per script function
+call, so per row for a scalar function that is not vectorized.
+
+### Setting limits
+
+=== "Python"
+
+    ```python
+    db = (
+        uni_db.UniBuilder.open("./graph")
+        # The default and the ceiling of every plugin load.
+        .config({"plugin_limits": {"call_timeout": 10.0}})
+        .build()
+    )
+    outcome = db.load_rhai_plugin(
+        script,
+        grants=["Algorithm", "GraphCompute", "HostQuery"],
+        # For this plugin.
+        limits={"fuel_per_call": 200_000_000, "call_timeout": 5.0},
+    )
+    print(outcome["limits"])  # what is in force
+    ```
+
+    Every `load_*` method and `finalize_plugin` takes `limits`, on the sync and
+    the async classes. `call_timeout` is in seconds or a `timedelta`.
+
+=== "Rust"
+
+    ```rust
+    let db = Uni::open("./graph")
+        .config(UniConfig {
+            plugin_limits: PluginLimits {
+                call_timeout: Some(Duration::from_secs(10)),
+                ..PluginLimits::default()
+            },
+            ..UniConfig::default()
+        })
+        .build()
+        .await?;
+    let grants = CapabilitySet::from_iter_of([
+        Capability::ScalarFn,
+        Capability::FuelPerCall(200_000_000),
+        Capability::WallClockMillisPerCall(5_000),
+    ]);
+    db.load_rhai_plugin(&RhaiLoader::new(), script, &grants)?;
+    ```
+
+=== "CLI"
+
+    ```bash
+    uni plugin --path ./graph install ./ledger.rhai --fuel-per-call 200000000 --call-timeout-ms 5000
+    ```
+
+Three places set a limit, and the lowest holds:
+
+1. `UniConfig::plugin_limits` is the default and the ceiling of the database. A
+   load that asks for more fails with `UniError::InvalidArgument`. Unset, a load
+   may choose any value.
+2. The limits of the load replace the runtime's default, upward or downward.
+3. The plugin's manifest may ask for less. A manifest that asks for more than
+   the host allows is refused: `UniError::PluginRefused` with the reason
+   `limit_above_host`, in Python `UniPluginError`.
+
+A plugin states its limits in a `limits` map (Rhai), in `fuel_per_call`,
+`timeout_ms` and `memory_max_pages` (WASM, Extism), or as quota entries of its
+`capabilities`. A Python module has no such place.
+
+### One runtime apart
+
+`plugin_limits` applies to every runtime. A limit there that a runtime cannot
+enforce, such as `fuel_per_call` for Python, refuses every plugin of that runtime,
+and the error says how to go on. `plugin_runtime_limits` makes the exception:
+
+=== "Python"
+
+    ```python
+    config = {
+        "plugin_limits": {"fuel_per_call": 50_000_000},
+        "plugin_runtime_limits": {
+            "python": {"fuel_per_call": None},          # lifted
+            "wasm": {"fuel_per_call": 5_000_000_000},   # another ceiling
+        },
+    }
+    ```
+
+=== "Rust"
+
+    ```rust
+    let config = UniConfig {
+        plugin_limits: PluginLimits {
+            fuel_per_call: Some(50_000_000),
+            ..PluginLimits::default()
+        },
+        plugin_runtime_limits: PluginRuntimeLimits {
+            python: RuntimeLimits {
+                fuel_per_call: LimitOverride::Lift,
+                ..RuntimeLimits::default()
+            },
+            wasm: RuntimeLimits {
+                fuel_per_call: LimitOverride::Set(5_000_000_000),
+                ..RuntimeLimits::default()
+            },
+            ..PluginRuntimeLimits::default()
+        },
+        ..UniConfig::default()
+    };
+    ```
+
+The runtimes are `rhai`, `wasm`, `extism` and `python`. A limit that is not named
+is the one of `plugin_limits`. A lifted one is the runtime's own default, which for
+Python fuel is none, and a load may then choose any value the runtime can enforce.
+
+### What happens at a limit
+
+The statement fails with `UniError::PluginLimitExceeded { plugin, limit, message }`,
+in Python `UniPluginLimitError` with `.plugin` and `.limit`, the name in the first
+column. If it wrote, its transaction is rollback-only. The database and the plugin
+stay usable. An algorithm that runs out of time fails with
+`UniError::GraphComputeIncomplete` and the reason `timeout`, as it does when its
+kernels use up the time.
+
+Cancelling a statement, or its timeout, also stops the guest code it is running,
+with `UniError::Cancelled` or `UniError::Timeout`.
+
+### Waiting for a place
+
+A call over `max_concurrent_calls` waits until another call of the plugin ends, in
+the order of arrival. It waits no longer than `call_timeout`, and stops waiting when
+its statement is cancelled or times out. The time of the call itself starts after
+the wait. A query calls a function from one thread per partition, so its own
+partitions may wait for each other under a low limit.
+
+Two calls do not wait. They fail at once with `UniError::PluginLimitExceeded` and
+the limit `max_concurrent_calls` when every place is taken:
+
+- A call made inside another call of the same plugin, such as a function whose host
+  function runs a query that calls the plugin again. The outer call holds a place
+  and waits for the inner one. A plugin that does this needs a place for each level.
+- A call on a single-threaded runtime whose thread a running call needs.
+
+A guest that starts a thread of its own and runs a query there is not seen as the
+outer call, and neither are two plugins that call each other. Such calls wait, and
+fail after `call_timeout`.
+
+### What cannot be stopped
+
+- **Python** is interrupted with `KeyboardInterrupt` between two bytecodes. A call
+  inside a C function, such as one long `time.sleep` or an extension that keeps the
+  interpreter lock, ends only when that function returns. A guest that catches
+  `BaseException` in a loop is not stopped. Run code you do not trust in WebAssembly.
+- **Host functions** that block, such as an HTTP request, end by their own timeout,
+  which a `call_timeout` you set also bounds. The guest is stopped when they return.
+- **Rhai memory** is bounded per value, not in total: a script may hold several
+  values of the largest size. With `max_memory_bytes = n` a string holds `n` bytes,
+  an array about `n / 16` entries and a map `n / 64`. The script's manifest is held
+  to it too.
+- **The Haskell runtime of an Extism plugin** (`hs_init`) starts before the timed
+  call. Such a plugin counts fuel even when `fuel_per_call` is not set, and its start
+  is stopped by a fixed amount of it. The start code of every other Extism plugin is
+  part of the call and of its time.
+
+### Other quotas
+
+| Quota | Bounds |
 | --- | --- |
-| `FuelPerCall` | Maximum fuel / operations consumed per call |
-| `MemoryBytes` | Maximum linear memory per instance |
+| `GraphComputeWork` | Maximum GraphCompute kernel work per algorithm call |
+| `GraphComputeArenaBytes` | Maximum GraphCompute handle-arena bytes per algorithm call |
+| `MaxResultRows` | Rows one procedure call may return |
+| `TotalMemoryBytes` | Memory of all instances of a WASM or Extism plugin together: it lowers `max_memory_bytes` and `max_concurrent_calls`. Refused for Rhai and Python |
 
-The Rhai engine enforces these from the granted quota capabilities; the WASM
-Component Model and Extism loaders take the equivalent fuel/memory limits from
-their manifest fields. There is intentionally **no global `PluginConfig`**
-struct — per-load grants and limits are the only knobs.
+`WallClockMillisPerCall` is also the GraphCompute deadline of an algorithm and the
+ceiling on the timeouts of host HTTP requests.
 
 ## Scope note
 

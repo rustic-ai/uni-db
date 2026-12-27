@@ -7,67 +7,22 @@
 //! criteria (ASC/DESC) to rank rows and keeping only the top-ranked row per group.
 
 use crate::query::df_graph::common::{
-    ScalarKey, arrow_err, collect_accounted, compute_plan_properties, concat_accounted,
-    extract_scalar_key, operator_reservation,
+    arrow_err, collect_accounted, compute_plan_properties, concat_accounted, operator_reservation,
 };
+use crate::query::df_graph::locy_keys::{KeyColumns, order_column, spelling_column};
 use arrow::compute::take;
-use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array};
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_array::{RecordBatch, UInt32Array};
+use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-
-/// `column` in a form whose Arrow order is Cypher's `ORDER BY` order.
-///
-/// A CypherValue column (`LargeBinary`) holds tagged encodings, and Arrow
-/// orders it by those bytes: by type tag first, so every integer ranked below
-/// every float (`BEST BY v` over `5` and `1.5` chose `5`), and then by the
-/// payload's byte order, which is not the numbers' order. It becomes the
-/// column of its values' Cypher sort keys ([`encode_cypher_sort_key`]),
-/// which order bytewise as `ORDER BY` does, with numbers by exact value. A
-/// NULL stays NULL, so the criterion's own NULL placement still applies.
-/// Any other column, including raw `Bytes`, is returned as it is.
-///
-/// # Errors
-///
-/// When a value does not decode as a CypherValue.
-///
-/// [`encode_cypher_sort_key`]: uni_query_functions::df_udfs::encode_cypher_sort_key
-pub(crate) fn order_column(column: &ArrayRef, field: &Field) -> DFResult<ArrayRef> {
-    use arrow::array::AsArray;
-    let raw_bytes = field
-        .metadata()
-        .get("uni_raw_bytes")
-        .is_some_and(|v| v == "true");
-    if column.data_type() != &DataType::LargeBinary || raw_bytes {
-        return Ok(Arc::clone(column));
-    }
-    let keys = column
-        .as_binary::<i64>()
-        .iter()
-        .map(|bytes| {
-            bytes
-                .map(|b| {
-                    uni_common::cypher_value_codec::decode(b)
-                        .map(|v| uni_query_functions::df_udfs::encode_cypher_sort_key(&v))
-                        .map_err(|e| {
-                            datafusion::error::DataFusionError::Execution(format!(
-                                "BEST BY: undecodable value in column '{}': {e}",
-                                field.name()
-                            ))
-                        })
-                })
-                .transpose()
-        })
-        .collect::<DFResult<LargeBinaryArray>>()?;
-    Ok(Arc::new(keys))
-}
+use uni_plugin::metered::OperatorMeter;
 
 /// Sort criterion for BEST BY ordering.
 #[derive(Debug, Clone)]
@@ -175,8 +130,8 @@ impl ExecutionPlan for BestByExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, Arc::clone(&context))?);
         let key_indices = self.key_indices.clone();
         let sort_criteria = self.sort_criteria.clone();
         let schema = Arc::clone(&self.schema);
@@ -209,7 +164,7 @@ impl ExecutionPlan for BestByExec {
             // 1. Key columns ASC, nulls last
             for &ki in &key_indices {
                 sort_columns.push(arrow::compute::SortColumn {
-                    values: Arc::clone(batch.column(ki)),
+                    values: order_column(batch.column(ki), batch.schema_ref().field(ki))?,
                     options: Some(arrow::compute::SortOptions {
                         descending: false,
                         nulls_first: false,
@@ -251,6 +206,23 @@ impl ExecutionPlan for BestByExec {
                 }
             }
 
+            // 4. Equal so far, and written differently: the least spelling
+            if deterministic {
+                let compared = key_indices
+                    .iter()
+                    .copied()
+                    .chain(sort_criteria.iter().map(|c| c.col_index));
+                for col_idx in compared {
+                    let field = batch.schema_ref().field(col_idx);
+                    if let Some(values) = spelling_column(batch.column(col_idx), field)? {
+                        sort_columns.push(arrow::compute::SortColumn {
+                            values,
+                            options: None,
+                        });
+                    }
+                }
+            }
+
             // Sort to get indices
             let sorted_indices =
                 arrow::compute::lexsort_to_indices(&sort_columns, None).map_err(arrow_err)?;
@@ -266,17 +238,16 @@ impl ExecutionPlan for BestByExec {
 
             // Dedup: keep first row per key group (linear scan)
             let mut keep_indices: Vec<u32> = Vec::new();
-            let mut prev_key: Option<Vec<ScalarKey>> = None;
+            let keys = KeyColumns::new(&sorted_batch, &key_indices);
+            let mut held = Vec::new();
+            let mut key = Vec::new();
 
             for row_idx in 0..sorted_batch.num_rows() {
-                let key = extract_scalar_key(&sorted_batch, &key_indices, row_idx);
-                let is_new_group = match &prev_key {
-                    None => true,
-                    Some(prev) => *prev != key,
-                };
-                if is_new_group {
+                key.clear();
+                keys.push(row_idx, &mut key)?;
+                if row_idx == 0 || key != held {
                     keep_indices.push(row_idx as u32);
-                    prev_key = Some(key);
+                    std::mem::swap(&mut held, &mut key);
                 }
             }
 
@@ -290,11 +261,10 @@ impl ExecutionPlan for BestByExec {
             RecordBatch::try_new(schema, output_columns).map_err(arrow_err)
         };
 
-        Ok(Box::pin(BestByStream {
+        Ok(meter.output(Box::pin(BestByStream {
             state: BestByStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -314,19 +284,15 @@ enum BestByStreamState {
 struct BestByStream {
     state: BestByStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for BestByStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let metrics = self.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         match &mut self.state {
             BestByStreamState::Running(fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(batch)) => {
-                    self.metrics.record_output(batch.num_rows());
                     self.state = BestByStreamState::Done;
                     Poll::Ready(Some(Ok(batch)))
                 }

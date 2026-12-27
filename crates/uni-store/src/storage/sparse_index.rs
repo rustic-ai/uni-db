@@ -198,6 +198,8 @@ pub struct SparseVectorIndex {
     dataset: Option<Dataset>,
     /// The postings dataset under the store's read cut.
     cut: crate::storage::index_datasets::DatasetCut,
+    /// Where the postings are.
+    path: String,
     base_uri: String,
     label: String,
     property: String,
@@ -216,9 +218,23 @@ impl std::fmt::Debug for SparseVectorIndex {
 }
 
 impl SparseVectorIndex {
+    /// Whether the postings dataset exists: a build (even over no rows)
+    /// writes it, so a recorded index without one was never built.
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        self.dataset.is_some()
+    }
+
     /// The on-disk dataset path for this index's postings.
-    fn postings_path(base_uri: &str, label: &str, property: &str) -> String {
-        format!("{base_uri}/indexes/{label}/{property}_sparse")
+    pub(crate) fn postings_path(
+        base_uri: &str,
+        label: &str,
+        property: &str,
+        cut: Option<&Arc<crate::storage::read_cut::ReadCut>>,
+    ) -> String {
+        let names = crate::storage::read_cut::ReadCut::stored_names(cut);
+        let path = names.postings(label, property, "sparse");
+        format!("{base_uri}/{}", crate::location::uri_path(base_uri, &path))
     }
 
     /// Open or initialize a sparse index at `base_uri` for the given config.
@@ -238,7 +254,8 @@ impl SparseVectorIndex {
         read_cut: Option<Arc<crate::storage::read_cut::ReadCut>>,
         at_cut: bool,
     ) -> Result<Self> {
-        let path = Self::postings_path(base_uri, &config.label, &config.property);
+        let path =
+            Self::postings_path(base_uri, &config.label, &config.property, read_cut.as_ref());
         // #233 Tier 1: see `inverted_index.rs` — `.ok()` made a broken index
         // indistinguishable from an unbuilt one, so a sparse search returned
         // zero hits instead of surfacing the failure.
@@ -258,6 +275,7 @@ impl SparseVectorIndex {
         Ok(Self {
             dataset,
             cut,
+            path,
             base_uri: base_uri.to_string(),
             label: config.label.clone(),
             property: config.property.clone(),
@@ -429,7 +447,6 @@ impl SparseVectorIndex {
 
         let batch = arrow_array::RecordBatch::try_from_iter(columns)?;
 
-        let path = Self::postings_path(&self.base_uri, &self.label, &self.property);
         let write_params = lance::dataset::WriteParams {
             mode: lance::dataset::WriteMode::Overwrite,
             ..Default::default()
@@ -437,7 +454,7 @@ impl SparseVectorIndex {
         // Retried: Lance reports a losing commit as retryable, and this
         // writer used to propagate it to the caller.
         let ds = crate::storage::manager::write_dataset_with_lance_conflict_retry(
-            &path,
+            &self.path,
             Self::postings_schema(quantize),
             vec![batch],
             write_params.mode,
@@ -622,7 +639,8 @@ impl SparseVectorIndex {
     /// using a bounded min-heap so memory stays O(k).
     fn top_k_from_scores(scores: HashMap<u64, f32>, k: usize) -> Vec<(Vid, f32)> {
         // Min-heap keyed on score (via OrderedF32 + Reverse) capped at k.
-        let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Reverse<HeapEntry>> =
+            BinaryHeap::with_capacity(k.min(scores.len()).saturating_add(1));
         for (vid, score) in scores {
             heap.push(Reverse(HeapEntry { score, vid }));
             if heap.len() > k {

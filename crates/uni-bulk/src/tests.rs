@@ -119,6 +119,64 @@ impl StorageBackend for NonStagingBackend {
     fn base_uri(&self) -> &str {
         self.inner.base_uri()
     }
+
+    fn check_write_fence(&self) -> Result<()> {
+        self.inner.check_write_fence()
+    }
+
+    async fn notify_table_created(&self, name: &str) {
+        self.inner.notify_table_created(name).await;
+    }
+
+    fn attach_read_cut(&self, cut: Arc<uni_store::storage::read_cut::ReadCut>) {
+        self.inner.attach_read_cut(cut);
+    }
+
+    /// Never stages: appends are written visibly.
+    fn stages_invisibly(&self) -> bool {
+        false
+    }
+
+    async fn discard_staged(
+        &self,
+        _table_name: &str,
+        _staged: Vec<uni_store::backend::traits::StagedAppend>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn hold_staged_files(&self, _table_name: &str) -> uni_store::backend::traits::StagedFilesHold {
+        uni_store::backend::traits::StagedFilesHold::none()
+    }
+
+    fn hold_cleanup(&self) -> uni_store::backend::traits::CleanupHold {
+        self.inner.hold_cleanup()
+    }
+
+    async fn delete_table_tag(&self, table_name: &str, tag: &str) -> Result<()> {
+        self.inner.delete_table_tag(table_name, tag).await
+    }
+
+    fn invalidate_cache(&self, table_name: &str) {
+        self.inner.invalidate_cache(table_name);
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn at_table_versions(
+        &self,
+        versions: &std::collections::BTreeMap<String, u64>,
+    ) -> Option<Arc<dyn StorageBackend>> {
+        // No view of older versions: it would read past this wrapper.
+        let _ = versions;
+        None
+    }
+
+    async fn list_indexes(&self, table: &str) -> Result<Vec<uni_store::backend::types::IndexInfo>> {
+        self.inner.list_indexes(table).await
+    }
 }
 
 /// A database directory and the handles a bulk load runs on.
@@ -186,6 +244,7 @@ impl Fixture {
                 rebuild_manager: None,
                 track_task: None,
                 events: None,
+                authorize: None,
             },
         }
     }
@@ -535,7 +594,21 @@ async fn the_gate_hides_the_load_only_while_it_publishes() {
         None,
         "a fork must not capture its fork point now"
     );
-    crate::bulk::show_load(fx.storage(), Some(hold), &Default::default());
+    let vid = uni_common::core::id::Vid::from(7u64);
+    let mut vids = HashMap::from([("P".to_string(), vec![vid])]);
+    assert_eq!(fx.storage().get_labels_from_index(vid), None);
+    crate::bulk::show_load(
+        fx.storage(),
+        Some(hold),
+        &Default::default(),
+        &mut vids,
+        None,
+        None,
+    );
+    assert_eq!(
+        fx.storage().get_labels_from_index(vid),
+        Some(vec!["P".to_string()])
+    );
     assert!(gate.hidden().is_empty());
     assert_ne!(gate.epoch(), before);
     bulk.abort().await.unwrap();
@@ -621,6 +694,32 @@ async fn an_endpoint_that_lost_its_label_before_the_publish_downgrades_the_type(
     );
     assert!(
         stats.warnings.iter().any(|w| w.contains("edge type 'E'")),
+        "{:?}",
+        stats.warnings
+    );
+}
+
+/// With the label lost in the older
+/// pending buffer and back in the newer one, the endpoint conforms.
+#[tokio::test]
+async fn endpoint_checks_read_the_newest_pending_buffer() {
+    let fx = Fixture::new(true).await;
+    let x = fx.committed_q().await;
+    let mut bulk = fx.bulk();
+    stage_load(&mut bulk, Some(x)).await;
+    let l0 = &fx.writer().l0_manager;
+    for label in ["P", "Q"] {
+        l0.get_current()
+            .write()
+            .set_vertex_labels(x, &[label.to_string()]);
+        let next = l0.get_current().read().current_version + 1;
+        let _pending = l0.begin_flush(next, None);
+    }
+    assert_eq!(l0.get_pending_flush().len(), 2);
+    let stats = bulk.commit().await.unwrap();
+    assert!(
+        fx.storage().schema_manager().schema().edge_types["E"].endpoint_conformance
+            != EndpointConformance::Unverified,
         "{:?}",
         stats.warnings
     );

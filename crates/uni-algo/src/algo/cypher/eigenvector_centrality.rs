@@ -4,7 +4,9 @@
 //! uni.algo.eigenvectorCentrality procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, EigenvectorCentrality, EigenvectorCentralityConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, vid_pair_rows};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, vid_pair_rows,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -29,7 +31,7 @@ impl GraphAlgoAdapter for EigenvectorCentralityAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<EigenvectorCentralityConfig> {
         Ok(EigenvectorCentralityConfig {
-            max_iterations: args[0].as_u64().unwrap_or(100) as usize,
+            max_iterations: opt_u64(&args, 0, Self::NAME, "maxIterations")?.unwrap_or(100) as usize,
             tolerance: args[1].as_f64().unwrap_or(1e-6),
         })
     }

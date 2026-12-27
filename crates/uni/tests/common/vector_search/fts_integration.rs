@@ -2,7 +2,6 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use anyhow::Result;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_db::core::schema::{DataType, SchemaManager};
@@ -38,8 +37,8 @@ async fn test_fts_query() -> Result<()> {
 
     // 2. Insert Data
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     let inserts = vec![
         r#"CREATE (:Article { title: "Rust Lang", body: "Rust is a systems programming language." })"#,
@@ -51,7 +50,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(q)?;
         let plan = planner.plan(query)?;
         executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
     }
 
@@ -64,7 +63,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(ddl)?;
         let plan = planner.plan(query)?;
         executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
     }
 
@@ -80,7 +79,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);
@@ -96,7 +95,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);
@@ -112,7 +111,7 @@ async fn test_fts_query() -> Result<()> {
         let query = uni_cypher::parse(sql)?;
         let plan = planner.plan(query)?;
         let results = executor
-            .execute(plan, &prop_manager, &HashMap::new())
+            .execute(plan, &prop_manager, &Default::default())
             .await?;
 
         assert_eq!(results.len(), 1);

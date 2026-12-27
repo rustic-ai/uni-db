@@ -53,14 +53,14 @@ async fn test_backup_and_restore() -> anyhow::Result<()> {
     let query = format!("BACKUP TO '{}'", backup_path.to_str().unwrap());
 
     let ast = uni_cypher::parse(&query)?;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let plan = planner.plan(ast)?;
-    let mut executor = Executor::new(storage.clone());
+    let mut executor = Executor::root(storage.clone());
     executor.set_writer(writer.clone());
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
 
     let result = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(result.len(), 1);

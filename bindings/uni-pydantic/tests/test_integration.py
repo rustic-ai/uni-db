@@ -17,7 +17,9 @@ from uni_pydantic import (
     UniNode,
     UniSession,
     Vector,
+    after_create,
     before_create,
+    before_delete,
 )
 
 # Skip all tests if uni_db is not available
@@ -316,6 +318,45 @@ class TestBulkAdd:
         with pytest.raises(exc):
             session.bulk_add(people)
         assert not people[0].is_persisted
+
+    def test_bulk_add_runs_auto_embedding(self, db, session):
+        """bulk_add goes through the bulk writer, which auto-embeds as a
+        Cypher CREATE does: with no embedding runtime configured the load is
+        refused (it used to store a NULL vector) and nothing is applied."""
+
+        class EmbDoc(UniNode):
+            __label__ = "EmbDoc"
+            title: str
+            content: str
+            emb: Vector[4] | None = None
+
+        (
+            db.schema()
+            .label("EmbDoc")
+            .property("title", "string")
+            .property("content", "string")
+            .vector("emb", 4)
+            .index(
+                "emb",
+                {
+                    "type": "vector",
+                    "algorithm": "flat",
+                    "embedding": {
+                        "alias": "embed/missing",
+                        "source_properties": ["content"],
+                    },
+                },
+            )
+            .done()
+            .apply()
+        )
+        session.register(EmbDoc)
+        doc = EmbDoc(title="t", content="a b c")
+        with pytest.raises(BulkLoadError, match="runtime not configured"):
+            session.bulk_add([doc])
+        assert not doc.is_persisted
+        rows = db.session().query("MATCH (d:EmbDoc) RETURN count(d) AS n")
+        assert rows[0]["n"] == 0
 
     def test_bulk_add_failure_before_commit_point_is_bulk_load_error(self, session):
         """Any other failure means "not applied": BulkLoadError."""
@@ -769,7 +810,9 @@ class TestHydrationDoesNotDropRows:
         with pytest.raises(RuntimeError, match="hydration bug"):
             session.query(BuggyThing).all()
 
-    def test_validation_failure_warns_instead_of_vanishing(self, session):
+    def test_validation_failure_raises_instead_of_vanishing(self, session):
+        from uni_pydantic import ValidationError as UniValidationError
+
         session.register(PickyThing)
         session.sync_schema()
 
@@ -778,13 +821,12 @@ class TestHydrationDoesNotDropRows:
             "CREATE (:PickyThing {name: 'good'}) CREATE (:PickyThing {name: 'bad'})",
         )
 
-        # Genuinely invalid stored data is still skipped -- but it must say so,
-        # naming the label and vid, rather than shrinking the result set in
-        # silence.
-        with pytest.warns(UserWarning, match="PickyThing"):
-            found = session.query(PickyThing).all()
-
-        assert [p.name for p in found] == ["good"]
+        # Genuinely invalid stored data fails the query, naming the label and
+        # vid: skipping it shrank the result set (all() shorter than count()).
+        with pytest.raises(UniValidationError, match="PickyThing") as exc:
+            session.query(PickyThing).all()
+        assert exc.value.vid is not None
+        assert exc.value.__cause__ is not None
 
     def test_valid_rows_are_unaffected(self, session):
         """Inverse guard: narrowing the except must not break ordinary loads."""
@@ -1114,3 +1156,128 @@ class TestTransactionEdges:
         assert not bob.is_persisted
         assert not any(v is alice or v is bob for v in session._identity_map.values())
         assert session.get(Person, email="alice@test.com") is None
+
+
+class Guarded(UniNode):
+    """A node whose deletion can be refused, to fail a commit part-way."""
+
+    __label__ = "Guarded"
+
+    name: str
+    score: int = 0
+
+    @before_delete
+    def refuse_protected(self):
+        if self.name == "protected":
+            raise RuntimeError("deletion refused")
+
+
+class TestAtomicCommit:
+    """`UniSession.commit()` applies every pending change, or none."""
+
+    def test_a_failing_change_leaves_nothing_written(self, session):
+        session.register(Guarded)
+        session.sync_schema()
+        kept = Guarded(name="kept")
+        protected = Guarded(name="protected")
+        session.add_all([kept, protected])
+        session.commit()
+
+        # One insert, one update and a deletion that its hook refuses.
+        fresh = Guarded(name="fresh")
+        session.add(fresh)
+        kept.score = 5
+        session.delete(protected)
+        with pytest.raises(RuntimeError, match="deletion refused"):
+            session.commit()
+
+        rows = session.cypher(
+            "MATCH (g:Guarded) RETURN g.name AS name, g.score AS score ORDER BY name"
+        )
+        assert rows == [
+            {"name": "kept", "score": 0},
+            {"name": "protected", "score": 0},
+        ]
+        # The session still holds every change, for another commit.
+        assert not fresh.is_persisted
+        assert kept.is_dirty
+        assert protected.is_persisted
+
+    def test_a_failing_write_leaves_nothing_written(self, session):
+        """The engine refusing one write (a unique violation) rolls back all."""
+        session.register(Person)
+        session.sync_schema()
+        bob = Person(name="Bob", email="bob@test.com")
+        session.add(bob)
+        session.commit()
+
+        alice = Person(name="Alice", email="alice@test.com")
+        clash = Person(name="Clash", email="bob@test.com")
+        session.add_all([alice, clash])
+        bob.age = 41
+        with pytest.raises(Exception):
+            session.commit()
+
+        rows = session.cypher(
+            "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name"
+        )
+        assert rows == [{"name": "Bob", "age": None}]
+        assert not alice.is_persisted
+        assert not clash.is_persisted
+
+    def test_after_hooks_run_only_once_committed(self, session):
+        """A rolled-back commit runs no `after_create` hook."""
+        seen: list[str] = []
+
+        class Hooked(UniNode):
+            __label__ = "Hooked"
+
+            name: str
+
+            @after_create
+            def record(self):
+                seen.append(self.name)
+
+        session.register(Guarded, Hooked)
+        session.sync_schema()
+        protected = Guarded(name="protected")
+        session.add(protected)
+        session.commit()
+
+        session.add(Hooked(name="h"))
+        session.delete(protected)
+        with pytest.raises(RuntimeError):
+            session.commit()
+        assert seen == []
+
+
+class TestRefusedAssignment:
+    """A refused assignment changes nothing, dirty tracking included."""
+
+    @pytest.mark.parametrize("bad", [("age", "not a number"), ("nope", 1)])
+    def test_a_refused_assignment_leaves_the_entity_committable(self, session, bad):
+        class RefusedAuthor(UniNode):
+            __label__ = "RefusedAuthor"
+            name: str
+            age: int = 0
+
+        session.register(RefusedAuthor)
+        session.sync_schema()
+        author = RefusedAuthor(name="ann", age=30)
+        session.add(author)
+        session.commit()
+
+        name, value = bad
+        with pytest.raises(ValueError):
+            setattr(author, name, value)
+        assert not author.is_dirty, "the refused assignment changed nothing"
+
+        author.name = "bea"
+        assert author._dirty == {"name"}
+        session.commit()
+        rows = session.db.session().query(
+            "MATCH (a:RefusedAuthor) RETURN a.name AS name, a.age AS age, keys(a) AS k"
+        )
+        (row,) = [r.to_dict() for r in rows]
+        assert (row["name"], row["age"]) == ("bea", 30)
+        assert "nope" not in row["k"]

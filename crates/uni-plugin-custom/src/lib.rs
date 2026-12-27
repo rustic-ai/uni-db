@@ -33,27 +33,18 @@
 //!
 //! # Persistence
 //!
-//! Proposal §9.7 anchors the persistence schema in a Cypher-visible
-//! system label `_DeclaredPlugin`. Writing to that label from inside
-//! a procedure requires write-enabled
-//! [`uni_plugin::traits::procedure::ProcedureHost`] execution, which
-//! now exists: `execute_inner_query` binds named parameters and runs
-//! in write mode when the host is constructed with a writer (see
-//! `crates/uni-query/src/query/executor/procedure_host.rs`). The
-//! system-label cutover is therefore unblocked but not yet wired.
-//!
-//! M9 ships persistence behind a [`persistence::Persistence`] trait
-//! with a JSON-sidecar implementation that preserves the exact
-//! [`DeclaredPlugin`] shape from §9.7. The cutover to system-label
-//! persistence — once write-enabled host execution lands — is a
-//! drop-in replacement of the backend; no schema, store, or
-//! procedure code changes.
+//! A declaration is an effect of the transaction that makes it
+//! ([`uni_plugin::host::TransactionEffect`]): it is registered at once, its
+//! sidecar entry ([`persistence::Persistence`]) and its `_DeclaredPlugin`
+//! graph record are written as the transaction commits, and a rollback
+//! restores what was declared before.
 
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 #![warn(missing_debug_implementations)]
 
 mod aggregate;
+mod declarations;
 mod decode;
 mod eval;
 mod scalar;
@@ -79,8 +70,21 @@ pub enum CustomError {
     BodyParse(String),
 
     /// Declared qname conflicts with an existing native registration.
-    #[error("declared qname `{0}` is shadowed by a native plugin registration")]
+    #[error(
+        "`{0}` is the name of something built in or natively registered, which no declaration replaces"
+    )]
     NativeShadow(String),
+
+    /// The name is declared with another spelling, which names the same.
+    #[error(
+        "`{qname}` is already declared as `{declared}`: names that differ in case only are one name"
+    )]
+    OtherSpelling {
+        /// The name of the new declaration.
+        qname: String,
+        /// The name it is declared under.
+        declared: String,
+    },
 
     /// Declared plugin depends on a missing or already-dropped qname.
     #[error("declared plugin `{dependent}` depends on missing `{dep}`")]
@@ -108,13 +112,7 @@ pub enum CustomError {
     CapabilityDenied(String),
 }
 
-/// Persistent record of a declared plugin (written to
-/// `uni_system.declared_plugins` per proposal §9.7 — currently
-/// shipped via JSON sidecar; see crate docs).
-///
-/// Round-trips through `serde` so the same shape persists into the
-/// JSON sidecar today and a Cypher property map (system-label
-/// persistence) at the M9 cutover commit.
+/// Persistent record of a declared plugin: a row of the JSON sidecar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredPlugin {
     /// Qualified name claimed by the declaration.
@@ -127,7 +125,11 @@ pub struct DeclaredPlugin {
     pub signature_json: String,
     /// Qualified names of other declared plugins this depends on.
     pub dependencies: Vec<String>,
-    /// Principal id that declared this plugin.
+    /// Id of the principal that declared this plugin, `"anonymous"` for a
+    /// session without one.
+    ///
+    /// Only that principal, or one with the `dbms` right, may replace or drop
+    /// the declaration.
     pub declared_by: String,
     /// Whether this declaration is active (shadowed declarations are
     /// inactive until the shadowing native plugin is removed).
@@ -166,7 +168,33 @@ pub struct CustomPlugin {
     /// triggers are recorded + persisted but no `TriggerPlugin` is
     /// registered (record-only, same as procedures without a synthesizer).
     trigger_synthesizer: Option<Arc<dyn TriggerBodySynthesizer>>,
+    /// What the host knows about names and rights. Without it the names of
+    /// the registry are still kept, and only a declarer replaces or drops
+    /// its own.
+    authority: Option<Arc<dyn DeclarationAuthority>>,
     manifest: std::sync::OnceLock<uni_plugin::PluginManifest>,
+}
+
+/// Host callback that says which names may be declared, and by whom.
+///
+/// A declared body runs for whoever calls it, with their rights. Were any
+/// principal allowed to replace a declaration, the next caller would run a
+/// body of that principal's under a name it trusts.
+pub trait DeclarationAuthority: Send + Sync + std::fmt::Debug {
+    /// Whether `qname` names something built in or natively registered.
+    ///
+    /// Asked for a name that has no active declaration, so whatever it finds
+    /// in `registry` is not one.
+    fn is_native(&self, qname: &str, registry: &PluginRegistry) -> bool;
+
+    /// Whether the principal of `ctx` has the `dbms` right, with which it may
+    /// replace or drop what others declared.
+    fn administers(
+        &self,
+        qname: &str,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> bool;
 }
 
 /// Host callback that turns a declared-procedure record into an
@@ -193,6 +221,25 @@ pub trait ProcedureBodySynthesizer: Send + Sync + std::fmt::Debug {
         &self,
         decl: &DeclaredPlugin,
     ) -> Result<Arc<dyn uni_plugin::traits::procedure::ProcedurePlugin>, String>;
+
+    /// Decide whether the principal of `ctx` may declare `decl`, before it is installed
+    /// or persisted.
+    ///
+    /// The body runs later for whoever calls the procedure, without being judged again, so
+    /// it is judged now: the declaring principal needs every right the body
+    /// uses, from the policies in `registry`, and the body may do no more
+    /// than its declared mode. A restart's replay does not call this.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, whose cause is the typed error (a policy's denial, a body
+    /// that does not parse or exceeds its bound).
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), uni_plugin::FnError>;
 }
 
 /// Host callback that turns a declared-trigger record into an executable
@@ -216,6 +263,39 @@ pub trait TriggerBodySynthesizer: Send + Sync + std::fmt::Debug {
         &self,
         decl: &DeclaredPlugin,
     ) -> Result<Arc<dyn uni_plugin::traits::trigger::TriggerPlugin>, String>;
+
+    /// Check a new declaration against the plugins it will run with, before
+    /// it is installed or persisted: `declareTrigger` calls this, a restart's
+    /// replay does not (plugins added after open are not registered yet then,
+    /// and the commit path compiles every predicate again).
+    ///
+    /// # Errors
+    ///
+    /// Returns why `decl` cannot run against `registry` — for a `WHEN`
+    /// predicate, that it does not compile (a syntax error, a reference
+    /// outside the event row, an unknown function).
+    fn check(&self, decl: &DeclaredPlugin, registry: &PluginRegistry) -> Result<(), String>;
+
+    /// Decide whether the principal of `ctx` may declare `decl`, before it is installed
+    /// or persisted.
+    ///
+    /// The body runs later for whoever fires the trigger, without being judged again, so
+    /// it is judged now: the declaring principal needs every right the body
+    /// uses, from the policies in `registry`, and the body may do no more
+    /// than write. Its event filter subscribes the declaring principal to the
+    /// rows of a label or edge type, which takes the right to read them. A
+    /// restart's replay does not call this.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, whose cause is the typed error (a policy's denial, a body
+    /// that does not parse or exceeds its bound).
+    fn admit(
+        &self,
+        decl: &DeclaredPlugin,
+        ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+        registry: &Arc<PluginRegistry>,
+    ) -> Result<(), uni_plugin::FnError>;
 }
 
 impl std::fmt::Debug for CustomPlugin {
@@ -263,8 +343,17 @@ impl CustomPlugin {
             persistence,
             procedure_synthesizer: None,
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Attach the host's [`DeclarationAuthority`], before
+    /// [`Self::reactivate_into_registry`].
+    #[must_use]
+    pub fn with_authority(mut self, authority: Arc<dyn DeclarationAuthority>) -> Self {
+        self.authority = Some(authority);
+        self
     }
 
     /// Attach a host-side synthesizer so declared procedures (and
@@ -331,49 +420,59 @@ impl CustomPlugin {
     /// other than `DuplicateRegistration` (which is expected for
     /// shadowed declarations and downgrades the record to inactive).
     pub fn reactivate_into_registry(&self) -> Result<(), CustomError> {
+        let declarations = self.declarations();
         let mut records = self.store.list();
-        records.sort_by_key(|a| a.dependencies.len());
+        // The active ones first: a record that was shadowed must not take the
+        // place of the declaration it was shadowed by. An earlier release
+        // recorded `lib.P` beside another principal's `lib.p`, which are one
+        // name to the registry, and the order of the spellings decided.
+        records.sort_by_key(|r| (!r.active, r.dependencies.len()));
         for record in records {
-            let install_result = match record.kind.as_str() {
-                "function" => procedures::install_function_into_registry(&self.registry, &record),
-                "aggregate" => {
-                    crate::aggregate::install_aggregate_into_registry(&self.registry, &record)
-                }
-                "procedure" => {
-                    // M11 A.3: if the host wired a procedure-body
-                    // synthesizer (uni-db installs one at Uni::build
-                    // time), use it to register an executable
-                    // SyntheticProcedurePlugin. Otherwise this is a
-                    // record-only declaration (pre-M11 behavior).
-                    match self.procedure_synthesizer.as_ref() {
-                        Some(synth) => procedures::install_synthesized_procedure(
-                            &self.registry,
-                            &record,
-                            synth.as_ref(),
-                        ),
-                        None => continue,
-                    }
-                }
-                "trigger" => {
-                    // WS-A: route trigger kinds through the trigger
-                    // synthesizer so they land in `reg.triggers()` (fired
-                    // by the commit-path router) rather than as a
-                    // callable procedure. Record-only when no synthesizer
-                    // is wired.
-                    match self.trigger_synthesizer.as_ref() {
-                        Some(synth) => procedures::install_synthesized_trigger(
-                            &self.registry,
-                            &record,
-                            synth.as_ref(),
-                        ),
-                        None => continue,
-                    }
-                }
-                _ => continue,
+            let install_result = if declarations.is_native(&record.qname, &self.registry) {
+                Err(CustomError::NativeShadow(record.qname.clone()))
+            } else if declarations.installs(&record) {
+                declarations.install_into(&self.registry, &record)
+            } else {
+                // Record-only: nothing installs its kind here.
+                continue;
             };
             let mut record = record;
             match install_result {
+                Ok(()) if !record.active => {
+                    record.active = true;
+                    self.store.replace(record.clone());
+                    if let Err(e) = self.persistence.save(&record) {
+                        tracing::error!(
+                            error = %e,
+                            "could not persist that a declaration is active again; it will be \
+                             re-derived on the next restart",
+                        );
+                    }
+                }
                 Ok(()) => {}
+                // A stored trigger declaration that no longer parses (an event
+                // filter an earlier release accepted and ignored, such as a
+                // misspelt verb) is not installed: it is marked inactive,
+                // which `uni.plugin.listDeclared()` reports, and the open
+                // continues. Failing the open would leave no way to drop it.
+                Err(CustomError::BodyParse(reason)) if record.kind == "trigger" => {
+                    tracing::error!(
+                        trigger = %record.qname,
+                        %reason,
+                        "a declared trigger no longer parses and was not installed; it is \
+                         listed as inactive by uni.plugin.listDeclared(). Drop it with \
+                         uni.plugin.dropDeclared() and declare it again with a valid filter",
+                    );
+                    record.active = false;
+                    self.store.replace(record.clone());
+                    if let Err(e) = self.persistence.save(&record) {
+                        tracing::error!(
+                            error = %e,
+                            "could not persist an inactive declared trigger during \
+                             reactivation; it will be re-derived on the next restart",
+                        );
+                    }
+                }
                 Err(CustomError::NativeShadow(_)) => {
                     record.active = false;
                     self.store.replace(record.clone());
@@ -395,6 +494,19 @@ impl CustomPlugin {
             }
         }
         Ok(())
+    }
+
+    /// The declarations with everything that installs them.
+    fn declarations(&self) -> declarations::Declarations {
+        let mut declarations = declarations::Declarations::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.persistence),
+            procedures::HomeRegistry::new(&self.registry),
+        );
+        declarations.procedures = self.procedure_synthesizer.clone();
+        declarations.triggers = self.trigger_synthesizer.clone();
+        declarations.authority = self.authority.clone();
+        declarations
     }
 
     fn manifest_value() -> uni_plugin::PluginManifest {
@@ -419,7 +531,9 @@ impl CustomPlugin {
                 Capability::Trigger,
             ]),
             determinism: Determinism::Nondeterministic,
-            side_effects: SideEffects::ReadOnly,
+            // The `uni.plugin.declare*` / `dropDeclared` procedures are
+            // write-mode.
+            side_effects: SideEffects::Writes,
             scope: Scope::Instance,
             hash: None,
             signature: None,
@@ -449,64 +563,31 @@ impl uni_plugin::Plugin for CustomPlugin {
                 &self.store,
             ))),
         )?;
+        let declarations = self.declarations();
         r.procedure(
             QName::new(Self::ID, "plugin.dropDeclared"),
             procedures::drop_declared_signature(),
-            std::sync::Arc::new(procedures::DropDeclaredProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DropDeclaredProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareFunction"),
             procedures::declare_function_signature(),
-            std::sync::Arc::new(procedures::DeclareFunctionProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DeclareFunctionProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareProcedure"),
             procedures::declare_procedure_signature(),
-            std::sync::Arc::new(match self.procedure_synthesizer.as_ref() {
-                Some(synth) => procedures::DeclareProcedureProcedure::new_with_synthesis(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                    Arc::clone(&self.registry),
-                    Arc::clone(synth),
-                ),
-                None => procedures::DeclareProcedureProcedure::new(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                ),
-            }),
+            Arc::new(procedures::DeclareProcedureProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareAggregate"),
             procedures::declare_aggregate_signature(),
-            std::sync::Arc::new(procedures::DeclareAggregateProcedure::new(
-                Arc::clone(&self.store),
-                Arc::clone(&self.persistence),
-                Arc::clone(&self.registry),
-            )),
+            Arc::new(procedures::DeclareAggregateProcedure(declarations.clone())),
         )?;
         r.procedure(
             QName::new(Self::ID, "plugin.declareTrigger"),
             procedures::declare_trigger_signature(),
-            std::sync::Arc::new(match self.trigger_synthesizer.as_ref() {
-                Some(synth) => procedures::DeclareTriggerProcedure::new_with_trigger_synthesis(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                    Arc::clone(&self.registry),
-                    Arc::clone(synth),
-                ),
-                None => procedures::DeclareTriggerProcedure::new(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.persistence),
-                ),
-            }),
+            Arc::new(procedures::DeclareTriggerProcedure(declarations)),
         )?;
         Ok(())
     }
@@ -526,6 +607,10 @@ pub mod procedures;
 #[derive(Debug, Default)]
 pub struct DeclaredPluginStore {
     by_qname: std::sync::RwLock<std::collections::BTreeMap<String, DeclaredPlugin>>,
+    /// The qnames with an uncommitted change, in lower case, which is what the
+    /// registry tells them apart by: which transaction made it, and how many
+    /// it made.
+    claims: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
 }
 
 impl DeclaredPluginStore {
@@ -533,6 +618,53 @@ impl DeclaredPluginStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserves `qname`, in any spelling, for a change by `owner`, until
+    /// [`Self::release`]. Owner `0`, a call outside a transaction, shares
+    /// nothing with another one.
+    ///
+    /// # Errors
+    ///
+    /// The name, `qname` or one of `dependencies`, that another owner is
+    /// changing: what it will be is not decided yet.
+    pub(crate) fn claim(
+        &self,
+        owner: usize,
+        qname: &str,
+        dependencies: &[String],
+    ) -> Result<(), String> {
+        let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
+        for name in std::iter::once(qname).chain(dependencies.iter().map(String::as_str)) {
+            if claims
+                .get(&name.to_lowercase())
+                .is_some_and(|(by, _)| *by != owner || owner == 0)
+            {
+                return Err(name.to_owned());
+            }
+        }
+        claims.entry(qname.to_lowercase()).or_insert((owner, 0)).1 += 1;
+        Ok(())
+    }
+
+    /// Ends one change of `qname`.
+    pub(crate) fn release(&self, qname: &str) {
+        let mut claims = self.claims.lock().expect("declared-plugin lock poisoned");
+        let qname = qname.to_lowercase();
+        if let Some((_, changes)) = claims.get_mut(&qname) {
+            *changes -= 1;
+            if *changes == 0 {
+                claims.remove(&qname);
+            }
+        }
+    }
+
+    /// Removes `qname` whatever depends on it, to undo its declaration.
+    pub(crate) fn remove(&self, qname: &str) {
+        self.by_qname
+            .write()
+            .expect("declared-plugin lock poisoned")
+            .remove(qname);
     }
 
     /// Declare a new plugin or replace an existing declaration with
@@ -589,6 +721,15 @@ impl DeclaredPluginStore {
             .expect("declared-plugin lock poisoned")
             .get(qname)
             .cloned()
+    }
+
+    /// The declarations of `qname` in any spelling.
+    ///
+    /// Names that differ in case only are one name to the registry.
+    #[must_use]
+    pub fn get_any_case(&self, qname: &str) -> Vec<DeclaredPlugin> {
+        let map = self.by_qname.read().expect("declared-plugin lock poisoned");
+        spelled(&map, qname).into_iter().cloned().collect()
     }
 
     /// Drop a declared plugin.
@@ -663,6 +804,17 @@ impl DeclaredPluginStore {
             .cloned()
             .collect()
     }
+}
+
+/// The records of `qname` in any spelling.
+fn spelled<'a>(
+    map: &'a std::collections::BTreeMap<String, DeclaredPlugin>,
+    qname: &str,
+) -> Vec<&'a DeclaredPlugin> {
+    let lower = qname.to_lowercase();
+    map.values()
+        .filter(|p| p.qname.to_lowercase() == lower)
+        .collect()
 }
 
 fn would_introduce_cycle(
@@ -804,6 +956,15 @@ mod tests {
                 signature: stub_signature(),
             }))
         }
+
+        fn admit(
+            &self,
+            _decl: &DeclaredPlugin,
+            _ctx: &uni_plugin::traits::procedure::ProcedureContext<'_>,
+            _registry: &Arc<PluginRegistry>,
+        ) -> Result<(), uni_plugin::FnError> {
+            Ok(())
+        }
     }
 
     #[derive(Debug)]
@@ -816,10 +977,10 @@ mod tests {
         uni_plugin::traits::procedure::ProcedureSignature {
             args: vec![],
             yields: vec![Field::new("ok", DataType::Boolean, false)],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: uni_plugin::traits::procedure::ProcedureMode::Read,
             side_effects: uni_plugin::SideEffects::ReadOnly,
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: "stub".to_owned(),
         }
     }
@@ -867,6 +1028,7 @@ mod tests {
             persistence: Arc::new(NullPersistence),
             procedure_synthesizer: Some(synth.clone()),
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         };
         plugin
@@ -901,6 +1063,7 @@ mod tests {
             persistence: Arc::new(NullPersistence),
             procedure_synthesizer: None, // no synthesizer
             trigger_synthesizer: None,
+            authority: None,
             manifest: std::sync::OnceLock::new(),
         };
         plugin
@@ -982,6 +1145,44 @@ mod tests {
         let p = uni_plugin::traits::connector::Principal::anonymous();
         drive_declare_procedure(&args, Some(&p))
             .expect("READ mode declaration must not require ProcedureWrites");
+    }
+
+    /// A declared body runs in the declared mode, so a mode that admits
+    /// writes needs the capability naming it. Only `WRITE` was checked.
+    #[test]
+    fn declare_procedure_needs_the_capability_of_its_mode() {
+        use uni_plugin::Capability;
+        let declare = |mode: &str, capability: Option<Capability>| {
+            let args =
+                ["mycorp.wipe", "MATCH (n) DETACH DELETE n", mode, "[]", "[]"].map(utf8_scalar);
+            let principal = uni_plugin::traits::connector::Principal {
+                id: "alice".to_owned(),
+                groups: vec![],
+                capabilities: uni_plugin::CapabilitySet::from_iter_of(capability),
+            };
+            drive_declare_procedure(&args, Some(&principal)).map_err(|e| e.code)
+        };
+        for (mode, needed) in [
+            ("WRITE", Capability::ProcedureWrites),
+            ("schema", Capability::ProcedureSchema),
+            ("DBMS", Capability::ProcedureDbms),
+        ] {
+            assert_eq!(
+                declare(mode, None),
+                Err(0xB09),
+                "{mode} without its capability"
+            );
+            assert_eq!(declare(mode, Some(needed)), Ok(()), "{mode} with it");
+        }
+        assert_eq!(
+            declare("DBMS", Some(Capability::ProcedureWrites)),
+            Err(0xB09)
+        );
+        assert_eq!(
+            declare("WIRTE", Some(Capability::ProcedureWrites)),
+            Err(uni_plugin::FnError::CODE_TYPE_COERCION),
+            "an unknown mode was stored and later read as READ"
+        );
     }
 
     fn make(qname: &str, deps: &[&str]) -> DeclaredPlugin {

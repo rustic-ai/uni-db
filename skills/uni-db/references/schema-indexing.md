@@ -82,18 +82,22 @@ Same dense `u64` auto-increment shape as VID; neither encodes a label or edge-ty
 | Uni Type | Arrow Type | Cypher DDL | Rust Enum |
 |----------|-----------|------------|-----------|
 | `Vector { dimensions }` | `FixedSizeList(Float32, N)` | `VECTOR(N)` | `DataType::Vector { dimensions: N }` |
+| `SparseVector { dimensions }` | Struct(indices: List<UInt32>, values: List<Float32>) | `SPARSE_VECTOR(N)` (N = term-space size) | `DataType::SparseVector { dimensions: N }` |
+| `BinaryVector { dimensions }` | `FixedSizeList(UInt8, N)` (N bytes = 8N bits) | `BINARY_VECTOR(N)` | `DataType::BinaryVector { dimensions: N }` |
 | `List(T)` | `List(T)` | `LIST<T>` | `DataType::List(Box<DataType>)` |
 | `Map(K, V)` | `List(Struct(key, value))` | `MAP<STRING, V>` | `DataType::Map(Box<DataType>, Box<DataType>)` |
 | `CypherValue` | `LargeBinary` | `JSON` | `DataType::CypherValue` |
 | `Bytes` | `LargeBinary` | `BYTES` (also `BLOB`, `BINARY`) | `DataType::Bytes` |
 
+`BINARY_VECTOR(N)` is for Hamming/Jaccard similarity and is exact (brute-force) only: it builds no ANN index.
+
 ### Spatial Types
 
-| Uni Type | Arrow Type | Rust Enum |
-|----------|-----------|-----------|
-| `Point(Geographic)` | Struct(latitude, longitude, crs: Utf8) | `DataType::Point(Geographic)` |
-| `Point(Cartesian2D)` | Struct(x, y, crs: Utf8) | `DataType::Point(Cartesian2D)` |
-| `Point(Cartesian3D)` | Struct(x, y, z, crs: Utf8) | `DataType::Point(Cartesian3D)` |
+| Uni Type | Arrow Type | Cypher DDL | Rust Enum |
+|----------|-----------|------------|-----------|
+| `Point(Geographic)` | Struct(latitude, longitude, crs: Utf8) | `GEOPOINT` (also `GEOGRAPHIC`) | `DataType::Point(Geographic)` |
+| `Point(Cartesian2D)` | Struct(x, y, crs: Utf8) | `POINT` | `DataType::Point(Cartesian2D)` |
+| `Point(Cartesian3D)` | Struct(x, y, z, crs: Utf8) | `POINT3D` | `DataType::Point(Cartesian3D)` |
 
 ### CRDT Types
 
@@ -202,7 +206,7 @@ All CRDTs implement `CrdtMerge` (commutative, associative, idempotent). Serializ
 | **LWWMap** | `HashMap<K, (V, timestamp)>` | Per-key highest timestamp wins | Property maps, key-value preferences |
 | **Rga** | Ordered sequence with position IDs | Interleave by position ID | Collaborative text, ordered lists |
 | **VectorClock** | `HashMap<ActorId, u64>` | Pointwise maximum | Causal ordering, happened-before tracking |
-| **VCRegister** | `(value, VectorClock)` | Causally dominant wins; concurrent = keep self | Causal consistency without clock sync |
+| **VCRegister** | Set of `(value, VectorClock)` entries | Causally dominant write wins; concurrent writes are all kept, and the read (`get`) picks one deterministically (largest canonical JSON encoding), `values` returns all | Causal consistency without clock sync |
 
 ### VCRegister MergeResult
 
@@ -210,7 +214,7 @@ All CRDTs implement `CrdtMerge` (commutative, associative, idempotent). Serializ
 |--------|---------|
 | `KeptSelf` | Self was causally newer or equal |
 | `TookOther` | Other was causally newer |
-| `Concurrent` | Concurrent updates; kept self's value, merged clocks |
+| `Concurrent` | Each side held a write the other had not observed; the result keeps both sides' concurrent writes |
 
 ---
 
@@ -220,13 +224,16 @@ All CRDTs implement `CrdtMerge` (commutative, associative, idempotent). Serializ
 
 | Type | Best For | Query Pattern | Creation |
 |------|----------|---------------|----------|
-| **BTree** | Range queries, ordering, prefix | `WHERE x > 5`, `STARTS WITH` | Default. `CREATE INDEX idx ON Label (prop)` |
-| **Hash** | Exact match lookups | `WHERE x = 123` | Rust: `ScalarType::Hash` (stored as BTree; the procedure rejects `HASH`) |
-| **Bitmap** | Low-cardinality columns (< 1000 distinct values) | `WHERE status = 'active'` | Procedure: `"BITMAP"`, Rust: `ScalarType::Bitmap` |
-| **LabelList** | List columns with containment queries | `array_contains_any`, `array_contains_all` | DDL: `"LABEL_LIST"`, Rust: `ScalarType::LabelList` |
+| **BTree** | Range queries, ordering, prefix | `WHERE x > 5`, `STARTS WITH` | Default. `CREATE INDEX idx FOR (n:Label) ON (n.prop)` |
+| **Hash** | Exact match lookups | `WHERE x = 123` | `OPTIONS {type: 'hash'}`, procedure `"HASH"`, Rust `ScalarType::Hash` (stored as BTree) |
+| **Bitmap** | Low-cardinality columns (< 1000 distinct values) | `WHERE status = 'active'` | `OPTIONS {type: 'bitmap'}`, procedure `"BITMAP"`, Rust `ScalarType::Bitmap` |
+| **LabelList** | List columns with containment queries | `array_contains_any`, `array_contains_all` | `OPTIONS {type: 'label_list'}`, procedure `"LABEL_LIST"`, Rust `ScalarType::LabelList` |
 
 ```cypher
-CREATE INDEX idx_name FOR (p:Person) ON (p.name)          // Always BTree (OPTIONS {type} is ignored)
+CREATE INDEX idx_name FOR (p:Person) ON (p.name)          // BTree (the default)
+CREATE INDEX idx_status FOR (e:Event) ON (e.status) OPTIONS {type: 'bitmap'}
+// OPTIONS takes `type` only (btree | hash | bitmap | label_list); any other key is an error.
+// A partial index (`… WHERE <predicate>`) is refused: scalar indexes cover every row.
 
 // Via procedure API
 CALL uni.schema.createIndex('Event', 'status', {"type": "BITMAP"})
@@ -242,7 +249,7 @@ db.schema().label("User")
 
 ### Vector Indexes
 
-8 algorithm variants with different quantization strategies:
+8 single-vector algorithm variants with different quantization strategies, plus `type: 'muvera'` for multi-vector (`LIST<VECTOR(N)>`) columns:
 
 | Type | Quantization | Best For | Key Parameters |
 |------|-------------|----------|----------------|
@@ -254,6 +261,9 @@ db.schema().label("User")
 | **HNSW-Flat** | None | Exact graph search, no compression loss | `m`, `ef_construction`, `partitions` |
 | **HNSW-SQ** | Scalar (int8) | Best recall-latency tradeoff | `m`, `ef_construction`, `partitions` |
 | **HNSW-PQ** | Product | Large datasets with graph speed + compression | `m`, `ef_construction`, `sub_vectors`, `partitions` |
+| **MUVERA** | Fixed-dimensional encoding of a multi-vector, indexed by an inner ANN | Multi-vector (late-interaction) columns | `k_sim` (4), `reps` (20), `d_proj` (16), `seed`, `inner` (inner ANN type, default IVF-PQ) |
+
+The snippets below index `Document.embedding`, declared `VECTOR(384)` in the Section 3 DDL.
 
 ```cypher
 // IVF-PQ is the default when no type is given
@@ -288,6 +298,22 @@ CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding)
 | `Cosine` | `1.0 - cos(a,b)` [0,2] | `(2.0 - d) / 2.0` | [0,1] | Normalized embeddings (most models) |
 | `L2` | Squared Euclidean | `1.0 / (1.0 + d)` | (0,1] | Raw embeddings, spatial data |
 | `Dot` | Negative dot product | Pass-through | Unbounded | Maximum inner product search |
+
+`metric` also accepts `euclidean` (= `l2`), `l1` / `manhattan`, and `hamming` / `jaccard` (binary vectors). An unknown metric is an error.
+
+Each vector `type` takes only its own parameters (`ivf_*`: `partitions`; `ivf_pq` also `sub_vectors`, `num_bits`; `ivf_rq` also `num_bits`; `hnsw*`: `m`, `ef_construction`, `partitions`; `hnsw_pq` also `sub_vectors`; `muvera`: `k_sim`, `reps`, `d_proj`, `seed`, `inner` plus the inner type's). The type name is matched exactly (`'HNSW'` is refused), and an unknown type, an unknown key, another type's parameter or a malformed number is an error; numbers may be integers or digit strings.
+
+### Sparse Vector Index
+
+```cypher
+CREATE LABEL Passage (text STRING, sparse SPARSE_VECTOR(250002))
+CREATE VECTOR INDEX idx_sparse FOR (p:Passage) ON (p.sparse)
+  OPTIONS { type: 'sparse', idf: true }   // idf: reweight query terms by inverse document frequency (default false)
+
+CALL uni.sparse.query('Passage', 'sparse', $query_sparse, 10) YIELD node, score
+```
+
+The procedure form is `CALL uni.schema.createIndex('Passage', 'sparse', {"type": "SPARSE"})`. A sparse index on a property not declared `SPARSE_VECTOR(N)` is refused.
 
 ### Full-Text Index (BM25)
 
@@ -353,7 +379,6 @@ Resolution performance:
 
 Each label maps to a Lance table. Keep entities separate.
 
-<!-- doctest: skip -->
 ```cypher
 // GOOD
 CREATE LABEL Person ( name STRING, age INTEGER )
@@ -404,6 +429,10 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 - Mark required properties `nullable: false`
 - Adding a nullable property requires **no data rewrite** -- existing rows return NULL
 - Use `.property_nullable()` in builders or omit `NOT NULL` in DDL
+- The Rust builder's `.property()` declares `NOT NULL`; use `.property_nullable()` for optional fields
+- `NOT NULL` is enforced on edge types exactly as on labels: a relationship missing (or nulling) a `NOT NULL` property is refused with `UniError::Constraint` / `UniConstraintError` on every write path (Cypher, COPY FROM, bulk, forks, promote). Builder edge properties are `NOT NULL` unless declared with `.property_nullable()`
+- A `NOT NULL` property added to a label or edge type that already has rows applies to **new writes**: existing rows keep reading NULL (they have no value), while every later write is held to it -- a new row without it is refused, and so is an update that leaves an old row without it (supply the value in the same `SET`). It persists across reopen and introspection reports it as not nullable. This applies to the builder, `ALTER ... ADD PROPERTY`, `load_schema`, and `CREATE LABEL` / `CREATE EDGE TYPE` over schemaless data
+- A catalog saved by a release before this rule recorded such a declaration as plain nullable and kept nothing else: those properties are not enforced and cannot be identified. Its first open warns once, listing every nullable property as a candidate; re-apply the schema (builder `apply()` or `load_schema`) to restore enforcement on new writes
 
 ### Naming Conventions
 
@@ -440,10 +469,12 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 // Add property (nullable, no data rewrite)
 ALTER LABEL Person ADD PROPERTY phone STRING
 
-// Drop property (soft-delete)
+// Drop property: removes its values from every row
 ALTER LABEL Person DROP PROPERTY age
 
-// Rename property
+// Rename property: every row has its value under the new name.
+// Rename and drop rewrite rows, and fail with PropertyChangeBlocked while an
+// index, constraint, generated column or fork uses the property
 ALTER LABEL Person RENAME PROPERTY name TO full_name
 
 // Add edge property
@@ -515,7 +546,7 @@ db.indexes().rebuild("Person", background=True)
 
 `count` on both `LabelInfo` and `EdgeTypeInfo` is computed with a Cypher `count()`, so it includes rows still in the L0 buffers (no flush needed) and excludes tombstoned/superseded versions. It is **not** the same number as `nodeCount` from `CALL uni.schema.labels()`, which is still a raw storage row count: flushed rows only, tombstones and superseded versions included. The name is backtick-quoted in the generated query, so punctuation (`.` included), leading digits and non-ASCII names count correctly; a name containing a backtick is refused with an error, since Cypher's quoted-identifier syntax has no escape for it.
 
-**PropertyInfo fields:** `name`, `data_type`, `nullable`, `is_indexed`
+**PropertyInfo fields:** `name`, `data_type`, `nullable` (false for a declared `NOT NULL`, even when rows stored before the declaration lack it), `is_indexed`
 
 **IndexInfo fields:** `name`, `index_type`, `properties: list[str]`, `status`
 
@@ -570,7 +601,6 @@ CREATE FULLTEXT INDEX idx_chunk_text FOR (c:Chunk) ON EACH [c.text]
 
 ```cypher
 CREATE LABEL Device (
-    ext_id STRING,
     name STRING,
     type STRING
 )

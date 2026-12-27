@@ -73,7 +73,9 @@ pub struct PyQueryMetrics {
     /// fragments, fewer reads) and is sensitive to caching. Do not read it as
     /// "did this query touch storage".
     pub lance_iops: u64,
-    /// Sub-plan executions performed by per-row expression fallbacks.
+    /// Sub-plan executions performed per outer row: correlated subqueries
+    /// evaluated per row (`EXISTS {}`, `COUNT {}`, `COLLECT {}`, `CALL {}`) and
+    /// expression fallbacks. A subquery planned as a join reads zero.
     ///
     /// An unanchored pattern comprehension plans once and executes per outer
     /// row; a count that grows with the row count while the answer does not
@@ -102,6 +104,13 @@ pub struct PyQueryMetrics {
     ///
     /// Bounded by the vertices searched, not by the paths emitted.
     pub shortest_path_adjacency_reads: u64,
+    /// Optimizer rewrites tried and declined for this query (a subquery left
+    /// per row, a join left a filtered cross product). Zero means no rewrite
+    /// that was tried fell back.
+    pub rewrites_declined: u64,
+    /// `rewrites_declined` by reason code (`rewrite.reason`), the codes
+    /// EXPLAIN lists among its warnings.
+    pub rewrites_declined_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 #[pymethods]
@@ -242,7 +251,7 @@ impl PyNode {
         }
     }
 
-    /// Alias for `id` (Neo4j driver compatibility).
+    /// Alias for `id`.
     #[getter]
     fn element_id(&self) -> PyVid {
         PyVid {
@@ -384,7 +393,7 @@ impl PyEdge {
         }
     }
 
-    /// Alias for `id` (Neo4j driver compatibility).
+    /// Alias for `id`.
     #[getter]
     fn element_id(&self) -> PyEid {
         PyEid {
@@ -699,6 +708,10 @@ pub struct PyProfileOutput {
     /// Physical plans built: one for the query plus one per execution-time
     /// sub-plan.
     pub physical_plans: u64,
+    /// Planner warnings: the EXPLAIN warnings (index advice, every optimizer
+    /// rewrite declined with its reason code) plus the rewrites physical
+    /// planning declined while the query ran.
+    pub warnings: Vec<String>,
 }
 
 #[pymethods]
@@ -775,8 +788,9 @@ impl PyLocyProfile {
 
     /// The per-stratum / per-rule / per-iteration profile as nested Python
     /// dicts and lists (snake_case keys; operators carry `operator`,
-    /// `actual_rows`, `time_ms`). Each iteration also carries `planning_ms`
-    /// and `plans`, the physical planning done for that rule in that pass.
+    /// `actual_rows` and `time_ms`, each `None` when unmeasured). Each
+    /// iteration also carries `planning_ms` and `plans`, the physical
+    /// planning done for that rule in that pass.
     #[getter]
     fn strata(&self, py: Python) -> PyResult<Py<PyAny>> {
         let json = serde_json::to_value(&self.inner.profile.strata)
@@ -1789,6 +1803,9 @@ pub struct PyCommitNotification {
     /// can ignore this; one doing non-idempotent per-commit work must check
     /// it, or use the CDC surface, which guarantees a contiguous feed (#233).
     pub dropped_before: u64,
+    /// Whether a policy hid part of the commit from this session: names are
+    /// left out and `mutation_count` is 0.
+    pub redacted: bool,
 }
 
 #[pymethods]
@@ -1814,6 +1831,7 @@ impl From<::uni_db::CommitNotification> for PyCommitNotification {
             session_id: n.session_id,
             causal_version: n.causal_version,
             dropped_before: n.dropped_before,
+            redacted: n.redacted,
         }
     }
 }
@@ -2104,16 +2122,20 @@ impl PyExecuteResult {
 #[pyclass(get_all, name = "ApplyResult", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyApplyResult {
+    /// Changes applied, without `facts_unmatched`.
     pub facts_applied: usize,
+    /// Changes that did nothing: what they match is not in the snapshot.
+    pub facts_unmatched: usize,
     pub version_gap: u64,
+    pub warnings: Vec<PyQueryWarning>,
 }
 
 #[pymethods]
 impl PyApplyResult {
     fn __repr__(&self) -> String {
         format!(
-            "ApplyResult(facts={}, version_gap={})",
-            self.facts_applied, self.version_gap
+            "ApplyResult(facts={}, unmatched={}, version_gap={})",
+            self.facts_applied, self.facts_unmatched, self.version_gap
         )
     }
 }
@@ -2574,6 +2596,14 @@ pub struct PyDatabaseMetrics {
     pub total_commits: u64,
     pub storage_metadata_cache_bytes: u64,
     pub storage_index_cache_bytes: u64,
+    pub adjacency_cache_bytes: u64,
+    pub adjacency_cache_max_bytes: u64,
+    pub adjacency_cache_evictions: u64,
+    pub adjacency_cache_warms: u64,
+    pub adjacency_cache_oversize_admissions: u64,
+    pub adjacency_overlay_bytes: u64,
+    pub adjacency_shadow_bytes: u64,
+    pub property_cache_bytes: u64,
 }
 
 #[pymethods]
@@ -2739,10 +2769,12 @@ impl PyWatchBuilder {
         mut slf: pyo3::PyRefMut<'py, Self>,
         seconds: f64,
     ) -> pyo3::PyResult<pyo3::PyRefMut<'py, Self>> {
+        // Before the builder is taken: a refused value leaves it usable.
+        let interval = crate::convert::duration_from_seconds(seconds)?;
         let builder = slf.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("WatchBuilder already consumed")
         })?;
-        slf.inner = Some(builder.debounce(std::time::Duration::from_secs_f64(seconds)));
+        slf.inner = Some(builder.debounce(interval));
         Ok(slf)
     }
 
@@ -3582,7 +3614,7 @@ impl PyLocyConfig {
         max_derived_bytes=None, deterministic_best_by=None,
         strict_probability_domain=None, probability_epsilon=None,
         exact_probability=None, max_bdd_variables=None,
-        top_k_proofs=None, top_k_proofs_training=None, goal_directed=None,
+        top_k_proofs=None, goal_directed=None,
         semiring=None, neural_predicates_preview=None, classifier_cache_max=None,
         returned_rules=None
     ))]
@@ -3603,7 +3635,6 @@ impl PyLocyConfig {
         exact_probability: Option<bool>,
         max_bdd_variables: Option<usize>,
         top_k_proofs: Option<usize>,
-        top_k_proofs_training: Option<usize>,
         goal_directed: Option<&Bound<'_, PyAny>>,
         semiring: Option<&Bound<'_, PyAny>>,
         neural_predicates_preview: Option<bool>,
@@ -3657,7 +3688,6 @@ impl PyLocyConfig {
         if let Some(v) = top_k_proofs {
             cfg.top_k_proofs = v;
         }
-        cfg.top_k_proofs_training = top_k_proofs_training;
         if let Some(v) = goal_directed {
             cfg.goal_directed = crate::convert::parse_goal_directed(v)?;
         }
@@ -3730,10 +3760,6 @@ impl PyLocyConfig {
     fn top_k_proofs(&self) -> usize {
         self.inner.top_k_proofs
     }
-    #[getter]
-    fn top_k_proofs_training(&self) -> Option<usize> {
-        self.inner.top_k_proofs_training
-    }
     /// Goal-directed `QUERY` evaluation mode: `"auto"` (the default), `"off"`,
     /// `"on"` or `"shadow"`.
     #[getter]
@@ -3760,28 +3786,31 @@ impl PyLocyConfig {
     /// the previous registration. The registry is keyed by alias, not
     /// by callable identity, so re-registering is the supported way to
     /// swap classifiers between runs.
-    #[pyo3(text_signature = "($self, alias, callable)")]
+    ///
+    /// `calibrator`, a `Calibrator` from a `CALIBRATE` result's
+    /// `"calibrator"`, wraps the callable so the model serves calibrated
+    /// probabilities (EXPLAIN reports both the raw and the calibrated
+    /// value). A model that declares `CALIBRATION <method>` requires one of
+    /// that method.
+    #[pyo3(signature = (alias, callable, calibrator=None))]
+    #[pyo3(text_signature = "($self, alias, callable, calibrator=None)")]
     fn register_classifier(
         &mut self,
         py: Python<'_>,
         alias: &str,
         callable: Py<PyAny>,
+        calibrator: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let bound = callable.bind(py);
-        if !bound.is_callable() {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "register_classifier('{alias}'): expected a callable, got {ty}",
-                ty = bound
-                    .get_type()
-                    .name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| "<unknown>".to_string()),
-            )));
-        }
-        self.inner.classifier_registry.insert(
-            alias.to_string(),
-            std::sync::Arc::new(crate::classifier::PyClassifier::new(alias, callable)),
-        );
+        let classifier = crate::classifier::build_classifier(
+            py,
+            alias,
+            callable,
+            calibrator,
+            &format!("register_classifier('{alias}')"),
+        )?;
+        self.inner
+            .classifier_registry
+            .insert(alias.to_string(), classifier);
         Ok(())
     }
 
@@ -3894,7 +3923,7 @@ impl PySchema {
                 // also an *input* type, so what a caller read off a schema
                 // could not be fed back into `.property(name, spec)`.
                 data_type: pmeta.r#type.type_spec(),
-                nullable: pmeta.nullable,
+                nullable: !pmeta.required_on_write(),
                 is_indexed: false,
                 description: pmeta.description.clone(),
             })
@@ -4320,14 +4349,14 @@ impl PyForkInfo {
     /// Fork creation time as a UTC `datetime.datetime`.
     #[getter]
     fn created_at<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::convert::utc_datetime_to_py(py, self.created_at)
+        crate::temporal::utc_datetime_to_py(py, self.created_at)
     }
 
     /// Wall-clock TTL expiry, or `None` if the fork has no TTL.
     #[getter]
     fn ttl_expires_at<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         match self.ttl_expires_at {
-            Some(t) => Ok(Some(crate::convert::utc_datetime_to_py(py, t)?)),
+            Some(t) => Ok(Some(crate::temporal::utc_datetime_to_py(py, t)?)),
             None => Ok(None),
         }
     }
@@ -4366,6 +4395,92 @@ impl PyForkInfo {
             schema_version_at_creation: info.schema_version_at_creation,
             datasets: info.datasets,
             status: PyForkStatus::from_rust(info.status),
+        }
+    }
+}
+
+/// What `check_forks` found for one table of a fork.
+#[pyclass(name = "ForkTableCheck", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyForkTableCheck {
+    #[pyo3(get)]
+    pub table: String,
+    /// `sound`, `at_risk`, `damaged`, `moved` or `copied`.
+    #[pyo3(get)]
+    pub state: &'static str,
+    /// Where the fork looks for the files that decided `state`.
+    #[pyo3(get)]
+    pub base: String,
+    #[pyo3(get)]
+    pub pinned: bool,
+    #[pyo3(get)]
+    pub missing_data: usize,
+    #[pyo3(get)]
+    pub missing_deletions: usize,
+    #[pyo3(get)]
+    pub missing_indexes: Vec<String>,
+    /// The address of one missing file or index.
+    #[pyo3(get)]
+    pub example: Option<String>,
+}
+
+#[pymethods]
+impl PyForkTableCheck {
+    fn __repr__(&self) -> String {
+        format!(
+            "ForkTableCheck(table={:?}, state={:?}, missing={})",
+            self.table,
+            self.state,
+            self.missing_data + self.missing_deletions + self.missing_indexes.len(),
+        )
+    }
+}
+
+/// What `check_forks` found for one fork.
+#[pyclass(name = "ForkCheck", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyForkCheck {
+    #[pyo3(get)]
+    pub name: String,
+    /// The worst state of its tables.
+    #[pyo3(get)]
+    pub state: &'static str,
+    #[pyo3(get)]
+    pub tables: Vec<PyForkTableCheck>,
+}
+
+#[pymethods]
+impl PyForkCheck {
+    fn __repr__(&self) -> String {
+        format!(
+            "ForkCheck(name={:?}, state={:?}, tables={})",
+            self.name,
+            self.state,
+            self.tables.len(),
+        )
+    }
+}
+
+impl PyForkCheck {
+    pub(crate) fn from_rust(check: uni_common::core::fork::ForkCheck) -> Self {
+        let tables = check
+            .tables
+            .into_iter()
+            .map(|table| PyForkTableCheck {
+                table: table.table,
+                state: table.state.as_str(),
+                base: table.base,
+                pinned: table.pinned,
+                missing_data: table.missing_data,
+                missing_deletions: table.missing_deletions,
+                missing_indexes: table.missing_indexes,
+                example: table.example,
+            })
+            .collect();
+        Self {
+            name: check.name,
+            state: check.state.as_str(),
+            tables,
         }
     }
 }
@@ -4939,7 +5054,6 @@ pub struct PyPromoteReport {
     pub vertices_inserted: usize,
     pub vertices_updated: usize,
     pub vertices_skipped_no_op: usize,
-    pub vertices_inserted_unverified: usize,
     pub vertices_deleted: usize,
     pub vertices_skipped_no_ext_id_for_delete: usize,
     pub vertices_conflicting: usize,
@@ -4947,8 +5061,6 @@ pub struct PyPromoteReport {
     pub edges_inserted: usize,
     pub edges_skipped_duplicate: usize,
     pub edges_skipped_no_endpoint: usize,
-    pub edges_inserted_unverified: usize,
-    pub vertices_deletes_unverified: usize,
     pub edges_skipped: usize,
     pub per_pattern_inserted: Vec<usize>,
 }
@@ -4958,17 +5070,12 @@ impl PyPromoteReport {
     fn __repr__(&self) -> String {
         format!(
             "PromoteReport(vertices_inserted={}, vertices_skipped_uid_conflict={}, \
-             edges_inserted={}, edges_skipped_duplicate={}, edges_skipped_no_endpoint={}, \
-             vertices_inserted_unverified={}, edges_inserted_unverified={}, \
-             vertices_deletes_unverified={})",
+             edges_inserted={}, edges_skipped_duplicate={}, edges_skipped_no_endpoint={})",
             self.vertices_inserted,
             self.vertices_skipped_uid_conflict,
             self.edges_inserted,
             self.edges_skipped_duplicate,
             self.edges_skipped_no_endpoint,
-            self.vertices_inserted_unverified,
-            self.edges_inserted_unverified,
-            self.vertices_deletes_unverified,
         )
     }
 }
@@ -4979,7 +5086,6 @@ impl PyPromoteReport {
             vertices_inserted: r.vertices_inserted,
             vertices_updated: r.vertices_updated,
             vertices_skipped_no_op: r.vertices_skipped_no_op,
-            vertices_inserted_unverified: r.vertices_inserted_unverified,
             vertices_deleted: r.vertices_deleted,
             vertices_skipped_no_ext_id_for_delete: r.vertices_skipped_no_ext_id_for_delete,
             vertices_conflicting: r.vertices_conflicting,
@@ -4987,8 +5093,6 @@ impl PyPromoteReport {
             edges_inserted: r.edges_inserted,
             edges_skipped_duplicate: r.edges_skipped_duplicate,
             edges_skipped_no_endpoint: r.edges_skipped_no_endpoint,
-            edges_inserted_unverified: r.edges_inserted_unverified,
-            vertices_deletes_unverified: r.vertices_deletes_unverified,
             edges_skipped: r.edges_skipped,
             per_pattern_inserted: r.per_pattern_inserted,
         }

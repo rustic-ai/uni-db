@@ -252,3 +252,40 @@ async def test_query_after_derive_reads_the_derived_edges(
     assert derive["affected"] == 4
     assert len(after["rows"]) == 8
     assert result.stats.sequenced_strata_evaluated > 0
+
+
+CALIBRATED_PERSON_PROGRAM = """
+CREATE MODEL scorer AS
+  INPUT (p)
+  OUTPUT PROB risk
+  USING xervo('classify/scorer')
+  CALIBRATION platt_scaling
+
+CREATE RULE risky AS
+  MATCH (p:Person)
+  YIELD KEY p, scorer(p) AS risk
+"""
+
+
+async def test_declared_calibration_without_calibrator_raises(
+    async_social_db_populated,
+):
+    """Async: a declared CALIBRATION with a bare classifier is refused with
+    the same typed exception as the sync API."""
+    session = async_social_db_populated.session()
+    config = uni_db.LocyConfig()
+    config.register_classifier("scorer", lambda rows: [0.5 for _ in rows])
+    with pytest.raises(uni_db.UniModelCalibrationNotRegisteredError) as exc_info:
+        await session.locy_with(CALIBRATED_PERSON_PROGRAM).with_config(config).run()
+    assert exc_info.value.model == "scorer"
+
+
+async def test_abduce_return_raises_parse_error(async_social_db_populated):
+    """Async: ABDUCE ... RETURN is refused at parse time."""
+    session = async_social_db_populated.session()
+    with pytest.raises(
+        uni_db.UniParseError, match="ABDUCE does not take a RETURN clause"
+    ):
+        await session.locy(
+            FRIENDS_PROGRAM + "ABDUCE NOT friends WHERE a.name = 'Alice' RETURN b"
+        )

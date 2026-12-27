@@ -464,26 +464,35 @@ async fn a_subquery_body_reads_an_outer_scalar_and_list() {
     }
 }
 
-/// A variable the subquery body binds itself is not overwritten by an outer
-/// column of the same name.
+/// A pattern of a subquery's body cannot reuse the name of an outer string.
 ///
-/// Putting outer columns in scope is only sound with this guard: the body's own
-/// `MATCH`/`UNWIND` bindings are removed from the imported set, or the body's
-/// binding and the import collide. `PatternComprehensionSubqueryExpr` carries
-/// the equivalent as `pattern_vars`; a general subquery walks its clauses.
-///
-/// Here the outer `n` is the string 'b' or 'c' while the body binds `n` to a
-/// node, so an import that won over the body's binding would change the answer
-/// rather than raise an error.
+/// The body sees the outer variables, so `n` is the string 'b' or 'c' there
+/// and no node (openCypher: `VariableTypeConflict`). It was matched afresh,
+/// which hid a scan of every label from an authorization policy that took `n`
+/// for bound. Under a name of its own the body ranges over all nodes, with the
+/// outer columns in scope.
 #[tokio::test]
-async fn a_body_binding_shadows_an_outer_column_of_the_same_name() {
+async fn a_body_pattern_is_not_an_outer_string() {
     let db = fixture().await;
-    let r = db
+    let refused = db
         .session()
         .query(
             "MATCH (person:P {name:'a'})-[:KNOWS]->(friend:P) \
              WITH collect(DISTINCT friend.name) AS names UNWIND names AS n \
              RETURN n, COUNT { MATCH (n:P) RETURN n } AS c",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("VariableTypeConflict"),
+        "{refused}"
+    );
+    let r = db
+        .session()
+        .query(
+            "MATCH (person:P {name:'a'})-[:KNOWS]->(friend:P) \
+             WITH collect(DISTINCT friend.name) AS names UNWIND names AS n \
+             RETURN n, COUNT { MATCH (m:P) RETURN m } AS c",
         )
         .await
         .unwrap();
@@ -496,6 +505,6 @@ async fn a_body_binding_shadows_an_outer_column_of_the_same_name() {
         })
         .collect();
     got.sort_unstable();
-    // The body's `n` ranges over all three P nodes, independent of the outer `n`.
+    // `m` ranges over all three P nodes, independent of the outer `n`.
     assert_eq!(got, vec![3, 3]);
 }

@@ -122,44 +122,28 @@ impl PathContextWalker<'_> {
     }
 
     fn walk_expr(&mut self, expr: &Expr) -> Result<(), LocyCompileError> {
-        match expr {
-            Expr::FunctionCall { name, args, .. } => {
-                if let Some(model) = self.model_catalog.get(name)
-                    && let Some(pc) = &model.path_context
-                {
-                    let target = modules::resolve_rule_name(self.module_ctx, &pc.source_rule);
-                    if !self.all_rules.contains(&target) {
-                        return Err(LocyCompileError::UndefinedRule { name: target });
-                    }
-                    self.positive_edges
-                        .entry(self.rule_name.to_string())
-                        .or_default()
-                        .insert(target);
-                }
-                for a in args {
-                    self.walk_expr(a)?;
-                }
+        if let Expr::FunctionCall { name, .. } = expr
+            && let Some(model) = self.model_catalog.get(name)
+            && let Some(pc) = &model.path_context
+        {
+            let target = modules::resolve_rule_name(self.module_ctx, &pc.source_rule);
+            if !self.all_rules.contains(&target) {
+                return Err(LocyCompileError::UndefinedRule { name: target });
             }
-            Expr::BinaryOp { left, right, .. } => {
-                self.walk_expr(left)?;
-                self.walk_expr(right)?;
-            }
-            Expr::UnaryOp { expr, .. } => self.walk_expr(expr)?,
-            // List/Map literals can hold model invocations (InvocationLifter lifts
-            // from them), so their elements must produce dependency edges too.
-            Expr::List(items) => {
-                for item in items {
-                    self.walk_expr(item)?;
-                }
-            }
-            Expr::Map(entries) => {
-                for (_, v) in entries {
-                    self.walk_expr(v)?;
-                }
-            }
-            _ => {}
+            self.positive_edges
+                .entry(self.rule_name.to_string())
+                .or_default()
+                .insert(target);
         }
-        Ok(())
+        // Where the lifter lifts a call from, a dependency must exist: every
+        // child in the clause's own scope.
+        let mut result = Ok(());
+        expr.for_each_child_in_scope(&mut |child| {
+            if result.is_ok() {
+                result = self.walk_expr(child);
+            }
+        });
+        result
     }
 
     fn walk_locy_expr(&mut self, expr: &LocyExpr) -> Result<(), LocyCompileError> {

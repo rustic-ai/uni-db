@@ -234,3 +234,26 @@ def test_scalar_index_on_a_datetime_builds():
         "RETURN count(m) AS n"
     )
     assert rows[0]["n"] == 1
+
+
+def test_vector_index_on_a_string_property_refuses_the_whole_apply():
+    """The build's schema checks run before the batch is published.
+
+    A vector index on a STRING property used to fail in the build after the
+    catalog was saved: both labels stayed declared and the index was listed
+    ONLINE with nothing built.
+    """
+    db = uni_db.Uni.temporary()
+    with pytest.raises(uni_db.UniSchemaError, match=r"VECTOR\(N\)"):
+        (
+            db.schema()
+            .label("G")
+            .property("name", "string")
+            .done()
+            .label("B")
+            .property("title", "string")
+            .index("title", {"type": "vector", "metric": "l2"})
+            .apply()
+        )
+    assert not db.label_exists("G")
+    assert not db.label_exists("B")

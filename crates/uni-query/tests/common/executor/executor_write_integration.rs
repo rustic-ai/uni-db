@@ -45,7 +45,7 @@ async fn setup_graph_executor(
         .unwrap();
     schema_manager.save().await.unwrap();
 
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
     let schema_manager = Arc::new(schema_manager);
     let storage = Arc::new(
         StorageManager::new(
@@ -67,7 +67,7 @@ async fn setup_graph_executor(
         schema_manager.clone(),
         100,
     ));
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
 
     (executor, prop_manager, schema_manager, planner)
 }
@@ -81,7 +81,7 @@ async fn execute_cypher(
     let query = uni_cypher::parse(cypher).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, prop_manager, &HashMap::new())
+        .execute(plan, prop_manager, &Default::default())
         .await
         .unwrap()
 }

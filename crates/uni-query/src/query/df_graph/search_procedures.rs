@@ -23,12 +23,14 @@ use datafusion::common::Result as DFResult;
 use uni_common::Value;
 use uni_common::core::id::Vid;
 use uni_common::core::schema::DistanceMetric;
+use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::query::df_graph::common::{arrow_err, calculate_score, exec_err};
 use crate::query::df_graph::procedure_call::{
-    create_empty_batch, extract_optional_filter, map_yield_to_canonical, require_string_arg,
+    create_empty_batch, extract_optional_filter, map_yield_to_canonical, positional_arg_error,
+    require_string_arg,
 };
-use crate::query::df_graph::scan::resolve_property_type;
+use crate::query::df_graph::scan::{BlobEncoding, resolve_property_type};
 use crate::query::executor::procedure_host::QueryProcedureHost;
 use uni_query_functions::similar_to::normalize_bm25;
 
@@ -43,15 +45,22 @@ pub(crate) fn extract_optional_threshold(args: &[Value], index: usize) -> Option
         .and_then(|v| if v.is_null() { None } else { v.as_f64() })
 }
 
-pub(crate) fn require_int_arg(args: &[Value], index: usize, description: &str) -> DFResult<usize> {
-    args.get(index)
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "{description} must be an integer"
-            ))
-        })
+/// Extract a required non-negative integer argument at a given position.
+///
+/// # Errors
+///
+/// [`positional_arg_error`] when the argument is missing, not an integer, or
+/// negative.
+pub(crate) fn require_int_arg(
+    args: &[Value],
+    index: usize,
+    procedure: &str,
+    name: &str,
+) -> DFResult<usize> {
+    let arg = args.get(index);
+    arg.and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| positional_arg_error(procedure, name, index, "a non-negative integer", arg))
 }
 
 /// Extract a vector from a `Value` (either `Value::Vector` or a list of
@@ -92,39 +101,97 @@ pub(crate) fn extract_vector_list(val: &Value) -> DFResult<Vec<Vec<f32>>> {
     }
 }
 
-/// Parse a distance-metric name (case-insensitive); defaults to `Cosine`.
-fn parse_distance_metric(s: &str) -> DistanceMetric {
-    match s.to_ascii_lowercase().as_str() {
-        "dot" => DistanceMetric::Dot,
-        "l2" | "euclidean" => DistanceMetric::L2,
-        _ => DistanceMetric::Cosine,
+// ---------------------------------------------------------------------------
+// Option maps (`uni_common::options::OptionMap`)
+// ---------------------------------------------------------------------------
+
+/// Turns an option refusal into the executor's error type.
+///
+/// The refusal travels as the error's source, which the API reports as
+/// `UniError::InvalidArgument` (Python: `UniInvalidArgumentError`).
+fn option_err(e: OptionError) -> datafusion::error::DataFusionError {
+    crate::typed_error::df_error(e)
+}
+
+/// What an absent `options` argument reads as: an empty map.
+static NO_OPTIONS: Value = Value::Null;
+
+/// Declares the reranker keys for messages: one given without its trigger is
+/// reported as belonging to it rather than as unknown.
+fn declare_reranker_keys(map: OptionMap<'_>) -> OptionMap<'_> {
+    map.with_other_mode_key("reranker_property", "the 'reranker' option")
+        .with_other_mode_key("reranker_k", "the 'reranker' option")
+        .with_other_mode_key(
+            "reranker_query",
+            "a cross-encoder 'reranker' (MaxSim scores against 'maxsim_query')",
+        )
+        .with_other_mode_key("maxsim_query", "reranker 'maxsim'")
+        .with_other_mode_key("maxsim_metric", "reranker 'maxsim'")
+}
+
+/// Declares the ANN keys for messages (see [`declare_reranker_keys`]).
+fn declare_ann_keys<'a>(map: OptionMap<'a>, applies_to: &str) -> OptionMap<'a> {
+    ["nprobes", "refine_factor", "ef_search", "ef"]
+        .into_iter()
+        .fold(map, |m, key| m.with_other_mode_key(key, applies_to))
+}
+
+/// Reads a MaxSim metric name, case-insensitively.
+///
+/// # Errors
+///
+/// A name other than `cosine`, `dot`, `l2` or `euclidean`.
+fn take_maxsim_metric(map: &mut OptionMap<'_>) -> Result<DistanceMetric, OptionError> {
+    let Some(name) = map.take::<String>("maxsim_metric")? else {
+        return Ok(DistanceMetric::Cosine);
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "cosine" => Ok(DistanceMetric::Cosine),
+        "dot" => Ok(DistanceMetric::Dot),
+        "l2" | "euclidean" => Ok(DistanceMetric::L2),
+        _ => Err(map.invalid(
+            "maxsim_metric",
+            format!("must be one of 'cosine', 'dot', 'l2', 'euclidean', got '{name}'"),
+        )),
     }
 }
 
-/// Parse the `nprobes` / `refine_factor` / `ef_search` ANN tuning knobs from a
-/// procedure's `options` map (`None` for any = Lance default). Applies to dense
-/// and multi-vector queries alike. `ef_search` accepts `ef` as an alias and sets
-/// the HNSW search-time beam width (candidate list size).
-fn parse_vector_query_opts(
-    options_map: Option<&HashMap<String, Value>>,
-) -> uni_store::VectorQueryOpts {
-    let nprobes = options_map
-        .and_then(|m| m.get("nprobes"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-    let refine_factor = options_map
-        .and_then(|m| m.get("refine_factor"))
-        .and_then(|v| v.as_u64())
-        .map(|r| r as u32);
-    let ef = options_map
-        .and_then(|m| m.get("ef_search").or_else(|| m.get("ef")))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-    uni_store::VectorQueryOpts {
+/// Reads the `over_fetch` factor (at least 1.0), or `default`.
+///
+/// # Errors
+///
+/// A non-number or a value below 1.0.
+fn take_over_fetch(map: &mut OptionMap<'_>, default: f64) -> Result<f64, OptionError> {
+    Ok(map
+        .take_in::<f64, _>("over_fetch", 1.0..)?
+        .unwrap_or(default))
+}
+
+/// Reads the `nprobes` / `refine_factor` / `ef_search` ANN tuning knobs
+/// (absent = Lance default). `ef` is an alias of `ef_search`, the HNSW
+/// search-time beam width; giving both is refused.
+///
+/// # Errors
+///
+/// A value that is not an integer of at least 1, or both `ef` and `ef_search`.
+fn take_vector_query_opts(
+    map: &mut OptionMap<'_>,
+) -> Result<uni_store::VectorQueryOpts, OptionError> {
+    let nprobes = map.take_in::<usize, _>("nprobes", 1..)?;
+    let refine_factor = map.take_in::<u32, _>("refine_factor", 1..)?;
+    let ef_search = map.take_in::<usize, _>("ef_search", 1..)?;
+    let ef_alias = map.take_in::<usize, _>("ef", 1..)?;
+    if ef_search.is_some() && ef_alias.is_some() {
+        return Err(map.invalid(
+            "ef",
+            "is an alias of 'ef_search'; give one of them, not both",
+        ));
+    }
+    Ok(uni_store::VectorQueryOpts {
         nprobes,
         refine_factor,
-        ef,
-    }
+        ef: ef_search.or(ef_alias),
+    })
 }
 
 /// Detects whether a property is a multi-vector (`List<FixedSizeList<Float32>>`)
@@ -164,57 +231,88 @@ pub(super) struct RerankerConfig {
     pub metric: DistanceMetric,
 }
 
+/// Reads the reranker options; `None` without a `reranker` key.
+///
+/// `reranker_k` must lie in `k..=max(k, 1000)` (default `3k`, capped there).
+/// Under `reranker: 'maxsim'`, `maxsim_query` is required and `maxsim_metric`
+/// read; otherwise (a cross-encoder) `reranker_query` is read. A key of the
+/// mode not chosen stays unread, so `finish()` refuses it.
+///
+/// # Errors
+///
+/// A mistyped value, a `reranker_k` outside its range, a missing
+/// `maxsim_query`, an unknown `maxsim_metric`, or a missing `reranker_property`
+/// (always required under `'maxsim'`; with a cross-encoder it defaults to
+/// `default_text_property` when there is one).
 pub(super) fn parse_reranker_options(
-    options_map: Option<&HashMap<String, Value>>,
+    map: &mut OptionMap<'_>,
     k: usize,
     default_text_property: Option<&str>,
-) -> Option<RerankerConfig> {
-    let map = options_map?;
-    let alias = map.get("reranker")?.as_str()?.to_string();
-    let property = map
-        .get("reranker_property")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| default_text_property.map(String::from))
-        .unwrap_or_default();
-    // Rerank at least `k` candidates and at most 1000, but never below `k`.
-    // `Ord::clamp` panics when `min > max`, so a search `k > 1000` would abort;
-    // compose `max`/`min` (with an upper bound that can never fall below `k`)
-    // to stay panic-free for every `k`.
+) -> Result<Option<RerankerConfig>, OptionError> {
+    let Some(alias) = map.take::<String>("reranker")? else {
+        return Ok(None);
+    };
+    // MaxSim reranks a multi-vector property; the text property a cross-encoder
+    // reads by default is never one, so under 'maxsim' it must be named.
+    let property = match map.take::<String>("reranker_property")? {
+        Some(p) => p,
+        None if alias == MAXSIM_RERANKER => {
+            return Err(map.invalid(
+                "reranker_property",
+                "is required with reranker 'maxsim': name the multi-vector \
+                 (LIST<VECTOR>) property to score against 'maxsim_query'",
+            ));
+        }
+        None => match default_text_property {
+            Some(p) => p.to_owned(),
+            None => {
+                return Err(map.invalid(
+                    "reranker_property",
+                    "is required with a cross-encoder reranker here: name the text \
+                     property whose value is scored against the query",
+                ));
+            }
+        },
+    };
+    // Rerank at least `k` candidates and at most `max(k, 1000)`.
     let upper = k.max(1000);
     let reranker_k = map
-        .get("reranker_k")
-        .and_then(|v| v.as_u64())
-        .map(|v| (v as usize).max(k).min(upper))
+        .take_in::<usize, _>("reranker_k", k..=upper)?
         .unwrap_or_else(|| k.saturating_mul(3).min(upper));
-    let query_override = map
-        .get("reranker_query")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    // MaxSim mode: parse the per-token query multi-vector and metric. The query
-    // is parsed best-effort here; a missing/malformed query is reported as a
-    // hard error at rerank time so a requested maxsim never silently no-ops.
-    let (maxsim_query, metric) = if alias == MAXSIM_RERANKER {
-        let q = map
-            .get("maxsim_query")
-            .and_then(|v| extract_vector_list(v).ok());
-        let m = map
-            .get("maxsim_metric")
-            .and_then(|v| v.as_str())
-            .map(parse_distance_metric)
-            .unwrap_or(DistanceMetric::Cosine);
-        (q, m)
+    let (query_override, maxsim_query, metric) = if alias == MAXSIM_RERANKER {
+        let query = map.require::<Vec<Vec<f32>>>("maxsim_query")?;
+        if query.is_empty() {
+            return Err(map.invalid("maxsim_query", "must hold at least one token vector"));
+        }
+        (None, Some(query), take_maxsim_metric(map)?)
     } else {
-        (None, DistanceMetric::Cosine)
+        (
+            map.take::<String>("reranker_query")?,
+            None,
+            DistanceMetric::Cosine,
+        )
     };
-    Some(RerankerConfig {
+    Ok(Some(RerankerConfig {
         alias,
         property,
         k: reranker_k,
         query_override,
         maxsim_query,
         metric,
-    })
+    }))
+}
+
+/// Refuses a cross-encoder rerank with no query text to score against.
+///
+/// MaxSim scores against `maxsim_query` and is exempt.
+fn check_rerank_inputs(context: &str, rcfg: &RerankerConfig, has_query_text: bool) -> DFResult<()> {
+    if rcfg.alias != MAXSIM_RERANKER && !has_query_text && rcfg.query_override.is_none() {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "Cannot rerank: query is a pre-computed vector. \
+             Provide reranker_query in options ({context})."
+        )));
+    }
+    Ok(())
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -331,7 +429,7 @@ async fn rerank_candidates(
     let reranker = runtime.reranker(&config.alias).await.map_err(exec_err)?;
     let doc_refs: Vec<&str> = doc_texts.iter().map(|s| s.as_str()).collect();
     let scored = reranker.rerank(query_text, &doc_refs).await.map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Reranker inference failed: {e}"))
+        crate::typed_error::df_error_with(format!("Reranker inference failed: {e}"), e)
     })?;
 
     let mut reranked: Vec<(Vid, f32)> = scored
@@ -429,17 +527,10 @@ pub(crate) async fn multivector_rerank(
     //    tombstoned or filtered out, or re-scored lower against its new
     //    tokens. Fetching that many more keeps `retrieval_k` unaffected flushed
     //    candidates; a fixed over-fetch returned too few rows, or none, when
-    //    the best matches had unflushed changes. The widening stops at the cap
-    //    on flushed candidates below.
-    let fetch_k = {
-        let shadow = shadow_count(&l0_live, &tombstoned, &excluded);
-        let widened = retrieval_k.saturating_add(shadow);
-        if storage.fork_scope().is_none() {
-            widened.min(retrieval_k.max(MULTIVECTOR_MAX_CANDIDATES))
-        } else {
-            widened
-        }
-    };
+    //    the best matches had unflushed changes. The cap on candidates below
+    //    must not bound this number: with that many unflushed changes to the
+    //    best matches, every hit would be one of them.
+    let fetch_k = retrieval_k.saturating_add(shadow_count(&l0_live, &tombstoned, &excluded));
 
     // 2. Candidate generation over flushed/indexed data.
     //
@@ -453,7 +544,7 @@ pub(crate) async fn multivector_rerank(
         let muvera_hits = if storage.fork_scope().is_none() {
             let schema = storage.schema_manager().schema();
             schema
-                .vector_index_for_property(label, property)
+                .online_vector_index(label, property)
                 .and_then(|cfg| uni_store::storage::muvera_index::fde_spec_for_config(&schema, cfg))
         } else {
             None
@@ -491,11 +582,18 @@ pub(crate) async fn multivector_rerank(
         }
     };
 
-    // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped.
+    // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped. The hits
+    //    that are live in L0 are left to the second loop, so that they take no
+    //    place under the cap.
     let mut seen: std::collections::HashSet<Vid> = std::collections::HashSet::new();
     let mut candidates: Vec<Vid> = Vec::new();
+    let buffered: std::collections::HashSet<Vid> = l0_live.iter().copied().collect();
     for (vid, _) in &lance_hits {
-        if !tombstoned.contains(vid) && !excluded.contains(vid) && seen.insert(*vid) {
+        if !buffered.contains(vid)
+            && !tombstoned.contains(vid)
+            && !excluded.contains(vid)
+            && seen.insert(*vid)
+        {
             candidates.push(*vid);
         }
     }
@@ -510,9 +608,9 @@ pub(crate) async fn multivector_rerank(
     // rows) unordered, so truncating would silently drop recall — score them
     // all (brute-force).
     if storage.fork_scope().is_none() && candidates.len() > MULTIVECTOR_MAX_CANDIDATES {
-        // The fetch above is clamped to the cap, so this is reached only when
-        // the caller's own `retrieval_k` exceeds it. Count what was dropped so
-        // that is visible in production rather than only in review (#233).
+        // Reached when the caller's own `retrieval_k` exceeds the cap, or when
+        // many of the unflushed rows hid no hit. Count what was dropped so that
+        // is visible in production rather than only in review (#233).
         metrics::counter!("uni_multivector_candidates_truncated_total")
             .increment((candidates.len() - MULTIVECTOR_MAX_CANDIDATES) as u64);
         for vid in candidates.drain(MULTIVECTOR_MAX_CANDIDATES..) {
@@ -727,59 +825,41 @@ pub(crate) async fn sparse_rerank(
 /// Parse the `query` argument of `uni.sparse.query` into a [`SparseVector`].
 /// Accepts a `Value::SparseVector` (the typical query-parameter form) or a map
 /// `{indices: [...], values: [...]}`.
-fn extract_sparse_query(val: &Value) -> DFResult<uni_sparse_vector::SparseVector> {
-    use datafusion::error::DataFusionError;
+fn extract_sparse_query(
+    context: &str,
+    key: &str,
+    val: &Value,
+) -> Result<uni_sparse_vector::SparseVector, OptionError> {
+    let invalid =
+        |detail: String| OptionError::new(context, Some(key), OptionErrorKind::Invalid, detail);
     match val {
         Value::SparseVector { indices, values } => {
-            uni_sparse_vector::SparseVector::new(indices.clone(), values.clone()).map_err(|e| {
-                DataFusionError::Execution(format!("uni.sparse.query: invalid query vector: {e}"))
-            })
+            uni_sparse_vector::SparseVector::new(indices.clone(), values.clone())
+                .map_err(|e| invalid(format!("'{key}' is not a valid sparse vector: {e}")))
         }
-        Value::Map(m) => {
-            let list = |key: &str| -> DFResult<&Vec<Value>> {
-                match m.get(key) {
-                    Some(Value::List(l)) => Ok(l),
-                    _ => Err(DataFusionError::Execution(format!(
-                        "uni.sparse.query: query map missing '{key}' list"
-                    ))),
-                }
-            };
-            let idx_list = list("indices")?;
-            let val_list = list("values")?;
-            let indices: Vec<u32> = idx_list
-                .iter()
-                .map(|v| v.as_i64().map(|i| i as u32))
-                .collect::<Option<_>>()
-                .ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "uni.sparse.query: 'indices' must be integers".to_string(),
-                    )
-                })?;
-            let values: Vec<f32> = val_list
-                .iter()
-                .map(|v| v.as_f64().map(|f| f as f32))
-                .collect::<Option<_>>()
-                .ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "uni.sparse.query: 'values' must be numbers".to_string(),
-                    )
-                })?;
+        Value::Map(_) => {
+            // `{indices, values}`: strict, so a negative index or a stray key
+            // is refused instead of wrapping or being dropped.
+            let none = HashMap::new();
+            let parent = OptionMap::from_map(context, &none);
+            let mut map = parent.sub_map(key, std::borrow::Cow::Borrowed(val))?;
+            let indices = map.require::<Vec<u32>>("indices")?;
+            let values = map.require::<Vec<f32>>("values")?;
+            map.finish()?;
             if indices.len() != values.len() {
-                return Err(DataFusionError::Execution(
-                    "uni.sparse.query: 'indices' and 'values' length mismatch".to_string(),
-                ));
+                return Err(invalid(format!(
+                    "'{key}' has {} indices and {} values; they must pair up",
+                    indices.len(),
+                    values.len()
+                )));
             }
-            uni_sparse_vector::SparseVector::from_pairs(
-                indices.into_iter().zip(values).collect(),
-            )
-            .map_err(|e| {
-                DataFusionError::Execution(format!("uni.sparse.query: invalid query vector: {e}"))
-            })
+            uni_sparse_vector::SparseVector::from_pairs(indices.into_iter().zip(values).collect())
+                .map_err(|e| invalid(format!("'{key}' is not a valid sparse vector: {e}")))
         }
-        _ => Err(DataFusionError::Execution(
-            "uni.sparse.query: third argument (query) must be a sparse vector or {indices,values} map"
-                .to_string(),
-        )),
+        other => Err(invalid(format!(
+            "'{key}' must be a sparse vector or an {{indices, values}} map, got {}",
+            other.type_name()
+        ))),
     }
 }
 
@@ -791,31 +871,40 @@ pub(crate) async fn run_sparse_query(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.sparse.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.sparse.query: second argument (property)")?;
+    const CONTEXT: &str = "uni.sparse.query";
+    let label = require_string_arg(args, 0, "uni.sparse.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.sparse.query", "property")?;
     let query_val = args.get(2).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "uni.sparse.query: third argument (query) is required".to_string(),
         )
     })?;
-    // A string query is auto-embedded via the sparse index's configured model;
-    // otherwise it's an explicit sparse vector / {indices,values} map.
-    let query = match query_val {
-        Value::String(text) => auto_embed_sparse_text(host, &label, &property, text).await?,
-        other => extract_sparse_query(other)?,
-    };
-    let k = require_int_arg(args, 3, "uni.sparse.query: fourth argument (k)")?;
+    let k = require_int_arg(args, 3, "uni.sparse.query", "k")?;
     let filter = extract_optional_filter(args, 4);
     let threshold = extract_optional_threshold(args, 5);
-    let options_map = args
-        .get(6)
-        .and_then(|v| if v.is_null() { None } else { v.as_object() });
-    let over_fetch = options_map
-        .and_then(|m| m.get("over_fetch"))
-        .and_then(|v| v.as_f64())
-        .filter(|f| *f >= 1.0)
-        .unwrap_or(MULTIVECTOR_OVER_FETCH as f64);
-    let retrieval_k = (((k as f64) * over_fetch).ceil() as usize).max(k);
+
+    // Options first: a refused option fails before any embedding or I/O.
+    let mut options = declare_reranker_keys(
+        OptionMap::from_value(CONTEXT, args.get(6).unwrap_or(&NO_OPTIONS)).map_err(option_err)?,
+    );
+    let over_fetch =
+        take_over_fetch(&mut options, MULTIVECTOR_OVER_FETCH as f64).map_err(option_err)?;
+    let reranker_config = parse_reranker_options(&mut options, k, None).map_err(option_err)?;
+    options.finish().map_err(option_err)?;
+
+    // A string query is auto-embedded via the sparse index's configured model;
+    // otherwise it's an explicit sparse vector / {indices,values} map.
+    let query_text = query_val.as_str().map(String::from);
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
+    }
+    let query = match query_text.as_deref() {
+        Some(text) => auto_embed_sparse_text(host, &label, &property, text).await?,
+        None => extract_sparse_query(CONTEXT, "query", query_val).map_err(option_err)?,
+    };
+    // With a reranker, the sparse stage keeps `reranker_k` candidates for it.
+    let first_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
+    let retrieval_k = (((first_k as f64) * over_fetch).ceil() as usize).max(first_k);
 
     let storage = host.storage();
     let query_ctx = host.query_context();
@@ -832,7 +921,7 @@ pub(crate) async fn run_sparse_query(
         &label,
         &property,
         &query,
-        k,
+        first_k,
         retrieval_k,
         filter.as_deref(),
     )
@@ -845,13 +934,26 @@ pub(crate) async fn run_sparse_query(
         return Ok(Some(create_empty_batch(schema.clone())?));
     }
 
-    // Emit the exact dot score as `score` and reuse the fetched props for node
-    // materialisation by routing through the rerank context (bypasses
-    // `calculate_score`). The metric is cosmetic on this path.
+    // Without a reranker, emit the exact dot score as `score` and reuse the
+    // fetched props for node materialisation by routing through the rerank
+    // context (bypasses `calculate_score`). The metric is cosmetic here.
     let metric = DistanceMetric::Cosine;
-    let rerank_ctx = RerankContext {
-        scores: results.iter().copied().collect(),
-        props,
+    let rerank_ctx = match reranker_config.as_ref() {
+        Some(rcfg) => {
+            let rerank_query = rcfg
+                .query_override
+                .as_deref()
+                .or(query_text.as_deref())
+                .unwrap_or("");
+            let (reranked, ctx) =
+                rerank_candidates(host, results, &label, rerank_query, rcfg, k).await?;
+            results = reranked;
+            ctx
+        }
+        None => RerankContext {
+            scores: results.iter().copied().collect(),
+            props,
+        },
     };
     let batch_ctx = BatchBuildCtx {
         yield_items,
@@ -881,7 +983,7 @@ async fn auto_embed_text(
 ) -> DFResult<Vec<f32>> {
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
-    let index_config = uni_schema.vector_index_for_property(label, property);
+    let index_config = uni_schema.declared_vector_index(label, property);
 
     let embedding_config = index_config
         .and_then(|cfg| cfg.embedding_config.as_ref())
@@ -972,7 +1074,7 @@ async fn auto_embed_multi_text(
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
     let embedding_config = uni_schema
-        .vector_index_for_property(label, property)
+        .declared_vector_index(label, property)
         .and_then(|cfg| cfg.embedding_config.as_ref())
         .ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(format!(
@@ -1031,7 +1133,7 @@ async fn auto_embed_sparse_text(
     let storage = host.storage();
     let uni_schema = storage.schema_manager().schema();
     let embedding_config = uni_schema
-        .sparse_index_for_property(label, property)
+        .declared_sparse_index(label, property)
         .and_then(|cfg| cfg.embedding_config.clone())
         .ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(format!(
@@ -1063,9 +1165,10 @@ async fn auto_embed_sparse_text(
             )
         })?;
     uni_sparse_vector::SparseVector::from_pairs(pairs).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "Sparse embedding produced an invalid vector: {e}"
-        ))
+        crate::typed_error::df_error_with(
+            format!("Sparse embedding produced an invalid vector: {e}"),
+            e,
+        )
     })
 }
 
@@ -1197,7 +1300,11 @@ fn build_node_yield_columns(
         for prop_name in props {
             let data_type = resolve_property_type(prop_name, label_props);
             let column = crate::query::df_graph::scan::build_property_column_static(
-                vids, props_map, prop_name, &data_type,
+                vids,
+                props_map,
+                prop_name,
+                &data_type,
+                BlobEncoding::of_property(prop_name, label_props),
             )
             .map_err(exec_err)?;
             columns.push(column);
@@ -1247,7 +1354,7 @@ async fn build_search_result_batch(
     let retrieval_scores: Vec<f32> = distances.iter().map(|raw| scoring.to_score(*raw)).collect();
 
     let uni_schema = batch_ctx.host.storage().schema_manager().schema();
-    let label_props = uni_schema.properties.get(label);
+    let label_props = uni_schema.label_properties(label);
 
     let owned_props = hydrate_node_props(&vids, label, batch_ctx).await?;
     let props_map = batch_ctx.rerank_ctx.map_or(&owned_props, |r| &r.props);
@@ -1328,7 +1435,7 @@ async fn build_hybrid_search_batch(
     let fused_scores: Vec<f32> = results.iter().map(|(_, s)| *s).collect();
 
     let uni_schema = batch_ctx.host.storage().schema_manager().schema();
-    let label_props = uni_schema.properties.get(label);
+    let label_props = uni_schema.label_properties(label);
 
     let owned_props = hydrate_node_props(&vids, label, batch_ctx).await?;
     let props_map = batch_ctx.rerank_ctx.map_or(&owned_props, |r| &r.props);
@@ -1458,40 +1565,62 @@ pub(crate) async fn run_vector_query(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.vector.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.vector.query: second argument (property)")?;
+    const CONTEXT: &str = "uni.vector.query";
+    let label = require_string_arg(args, 0, "uni.vector.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.vector.query", "property")?;
 
     let query_val = args.get(2).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "uni.vector.query: third argument (query) is required".to_string(),
         )
     })?;
+    let k = require_int_arg(args, 3, "uni.vector.query", "k")?;
+    let filter = extract_optional_filter(args, 4);
+    let threshold = extract_optional_threshold(args, 5);
+    let query_text = query_val.as_str().map(String::from);
 
     let storage = host.storage();
 
     // First-stage multi-vector (ColBERT / MaxSim) retrieval: when the queried
     // property is a `List<Vector>` column, the query is a list of token vectors
-    // and there is no cross-encoder rerank stage. (The dense + `reranker:'maxsim'`
-    // path below is a different call shape: a dense ANN property reranked by a
-    // separate multi-vector `reranker_property`.)
+    // and the first stage is an exact MaxSim re-score. (The dense +
+    // `reranker:'maxsim'` path below is a different call shape: a dense ANN
+    // property reranked by a separate multi-vector `reranker_property`.)
     let is_multivector = {
         let sch = storage.schema_manager().schema();
         is_multivector_property(&property, sch.properties.get(&label))
     };
+
+    // Options first: a refused option fails before any embedding or I/O.
+    // `over_fetch` is read on the multi-vector path only.
+    let mut options = declare_reranker_keys(
+        OptionMap::from_value(CONTEXT, args.get(6).unwrap_or(&NO_OPTIONS)).map_err(option_err)?,
+    );
+    if !is_multivector {
+        options =
+            options.with_other_mode_key("over_fetch", "a multi-vector (List<Vector>) property");
+    }
+    let vec_opts = take_vector_query_opts(&mut options).map_err(option_err)?;
+    let over_fetch = if is_multivector {
+        take_over_fetch(&mut options, MULTIVECTOR_OVER_FETCH as f64).map_err(option_err)?
+    } else {
+        1.0
+    };
+    let reranker_config = parse_reranker_options(&mut options, k, None).map_err(option_err)?;
+    options.finish().map_err(option_err)?;
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
+    }
+    // With a reranker, the first stage keeps `reranker_k` candidates for it.
+    let first_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
+
     if is_multivector {
-        let k = require_int_arg(args, 3, "uni.vector.query: fourth argument (k)")?;
-        let filter = extract_optional_filter(args, 4);
         // The multi-vector `score` is an exact MaxSim *similarity* (higher is
         // better) and `threshold` is a minimum similarity — the same meaning
-        // the dense path below now uses.
-        let threshold = extract_optional_threshold(args, 5);
-        let options_map = args
-            .get(6)
-            .and_then(|v| if v.is_null() { None } else { v.as_object() });
-        let opts = parse_vector_query_opts(options_map);
+        // the dense path below uses.
         // A string query is auto-embedded through the index's configured model,
         // matching the dense and sparse paths (#122).
-        let queries = match query_val.as_str() {
+        let queries = match query_text.as_deref() {
             Some(text) => auto_embed_multi_text(host, &label, &property, text).await?,
             None => extract_vector_list(query_val)?,
         };
@@ -1500,19 +1629,15 @@ pub(crate) async fn run_vector_query(
         // Default Cosine for multi-vector (ColBERT) when the property has no index.
         let metric = {
             let sch = storage.schema_manager().schema();
-            sch.vector_index_for_property(&label, &property)
+            sch.declared_vector_index(&label, &property)
                 .map(|config| config.metric.clone())
                 .unwrap_or(DistanceMetric::Cosine)
         };
 
         // Lance is a candidate generator; over-fetch (`over_fetch` option, or a
-        // default multiple of `k`) preserves recall before the exact re-rank.
-        let over_fetch = options_map
-            .and_then(|m| m.get("over_fetch"))
-            .and_then(|v| v.as_f64())
-            .filter(|f| *f >= 1.0)
-            .unwrap_or(MULTIVECTOR_OVER_FETCH as f64);
-        let retrieval_k = (((k as f64) * over_fetch).ceil() as usize).max(k);
+        // default multiple of the first-stage depth) preserves recall before
+        // the exact re-rank.
+        let retrieval_k = (((first_k as f64) * over_fetch).ceil() as usize).max(first_k);
 
         let property_manager = host.property_manager().ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(
@@ -1527,10 +1652,10 @@ pub(crate) async fn run_vector_query(
             &label,
             &property,
             &queries,
-            k,
+            first_k,
             retrieval_k,
             filter.as_deref(),
-            opts,
+            vec_opts,
             &metric,
         )
         .await?;
@@ -1542,12 +1667,25 @@ pub(crate) async fn run_vector_query(
             return Ok(Some(create_empty_batch(schema.clone())?));
         }
 
-        // Emit the exact MaxSim similarity as `score` (and reuse the fetched
-        // props for node materialisation) by routing through the rerank context,
-        // which bypasses `calculate_score`.
-        let rerank_ctx = RerankContext {
-            scores: results.iter().copied().collect(),
-            props,
+        // Without a reranker, emit the exact MaxSim similarity as `score` (and
+        // reuse the fetched props for node materialisation) by routing through
+        // the rerank context, which bypasses `calculate_score`.
+        let rerank_ctx = match reranker_config.as_ref() {
+            Some(rcfg) => {
+                let rerank_query = rcfg
+                    .query_override
+                    .as_deref()
+                    .or(query_text.as_deref())
+                    .unwrap_or("");
+                let (reranked, ctx) =
+                    rerank_candidates(host, results, &label, rerank_query, rcfg, k).await?;
+                results = reranked;
+                ctx
+            }
+            None => RerankContext {
+                scores: results.iter().copied().collect(),
+                props,
+            },
         };
         let batch_ctx = BatchBuildCtx {
             yield_items,
@@ -1565,50 +1703,19 @@ pub(crate) async fn run_vector_query(
         .await;
     }
 
-    let query_text_from_arg = query_val.as_str().map(String::from);
-    let query_vector: Vec<f32> = if let Some(ref query_text) = query_text_from_arg {
-        auto_embed_text(host, &label, &property, query_text).await?
+    let query_vector: Vec<f32> = if let Some(ref text) = query_text {
+        auto_embed_text(host, &label, &property, text).await?
     } else {
         extract_vector(query_val)?
     };
 
-    let k = require_int_arg(args, 3, "uni.vector.query: fourth argument (k)")?;
-    let filter = extract_optional_filter(args, 4);
-    let threshold = extract_optional_threshold(args, 5);
-    let options_val = args.get(6);
-    let options_map = options_val.and_then(|v| if v.is_null() { None } else { v.as_object() });
-    let reranker_config = parse_reranker_options(options_map, k, None);
-    let vec_opts = parse_vector_query_opts(options_map);
-
-    if let Some(ref rcfg) = reranker_config {
-        // MaxSim scores against `maxsim_query` (a multi-vector), not the text
-        // query, so it is exempt from the cross-encoder's reranker_query rule.
-        if rcfg.alias != MAXSIM_RERANKER
-            && query_text_from_arg.is_none()
-            && rcfg.query_override.is_none()
-        {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "Cannot rerank: query is a pre-computed vector. \
-                 Provide reranker_query in options."
-                    .to_string(),
-            ));
-        }
-        if rcfg.property.is_empty() {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "reranker_property is required when using reranker with uni.vector.query"
-                    .to_string(),
-            ));
-        }
-    }
-
-    let retrieval_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
     let query_ctx = host.query_context();
     let mut results = storage
         .vector_search(
             &label,
             &property,
             &query_vector,
-            retrieval_k,
+            first_k,
             filter.as_deref(),
             vec_opts,
             Some(&query_ctx),
@@ -1619,7 +1726,7 @@ pub(crate) async fn run_vector_query(
     let schema_manager = storage.schema_manager();
     let uni_schema = schema_manager.schema();
     let metric = uni_schema
-        .vector_index_for_property(&label, &property)
+        .declared_vector_index(&label, &property)
         .map(|config| config.metric.clone())
         .unwrap_or(DistanceMetric::L2);
 
@@ -1642,7 +1749,7 @@ pub(crate) async fn run_vector_query(
         results,
         &label,
         reranker_config.as_ref(),
-        query_text_from_arg.as_deref().unwrap_or(""),
+        query_text.as_deref().unwrap_or(""),
         k,
     )
     .await?;
@@ -1676,24 +1783,28 @@ pub(crate) async fn run_fts_query(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.fts.query: first argument (label)")?;
-    let property = require_string_arg(args, 1, "uni.fts.query: second argument (property)")?;
-    let search_term = require_string_arg(args, 2, "uni.fts.query: third argument (search_term)")?;
-    let k = require_int_arg(args, 3, "uni.fts.query: fourth argument (k)")?;
+    let label = require_string_arg(args, 0, "uni.fts.query", "label")?;
+    let property = require_string_arg(args, 1, "uni.fts.query", "property")?;
+    let search_term = require_string_arg(args, 2, "uni.fts.query", "search_term")?;
+    let k = require_int_arg(args, 3, "uni.fts.query", "k")?;
     let filter = extract_optional_filter(args, 4);
     let threshold = extract_optional_threshold(args, 5);
-    let options_val = args.get(6);
-    let options_map = options_val.and_then(|v| if v.is_null() { None } else { v.as_object() });
-    let reranker_config = parse_reranker_options(options_map, k, Some(&property));
-
+    let mut options = declare_reranker_keys(
+        OptionMap::from_value("uni.fts.query", args.get(6).unwrap_or(&NO_OPTIONS))
+            .map_err(option_err)?,
+    );
+    let reranker_config =
+        parse_reranker_options(&mut options, k, Some(&property)).map_err(option_err)?;
     // BM25 saturation constant, matching `similar_to`'s `fts_k` option so the
     // two full-text entry points report scores on one scale.
-    let fts_k = options_map
-        .and_then(|m| m.get("fts_k"))
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .filter(|v| *v > 0.0)
+    let fts_k = options
+        .take_in::<f32, _>(
+            "fts_k",
+            (std::ops::Bound::Excluded(0.0), std::ops::Bound::Unbounded),
+        )
+        .map_err(option_err)?
         .unwrap_or(1.0);
+    options.finish().map_err(option_err)?;
 
     let retrieval_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
     let storage = host.storage();
@@ -1749,24 +1860,338 @@ pub(crate) async fn run_fts_query(
     .await
 }
 
-/// Parse three-way fusion weights `[vector, fts, sparse]` from `options.weights`.
+/// The retrieval arms `uni.search` runs, from its `properties` argument.
+#[derive(Debug)]
+struct SearchArms {
+    vector: Option<String>,
+    fts: Option<String>,
+    sparse: Option<String>,
+}
+
+/// Fusion of the arm results, as the options select it.
+#[derive(Debug, PartialEq)]
+enum Fusion {
+    /// Reciprocal rank fusion with constant `k`.
+    Rrf { k: usize },
+    /// Two-way (vector + fts) weighted sum, `alpha` on the vector arm.
+    Weighted2 { alpha: f32 },
+    /// Weighted sum over `[vector, fts, sparse]`, per-source normalized.
+    Weighted3([f32; 3]),
+    /// Min-max normalized weighted sum over `[vector, fts, sparse]`.
+    RelativeScore([f32; 3]),
+    /// Z-score normalized weighted sum over `[vector, fts, sparse]`.
+    Dbsf([f32; 3]),
+}
+
+/// `uni.search`'s options, read against the configured arms.
+struct SearchOptions {
+    fusion: Fusion,
+    over_fetch: f64,
+    ann: uni_store::VectorQueryOpts,
+    sparse_query: Option<uni_sparse_vector::SparseVector>,
+    reranker: Option<RerankerConfig>,
+}
+
+const SEARCH: &str = "uni.search";
+const EQUAL_THIRDS: [f32; 3] = [1.0 / 3.0; 3];
+
+/// Reads the `properties` argument: a map of arms or one property name.
 ///
-/// Falls back to equal thirds when the option is absent or not a 3-element
-/// numeric array. Used only on the weighted three-way (dense + text + sparse)
-/// path; the two-way path keeps its single `alpha` knob.
-fn parse_three_weights(options_map: Option<&HashMap<String, Value>>) -> [f32; 3] {
-    const EQUAL_THIRD: f32 = 1.0 / 3.0;
-    options_map
-        .and_then(|m| m.get("weights"))
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            let w: Vec<f32> = arr
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-            (w.len() == 3).then_some([w[0], w[1], w[2]])
-        })
-        .unwrap_or([EQUAL_THIRD, EQUAL_THIRD, EQUAL_THIRD])
+/// A bare string names one property used for both dense and FTS; the sparse
+/// arm then stays off (it needs `sparse_query`).
+///
+/// # Errors
+///
+/// An unknown key, a non-string value, no arm at all, or another type.
+fn parse_search_arms(val: &Value) -> Result<SearchArms, OptionError> {
+    match val {
+        Value::String(prop) => Ok(SearchArms {
+            vector: Some(prop.clone()),
+            fts: Some(prop.clone()),
+            sparse: None,
+        }),
+        Value::Map(_) => {
+            let none = HashMap::new();
+            let parent = OptionMap::from_map(SEARCH, &none);
+            let mut map = parent.sub_map("properties", std::borrow::Cow::Borrowed(val))?;
+            let arms = SearchArms {
+                vector: map.take::<String>("vector")?,
+                fts: map.take::<String>("fts")?,
+                sparse: map.take::<String>("sparse")?,
+            };
+            map.finish()?;
+            if arms.vector.is_none() && arms.fts.is_none() && arms.sparse.is_none() {
+                return Err(OptionError::new(
+                    SEARCH,
+                    Some("properties"),
+                    OptionErrorKind::Missing,
+                    "argument 'properties' must configure at least one arm: vector, fts or sparse",
+                ));
+            }
+            Ok(arms)
+        }
+        other => Err(OptionError::new(
+            SEARCH,
+            Some("properties"),
+            OptionErrorKind::WrongType,
+            format!(
+                "argument 'properties' must be a map {{vector, fts, sparse}} or a property name, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// Reads `query_vector`: `null`, or a non-empty list of numbers (or a vector),
+/// and only with a vector arm.
+///
+/// # Errors
+///
+/// A value of another type, a non-number element, an empty list, or a vector
+/// without a vector arm to search.
+fn parse_search_query_vector(
+    val: Option<&Value>,
+    arms: &SearchArms,
+) -> Result<Option<Vec<f32>>, OptionError> {
+    let refuse =
+        |kind, detail: String| OptionError::new(SEARCH, Some("query_vector"), kind, detail);
+    let qvec = match val {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Vector(v)) => v.clone(),
+        Some(Value::List(items)) => {
+            let none = HashMap::new();
+            OptionMap::from_map(SEARCH, &none)
+                .read::<Vec<f32>>("query_vector", &Value::List(items.clone()))?
+        }
+        Some(other) => {
+            return Err(refuse(
+                OptionErrorKind::WrongType,
+                format!(
+                    "argument 'query_vector' must be a list of numbers or null, got {}",
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    if qvec.is_empty() {
+        return Err(refuse(
+            OptionErrorKind::Invalid,
+            "argument 'query_vector' is empty; pass null to auto-embed query_text".to_owned(),
+        ));
+    }
+    if arms.vector.is_none() {
+        return Err(refuse(
+            OptionErrorKind::NotApplicable,
+            "argument 'query_vector' needs a vector arm (properties.vector); add one or pass null"
+                .to_owned(),
+        ));
+    }
+    Ok(Some(qvec))
+}
+
+/// Reads `weights` against the configured arms: `[vector, fts]` without a
+/// sparse arm, `[vector, fts, sparse]` with one. Entries are non-negative,
+/// not all zero, and 0 for an arm the call does not configure.
+fn take_search_weights(
+    map: &mut OptionMap<'_>,
+    arms: &SearchArms,
+) -> Result<Option<[f32; 3]>, OptionError> {
+    let Some(w) = map.take::<Vec<f32>>("weights")? else {
+        return Ok(None);
+    };
+    let want = if arms.sparse.is_some() { 3 } else { 2 };
+    if w.len() != want {
+        let layout = if want == 3 {
+            "[vector, fts, sparse] (a sparse arm is configured)"
+        } else {
+            "[vector, fts] (no sparse arm is configured)"
+        };
+        return Err(map.invalid(
+            "weights",
+            format!("must have {want} entries {layout}, got {}", w.len()),
+        ));
+    }
+    if w.iter().any(|x| *x < 0.0) {
+        return Err(map.invalid("weights", "entries must be non-negative"));
+    }
+    if w.iter().all(|x| *x == 0.0) {
+        return Err(map.invalid("weights", "entries must not all be zero"));
+    }
+    let configured = [
+        arms.vector.is_some(),
+        arms.fts.is_some(),
+        arms.sparse.is_some(),
+    ];
+    for (i, name) in ["vector", "fts", "sparse"]
+        .into_iter()
+        .enumerate()
+        .take(want)
+    {
+        if !configured[i] && w[i] != 0.0 {
+            return Err(map.invalid(
+                "weights",
+                format!(
+                    "entry {i} weighs the {name} arm, which this call does not configure; make it 0"
+                ),
+            ));
+        }
+    }
+    Ok(Some([w[0], w[1], if want == 3 { w[2] } else { 0.0 }]))
+}
+
+/// Reads `uni.search`'s options against the configured arms.
+///
+/// `method` selects the fusion keys (`rrf_k` for `rrf`; `alpha` / `weights`
+/// for `weighted`; `weights` for `relative_score` / `rsf` / `dbsf`); the arms
+/// select the rest (ANN knobs need a vector arm, `sparse_query` is required
+/// with a sparse arm and refused without one). Two- vs three-way weighted
+/// fusion follows the configured sparse arm, never the hits it returns.
+///
+/// # Errors
+///
+/// Any key the chosen method and arms do not read, an unknown method, and
+/// every mistyped or out-of-range value.
+fn parse_search_options(
+    options: Option<&Value>,
+    arms: &SearchArms,
+    k: usize,
+) -> Result<SearchOptions, OptionError> {
+    let mut map = declare_reranker_keys(OptionMap::from_value(
+        SEARCH,
+        options.unwrap_or(&NO_OPTIONS),
+    )?)
+    .with_other_mode_key("rrf_k", "method 'rrf'")
+    .with_other_mode_key(
+        "alpha",
+        "method 'weighted' with no sparse arm (two-way vector + fts fusion)",
+    )
+    .with_other_mode_key(
+        "weights",
+        "methods 'weighted', 'relative_score', 'rsf' and 'dbsf'",
+    )
+    .with_other_mode_key("sparse_query", "a sparse arm (properties.sparse)");
+    map = declare_ann_keys(map, "a vector arm (properties.vector)");
+
+    let method = map
+        .take_enum(
+            "method",
+            &["rrf", "weighted", "relative_score", "rsf", "dbsf"],
+        )?
+        .unwrap_or("rrf");
+    map.set_mode(format!("method '{method}'"));
+    let fusion = match method {
+        "rrf" => Fusion::Rrf {
+            k: map.take::<usize>("rrf_k")?.unwrap_or(60),
+        },
+        "weighted" if arms.sparse.is_none() => {
+            let alpha = map.take_in::<f32, _>("alpha", 0.0..=1.0)?;
+            let weights = take_search_weights(&mut map, arms)?;
+            let alpha = match (alpha, weights) {
+                (Some(_), Some(_)) => {
+                    return Err(map.invalid(
+                        "alpha",
+                        "and 'weights' both set the two-way split; give one \
+                         (weights [w_v, w_f] mean alpha = w_v / (w_v + w_f))",
+                    ));
+                }
+                (Some(a), None) => a,
+                (None, Some(w)) => w[0] / (w[0] + w[1]),
+                (None, None) => 0.5,
+            };
+            Fusion::Weighted2 { alpha }
+        }
+        "weighted" => {
+            Fusion::Weighted3(take_search_weights(&mut map, arms)?.unwrap_or(EQUAL_THIRDS))
+        }
+        "dbsf" => Fusion::Dbsf(take_search_weights(&mut map, arms)?.unwrap_or(EQUAL_THIRDS)),
+        // "relative_score" | "rsf"
+        _ => Fusion::RelativeScore(take_search_weights(&mut map, arms)?.unwrap_or(EQUAL_THIRDS)),
+    };
+
+    let over_fetch = take_over_fetch(&mut map, 2.0)?;
+    let ann = if arms.vector.is_some() {
+        take_vector_query_opts(&mut map)?
+    } else {
+        uni_store::VectorQueryOpts::default()
+    };
+    let sparse_query = match arms.sparse {
+        Some(_) => match map.take_value("sparse_query") {
+            Some(v) => Some(extract_sparse_query(SEARCH, "sparse_query", &v)?),
+            None => {
+                return Err(OptionError::new(
+                    SEARCH,
+                    Some("sparse_query"),
+                    OptionErrorKind::Missing,
+                    "option 'sparse_query' is required with a sparse arm (properties.sparse); \
+                     give the sparse query vector or remove the arm",
+                ));
+            }
+        },
+        None => None,
+    };
+    let reranker = parse_reranker_options(&mut map, k, arms.fts.as_deref())?;
+    map.finish()?;
+    Ok(SearchOptions {
+        fusion,
+        over_fetch,
+        ann,
+        sparse_query,
+        reranker,
+    })
+}
+
+/// Checks `uni.search`'s `query_text` against the inputs that read it.
+///
+/// The text is read by the fts arm, by auto-embedding a null `query_vector`
+/// for the vector arm, and by a cross-encoder reranker without
+/// `reranker_query`. A text none of them reads is refused (it would be
+/// dropped), and a reader without a text is refused too. `null` and `''`
+/// both mean "no text". Returns the text, empty when none is read.
+///
+/// # Errors
+///
+/// A non-empty text nothing reads, or no text where something reads it.
+fn check_search_query_text(
+    query_text: Option<String>,
+    arms: &SearchArms,
+    has_query_vector: bool,
+    reranker: Option<&RerankerConfig>,
+) -> Result<String, OptionError> {
+    let refuse = |detail: String| {
+        OptionError::new(SEARCH, Some("query_text"), OptionErrorKind::Invalid, detail)
+    };
+    let mut readers: Vec<&str> = Vec::new();
+    if arms.fts.is_some() {
+        readers.push("the fts arm (properties.fts)");
+    }
+    if arms.vector.is_some() && !has_query_vector {
+        readers.push("auto-embedding for the vector arm (query_vector is null)");
+    }
+    if let Some(r) = reranker
+        && r.alias != MAXSIM_RERANKER
+        && r.query_override.is_none()
+    {
+        readers.push("the cross-encoder reranker (no reranker_query)");
+    }
+    match query_text.filter(|t| !t.is_empty()) {
+        Some(text) if readers.is_empty() => Err(refuse(format!(
+            "argument 'query_text' ({text:?}) is read by nothing in this call: there is no \
+             fts arm (properties.fts), nothing to auto-embed (a query_vector is given, or \
+             there is no vector arm) and no cross-encoder reranker without reranker_query; \
+             pass null, or add the fts arm that should search it"
+        ))),
+        Some(text) => Ok(text),
+        None if readers.is_empty() => Ok(String::new()),
+        None => Err(refuse(format!(
+            "argument 'query_text' is null or empty, but {} reads it; pass the text{}",
+            readers.join(" and "),
+            if arms.vector.is_some() && !has_query_vector {
+                ", or a query_vector"
+            } else {
+                ""
+            }
+        ))),
+    }
 }
 
 /// `uni.search(label, properties, query_text, query_vector?, k, filter?, options?)`.
@@ -1777,78 +2202,42 @@ pub(crate) async fn run_hybrid_search(
     target_properties: &HashMap<String, Vec<String>>,
     schema: &SchemaRef,
 ) -> DFResult<Option<RecordBatch>> {
-    let label = require_string_arg(args, 0, "uni.search: first argument (label)")?;
+    let label = require_string_arg(args, 0, "uni.search", "label")?;
 
     let properties_val = args.get(1).ok_or_else(|| {
         datafusion::error::DataFusionError::Execution(
             "uni.search: second argument (properties) is required".to_string(),
         )
     })?;
-
-    let (vector_prop, fts_prop, sparse_prop) = if let Some(obj) = properties_val.as_object() {
-        let vec_prop = obj
-            .get("vector")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let fts_prop = obj
-            .get("fts")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let sparse_prop = obj
-            .get("sparse")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        (vec_prop, fts_prop, sparse_prop)
-    } else if let Some(prop) = properties_val.as_str() {
-        // A bare string names a single property used for both dense + FTS; sparse
-        // is opt-in only (it needs a paired query vector), so it stays absent here.
-        (Some(prop.to_string()), Some(prop.to_string()), None)
-    } else {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "Properties must be an object {vector: '...', fts: '...', sparse: '...'} or a string"
-                .to_string(),
-        ));
+    let arms = parse_search_arms(properties_val).map_err(option_err)?;
+    let query_text = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(require_string_arg(args, 2, "uni.search", "query_text")?),
     };
-
-    let query_text = require_string_arg(args, 2, "uni.search: third argument (query_text)")?;
-
-    let query_vector: Option<Vec<f32>> = args.get(3).and_then(|v| {
-        if v.is_null() {
-            return None;
-        }
-        v.as_array().map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect()
-        })
-    });
-
-    let k = require_int_arg(args, 4, "uni.search: fifth argument (k)")?;
+    let query_vector = parse_search_query_vector(args.get(3), &arms).map_err(option_err)?;
+    let k = require_int_arg(args, 4, "uni.search", "k")?;
     let filter = extract_optional_filter(args, 5);
+    let SearchOptions {
+        fusion,
+        over_fetch,
+        ann,
+        sparse_query,
+        reranker: reranker_config,
+    } = parse_search_options(args.get(6), &arms, k).map_err(option_err)?;
+    let query_text = check_search_query_text(
+        query_text,
+        &arms,
+        query_vector.is_some(),
+        reranker_config.as_ref(),
+    )
+    .map_err(option_err)?;
+    let SearchArms {
+        vector: vector_prop,
+        fts: fts_prop,
+        sparse: sparse_prop,
+    } = arms;
 
-    let options_val = args.get(6);
-    let options_map = options_val.and_then(|v| v.as_object());
-    let fusion_method = options_map
-        .and_then(|m| m.get("method"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("rrf")
-        .to_string();
-    let alpha = options_map
-        .and_then(|m| m.get("alpha"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.5) as f32;
-    let over_fetch_factor = options_map
-        .and_then(|m| m.get("over_fetch"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(2.0) as f32;
-    let rrf_k = options_map
-        .and_then(|m| m.get("rrf_k"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(60) as usize;
-
-    let reranker_config = parse_reranker_options(options_map, k, fts_prop.as_deref());
-
-    let over_fetch_k = (k as f32 * over_fetch_factor).ceil() as usize;
+    let over_fetch_k = ((k as f64) * over_fetch).ceil() as usize;
     let effective_retrieval_k = reranker_config
         .as_ref()
         .map_or(over_fetch_k, |rc| rc.k.max(over_fetch_k));
@@ -1868,20 +2257,18 @@ pub(crate) async fn run_hybrid_search(
             auto_embed_text(host, &label, vec_prop, &query_text).await?
         };
 
-        if !qvec.is_empty() {
-            vector_results = storage
-                .vector_search(
-                    &label,
-                    vec_prop,
-                    &qvec,
-                    effective_retrieval_k,
-                    filter.as_deref(),
-                    uni_store::VectorQueryOpts::default(),
-                    Some(&query_ctx),
-                )
-                .await
-                .map_err(exec_err)?;
-        }
+        vector_results = storage
+            .vector_search(
+                &label,
+                vec_prop,
+                &qvec,
+                effective_retrieval_k,
+                filter.as_deref(),
+                ann,
+                Some(&query_ctx),
+            )
+            .await
+            .map_err(exec_err)?;
     }
 
     let mut fts_results: Vec<(Vid, f32)> = Vec::new();
@@ -1899,82 +2286,57 @@ pub(crate) async fn run_hybrid_search(
             .map_err(exec_err)?;
     }
 
-    // Sparse arm: opt-in via a `sparse` property plus an `options.sparse_query`
+    // Sparse arm: a `sparse` property plus the required `options.sparse_query`
     // (a `SparseVector` or `{indices, values}` map). Reuse `sparse_rerank` so the
     // arm inherits the same flushed∪L0 / MVCC / tombstone / filter correctness
-    // as `uni.sparse.query`. Absent ⇒ `sparse_results` stays empty ⇒ fusion below is
-    // a no-op for the sparse source and the two-way result is byte-identical.
+    // as `uni.sparse.query`.
     let mut sparse_results: Vec<(Vid, f32)> = Vec::new();
-    if let Some(ref sparse_prop) = sparse_prop {
-        let sparse_query_val = options_map.and_then(|m| m.get("sparse_query"));
-        if let Some(sq_val) = sparse_query_val.filter(|v| !v.is_null()) {
-            let sparse_query = extract_sparse_query(sq_val)?;
-            let property_manager = host.property_manager().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(
-                    "uni.search: sparse arm requires a property manager on the host".to_string(),
-                )
-            })?;
-            let (scored, _props) = sparse_rerank(
-                storage,
-                property_manager,
-                &query_ctx,
-                &label,
-                sparse_prop,
-                &sparse_query,
-                effective_retrieval_k,
-                effective_retrieval_k,
-                filter.as_deref(),
+    if let (Some(sparse_prop), Some(sparse_query)) = (sparse_prop.as_ref(), sparse_query.as_ref()) {
+        let property_manager = host.property_manager().ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "uni.search: sparse arm requires a property manager on the host".to_string(),
             )
-            .await?;
-            sparse_results = scored;
-        }
+        })?;
+        let (scored, _props) = sparse_rerank(
+            storage,
+            property_manager,
+            &query_ctx,
+            &label,
+            sparse_prop,
+            sparse_query,
+            effective_retrieval_k,
+            effective_retrieval_k,
+            filter.as_deref(),
+        )
+        .await?;
+        sparse_results = scored;
     }
 
-    let fused_results = match fusion_method.as_str() {
-        "weighted" => {
-            if sparse_results.is_empty() {
-                // Two-way weighted path is unchanged.
-                crate::query::fusion::fuse_weighted(&vector_results, &fts_results, alpha)
-            } else {
-                // Three-way weighted with per-source normalization. Weights come
-                // from `options.weights = [vector, fts, sparse]`, defaulting to
-                // equal thirds; `alpha` is the two-way-only knob.
-                let weights = parse_three_weights(options_map);
-                use crate::query::fusion::NormKind;
-                crate::query::fusion::fuse_weighted_sources(&[
-                    (&vector_results, weights[0], NormKind::DistanceToSim),
-                    (&fts_results, weights[1], NormKind::ScoreByMax),
-                    (&sparse_results, weights[2], NormKind::ScoreByMax),
-                ])
-            }
+    use crate::query::fusion::NormKind;
+    let sources = |w: [f32; 3]| {
+        [
+            (vector_results.as_slice(), w[0], NormKind::DistanceToSim),
+            (fts_results.as_slice(), w[1], NormKind::ScoreByMax),
+            (sparse_results.as_slice(), w[2], NormKind::ScoreByMax),
+        ]
+    };
+    let fused_results = match fusion {
+        // Two-way weighted: chosen because no sparse arm is configured.
+        Fusion::Weighted2 { alpha } => {
+            crate::query::fusion::fuse_weighted(&vector_results, &fts_results, alpha)
         }
-        // Relative-score fusion (Weaviate `relativeScore`): per-source min-max
-        // normalize to [0, 1] then weighted-sum across all sources. Distinct from
-        // `weighted` in that it always min-max normalizes every source uniformly
-        // (never the two-way `alpha` shim). `rsf` is an accepted alias.
-        "relative_score" | "rsf" => {
-            let weights = parse_three_weights(options_map);
-            use crate::query::fusion::NormKind;
-            crate::query::fusion::fuse_weighted_sources(&[
-                (&vector_results, weights[0], NormKind::DistanceToSim),
-                (&fts_results, weights[1], NormKind::ScoreByMax),
-                (&sparse_results, weights[2], NormKind::ScoreByMax),
-            ])
-        }
-        // Distribution-Based Score Fusion (Qdrant DBSF): per-source z-score
-        // normalize (robust to a single outlier stretching one list) then sum.
-        // Weights default to equal thirds; equal weights make it a plain z-sum
-        // (uniform scaling is rank-invariant).
-        "dbsf" => {
-            let weights = parse_three_weights(options_map);
-            use crate::query::fusion::NormKind;
-            crate::query::fusion::fuse_dbsf(&[
-                (&vector_results, weights[0], NormKind::DistanceToSim),
-                (&fts_results, weights[1], NormKind::ScoreByMax),
-                (&sparse_results, weights[2], NormKind::ScoreByMax),
-            ])
-        }
-        _ => crate::query::fusion::fuse_rrf_multi(
+        // Three-way weighted with per-source normalization.
+        Fusion::Weighted3(w) => crate::query::fusion::fuse_weighted_sources(&sources(w)),
+        // Relative-score fusion: per-source min-max normalize to [0, 1] then
+        // weighted-sum across all sources. Distinct from `weighted` in that it
+        // always min-max normalizes every source uniformly (never the two-way
+        // `alpha` shim).
+        Fusion::RelativeScore(w) => crate::query::fusion::fuse_weighted_sources(&sources(w)),
+        // Distribution-Based Score Fusion: per-source z-score normalize (robust
+        // to a single outlier stretching one list) then sum. Equal weights make
+        // it a plain z-sum (uniform scaling is rank-invariant).
+        Fusion::Dbsf(w) => crate::query::fusion::fuse_dbsf(&sources(w)),
+        Fusion::Rrf { k: rrf_k } => crate::query::fusion::fuse_rrf_multi(
             &[&vector_results, &fts_results, &sparse_results],
             rrf_k,
         ),
@@ -2008,7 +2370,7 @@ pub(crate) async fn run_hybrid_search(
         .as_ref()
         .and_then(|vp| {
             uni_schema
-                .vector_index_for_property(&label, vp)
+                .declared_vector_index(&label, vp)
                 .map(|config| config.metric.clone())
         })
         .unwrap_or(DistanceMetric::L2);

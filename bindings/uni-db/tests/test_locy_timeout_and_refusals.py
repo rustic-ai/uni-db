@@ -51,8 +51,9 @@ def _entities(n, query_timeout, cyclic=False):
 
 @pytest.fixture(scope="module")
 def slow_db():
-    # 250^3 rows to count: comfortably past a 250 ms database default.
-    return _entities(250, query_timeout=0.25)
+    # 800^3 rows to count: comfortably past a 250 ms database default. 250^3
+    # takes 150 ms, since no unread column is copied into the counted rows.
+    return _entities(800, query_timeout=0.25)
 
 
 def test_the_database_default_still_bounds_an_unconfigured_program(slow_db):
@@ -100,7 +101,12 @@ def test_a_locy_memory_refusal_is_uni_memory_limit_exceeded_error():
         db.session().locy_with(PATHS).max_memory(1024 * 1024).run()
 
 
-def test_a_broken_program_is_still_uni_query_error(slow_db):
-    """Control: the refusal types must not swallow ordinary failures."""
-    with pytest.raises(uni_db.UniQueryError):
+def test_a_broken_program_is_a_program_error_not_a_cost_refusal(slow_db):
+    """Control: the refusal types must not swallow ordinary failures.
+
+    An unknown function is openCypher's ``SyntaxError: UnknownFunction``; it is
+    carried as a typed parse error from where it is raised, the class the
+    Cypher path raises for the same call.
+    """
+    with pytest.raises(uni_db.UniParseError, match="UnknownFunction"):
         slow_db.session().locy("MATCH (e:Entity) RETURN nosuchfn(e.uid) AS x LIMIT 1")

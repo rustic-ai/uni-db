@@ -33,7 +33,7 @@ struct FakeHttp;
 impl HttpEgress for FakeHttp {
     fn get(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         _t: Duration,
         _m: usize,
         _tp: Option<&str>,
@@ -45,7 +45,7 @@ impl HttpEgress for FakeHttp {
     }
     fn post(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         body: &[u8],
         _t: Duration,
         _m: usize,
@@ -73,7 +73,7 @@ fn loader_with_services() -> RhaiLoader {
 fn secret_acquire_returns_handle_when_granted() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Secret {
-        ids: vec!["db-*".into()],
+        ids: uni_plugin::AllowList::only(["db-*"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let h: i64 = engine
@@ -86,7 +86,7 @@ fn secret_acquire_returns_handle_when_granted() {
 fn secret_acquire_denied_out_of_allowlist() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Secret {
-        ids: vec!["db-*".into()],
+        ids: uni_plugin::AllowList::only(["db-*"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let err = engine
@@ -103,7 +103,7 @@ fn secret_acquire_absent_store_errors_loudly() {
     let mut loader = RhaiLoader::new();
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Secret {
-        ids: vec!["*".into()],
+        ids: uni_plugin::AllowList::everything(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let err = engine
@@ -119,7 +119,7 @@ fn secret_acquire_absent_store_errors_loudly() {
 fn kms_sign_and_verify_round_trip() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Kms {
-        key_ids: vec!["*".into()],
+        key_ids: uni_plugin::AllowList::everything(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let sig: String = engine.eval(r#"uni_kms_sign("k1", "hello")"#).expect("sign");
@@ -134,7 +134,7 @@ fn kms_sign_and_verify_round_trip() {
 fn kms_denied_key_errors() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Kms {
-        key_ids: vec!["allowed-*".into()],
+        key_ids: uni_plugin::AllowList::only(["allowed-*"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let err = engine
@@ -150,7 +150,7 @@ fn kms_denied_key_errors() {
 fn http_get_allowed_and_denied() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Network {
-        allow: vec!["https://api.example/**".into()],
+        allow: uni_plugin::AllowList::only(["https://api.example/**"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let body: String = engine
@@ -172,8 +172,8 @@ fn http_get_allowed_and_denied() {
 fn fs_read_write_enforce_glob_allowlist() {
     let loader = loader_with_services();
     let caps = CapabilitySet::from_iter_of([Capability::Filesystem {
-        read: vec!["/allowed/**".into()],
-        write: vec!["/allowed/**".into()],
+        read: uni_plugin::AllowList::only(["/allowed/**"]).unwrap(),
+        write: uni_plugin::AllowList::only(["/allowed/**"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
 
@@ -219,7 +219,7 @@ struct RecordingHttp {
 impl HttpEgress for RecordingHttp {
     fn get(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         _t: Duration,
         _m: usize,
         traceparent: Option<&str>,
@@ -232,7 +232,7 @@ impl HttpEgress for RecordingHttp {
     }
     fn post(
         &self,
-        url: &str,
+        url: &uni_plugin::PermittedUrl,
         _body: &[u8],
         _t: Duration,
         _m: usize,
@@ -263,7 +263,7 @@ fn http_get_injects_active_traceparent() {
     let mut loader = RhaiLoader::new().with_http(egress.clone());
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Network {
-        allow: vec!["https://api.example/**".into()],
+        allow: uni_plugin::AllowList::only(["https://api.example/**"]).unwrap(),
     }]);
 
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
@@ -301,7 +301,7 @@ fn http_get_injects_no_traceparent_without_active_context() {
     let mut loader = RhaiLoader::new().with_http(egress.clone());
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Network {
-        allow: vec!["https://api.example/**".into()],
+        allow: uni_plugin::AllowList::only(["https://api.example/**"]).unwrap(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let _: String = engine
@@ -315,7 +315,7 @@ fn http_absent_egress_errors_loudly() {
     let mut loader = RhaiLoader::new();
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Network {
-        allow: vec!["**".into()],
+        allow: uni_plugin::AllowList::everything(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
     let err = engine

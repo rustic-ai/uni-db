@@ -8,11 +8,12 @@ This page describes how Locy is integrated into Uni from parser to runtime execu
 
 1. Parse Locy source into Locy AST (`parse_locy`).
 2. Compile into stratified `CompiledProgram`.
-3. Build logical program plan (`LocyPlanBuilder`).
-4. Produce physical execution plan (`LocyProgramExec` and related operators).
-5. Execute strata to fixpoint (Phase 1 — DataFusion).
-6. Dispatch command phase — `QUERY`, `EXPLAIN`, `ABDUCE`, `DERIVE`, `ASSUME` (Phase 2 — row-level).
-7. Map outputs into `LocyResult`.
+3. Goal-directed rewrite (`uni_locy::magic::rewrite_goal_directed`): under `LocyConfig::goal_directed` (default `Auto`), a qualifying `QUERY` is answered by a rewritten program that derives only the facts the query can reach; `Off` skips this step.
+4. Build logical program plan (`LocyPlanBuilder`).
+5. Produce physical execution plan (`LocyProgramExec` and related operators).
+6. Execute strata to fixpoint (Phase 1 — DataFusion).
+7. Dispatch command phase — `QUERY`, `EXPLAIN`, `ABDUCE`, `DERIVE`, `ASSUME` (Phase 2 — row-level).
+8. Map outputs into `LocyResult`.
 
 ## Two-Phase Execution
 

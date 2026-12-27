@@ -39,17 +39,19 @@ pub use compiler::compile_with_oracles_and_config;
 pub use compiler::errors::LocyCompileError;
 pub use compiler::modules::ModuleContext;
 pub use compiler::{
-    DirectionOracle, MonotonicityOracle, default_direction_oracle, default_monotonicity_oracle,
+    AggregateOracle, DirectionOracle, MonotonicityOracle, default_aggregate_oracle,
+    default_direction_oracle, default_monotonicity_oracle,
 };
 pub use config::{ClassifierRegistry, ConfigError, LocyConfig, ReturnedRules};
 pub use dependency_dnf::{BaseRv, BaseRvSet, DependencyDnf};
-pub use errors::LocyError;
+pub use errors::{EngineError, LocyError};
 #[doc(inline)]
 pub use magic::{AutoFallback, GoalDirected, GoalDirectedReport, rewrite_goal_directed};
 pub use neural::{
     CalibratedClassifier, CandleLinearClassifier, ClassifierError, ClassifierResult, ClassifyInput,
     FeatureValue, MockClassifier, ModelInvocationCache, NeuralClassifier, NeuralProvenanceRecord,
-    NeuralProvenanceStore,
+    NeuralProvenanceStore, calibrator_fingerprint, check_declared_calibrations,
+    checked_probability,
 };
 pub use result::{
     AbductionResult, CalibrationResult, CommandResult, ConfidenceBand, ConfidenceSource,

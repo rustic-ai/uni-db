@@ -66,6 +66,11 @@ const ROW_ID: &str = "_rowid";
 /// The score column a Lance full-text search appends.
 const SCORE: &str = "_score";
 
+/// `k` rows as the storage layer counts them; more than it can count is all.
+pub(crate) fn row_limit(k: usize) -> i64 {
+    i64::try_from(k).unwrap_or(i64::MAX)
+}
+
 /// Sets `scanner` up for the full-text search of `query` on `column`: the top
 /// `k` by BM25, with `filter` applied before the top `k` is taken.
 ///
@@ -81,14 +86,14 @@ pub(crate) fn configure_search(
     scanner
         .full_text_search(FullTextSearchQuery {
             query: lance_query(column, query)?,
-            limit: Some(k as i64),
+            limit: Some(row_limit(k)),
             wand_factor: None,
         })
         .map_err(|e| anyhow!("FTS query on '{column}': {e}"))?;
     // `k` is applied both inside the FTS query and as a scan limit: the inner
     // bound caps the BM25 candidate set, the outer one the returned rows.
     scanner
-        .limit(Some(k as i64), None)
+        .limit(Some(row_limit(k)), None)
         .map_err(|e| anyhow!("FTS limit on '{column}': {e}"))?;
     if let Some(sql) = filter {
         // Prefilter: the FTS query is bounded by `k` before the filter runs,
@@ -320,7 +325,9 @@ async fn collect_docs(
 /// give them once the unstored documents are stored.
 ///
 /// The stored hits are the dataset's rows with a `_score` column, in at most
-/// two batches (index-covered, then uncovered), not sorted across them.
+/// two batches (index-covered, then uncovered), not sorted across them. They
+/// are the best `k` of both together: a caller that drops hits must be able to
+/// tell that no better one was left out.
 /// `dataset` is `None` when the table has never been written. `filter` is
 /// applied to stored rows, before the top `k` and before their statistics are
 /// counted, as Lance's prefiltered search does; the caller filters the
@@ -462,7 +469,42 @@ pub(crate) async fn search_with_unstored(
         None => rescore_checked(&stats, &mut tokenizer, query, unstored, || Ok(()))?,
         Some(node) => score_structured(&stats, &mut tokenizer, node, unstored, || Ok(()))?,
     };
-    Ok(TextSearch { stored, unstored })
+    Ok(TextSearch {
+        stored: best_rows(stored, k)?,
+        unstored,
+    })
+}
+
+/// The `k` rows of `batches` with the highest `_score`, in their batches.
+///
+/// Each part of a search is cut to its own best `k`. Hits of one part could
+/// then hide that the other part's cut had left out better ones.
+fn best_rows(batches: Vec<RecordBatch>, k: usize) -> Result<Vec<RecordBatch>> {
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if rows <= k {
+        return Ok(batches);
+    }
+    let mut ranked: Vec<(f32, usize, usize)> = Vec::with_capacity(rows);
+    for (at, batch) in batches.iter().enumerate() {
+        let scores = batch
+            .column_by_name(SCORE)
+            .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+            .ok_or_else(|| anyhow!("full-text hits have no {SCORE} column"))?;
+        ranked.extend((0..batch.num_rows()).map(|row| (scores.value(row), at, row)));
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut keep: Vec<Vec<bool>> = batches.iter().map(|b| vec![false; b.num_rows()]).collect();
+    for (_, at, row) in ranked.into_iter().take(k) {
+        keep[at][row] = true;
+    }
+    batches
+        .iter()
+        .zip(keep)
+        .map(|(batch, keep)| {
+            let keep = arrow_array::BooleanArray::from(keep);
+            Ok(arrow::compute::filter_record_batch(batch, &keep)?)
+        })
+        .collect()
 }
 
 /// `docs` as the input stream of Lance's flat pass.
@@ -751,6 +793,39 @@ async fn flat_bm25(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two parts of a search are cut together: the best `k` rows of both,
+    /// however they are spread, and everything when there are no more than `k`.
+    #[test]
+    fn the_best_rows_are_taken_across_batches() {
+        let batch = |scores: &[f32]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                SCORE,
+                DataType::Float32,
+                true,
+            )]));
+            RecordBatch::try_new(schema, vec![Arc::new(Float32Array::from(scores.to_vec()))])
+                .unwrap()
+        };
+        let scores = |batches: Vec<RecordBatch>| -> Vec<Vec<f32>> {
+            batches
+                .iter()
+                .map(|b| {
+                    let scores = b.column(0).as_any().downcast_ref::<Float32Array>().unwrap();
+                    scores.values().to_vec()
+                })
+                .collect()
+        };
+        let parts = || vec![batch(&[9.0, 5.0, 4.0]), batch(&[8.0, 1.0, 7.0])];
+        assert_eq!(
+            scores(best_rows(parts(), 3).unwrap()),
+            [vec![9.0], vec![8.0, 7.0]]
+        );
+        assert_eq!(
+            scores(best_rows(parts(), 6).unwrap()),
+            [vec![9.0, 5.0, 4.0], vec![8.0, 1.0, 7.0]]
+        );
+    }
 
     #[tokio::test]
     async fn schemaless_bm25_checks_budget_during_statistics() {

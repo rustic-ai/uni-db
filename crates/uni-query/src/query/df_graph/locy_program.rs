@@ -31,7 +31,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use parking_lot::RwLock;
@@ -42,13 +42,11 @@ use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::Expr;
-use uni_locy::{
-    ClassifierRegistry, CommandResult, FactRow, ModelInvocationCache, RuntimeWarning, SemiringKind,
-};
+use uni_locy::{ClassifierRegistry, CommandResult, FactRow, RuntimeWarning, SemiringKind};
 use uni_plugin::PluginRegistry;
+use uni_plugin::metered::OperatorMeter;
 use uni_store::storage::manager::StorageManager;
 
 // ---------------------------------------------------------------------------
@@ -164,7 +162,7 @@ pub struct LocyProgramExec {
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -183,9 +181,6 @@ pub struct LocyProgramExec {
     /// keyed by model name. Held by `Arc` so executor clones share the
     /// same map.
     classifier_registry: Arc<ClassifierRegistry>,
-    /// Phase B follow-up: optional memoization cache for classifier
-    /// outputs. `None` → no caching.
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     /// Phase C B1-B3 follow-up: per-query side-channel store for
     /// (raw, calibrated, confidence_band) records. Threaded to
     /// `FixpointExec` so EXPLAIN can read from it.
@@ -286,7 +281,7 @@ impl LocyProgramExec {
         reason = "execution plan node requires full graph and session context"
     )]
     #[deprecated(
-        note = "use `new_with_semiring_classifiers_and_cache` (or the lighter \
+        note = "use `new_with_semiring_classifiers_and_provenance` (or the lighter \
                 `new_with_semiring_and_classifiers` / `new_with_semiring`) — \
                 this legacy ctor defaults the semiring to AddMultProb and \
                 ships no classifier registry. To be removed after C0 Stage 2."
@@ -300,7 +295,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -353,7 +348,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -406,7 +401,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -420,7 +415,7 @@ impl LocyProgramExec {
         semiring_kind: SemiringKind,
         classifier_registry: Arc<ClassifierRegistry>,
     ) -> Self {
-        Self::new_with_semiring_classifiers_and_cache(
+        Self::new_with_semiring_classifiers_and_provenance(
             strata,
             commands,
             derived_scan_registry,
@@ -443,19 +438,17 @@ impl LocyProgramExec {
             semiring_kind,
             classifier_registry,
             None,
-            None,
         )
     }
 
-    /// Phase B follow-up: full constructor accepting the optional
-    /// memoization cache. Existing callers default to `None` (no
-    /// cache); `impl_locy.rs` threads `LocyConfig.classifier_cache`
-    /// here.
+    /// Full constructor: also takes the neural provenance store that model
+    /// invocations fill and EXPLAIN reads (`impl_locy.rs` always threads
+    /// one).
     #[expect(
         clippy::too_many_arguments,
         reason = "execution plan node requires full graph and session context"
     )]
-    pub fn new_with_semiring_classifiers_and_cache(
+    pub fn new_with_semiring_classifiers_and_provenance(
         strata: Vec<LocyStratum>,
         commands: Vec<LocyCommand>,
         derived_scan_registry: Arc<DerivedScanRegistry>,
@@ -464,7 +457,7 @@ impl LocyProgramExec {
         session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
         storage: Arc<StorageManager>,
         schema_info: Arc<UniSchema>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         output_schema: SchemaRef,
         max_iterations: usize,
         timeout: Duration,
@@ -477,7 +470,6 @@ impl LocyProgramExec {
         top_k_proofs: usize,
         semiring_kind: SemiringKind,
         classifier_registry: Arc<ClassifierRegistry>,
-        classifier_cache: Option<Arc<ModelInvocationCache>>,
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     ) -> Self {
         let properties = compute_plan_properties(Arc::clone(&output_schema));
@@ -504,7 +496,6 @@ impl LocyProgramExec {
             max_bdd_variables,
             semiring_kind,
             classifier_registry,
-            classifier_cache,
             classifier_provenance_store,
             derived_store_slot: Arc::new(StdRwLock::new(None)),
             approximate_slot: Arc::new(StdRwLock::new(HashMap::new())),
@@ -683,7 +674,7 @@ impl ExecutionPlan for LocyProgramExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
 
         let strata = self.strata.clone();
         let registry = Arc::clone(&self.derived_scan_registry);
@@ -715,7 +706,6 @@ impl ExecutionPlan for LocyProgramExec {
         let incomplete_slot = Arc::clone(&self.incomplete_slot);
         let semiring_kind = self.semiring_kind;
         let classifier_registry = Arc::clone(&self.classifier_registry);
-        let classifier_cache = self.classifier_cache.as_ref().map(Arc::clone);
         let classifier_provenance_store = self.classifier_provenance_store.as_ref().map(Arc::clone);
         let profile_enabled = self
             .profile_enabled
@@ -758,7 +748,6 @@ impl ExecutionPlan for LocyProgramExec {
                 incomplete_slot,
                 semiring_kind,
                 classifier_registry,
-                classifier_cache,
                 classifier_provenance_store,
                 profile_enabled,
                 profile_slot,
@@ -768,11 +757,10 @@ impl ExecutionPlan for LocyProgramExec {
             .await
         };
 
-        Ok(Box::pin(ProgramStream {
+        Ok(meter.output(Box::pin(ProgramStream {
             state: ProgramStreamState::Running(Box::pin(fut)),
             schema: Arc::clone(&self.output_schema),
-            metrics,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -793,7 +781,6 @@ enum ProgramStreamState {
 struct ProgramStream {
     state: ProgramStreamState,
     schema: SchemaRef,
-    metrics: BaselineMetrics,
 }
 
 impl Stream for ProgramStream {
@@ -801,8 +788,6 @@ impl Stream for ProgramStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let metrics = this.metrics.clone();
-        let _timer = metrics.elapsed_compute().timer();
         loop {
             match &mut this.state {
                 ProgramStreamState::Running(fut) => match fut.as_mut().poll(cx) {
@@ -826,7 +811,6 @@ impl Stream for ProgramStream {
                     }
                     let batch = batches[*idx].clone();
                     *idx += 1;
-                    this.metrics.record_output(batch.num_rows());
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 ProgramStreamState::Done => return Poll::Ready(None),
@@ -849,15 +833,21 @@ impl RecordBatchStream for ProgramStream {
 async fn execute_cypher_inline(
     query: &uni_cypher::ast::Query,
     schema_info: &Arc<UniSchema>,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: &Arc<StorageManager>,
 ) -> DFResult<Vec<FactRow>> {
-    let planner = crate::query::planner::QueryPlanner::new(Arc::clone(schema_info));
-    let logical_plan = planner.plan(query.clone()).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Cypher plan error: {e}"))
-    })?;
+    // The statement's environment, with the program's parameters bound so a
+    // passthrough's `LIMIT $k` folds as the same query run directly would.
+    let planner = graph_ctx
+        .planner_env()
+        .with_schema(Arc::clone(schema_info))
+        .with_params(crate::query::planner::ParamBinding::bound(params.clone()))
+        .planner();
+    let logical_plan = planner
+        .plan(query.clone())
+        .map_err(|e| crate::typed_error::df_error_with(format!("Cypher plan error: {e}"), e))?;
     let batches = execute_subplan(
         &logical_plan,
         params,
@@ -869,7 +859,8 @@ async fn execute_cypher_inline(
         None, // Locy paths are read-only (queries + fact extraction)
     )
     .await?;
-    Ok(super::locy_eval::record_batches_to_locy_rows(&batches))
+    super::locy_eval::record_batches_to_locy_rows(&batches)
+        .map_err(|e| crate::typed_error::df_error_with(e.to_string(), e))
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +902,7 @@ async fn run_program(
     session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
     storage: Arc<StorageManager>,
     schema_info: Arc<UniSchema>,
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
     output_schema: SchemaRef,
     max_iterations: usize,
     timeout: Duration,
@@ -933,7 +924,6 @@ async fn run_program(
     incomplete_slot: Arc<StdRwLock<Option<uni_common::LocyIncomplete>>>,
     semiring_kind: SemiringKind,
     classifier_registry: Arc<ClassifierRegistry>,
-    classifier_cache: Option<Arc<ModelInvocationCache>>,
     classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     profile_enabled: bool,
     profile_slot: Arc<StdRwLock<Option<LocyExecProfile>>>,
@@ -1025,10 +1015,11 @@ async fn run_program(
                 &registry,
                 &plugin_registry,
                 deterministic_best_by,
+                stratum.is_recursive,
             )?;
             let fixpoint_schema = build_fixpoint_output_schema(&stratum.rules);
 
-            let mut exec = FixpointExec::new_with_semiring_classifiers_and_cache(
+            let mut exec = FixpointExec::new_with_provenance_store(
                 fixpoint_rules,
                 max_iterations,
                 remaining_timeout,
@@ -1051,8 +1042,6 @@ async fn run_program(
                 top_k_proofs,
                 Arc::clone(&timeout_flag),
                 semiring_kind,
-                Arc::clone(&classifier_registry),
-                classifier_cache.as_ref().map(Arc::clone),
                 classifier_provenance_store.as_ref().map(Arc::clone),
             );
 
@@ -1118,6 +1107,7 @@ async fn run_program(
                 &registry,
                 &plugin_registry,
                 deterministic_best_by,
+                stratum.is_recursive,
             )?;
             let task_ctx = session_ctx.read().task_ctx();
 
@@ -1240,8 +1230,6 @@ async fn run_program(
                             &warnings_slot,
                             top_k_proofs,
                             super::locy_fixpoint::ClassifierRefs {
-                                registry: &classifier_registry,
-                                cache: classifier_cache.as_ref(),
                                 provenance_store: classifier_provenance_store.as_ref(),
                             },
                         )
@@ -1536,6 +1524,11 @@ async fn run_program(
             break;
         }
         match cmd {
+            // `EXPLAIN` and `SHOW` have no operator tree to run here; the
+            // orchestrator runs them as statements of their own.
+            LocyCommand::Cypher {
+                query: uni_cypher::ast::Query::Explain(_) | uni_cypher::ast::Query::Schema(_),
+            } => {}
             LocyCommand::Cypher { query } => {
                 let rows = execute_cypher_inline(
                     query,
@@ -1578,15 +1571,22 @@ async fn run_program(
                 let rule_facts: Vec<uni_locy::FactRow> = derived_store
                     .get(&validate.rule_name)
                     .map(|batches| super::locy_eval::record_batches_to_locy_rows(batches))
+                    .transpose()
+                    .map_err(|e| crate::typed_error::df_error_with(e.to_string(), e))?
+                    .unwrap_or_default();
+                let ids = derived_store
+                    .get(&validate.rule_name)
+                    .map(|batches| super::locy_validate::id_columns(batches))
                     .unwrap_or_default();
                 let result = super::locy_validate::run_validate(
                     validate,
                     &rule_key_cols,
+                    &ids,
                     &rule_facts,
                     target_rows,
                 )
                 .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!("VALIDATE error: {e}"))
+                    crate::typed_error::df_error_with(format!("VALIDATE error: {e}"), e)
                 })?;
                 inline_results.push((cmd_idx, CommandResult::Validate(result)));
             }
@@ -1641,7 +1641,7 @@ async fn run_program(
                 )
                 .await
                 .map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!("CALIBRATE error: {e}"))
+                    crate::typed_error::df_error_with(format!("CALIBRATE error: {e}"), e)
                 })?;
                 inline_results.push((cmd_idx, CommandResult::Calibrate(result)));
             }
@@ -1747,6 +1747,7 @@ fn convert_to_fixpoint_plans(
     registry: &DerivedScanRegistry,
     plugin_registry: &PluginRegistry,
     deterministic_best_by: bool,
+    recursive: bool,
 ) -> DFResult<Vec<FixpointRulePlan>> {
     // `rules` is one stratum's rule set, so membership here means
     // "same stratum" — the recursion-detection set for `non_linear`.
@@ -1815,9 +1816,9 @@ fn convert_to_fixpoint_plans(
             // Derivation-discriminator columns for a recursive FOLD / ALONG rule
             // (issue #159), appended in the same order the planner projects them.
             //
-            // This schema is what `FixpointState::new` consumes to build both
-            // `RowDedupState` and `all_column_indices`, so appending here is what
-            // actually puts the discriminators into the dedup key.
+            // This schema is what `FixpointState::new` starts from, and every
+            // column of a rule's rows is part of a fact's identity, so
+            // appending here is what puts the discriminators into it.
             //
             // Widening it is also what keeps provenance correct rather than
             // merely safe: `record_provenance`, `detect_shared_lineage`,
@@ -1859,6 +1860,7 @@ fn convert_to_fixpoint_plans(
 
             Ok(FixpointRulePlan {
                 name: rule.name.clone(),
+                recursive,
                 clauses,
                 yield_schema: Arc::new(yield_schema),
                 key_column_indices,

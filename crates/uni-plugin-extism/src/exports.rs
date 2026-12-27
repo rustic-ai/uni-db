@@ -17,7 +17,10 @@
 //! exercised end-to-end by the M6a.1.7 example plugin.
 
 use serde::{Deserialize, Serialize};
+use uni_common::UniError;
+use uni_plugin::limits::GuestCall;
 
+use crate::adapter_common::call_export;
 use crate::error::ExtismError;
 use crate::loader::ExtismPluginManifest;
 
@@ -91,6 +94,10 @@ pub enum RegistrationEntry {
         /// Mode — `"read"`, `"write"`, `"schema"`, or `"dbms"`. Default `"read"`.
         #[serde(default = "default_proc_mode")]
         mode: String,
+        /// Null handling: `"user_handled"` (the default) runs a call with a
+        /// null argument, `"propagate"` answers it with no rows.
+        #[serde(default = "default_proc_null_handling")]
+        null_handling: String,
     },
     /// A GraphCompute algorithm. Its guest export drives the coarse kernels via
     /// the `uni_graph_call` host fn and emits its per-vertex result (proposal
@@ -102,8 +109,13 @@ pub enum RegistrationEntry {
         args: Vec<WireArgType>,
         /// Yielded columns as `"name:type"` strings (e.g. `"score:float"`), so
         /// the emitted column and the special `nodeId` column bind by name.
+        /// All `string`: the algorithm returns one row of them instead.
         yields: Vec<String>,
     },
+}
+
+fn default_proc_null_handling() -> String {
+    "user_handled".to_owned()
 }
 
 fn default_proc_mode() -> String {
@@ -165,11 +177,13 @@ pub fn parse_registration_json(bytes: &[u8]) -> Result<RegistrationManifest, Ext
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export doesn't exist or the
 ///   underlying Extism call fails.
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
 /// - [`ExtismError::ManifestInvalid`] if the returned JSON is malformed.
 pub fn read_manifest_export(
     plugin: &mut extism::Plugin,
+    guest: &GuestCall,
 ) -> Result<ExtismPluginManifest, ExtismError> {
-    let bytes = read_required_export(plugin, "manifest")?;
+    let bytes = read_required_export(plugin, guest, "manifest")?;
     parse_manifest_json(&bytes)
 }
 
@@ -182,16 +196,21 @@ pub fn read_manifest_export(
 /// # Errors
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export is absent or the call fails.
-fn read_required_export(plugin: &mut extism::Plugin, export: &str) -> Result<Vec<u8>, ExtismError> {
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
+fn read_required_export(
+    plugin: &mut extism::Plugin,
+    guest: &GuestCall,
+    export: &str,
+) -> Result<Vec<u8>, ExtismError> {
     if !plugin.function_exists(export) {
         return Err(ExtismError::InvalidPlugin(format!(
             "plugin does not export required `{export}` function"
         )));
     }
-    plugin
-        .call::<&str, &[u8]>(export, "")
-        .map(<[u8]>::to_vec)
-        .map_err(|e| ExtismError::InvalidPlugin(format!("call {export}: {e}")))
+    call_export(plugin, guest, export, &[]).map_err(|e| match UniError::recover(&e) {
+        Some(limit) => ExtismError::Limits(limit),
+        None => ExtismError::InvalidPlugin(format!("call {export}: {e}")),
+    })
 }
 
 /// Call a live plugin's `register` export and parse the response.
@@ -205,11 +224,13 @@ fn read_required_export(plugin: &mut extism::Plugin, export: &str) -> Result<Vec
 ///
 /// - [`ExtismError::InvalidPlugin`] if the export doesn't exist or the
 ///   underlying Extism call fails.
+/// - [`ExtismError::Limits`] if the call goes over a limit of `guest`.
 /// - [`ExtismError::OutputDecode`] if the returned JSON is malformed.
 pub fn read_register_export(
     plugin: &mut extism::Plugin,
+    guest: &GuestCall,
 ) -> Result<RegistrationManifest, ExtismError> {
-    let bytes = read_required_export(plugin, "register")?;
+    let bytes = read_required_export(plugin, guest, "register")?;
     parse_registration_json(&bytes)
 }
 
@@ -243,8 +264,8 @@ mod tests {
         assert_eq!(m.timeout_ms, Some(500));
         assert!(m.declared_capability_set().contains_variant(
             &uni_plugin::Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: uni_plugin::AllowList::nothing(),
+                write: uni_plugin::AllowList::nothing(),
             }
         ));
     }
@@ -350,7 +371,9 @@ mod tests {
                 args,
                 yields,
                 mode,
+                null_handling,
             } => {
+                assert_eq!(null_handling, "user_handled");
                 assert_eq!(qname, "myorg.scan");
                 assert_eq!(args.len(), 1);
                 assert_eq!(yields.len(), 2);

@@ -53,6 +53,20 @@ pub fn default_monotonicity_oracle(name: &str) -> Option<bool> {
 /// recognise, which rejects `REQUIRE`.
 pub type DirectionOracle<'a> = &'a (dyn Fn(&str) -> FoldDirection + 'a);
 
+/// Decides whether a Cypher function call names a plugin aggregate.
+///
+/// Built-in aggregates (`count`, `sum`, ...) are recognised without it
+/// ([`uni_cypher::ast::is_builtin_aggregate_name`]); a host resolves the name
+/// in the plugin registries the program runs with.
+pub type AggregateOracle<'a> = &'a (dyn Fn(&str) -> bool + 'a);
+
+/// Default aggregate oracle for callers without a `PluginRegistry`: no plugin
+/// aggregate exists, so it answers `false` for every name.
+#[must_use]
+pub fn default_aggregate_oracle(_name: &str) -> bool {
+    false
+}
+
 /// Default direction oracle for callers without a `PluginRegistry`.
 ///
 /// Covers exactly the names [`default_monotonicity_oracle`] accepts, since a
@@ -108,7 +122,8 @@ fn is_declared_lattice_fold(name: &str) -> bool {
 /// `is_monotonic` resolves aggregate function names to a tri-state
 /// monotonicity verdict used for the recursive-stratum check (see
 /// [`MonotonicityOracle`]); `direction_of` resolves them to the direction a
-/// recursive `REQUIRE` bound is checked against (see [`DirectionOracle`]).
+/// recursive `REQUIRE` bound is checked against (see [`DirectionOracle`]);
+/// `is_aggregate` names the plugin aggregates (see [`AggregateOracle`]).
 pub fn check(
     rule_groups: &HashMap<String, Vec<&RuleDefinition>>,
     strat: &StratificationResult,
@@ -116,6 +131,7 @@ pub fn check(
     module_ctx: &super::modules::ModuleContext,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<(HashMap<String, CompiledRule>, Vec<CompilerWarning>), LocyCompileError> {
     let mut compiled_rules = HashMap::new();
     let mut warnings = Vec::new();
@@ -271,7 +287,7 @@ pub fn check(
                 });
             }
             check_fold_yield_is_grouped(rule_name, def)?;
-            check_no_aggregate_outside_fold(rule_name, def)?;
+            check_no_aggregate_outside_fold(rule_name, def, is_aggregate)?;
 
             // Phase B Slice 3 + A4 follow-up: extract model invocations
             // from YIELD items, ALONG bindings, and FOLD aggregate
@@ -578,7 +594,7 @@ fn fold_signature(def: &RuleDefinition) -> Vec<(String, String, bool, bool)> {
                 *distinct,
                 !args.is_empty(),
             ),
-            other => (fold.name.clone(), other.to_string_repr(), false, false),
+            other => (fold.name.clone(), other.identity(), false, false),
         })
         .collect();
     signature.sort();
@@ -1331,24 +1347,28 @@ fn check_fold_yield_is_grouped(
 fn check_no_aggregate_outside_fold(
     rule_name: &str,
     def: &RuleDefinition,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<(), LocyCompileError> {
     // `Expr::is_aggregate` stops at a non-aggregate call, so `abs(count(e))`
     // is looked into here.
-    fn contains_aggregate(expr: &Expr) -> bool {
-        let mut found = expr.is_aggregate();
-        expr.for_each_child(&mut |child| found = found || contains_aggregate(child));
+    fn contains_aggregate(expr: &Expr, is_aggregate: AggregateOracle<'_>) -> bool {
+        let mut found = expr.is_aggregate(is_aggregate);
+        expr.for_each_child(&mut |child| found = found || contains_aggregate(child, is_aggregate));
         found
     }
-    fn locy_expr_is_aggregate(expr: &LocyExpr) -> bool {
-        match expr {
-            LocyExpr::PrevRef(_) => false,
-            LocyExpr::Cypher(e) => contains_aggregate(e),
-            LocyExpr::BinaryOp { left, right, .. } => {
-                locy_expr_is_aggregate(left) || locy_expr_is_aggregate(right)
+    let locy_expr_is_aggregate = |expr: &LocyExpr| -> bool {
+        fn walk(expr: &LocyExpr, is_aggregate: AggregateOracle<'_>) -> bool {
+            match expr {
+                LocyExpr::PrevRef(_) => false,
+                LocyExpr::Cypher(e) => contains_aggregate(e, is_aggregate),
+                LocyExpr::BinaryOp { left, right, .. } => {
+                    walk(left, is_aggregate) || walk(right, is_aggregate)
+                }
+                LocyExpr::UnaryOp(_, inner) => walk(inner, is_aggregate),
             }
-            LocyExpr::UnaryOp(_, inner) => locy_expr_is_aggregate(inner),
         }
-    }
+        walk(expr, is_aggregate)
+    };
     let refuse = |position: String| LocyCompileError::AggregateOutsideFold {
         rule: rule_name.to_string(),
         position,
@@ -1359,7 +1379,7 @@ fn check_no_aggregate_outside_fold(
             .items
             .iter()
             .zip(names)
-            .find(|(item, _)| contains_aggregate(&item.expr))
+            .find(|(item, _)| contains_aggregate(&item.expr, is_aggregate))
         {
             return Err(refuse(format!("YIELD column '{column}'")));
         }
@@ -1452,8 +1472,10 @@ fn check_model_invocations(
                         "rule '{}' invokes neural model '{}' (PROB output) with no \
                          CALIBRATION; downstream MNOR/MPROD/complement compound any \
                          miscalibration. Run `CALIBRATE {} ON MATCH ... TARGET ... \
-                         METHOD platt_scaling` to fit a transform, or acknowledge the \
-                         risk with `CALIBRATION none` in the model declaration",
+                         METHOD platt_scaling` to fit a transform, register the classifier \
+                         wrapped with the fitted calibrator and declare `CALIBRATION \
+                         platt_scaling`; or acknowledge the risk with `CALIBRATION none` \
+                         in the model declaration",
                         rule_name, model.name, model.name
                     ),
                     rule_name: rule_name.to_string(),
@@ -1713,37 +1735,24 @@ fn check_shared_neural_inputs(
     }
 }
 
+/// Calls `f` on every function call in the clause's own scope.
+///
+/// The positions [`InvocationLifter::lift_expr`] rewrites, so a model call that
+/// is lifted is a model call that was checked.
 fn walk_function_calls<F>(expr: &Expr, f: &mut F) -> Result<(), LocyCompileError>
 where
     F: FnMut(&str, usize) -> Result<(), LocyCompileError>,
 {
-    match expr {
-        Expr::FunctionCall { name, args, .. } => {
-            f(name, args.len())?;
-            for a in args {
-                walk_function_calls(a, f)?;
-            }
-            Ok(())
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            walk_function_calls(left, f)?;
-            walk_function_calls(right, f)
-        }
-        Expr::UnaryOp { expr: inner, .. } => walk_function_calls(inner, f),
-        Expr::List(items) => {
-            for i in items {
-                walk_function_calls(i, f)?;
-            }
-            Ok(())
-        }
-        Expr::Map(entries) => {
-            for (_, v) in entries {
-                walk_function_calls(v, f)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+    if let Expr::FunctionCall { name, args, .. } = expr {
+        f(name, args.len())?;
     }
+    let mut result = Ok(());
+    expr.for_each_child_in_scope(&mut |child| {
+        if result.is_ok() {
+            result = walk_function_calls(child, f);
+        }
+    });
+    result
 }
 
 // ─── Slice 3: model invocation extraction + YIELD rewriting ─────────────────
@@ -2070,50 +2079,24 @@ impl<'a> InvocationLifter<'a> {
                     original_feature_exprs,
                     path_context: model.path_context.clone(),
                     embedder_alias: model.embedder_alias.clone(),
+                    model_version: model.version.clone(),
                 });
                 let _ = (distinct, window_spec);
                 Ok(Expr::Variable(synthetic))
             }
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-                window_spec,
-            } => {
-                let new_args = args
-                    .iter()
-                    .map(|a| self.lift_expr(a))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Expr::FunctionCall {
-                    name: name.clone(),
-                    args: new_args,
-                    distinct: *distinct,
-                    window_spec: window_spec.clone(),
-                })
+            _ => {
+                let mut result = Ok(());
+                let lifted = expr.clone().map_children_in_scope(&mut |child| {
+                    if result.is_err() {
+                        return child;
+                    }
+                    self.lift_expr(&child).unwrap_or_else(|e| {
+                        result = Err(e);
+                        child
+                    })
+                });
+                result.map(|()| lifted)
             }
-            Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp {
-                left: Box::new(self.lift_expr(left)?),
-                op: *op,
-                right: Box::new(self.lift_expr(right)?),
-            }),
-            Expr::UnaryOp { op, expr: inner } => Ok(Expr::UnaryOp {
-                op: *op,
-                expr: Box::new(self.lift_expr(inner)?),
-            }),
-            Expr::List(items) => Ok(Expr::List(
-                items
-                    .iter()
-                    .map(|e| self.lift_expr(e))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )),
-            Expr::Map(entries) => Ok(Expr::Map(
-                entries
-                    .iter()
-                    .map(|(k, v)| self.lift_expr(v).map(|nv| (k.clone(), nv)))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )),
-            // Leaf or non-recursive shapes — no model call can hide.
-            _ => Ok(expr.clone()),
         }
     }
 

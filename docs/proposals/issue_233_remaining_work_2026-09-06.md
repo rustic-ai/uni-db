@@ -286,9 +286,9 @@ dependent). ~170 of 202 raw hits are ordinary correct Rust.
 | `extism/exports.rs:40/47`, `wasm/loader.rs:91/98` | `default_volatility() = "immutable"` — a registration omitting `volatility` lets DataFusion constant-fold a **nondeterministic guest function**. Verbatim the Rhai `determinism` defect fixed this session. Both loaders *reject* a bad value and *accept* an absent one. |
 | `extism/loader.rs:47` | `determinism` also parsed and never read; the Extism loader never synthesizes a `PluginManifest`, so host-level determinism / signature / hash policy never sees an Extism plugin. |
 | `wasm-rt/ipc.rs:64` | The FU-2 secret-handle membrane walks Struct / List / LargeList / FixedSizeList / Map. `Union` and `RunEndEncoded` also carry nested `Field`s and the guest controls the IPC schema, so a secret-handle column buried in a Union child crosses unrejected. There is a test for the Struct case and none for Union. |
-| `apoc-core/convert.rs:158` | `apoc.convert.toString([1,2,3])` returns **NULL** where Neo4j returns `"[1, 2, 3]"` — everything but Bool/Int/Float/Utf8 hits the catch-all. The highest-impact APOC finding: an everyday ported query turns real data into NULL. |
+| `apoc-core/convert.rs:158` | `apoc.convert.toString([1,2,3])` returns **NULL** where reference APOC returns `"[1, 2, 3]"` — everything but Bool/Int/Float/Utf8 hits the catch-all. The highest-impact APOC finding: an everyday ported query turns real data into NULL. |
 | `apoc-core/create.rs:149`, `text.rs:335` | `apoc.create.uuids(2_000_000)` silently returns 1,000,000 rows; `apoc.text.repeat` silently truncates. The caps are deliberate; the silence is the defect. |
-| `apoc-core/text.rs:345` | `indexOf` returns a UTF-8 **byte** offset where Neo4j returns a character index (`indexOf('cafés','s')` → 5 vs 4), and `text.length` counts scalar values, so the pair is not even self-consistent. |
+| `apoc-core/text.rs:345` | `indexOf` returns a UTF-8 **byte** offset where reference APOC returns a character index (`indexOf('cafés','s')` → 5 vs 4), and `text.length` counts scalar values, so the pair is not even self-consistent. |
 
 Two were explicitly **not** flagged despite matching the shape:
 `wasm/loader.rs:899` `let _ = store.set_fuel(..)` and `multi_version.rs:150`

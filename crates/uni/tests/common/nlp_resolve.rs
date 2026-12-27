@@ -1109,11 +1109,18 @@ async fn resolution_program_stage_times() -> Result<()> {
                         );
                         let mut slow: Vec<_> =
                             rule.iterations.iter().flat_map(|i| &i.operators).collect();
-                        slow.sort_by(|a, b| b.time_ms.total_cmp(&a.time_ms));
+                        slow.sort_by(|a, b| {
+                            b.time_ms
+                                .unwrap_or(0.0)
+                                .total_cmp(&a.time_ms.unwrap_or(0.0))
+                        });
                         for o in slow.iter().take(4) {
                             println!(
                                 "        {:>9} rows {:>10.1} ms  {}",
-                                o.actual_rows, o.time_ms, o.operator
+                                o.actual_rows
+                                    .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                                o.time_ms.unwrap_or(f64::NAN),
+                                o.operator
                             );
                         }
                     }

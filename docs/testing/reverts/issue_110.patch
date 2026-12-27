@@ -1,16 +1,16 @@
 diff --git a/crates/uni-query/src/query/df_graph/mod.rs b/crates/uni-query/src/query/df_graph/mod.rs
-index b378fd073..a47e491d6 100644
+index 16ac3bb..1f473ab 100644
 --- a/crates/uni-query/src/query/df_graph/mod.rs
 +++ b/crates/uni-query/src/query/df_graph/mod.rs
-@@ -633,7 +633,10 @@ impl GraphExecutionContext {
-                 {
-                     self.storage.invalidate_adjacency_csr(etype_id, dir);
-                 }
--                if !am.has_csr(etype_id, dir) {
+@@ -861,7 +861,10 @@ impl GraphExecutionContext {
+                 // The query keeps a lease on every CSR it reads, so the cache
+                 // budget cannot evict one between this warm and the reads.
+                 let key = (etype_id, dir);
+-                if self.csr_leases.lock().contains_key(&key) && am.has_csr(etype_id, dir) {
 +                // REVERT #110 (validation only): gate on the dual-write overlay
 +                // instead of per-direction CSR presence, so a reverse traversal on a
 +                // written fork skips its warm.
-+                if !am.is_active_for(etype_id, dir) {
-                     self.storage
-                         .warm_adjacency_coalesced(etype_id, dir, version)
-                         .await?;
++                if am.is_active_for(etype_id, dir) {
+                     continue;
+                 }
+                 let lease = match am.lease(etype_id, dir) {

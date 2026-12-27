@@ -38,11 +38,15 @@ Feature: Phase C B1–B3 — NeuralProvenance in EXPLAIN
     And the command result 0 should be an Explain where child 0 has a neural call for "scorer" with confidence_band
 
   Scenario: EXPLAIN surfaces neural_calls on derivations
+    # The model declares CALIBRATION platt_scaling, so the classifier is
+    # served through a fitted Platt calibrator (slope 1, intercept
+    # logit(0.8)): EXPLAIN shows the raw 0.5 and the calibrated 0.8, and
+    # the declared VERSION.
     Given having executed:
       """
       CREATE (a:Customer {name: 'A'}), (b:Customer {name: 'B'})
       """
-    And a registered mock classifier "scorer" returning 0.5
+    And a registered Platt-calibrated mock classifier "scorer" returning 0.5 with slope 1.0 and intercept 1.3862943611198906
     When evaluating the following Locy program with neural_predicates_preview:
       """
       CREATE MODEL scorer AS
@@ -50,6 +54,7 @@ Feature: Phase C B1–B3 — NeuralProvenance in EXPLAIN
         OUTPUT PROB risk
         USING xervo('classify/scorer')
         CALIBRATION platt_scaling
+        VERSION '2.4.0'
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -60,6 +65,9 @@ Feature: Phase C B1–B3 — NeuralProvenance in EXPLAIN
     Then evaluation should succeed
     And the command result 0 should be an Explain where child 0 has a neural call for "scorer" with raw_probability approximately 0.5
     And the command result 0 should be an Explain where child 1 has a neural call for "scorer" with raw_probability approximately 0.5
+    And the command result 0 should be an Explain where child 0 has a neural call for "scorer" with calibrated_probability approximately 0.8
+    And the command result 0 should be an Explain where child 1 has a neural call for "scorer" with calibrated_probability approximately 0.8
+    And the command result 0 should be an Explain where child 0 has a neural call for "scorer" with model_version "2.4.0"
 
   Scenario: EXPLAIN surfaces ALONG-position neural_calls
     # Phase C B1-B3 follow-up: invocations inside ALONG

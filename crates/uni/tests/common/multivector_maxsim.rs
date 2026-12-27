@@ -179,7 +179,9 @@ async fn test_maxsim_via_hybrid_search() -> anyhow::Result<()> {
     let result = db
         .session()
         .query(
-            "CALL uni.search('Doc', {vector: 'embedding'}, 'unused', [1.0, 0.0], 3, null, \
+            // No fts arm, a given vector and a MaxSim reranker read no text:
+            // `query_text` is null (a text here would be refused as unread).
+            "CALL uni.search('Doc', {vector: 'embedding'}, null, [1.0, 0.0], 3, null, \
              {reranker: 'maxsim', reranker_property: 'tokens', maxsim_query: [[1.0, 0.0], [0.0, 1.0]]}) \
              YIELD node, rerank_score \
              RETURN node.title AS title, rerank_score",

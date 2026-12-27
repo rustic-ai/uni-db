@@ -63,17 +63,16 @@ pub fn verify_payload_hash(expected_hex: &str, payload: &[u8]) -> Result<(), Plu
 
 /// Verify payload bytes against a host-configured allowlist of Blake3 digests.
 ///
-/// An empty allowlist means "pinning disabled" and accepts everything. A
-/// non-empty one accepts only payloads whose digest it contains, which lets an
+/// Accepts only payloads whose digest the allowlist contains, which lets an
 /// operator restrict an instance to a known-good set of plugin binaries
-/// independent of anything the artifacts assert about themselves.
+/// independent of anything the artifacts assert about themselves. An empty
+/// allowlist accepts nothing; a host that does not pin does not call this.
 ///
 /// # Errors
 ///
-/// Returns [`PluginError::HashMismatch`] when the allowlist is non-empty and
-/// the payload's digest is absent from it. `expected` carries the
-/// lexicographically first configured pin so the operator sees a concrete
-/// value to diff against.
+/// Returns [`PluginError::HashMismatch`] when the payload's digest is absent
+/// from the allowlist. `expected` carries the lexicographically first
+/// configured pin so the operator sees a concrete value to diff against.
 pub fn verify_payload_in_allowlist<S>(
     allowlist: &std::collections::BTreeSet<S>,
     payload: &[u8],
@@ -81,9 +80,6 @@ pub fn verify_payload_in_allowlist<S>(
 where
     S: AsRef<str> + Ord,
 {
-    if allowlist.is_empty() {
-        return Ok(());
-    }
     let actual = blake3::hash(payload).to_hex().to_string();
     if allowlist
         .iter()
@@ -96,7 +92,7 @@ where
             .iter()
             .next()
             .map(|s| s.as_ref().to_string())
-            .unwrap_or_default(),
+            .unwrap_or_else(|| "(no artifact is pinned)".to_owned()),
         actual,
     })
 }
@@ -642,9 +638,9 @@ mod allowlist_tests {
     }
 
     #[test]
-    fn empty_allowlist_disables_pinning() {
+    fn empty_allowlist_accepts_nothing() {
         let empty: BTreeSet<String> = BTreeSet::new();
-        assert!(verify_payload_in_allowlist(&empty, b"anything").is_ok());
+        assert!(verify_payload_in_allowlist(&empty, b"anything").is_err());
     }
 
     #[test]

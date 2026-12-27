@@ -145,7 +145,9 @@ pub mod locy_issue_309_third_key_binding;
 // #313: exact-mode MNOR keeps distinct event identities apart.
 pub mod locy_issue_313_exact_event_identity;
 // Issue #314: classifier-backed relation consumed through IS.
+pub mod locy_command_trailing_clauses;
 pub mod locy_issue_314_classifier_relation_is;
+pub mod locy_neural_calibration_contract;
 // Issue #314 (class): a YIELD column carries its expression's type on every surface.
 pub mod locy_yield_expression_types;
 // Issue #315: shared-dependency diagnostics say whether exact inference resolved it.
@@ -153,3 +155,10 @@ pub mod locy_issue_315_dependency_diagnostics;
 // #307: a failed deferred derivation of left-out rules caches nothing and
 // is retried (failpoints).
 pub mod locy_lazy_derived_resilience;
+// Rows without a TARGET, and predictions that are no probability, in
+// CALIBRATE, VALIDATE and a rule's model call.
+pub mod locy_calibration_inputs;
+// `max_derived_bytes` under BEST BY, and a plugin aggregate, in recursion.
+pub mod locy_recursion_limits;
+// Equivalent values are one fact: `1` and `1.0`, on every path, in one spelling.
+pub mod locy_fact_identity;

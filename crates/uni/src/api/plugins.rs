@@ -10,18 +10,47 @@
 
 use std::sync::Arc;
 
-use uni_common::{Result, UniError};
+use uni_common::{PluginRefusal, Result, UniError};
 
 use crate::api::Uni;
 
 /// Map a [`uni_plugin::PluginError`] to a [`UniError`] for user-facing
-/// surfaces (`Uni::add_plugin`). The catch-all variant is
-/// [`UniError::InvalidArgument`] so we preserve the plugin id /
-/// capability detail via the `Display` impl.
+/// surfaces (`Uni::add_plugin` and the loaders).
+///
+/// Refusals with a [`PluginRefusal`] of their own (an unsupported surface, a
+/// manifest that disagrees with its registrations, an unsupported ABI, an
+/// unmet dependency) become [`UniError::PluginRefused`]; every other variant
+/// is [`UniError::InvalidArgument`], whose `Display` keeps the plugin id and
+/// capability detail.
 pub(crate) fn plugin_err_to_uni(e: uni_plugin::PluginError) -> UniError {
-    UniError::InvalidArgument {
-        arg: "plugin".to_string(),
+    use uni_plugin::PluginError as E;
+    let refused = |plugin: &str, reason, e: &E| UniError::PluginRefused {
+        plugin: plugin.to_owned(),
+        reason,
         message: e.to_string(),
+    };
+    match &e {
+        E::SurfaceUnsupported { plugin, .. } => {
+            refused(plugin, PluginRefusal::SurfaceUnsupported, &e)
+        }
+        E::ManifestMismatch { plugin, .. } => refused(plugin, PluginRefusal::ManifestMismatch, &e),
+        E::AbiUnsupported { plugin, .. } => refused(plugin, PluginRefusal::AbiUnsupported, &e),
+        E::DependencyMissing { dependent, .. } => {
+            refused(dependent, PluginRefusal::DependencyMissing, &e)
+        }
+        _ => UniError::InvalidArgument {
+            arg: "plugin".to_string(),
+            message: e.to_string(),
+        },
+    }
+}
+
+/// A [`UniError::PluginRefused`].
+fn refused(plugin: &uni_plugin::PluginId, reason: PluginRefusal, message: String) -> UniError {
+    UniError::PluginRefused {
+        plugin: plugin.to_string(),
+        reason,
+        message,
     }
 }
 
@@ -51,6 +80,7 @@ pub(crate) fn py_plugin_err_to_uni(
             arg: arg.to_owned(),
             message: format!("python plugin arrow conversion: {m}"),
         },
+        uni_plugin_pyo3::PyPluginError::Limits(e) => e,
         other => UniError::Internal(anyhow::anyhow!(other.to_string())),
     }
 }
@@ -59,72 +89,113 @@ pub(crate) fn py_plugin_err_to_uni(
 ///
 /// Every loader (`load_wasm_extism` / `load_wasm_component` /
 /// `load_rhai_plugin` / `load_python_plugin`, plus the session-scoped
-/// Python add/finalize paths) follows the same three-step dance:
-/// construct a [`uni_plugin::PluginRegistrar`] under a placeholder plugin
-/// id (the loader rewrites the real id from the manifest into the returned
-/// `LoadOutcome`), run the loader's `load*` call, then atomically commit
-/// the staged registrations into `registry`.
+/// Python add/finalize paths) follows the same dance: construct a
+/// [`uni_plugin::PluginRegistrar`] under a placeholder plugin id (the loader
+/// rewrites the real id from the manifest), run the loader's `load*` call,
+/// let `before_commit` refuse the load by its real id, then atomically
+/// commit the staged registrations into `registry`.
 ///
 /// `f` performs the loader-specific `load*` call and maps the loader's
 /// error enum to a [`UniError`] — that mapping stays at the call site so
 /// each loader preserves its exact error-variant handling. This helper
 /// only owns the placeholder/registrar construction and the final commit.
+/// Returns the loader's outcome and the id the registrations committed
+/// under.
 pub(crate) fn with_loading_registrar<T>(
     registry: &Arc<uni_plugin::PluginRegistry>,
+    custom: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
     placeholder: &str,
     caps: &uni_plugin::CapabilitySet,
     f: impl FnOnce(&mut uni_plugin::PluginRegistrar) -> Result<T>,
-) -> Result<T> {
+    before_commit: impl FnOnce(&uni_plugin::PluginId) -> Result<()>,
+) -> Result<(T, uni_plugin::PluginId)> {
     use uni_plugin::{PluginId, PluginRegistrar};
     let mut r = PluginRegistrar::new(PluginId::new(placeholder), caps, registry);
     let outcome = f(&mut r)?;
-    // Snapshot the aggregate qnames staged by the loader *before* the commit
-    // consumes the registrar, so we can publish their Cypher routing hints
-    // once the commit succeeds.
-    let staged_aggregates: Vec<String> = r
-        .staged_aggregate_qnames()
-        .iter()
-        .map(|q| format!("{}.{}", q.namespace(), q.local()))
-        .collect();
+    let plugin_id = r.plugin_id().clone();
+    before_commit(&plugin_id)?;
+    let triggers = r.staged_triggers().to_vec();
     r.commit_to_registry().map_err(plugin_err_to_uni)?;
-    // Publish each committed aggregate to the Cypher planner's plugin-aggregate
-    // hint set so `RETURN ns.myAgg(x)` (and `GROUP BY`) routes through aggregate
-    // translation instead of scalar-UDF resolution. This is the single point
-    // every dynamic loader (rhai / pyo3 / wasm / extism) passes through, so all
-    // of them are covered without each depending on `uni-cypher`. Mirrors the
-    // declared-aggregate path in `uni-plugin-custom` (`declareAggregate`).
-    // Idempotent: the hint set is a deduplicating set.
-    for dotted in staged_aggregates {
-        uni_cypher::register_plugin_aggregate(dotted);
+    if let Err(e) = check_committed_triggers(&plugin_id, &triggers, registry, custom) {
+        registry.remove_plugin(&plugin_id);
+        return Err(e);
     }
-    Ok(outcome)
+    Ok((outcome, plugin_id))
 }
 
-/// The mode the procedure `name` is registered with in `registry`, or `None`
-/// when it is not registered there.
+/// Compile the predicate of every trigger in `triggers` (those a registrar
+/// staged for `plugin`, now committed) against `registry` and the
+/// `db.functions()` registry `custom`, as the commit path's trigger router
+/// will.
 ///
-/// Resolved as dispatch resolves it (`ProcedureRegistry::resolve_user_procedure`):
-/// every namespace split ([`uni_plugin::QName::candidate_splits`]), then the
-/// name without its `uni.` prefix under each built-in plugin's namespace.
-/// The built-in plugins register first-dot names (`uni` + `nlp.extract`) or
-/// names reached only through that prefix (`custom` + `plugin.declareTrigger`,
-/// called as `uni.plugin.declareTrigger`), and a last-dot `QName::parse`
-/// finds none of them. The read-only gate and the authorization verbs used
-/// `parse`, so they classified every such procedure as unregistered, and a
-/// read-only query ran the write ones.
-pub(crate) fn registered_procedure_mode(
+/// Every install path (the dynamic loaders and native `add_plugin` /
+/// `reload`) calls this right after its commit and takes the plugin back out
+/// when it fails, so a trigger whose predicate does not compile (a syntax
+/// error, a reference outside the event row, a call to a function nothing
+/// registers) refuses the install with `PluginRefused`
+/// ([`PluginRefusal::TriggerPredicate`]) instead of failing every later commit
+/// with `TriggerRejected`, or, for an unknown function, failing only when an
+/// event reaches it. It runs after the commit so a predicate may call a scalar
+/// function the same plugin registers.
+fn check_committed_triggers(
+    plugin: &uni_plugin::PluginId,
+    triggers: &[Arc<dyn uni_plugin::traits::trigger::TriggerPlugin>],
     registry: &uni_plugin::PluginRegistry,
+    custom: &std::sync::RwLock<uni_query::CustomFunctionRegistry>,
+) -> Result<()> {
+    if triggers
+        .iter()
+        .all(|t| t.subscription().predicate_source.is_none())
+    {
+        return Ok(());
+    }
+    let custom = custom.read().map_err(|_| {
+        UniError::Internal(anyhow::anyhow!("custom function registry lock poisoned"))
+    })?;
+    for trigger in triggers {
+        let subscription = trigger.subscription();
+        let Some(source) = subscription.predicate_source.as_deref() else {
+            continue;
+        };
+        uni_plugin_host::triggers::check_predicate(source, registry, &custom).map_err(
+            |reason| {
+                let trigger = subscription.docs.lines().next().unwrap_or_default();
+                UniError::PluginRefused {
+                    plugin: plugin.to_string(),
+                    reason: PluginRefusal::TriggerPredicate,
+                    message: format!(
+                        "plugin `{plugin}` was not installed: its trigger `{trigger}` has a \
+                     predicate_source `{source}` that does not compile: {reason}. Fix the \
+                     predicate, or register the function it calls first"
+                    ),
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `name` resolves, for a statement run with `plugins`, to a
+/// procedure whose mode is not `Read` ([`uni_query::PluginContext::procedure_mode`]).
+pub(crate) fn procedure_is_write(plugins: &uni_query::PluginContext, name: &str) -> bool {
+    use uni_plugin::traits::procedure::ProcedureMode;
+    plugins
+        .procedure_mode(name)
+        .is_some_and(|mode| !matches!(mode, ProcedureMode::Read))
+}
+
+/// The side effects declared by the procedure `name` resolves to for a
+/// statement run with `plugins`: the session registry's entry first, then
+/// the instance registry's ([`uni_query::resolve_plugin`]), the procedure
+/// dispatch would run. `None` when neither holds it.
+pub(crate) fn procedure_side_effects(
+    plugins: &uni_query::PluginContext,
     name: &str,
-) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
-    let stripped = name.strip_prefix("uni.").unwrap_or(name);
-    uni_plugin::QName::candidate_splits(name)
-        .find_map(|q| registry.procedure(&q))
-        .or_else(|| {
-            ["uni", "builtin", "apoc-core", "custom"]
-                .iter()
-                .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
-        })
-        .map(|e| e.signature.mode)
+) -> Option<uni_plugin::SideEffects> {
+    uni_query::resolve_plugin(plugins.session.clone(), plugins.instance.clone(), |r| {
+        uni_query::user_procedure_in(r, name)
+    })
+    .map(|e| e.signature.side_effects)
 }
 
 /// Register the framework-wide built-in plugins into a fresh
@@ -136,32 +207,31 @@ pub(crate) fn registered_procedure_mode(
 /// - `ApocCorePlugin` is registered when the `apoc-core` cargo feature is
 ///   on (default). Library embedders who don't want APOC content disable
 ///   the feature.
+///
+/// The `Plugin`-typed built-ins go through the same stage → check manifest →
+/// init → commit order as `Uni::add_plugin`; they are returned so teardown
+/// pairs each `init` with a `shutdown`.
 pub(crate) fn register_builtin_plugins(
     registry: &Arc<uni_plugin::PluginRegistry>,
     data_path: Option<&std::path::Path>,
-) -> std::result::Result<Option<Arc<crate::persistence::LazyCypherSink>>, uni_plugin::PluginError> {
+    custom_functions: &Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
+) -> std::result::Result<BuiltinInstall, uni_plugin::PluginError> {
     use uni_plugin::{Plugin, PluginRegistrar};
 
+    let mut installed: Vec<Arc<dyn Plugin>> = Vec::new();
+
     // BuiltinPlugin — always.
-    {
-        let plugin = uni_plugin_builtin::BuiltinPlugin::new();
-        let manifest = plugin.manifest();
-        let caps = manifest.capabilities.clone();
-        let mut r = PluginRegistrar::new(manifest.id.clone(), &caps, registry);
-        plugin.register(&mut r)?;
-        r.commit_to_registry()?;
-    }
+    installed.push(install_builtin(
+        Arc::new(uni_plugin_builtin::BuiltinPlugin::new()),
+        registry,
+    )?);
 
     // ApocCorePlugin — feature-gated, default-on.
     #[cfg(feature = "apoc-core")]
-    {
-        let plugin = uni_plugin_apoc_core::ApocCorePlugin::new();
-        let manifest = plugin.manifest();
-        let caps = manifest.capabilities.clone();
-        let mut r = PluginRegistrar::new(manifest.id.clone(), &caps, registry);
-        plugin.register(&mut r)?;
-        r.commit_to_registry()?;
-    }
+    installed.push(install_builtin(
+        Arc::new(uni_plugin_apoc_core::ApocCorePlugin::new()),
+        registry,
+    )?);
 
     // Host-coupled built-in procedures (uni.schema.*, uni.vector.query,
     // uni.fts.query, uni.search, uni.algo.*). These live in `uni-query`
@@ -196,7 +266,7 @@ pub(crate) fn register_builtin_plugins(
         // must declare `HostQuery` in their manifest to earn the same.
         caps.insert(Capability::HostQuery {
             read_only: true,
-            scopes: Vec::new(),
+            scopes: uni_plugin::AllowList::everything(),
         });
         // GraphCompute (Phase 1): the first-party `uni.algo.gcpagerank`
         // provider drives the coarse kernel catalog, gated on
@@ -237,23 +307,87 @@ pub(crate) fn register_builtin_plugins(
             Arc::new(crate::synthetic_procedure::CypherProcedureSynthesizer::new());
         // WS-A — trigger synthesizer so `declareTrigger` installs a real
         // `TriggerPlugin` that fires on the commit path.
-        let trigger_synthesizer: Arc<dyn uni_plugin_custom::TriggerBodySynthesizer> =
-            Arc::new(crate::synthetic_trigger::CypherTriggerSynthesizer::new());
+        let trigger_synthesizer: Arc<dyn uni_plugin_custom::TriggerBodySynthesizer> = Arc::new(
+            crate::synthetic_trigger::CypherTriggerSynthesizer::new()
+                .with_custom_functions(Arc::clone(custom_functions)),
+        );
         let plugin = uni_plugin_custom::CustomPlugin::new(Arc::clone(registry), persistence)
             .map_err(|e| uni_plugin::PluginError::internal(format!("uni-plugin-custom: {e}")))?
             .with_procedure_synthesizer(synthesizer)
-            .with_trigger_synthesizer(trigger_synthesizer);
+            .with_trigger_synthesizer(trigger_synthesizer)
+            .with_authority(Arc::new(
+                uni_plugin_host::declaration_authority::PolicyAuthority::new(Arc::clone(
+                    custom_functions,
+                )),
+            ));
         plugin.reactivate_into_registry().map_err(|e| {
             uni_plugin::PluginError::internal(format!("uni-plugin-custom reactivate: {e}"))
         })?;
-        let manifest = plugin.manifest();
-        let caps = manifest.capabilities.clone();
-        let mut r = PluginRegistrar::new(manifest.id.clone(), &caps, registry);
-        plugin.register(&mut r)?;
-        r.commit_to_registry()?;
+        installed.push(install_builtin(Arc::new(plugin), registry)?);
     }
 
-    Ok(cypher_sink)
+    Ok(BuiltinInstall {
+        cypher_sink,
+        plugins: installed,
+    })
+}
+
+/// What [`register_builtin_plugins`] installed.
+pub(crate) struct BuiltinInstall {
+    /// The declared-plugin persistence sink, when the instance has a local
+    /// data directory.
+    pub(crate) cypher_sink: Option<Arc<crate::persistence::LazyCypherSink>>,
+    /// The `Plugin`-typed built-ins, in install order, for teardown.
+    pub(crate) plugins: Vec<Arc<dyn uni_plugin::Plugin>>,
+}
+
+/// Install one built-in: stage `register()`, check the manifest against the
+/// staged registrations, `init()`, commit.
+fn install_builtin(
+    plugin: Arc<dyn uni_plugin::Plugin>,
+    registry: &Arc<uni_plugin::PluginRegistry>,
+) -> std::result::Result<Arc<dyn uni_plugin::Plugin>, uni_plugin::PluginError> {
+    use uni_plugin::{PluginInitContext, PluginRegistrar};
+    let manifest = plugin.manifest();
+    let caps = manifest.capabilities.clone();
+    let mut r = PluginRegistrar::new(manifest.id.clone(), &caps, registry);
+    plugin.register(&mut r)?;
+    r.check_manifest(manifest)?;
+    let host_abi_major =
+        matched_abi_major(manifest).ok_or_else(|| uni_plugin::PluginError::AbiUnsupported {
+            plugin: manifest.id.to_string(),
+            required: manifest.abi.as_str().to_owned(),
+            supported: uni_plugin::HOST_ABI_MAJORS.to_vec(),
+        })?;
+    plugin.init(&PluginInitContext::new(&caps, &manifest.id, host_abi_major))?;
+    if let Err(e) = r.commit_to_registry() {
+        shutdown_contained(plugin.as_ref());
+        return Err(e);
+    }
+    Ok(plugin)
+}
+
+/// The host ABI major `manifest.abi` matches, or `None`.
+fn matched_abi_major(manifest: &uni_plugin::PluginManifest) -> Option<u64> {
+    uni_plugin::HOST_ABI_MAJORS
+        .iter()
+        .copied()
+        .find(|m| manifest.abi.matches(*m))
+}
+
+/// Run `plugin.shutdown()`, containing a panic so one plugin cannot stop
+/// the others from shutting down.
+pub(crate) fn shutdown_contained(plugin: &dyn uni_plugin::Plugin) {
+    let id = plugin.manifest().id.clone();
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plugin.shutdown()))
+    {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tracing::warn!(plugin_id = %id, panic = %what, "plugin shutdown() panicked");
+    }
 }
 
 /// A live plugin entry tracked by `UniInner.plugins`.
@@ -266,12 +400,20 @@ pub(crate) fn register_builtin_plugins(
 #[derive(Clone)]
 pub struct UniPluginEntry {
     /// The installed plugin object (Arc-shared so `shutdown()` can run
-    /// after the registry has dropped its references).
+    /// after the registry has dropped its references). For a plugin loaded
+    /// through a guest loader this is a placeholder carrying its manifest.
     pub plugin: Arc<dyn uni_plugin::Plugin>,
     /// Shared lifecycle handle the `EpochFencedReload` driver advances.
     pub lifecycle: Arc<uni_plugin::lifecycle::PluginLifecycle>,
     /// Monotonic generation counter; bumped per successful reload.
     pub generation: u64,
+    /// Install order across this database; teardown shuts plugins down in
+    /// descending order. A reload keeps the slot of the plugin it replaced.
+    pub install_seq: u64,
+    /// Whether the plugin came through a guest loader (Rhai, PyO3, WASM,
+    /// Extism) rather than `Uni::add_plugin`. A guest cannot be reloaded
+    /// with a native plugin object.
+    pub guest: bool,
 }
 
 impl std::fmt::Debug for UniPluginEntry {
@@ -280,18 +422,152 @@ impl std::fmt::Debug for UniPluginEntry {
             .field("plugin_id", &self.lifecycle.plugin())
             .field("state", &self.lifecycle.state())
             .field("generation", &self.generation)
+            .field("install_seq", &self.install_seq)
+            .field("guest", &self.guest)
             .finish()
     }
 }
 
-impl Uni {
-    /// Install a user plugin into this database's [`uni_plugin::PluginRegistry`].
+/// Plugin bookkeeping a primary database shares with its fork and snapshot
+/// views.
+#[derive(Default)]
+pub(crate) struct PluginAdmin {
+    /// Serializes install, reload, removal and teardown, so the duplicate-id
+    /// and dependency checks hold until the change they guard is in place.
+    lock: parking_lot::Mutex<()>,
+    /// Next `install_seq`.
+    next_seq: std::sync::atomic::AtomicU64,
+    /// The `Plugin`-typed built-ins, in install order: initialized at build,
+    /// shut down after every user plugin at teardown.
+    builtins: parking_lot::Mutex<Vec<Arc<dyn uni_plugin::Plugin>>>,
+}
+
+impl PluginAdmin {
+    /// Bookkeeping for a database whose built-ins `builtins` were installed.
+    pub(crate) fn new(builtins: Vec<Arc<dyn uni_plugin::Plugin>>) -> Self {
+        Self {
+            builtins: parking_lot::Mutex::new(builtins),
+            ..Self::default()
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for PluginAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginAdmin").finish_non_exhaustive()
+    }
+}
+
+/// A [`uni_plugin::Plugin`] standing in for a plugin loaded through a guest
+/// loader, so `Uni::plugins()`, `Uni::plugin` and `Uni::remove_plugin` see
+/// it. Guests export no `init` / `shutdown`, and their registrations cannot
+/// be replayed from here.
+struct GuestPlugin {
+    manifest: uni_plugin::PluginManifest,
+}
+
+impl GuestPlugin {
+    fn new(id: uni_plugin::PluginId, version: &str, caps: &uni_plugin::CapabilitySet) -> Self {
+        let version = semver::Version::parse(version).unwrap_or_else(|_| {
+            tracing::warn!(plugin_id = %id, version, "guest plugin version is not semver; listing it as 0.0.0");
+            semver::Version::new(0, 0, 0)
+        });
+        Self {
+            manifest: uni_plugin::PluginManifest {
+                id,
+                version,
+                abi: uni_plugin::AbiRange::parse("^1").expect("static ABI range parses"),
+                depends_on: Vec::new(),
+                capabilities: caps.clone(),
+                determinism: uni_plugin::Determinism::default(),
+                side_effects: uni_plugin::SideEffects::default(),
+                scope: uni_plugin::Scope::Instance,
+                hash: None,
+                signature: None,
+                provides: uni_plugin::ProvidedSurfaces::default(),
+                docs: String::new(),
+                metadata: std::collections::BTreeMap::new(),
+            },
+        }
+    }
+}
+
+impl uni_plugin::Plugin for GuestPlugin {
+    fn manifest(&self) -> &uni_plugin::PluginManifest {
+        &self.manifest
+    }
+
+    fn register(
+        &self,
+        _r: &mut uni_plugin::PluginRegistrar<'_>,
+    ) -> std::result::Result<(), uni_plugin::PluginError> {
+        Err(uni_plugin::PluginError::internal(format!(
+            "guest plugin {} cannot be re-registered from its placeholder; load the artifact again",
+            self.manifest.id
+        )))
+    }
+}
+
+/// A reload's new plugin, staged and initialized but not yet committed.
+struct StagedReload<'r> {
+    registrar: uni_plugin::PluginRegistrar<'r>,
+}
+
+impl crate::api::UniInner {
+    /// Shut every installed plugin down, newest first, then the built-ins.
     ///
-    /// Runs the standard registrar dance: clone the plugin's
-    /// [`uni_plugin::PluginManifest`], build a [`uni_plugin::PluginRegistrar`] scoped
-    /// to the manifest's capability set, invoke
-    /// [`uni_plugin::Plugin::register`], and commit the pending
-    /// registrations atomically.
+    /// Unregisters each plugin and calls its `shutdown()` with panics
+    /// contained. Idempotent: the plugin list is drained, so a second call
+    /// (a `Drop` after `Uni::shutdown`) finds nothing. Only the primary
+    /// database owns its plugins; a fork or snapshot view does nothing.
+    pub(crate) fn shutdown_plugins(&self) {
+        if !self.owns_plugins {
+            return;
+        }
+        let _admin = self.plugin_admin.lock.lock();
+        let mut entries: Vec<UniPluginEntry> = std::mem::take(&mut *self.plugins.write())
+            .into_values()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.install_seq));
+        for entry in entries {
+            let id = entry.lifecycle.plugin().clone();
+            self.plugin_registry.remove_plugin(&id);
+            let driver =
+                uni_plugin::lifecycle::EpochFencedReload::new(Arc::clone(&entry.lifecycle));
+            driver.finalize();
+            shutdown_contained(entry.plugin.as_ref());
+        }
+        let builtins = std::mem::take(&mut *self.plugin_admin.builtins.lock());
+        for plugin in builtins.iter().rev() {
+            shutdown_contained(plugin.as_ref());
+        }
+    }
+}
+
+impl Uni {
+    /// Install a native plugin into this database's [`uni_plugin::PluginRegistry`].
+    ///
+    /// In order:
+    ///
+    /// 1. the host trust policy (signature) is enforced;
+    /// 2. the manifest's `abi` range must match a host ABI major
+    ///    ([`uni_plugin::HOST_ABI_MAJORS`]);
+    /// 3. its `scope` must be `instance` (this installs instance-wide);
+    /// 4. no plugin with its id may be installed already;
+    /// 5. every non-optional `depends_on` entry must be installed at a
+    ///    version satisfying its requirement;
+    /// 6. `register()` stages the plugin's registrations, which must agree
+    ///    with the manifest's `side_effects`, `determinism` and `provides`;
+    /// 7. `init()` runs, with nothing of the plugin visible yet;
+    /// 8. the staged registrations are committed atomically. If that fails,
+    ///    the plugin's `shutdown()` runs, pairing the successful `init()`.
+    ///
+    /// A refusal at any step leaves nothing of the plugin registered.
     ///
     /// This is the recommended replacement for the deprecated
     /// `Session::add_hook` / `Uni::add_hook` legacy API: callers wrap
@@ -300,47 +576,201 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// Returns [`UniError::InvalidArgument`] if the plugin's
-    /// `register()` fails or any pending registration collides with an
-    /// existing qname.
+    /// - [`UniError::PluginRefused`] for an unsupported ABI
+    ///   (`AbiUnsupported`), a session scope (`ScopeUnsupported`), an id
+    ///   already installed (`AlreadyInstalled`), an unmet dependency
+    ///   (`DependencyMissing`), a manifest that disagrees with the
+    ///   registrations (`ManifestMismatch`), a surface the engine never
+    ///   consults (`SurfaceUnsupported`), or a failing `init()`
+    ///   (`InitFailed`).
+    /// - [`UniError::InvalidArgument`] if `register()` fails otherwise or a
+    ///   registration collides with an existing qname.
     pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()> {
-        use uni_plugin::PluginRegistrar;
         use uni_plugin::lifecycle::{LifecycleState, PluginLifecycle};
 
         let plugin: Arc<dyn uni_plugin::Plugin> = Arc::new(plugin);
         let manifest = plugin.manifest();
-        // Enforce the host signature policy. Default (Disabled) is a no-op;
-        // RequireSigned rejects an unsigned manifest or an untrusted key.
         self.inner
             .plugin_trust
             .enforce(manifest)
             .map_err(plugin_err_to_uni)?;
-        let plugin_id = manifest.id.clone();
-        let caps = manifest.capabilities.clone();
-        let mut r = PluginRegistrar::new(plugin_id.clone(), &caps, &self.inner.plugin_registry);
-        plugin.register(&mut r).map_err(plugin_err_to_uni)?;
-        r.commit_to_registry().map_err(plugin_err_to_uni)?;
+        let host_abi_major = self.check_installable(manifest)?;
 
-        // Lifecycle: Loaded → Linked → Initialized → Active.
-        let lifecycle = Arc::new(PluginLifecycle::new(plugin_id.clone()));
+        let _admin = self.inner.plugin_admin.lock.lock();
+        self.check_id_free(&manifest.id)?;
+        self.check_dependencies(manifest, None)?;
+
+        let lifecycle = Arc::new(PluginLifecycle::new(manifest.id.clone()));
+        self.stage_init_commit(&plugin, host_abi_major, &lifecycle)?;
         lifecycle.set(LifecycleState::Active);
         self.inner.plugins.write().insert(
-            plugin_id,
+            manifest.id.clone(),
             UniPluginEntry {
-                plugin,
+                plugin: Arc::clone(&plugin),
                 lifecycle,
                 generation: 0,
+                install_seq: self.inner.plugin_admin.next_seq(),
+                guest: false,
             },
         );
         Ok(())
     }
 
+    /// The manifest checks that need no installed state: ABI and scope.
+    /// Returns the matched host ABI major.
+    fn check_installable(&self, manifest: &uni_plugin::PluginManifest) -> Result<u64> {
+        let major = matched_abi_major(manifest).ok_or_else(|| {
+            plugin_err_to_uni(uni_plugin::PluginError::AbiUnsupported {
+                plugin: manifest.id.to_string(),
+                required: manifest.abi.as_str().to_owned(),
+                supported: uni_plugin::HOST_ABI_MAJORS.to_vec(),
+            })
+        })?;
+        if manifest.scope != uni_plugin::Scope::Instance {
+            return Err(refused(
+                &manifest.id,
+                PluginRefusal::ScopeUnsupported,
+                format!(
+                    "the manifest declares scope = {:?}, but Uni::add_plugin installs a plugin \
+                     for every session of the database; declare scope = instance (a Python \
+                     plugin can be loaded for one session with Session::add_python_plugin)",
+                    manifest.scope
+                ),
+            ));
+        }
+        Ok(major)
+    }
+
+    /// Refuse `id` when a plugin, or any registration, already holds it.
+    fn check_id_free(&self, id: &uni_plugin::PluginId) -> Result<()> {
+        if self.inner.plugins.read().contains_key(id) {
+            return Err(refused(
+                id,
+                PluginRefusal::AlreadyInstalled,
+                "a plugin with this id is already installed; replace it with \
+                 Uni::reload(handle, plugin), or remove it with Uni::remove_plugin first"
+                    .to_owned(),
+            ));
+        }
+        if self.inner.plugin_registry.iter_for_plugin(id).is_some() {
+            return Err(refused(
+                id,
+                PluginRefusal::AlreadyInstalled,
+                "registrations under this id already exist (a built-in or declared plugin); \
+                 choose another plugin id"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every non-optional dependency of `manifest` must be installed at a
+    /// satisfying version. `replacing` is the id being reloaded, whose own
+    /// entry does not count.
+    fn check_dependencies(
+        &self,
+        manifest: &uni_plugin::PluginManifest,
+        replacing: Option<&uni_plugin::PluginId>,
+    ) -> Result<()> {
+        let map = self.inner.plugins.read();
+        for dep in manifest.depends_on.iter().filter(|d| !d.optional) {
+            let installed = map
+                .get(&dep.id)
+                .filter(|_| Some(&dep.id) != replacing)
+                .map(|e| e.plugin.manifest().version.clone());
+            let satisfied = installed.as_ref().is_some_and(|v| dep.satisfied_by(v));
+            if !satisfied {
+                let found = installed.map_or_else(
+                    || "it is not installed".to_owned(),
+                    |v| format!("version {v} is installed"),
+                );
+                return Err(refused(
+                    &manifest.id,
+                    PluginRefusal::DependencyMissing,
+                    format!(
+                        "depends on {} ({}), but {found}; install a satisfying version first, \
+                         or mark the dependency optional",
+                        dep.id, dep.version_req
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Installed plugins that list `id` as a non-optional dependency, with
+    /// the version requirement each states.
+    fn dependents_of(&self, id: &uni_plugin::PluginId) -> Vec<(uni_plugin::PluginId, String)> {
+        let mut out: Vec<_> = self
+            .inner
+            .plugins
+            .read()
+            .iter()
+            .filter(|(other, _)| *other != id)
+            .flat_map(|(other, e)| {
+                e.plugin
+                    .manifest()
+                    .depends_on
+                    .iter()
+                    .filter(|d| !d.optional && &d.id == id)
+                    .map(|d| (other.clone(), d.version_req.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Stage `register()`, check the manifest, run `init()`, commit. On a
+    /// commit failure the successful `init()` is paired with `shutdown()`.
+    fn stage_init_commit(
+        &self,
+        plugin: &Arc<dyn uni_plugin::Plugin>,
+        host_abi_major: u64,
+        lifecycle: &uni_plugin::lifecycle::PluginLifecycle,
+    ) -> Result<()> {
+        use uni_plugin::lifecycle::LifecycleState;
+        use uni_plugin::{PluginInitContext, PluginRegistrar};
+        let manifest = plugin.manifest();
+        let caps = manifest.capabilities.clone();
+        let mut r = PluginRegistrar::new(manifest.id.clone(), &caps, &self.inner.plugin_registry);
+        plugin.register(&mut r).map_err(plugin_err_to_uni)?;
+        r.check_manifest(manifest).map_err(plugin_err_to_uni)?;
+        lifecycle.set(LifecycleState::Linked);
+        plugin
+            .init(&PluginInitContext::new(&caps, &manifest.id, host_abi_major))
+            .map_err(|e| {
+                refused(
+                    &manifest.id,
+                    PluginRefusal::InitFailed,
+                    format!("init() failed, so nothing of the plugin was installed: {e}"),
+                )
+            })?;
+        lifecycle.set(LifecycleState::Initialized);
+        let triggers = r.staged_triggers().to_vec();
+        if let Err(e) = r.commit_to_registry() {
+            shutdown_contained(plugin.as_ref());
+            return Err(plugin_err_to_uni(e));
+        }
+        if let Err(e) = check_committed_triggers(
+            &manifest.id,
+            &triggers,
+            &self.inner.plugin_registry,
+            &self.inner.custom_functions,
+        ) {
+            self.inner.plugin_registry.remove_plugin(&manifest.id);
+            shutdown_contained(plugin.as_ref());
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Snapshot every installed plugin's id, handle, and current state.
     ///
-    /// Returns a vector ordered by the order plugins were inserted into
-    /// the host's internal map (note: iteration order across the map is
-    /// not stable across reloads — callers needing stable ordering
-    /// should sort on `PluginId`).
+    /// Lists plugins installed with [`Self::add_plugin`] and plugins loaded
+    /// through the guest loaders (`load_rhai_plugin`, `load_python_plugin`,
+    /// `load_wasm_component`, `load_wasm_extism`), in install order. The
+    /// built-in plugins are not listed. Empty after [`Self::shutdown`].
     pub fn plugins(
         &self,
     ) -> Vec<(
@@ -348,10 +778,11 @@ impl Uni {
         uni_plugin::PluginHandle,
         uni_plugin::lifecycle::LifecycleState,
     )> {
-        self.inner
-            .plugins
-            .read()
-            .iter()
+        let map = self.inner.plugins.read();
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by_key(|(_, e)| e.install_seq);
+        entries
+            .into_iter()
             .map(|(id, entry)| {
                 let handle = uni_plugin::PluginHandle::new(id.clone(), entry.generation);
                 (id.clone(), handle, entry.lifecycle.state())
@@ -372,19 +803,22 @@ impl Uni {
             .map(|entry| uni_plugin::PluginHandle::new(id.clone(), entry.generation))
     }
 
-    /// Remove an installed plugin, draining in-flight references first.
+    /// Remove an installed plugin.
     ///
-    /// Implements the §11.2 cutover for the removal direction: snapshot
-    /// the old plugin's per-kind state, evict its registry footprint,
-    /// drive `EpochFencedReload::begin_drain → wait_for_drain →
-    /// finalize`, then run the plugin's `shutdown()` callback and drop
-    /// the entry.
+    /// Works for plugins installed with [`Self::add_plugin`] and for those
+    /// loaded through a guest loader. Evicts the plugin's registry
+    /// footprint, so no new statement resolves it, then runs the plugin's
+    /// `shutdown()` (panics contained) and drops the entry. Does not wait for
+    /// statements that already resolved it: they finish on the old instance.
     ///
     /// # Errors
     ///
-    /// - [`UniError::InvalidArgument`] if the handle's id is not
-    ///   installed or the generation does not match (stale handle).
-    /// - [`UniError::Internal`] if the drain times out (default 30 s).
+    /// - [`UniError::PluginRefused`] (`NotInstalled`) if the handle's id is
+    ///   not installed, or (`InUse`) while another installed plugin depends
+    ///   on it.
+    /// - [`UniError::InvalidArgument`] if the generation does not match
+    ///   (stale handle).
+    /// - [`UniError::Internal`] if the drain cannot begin.
     pub fn remove_plugin(&self, handle: &uni_plugin::PluginHandle) -> Result<()> {
         let _outcome = self.reload_internal(handle, None)?;
         Ok(())
@@ -392,20 +826,29 @@ impl Uni {
 
     /// Reload a plugin, swapping in a new instance under the same id.
     ///
-    /// Implements the §11.2 epoch-fenced cutover. Drains in-flight
-    /// references to the old instance, runs the per-kind reload
-    /// discipline (CRDT schema-compat check, logical-type contract
-    /// check), evicts the old registry footprint, runs the new
-    /// plugin's `register()` + `init()`, and bumps the handle's
-    /// generation counter on success.
+    /// Implements the §11.2 epoch-fenced cutover. The new plugin passes the
+    /// same checks as [`Self::add_plugin`] (ABI, scope, dependencies, the
+    /// manifest against its registrations), its `register()` is staged and
+    /// its `init()` runs while the old instance still serves. Then the old
+    /// registry footprint is evicted, the new registrations are committed,
+    /// the per-kind reload discipline runs (CRDT schema-compat check), the old
+    /// instance's `shutdown()` runs, and the handle's generation is bumped.
+    /// Statements that already resolved the old instance finish on it.
     ///
     /// # Errors
     ///
-    /// - [`UniError::InvalidArgument`] if the handle is stale or the
-    ///   id is not installed.
-    /// - [`UniError::InvalidArgument`] if a per-kind compat check or
-    ///   the new plugin's `register()` rejects the swap (the old
-    ///   plugin remains installed and active on rejection).
+    /// Every refusal leaves the old plugin installed, registered and
+    /// `Active` under its old generation; a new instance whose `init()`
+    /// succeeded is shut down.
+    ///
+    /// - [`UniError::InvalidArgument`] if the handle is stale or the new
+    ///   plugin's id differs, if the new `register()` fails or collides, or
+    ///   if a per-kind compat check rejects the swap.
+    /// - [`UniError::PluginRefused`] for an id that is not installed
+    ///   (`NotInstalled`), a guest-loaded plugin (`GuestReload`), the
+    ///   [`Self::add_plugin`] manifest checks, a new version an installed
+    ///   dependent does not accept (`InUse`), or a failing `init()`
+    ///   (`InitFailed`).
     pub fn reload<P: uni_plugin::Plugin>(
         &self,
         handle: &uni_plugin::PluginHandle,
@@ -420,26 +863,23 @@ impl Uni {
         handle: &uni_plugin::PluginHandle,
         new_plugin: Option<Arc<dyn uni_plugin::Plugin>>,
     ) -> Result<uni_plugin::PluginHandle> {
-        use uni_plugin::PluginRegistrar;
         use uni_plugin::lifecycle::{EpochFencedReload, LifecycleState, PluginLifecycle};
         use uni_plugin::reload::{OldProviders, ReloadDispatcher};
 
         let plugin_id = handle.id.clone();
+        let _admin = self.inner.plugin_admin.lock.lock();
 
         // Step 1: validate handle + extract the live plugin / lifecycle /
-        // generation. We do **not** keep a clone of the entry around —
-        // the only `Arc<PluginLifecycle>` clones we want at drain time
-        // are (a) the driver's and (b) whichever in-flight captures
-        // still hold one. Holding extra clones here would inflate the
-        // strong-count and force the drain wait to time out.
-        let (old_plugin, old_lifecycle, old_generation) = {
+        // generation.
+        let (old_plugin, old_lifecycle, old_generation, install_seq, guest) = {
             let map = self.inner.plugins.read();
-            let entry = map
-                .get(&plugin_id)
-                .ok_or_else(|| UniError::InvalidArgument {
-                    arg: "handle".to_owned(),
-                    message: format!("plugin {plugin_id} not installed"),
-                })?;
+            let entry = map.get(&plugin_id).ok_or_else(|| {
+                refused(
+                    &plugin_id,
+                    PluginRefusal::NotInstalled,
+                    "no plugin with this id is installed; see Uni::plugins()".to_owned(),
+                )
+            })?;
             if entry.generation != handle.generation {
                 return Err(UniError::InvalidArgument {
                     arg: "handle".to_owned(),
@@ -453,10 +893,35 @@ impl Uni {
                 Arc::clone(&entry.plugin),
                 Arc::clone(&entry.lifecycle),
                 entry.generation,
+                entry.install_seq,
+                entry.guest,
             )
         };
 
-        // Step 2: snapshot the per-kind providers the old plugin owned
+        // Step 2: everything about the new plugin that can be decided while
+        // the old one still serves: manifest checks, staged registration,
+        // init. A failure here has touched nothing of the old plugin.
+        let staged = match new_plugin.as_ref() {
+            None => {
+                let dependents = self.dependents_of(&plugin_id);
+                if !dependents.is_empty() {
+                    let names: Vec<String> =
+                        dependents.iter().map(|(d, _)| d.to_string()).collect();
+                    return Err(refused(
+                        &plugin_id,
+                        PluginRefusal::InUse,
+                        format!(
+                            "installed plugins depend on it: {}; remove them first",
+                            names.join(", ")
+                        ),
+                    ));
+                }
+                None
+            }
+            Some(new) => Some(self.stage_reload(&plugin_id, new, guest)?),
+        };
+
+        // Step 3: snapshot the per-kind providers the old plugin owned
         // for the dispatcher's schema-compat check.
         let snapshot = self
             .inner
@@ -470,42 +935,54 @@ impl Uni {
             }
         }
 
-        // Step 3: begin drain on the old lifecycle.
+        // Step 4: begin drain on the old lifecycle.
         let driver = EpochFencedReload::new(Arc::clone(&old_lifecycle));
-        driver
-            .begin_drain()
-            .map_err(|e| UniError::Internal(anyhow::anyhow!("reload drain begin: {e}")))?;
-
-        // Step 4: evict the old plugin's registry footprint.
-        self.inner.plugin_registry.remove_plugin(&plugin_id);
-
-        // Step 5: if reloading, run the new plugin's registrar dance.
-        if let Some(new) = new_plugin.as_ref() {
-            let manifest = new.manifest();
-            if manifest.id != plugin_id {
-                let _ = self.replay_register_for(&old_plugin);
-                old_lifecycle.set(LifecycleState::Active);
-                return Err(UniError::InvalidArgument {
-                    arg: "new_plugin".to_owned(),
-                    message: format!(
-                        "reload plugin id mismatch: handle is {plugin_id}, new plugin id is {}",
-                        manifest.id
-                    ),
-                });
+        if let Err(e) = driver.begin_drain() {
+            if let (Some(new), Some(_)) = (new_plugin.as_ref(), staged.as_ref()) {
+                shutdown_contained(new.as_ref());
             }
-            let caps = manifest.capabilities.clone();
-            let mut r = PluginRegistrar::new(plugin_id.clone(), &caps, &self.inner.plugin_registry);
-            new.register(&mut r).map_err(plugin_err_to_uni)?;
-            r.commit_to_registry().map_err(plugin_err_to_uni)?;
+            return Err(UniError::Internal(anyhow::anyhow!(
+                "reload drain begin: {e}"
+            )));
+        }
 
+        // Step 5: evict the old footprint and commit the new one. Every
+        // failure from here restores the old plugin's registrations.
+        self.inner.plugin_registry.remove_plugin(&plugin_id);
+        if let (Some(new), Some(StagedReload { registrar })) = (new_plugin.as_ref(), staged) {
+            let restore = |new_committed: bool| {
+                if new_committed {
+                    self.inner.plugin_registry.remove_plugin(&plugin_id);
+                }
+                shutdown_contained(new.as_ref());
+                if let Err(e) = self.replay_register_for(&old_plugin) {
+                    tracing::error!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "could not restore the old plugin's registrations after a refused reload"
+                    );
+                }
+                old_lifecycle.set(LifecycleState::Active);
+            };
+            let triggers = registrar.staged_triggers().to_vec();
+            if let Err(e) = registrar.commit_to_registry() {
+                restore(false);
+                return Err(plugin_err_to_uni(e));
+            }
+            if let Err(e) = check_committed_triggers(
+                &plugin_id,
+                &triggers,
+                &self.inner.plugin_registry,
+                &self.inner.custom_functions,
+            ) {
+                restore(true);
+                return Err(e);
+            }
             // Step 6: per-kind compat checks on the now-committed new
-            // registry. Compat failures abort by re-replaying the old
-            // plugin's registrations.
+            // registry.
             let dispatcher = ReloadDispatcher::new(&snapshot, &self.inner.plugin_registry);
             if let Err(e) = dispatcher.check_compat(&old_providers) {
-                self.inner.plugin_registry.remove_plugin(&plugin_id);
-                let _ = self.replay_register_for(&old_plugin);
-                old_lifecycle.set(LifecycleState::Active);
+                restore(true);
                 return Err(UniError::InvalidArgument {
                     arg: "new_plugin".to_owned(),
                     message: format!("reload compat-check rejected: {e}"),
@@ -513,13 +990,7 @@ impl Uni {
             }
         }
 
-        // Step 7: replace (or remove) the host's `plugins` map entry
-        // **before** the drain wait so the map's `Arc<PluginLifecycle>`
-        // is no longer counted. After this, the only lifecycle Arcs
-        // outstanding from the host should be: (a) the driver's `old`
-        // ref, (b) our local `old_lifecycle`, plus any in-flight
-        // captures. Threshold=2 lets the wait succeed as soon as no
-        // in-flight capture survives.
+        // Step 7: replace (or remove) the host's `plugins` map entry.
         let new_handle = {
             let mut map = self.inner.plugins.write();
             if let Some(new) = new_plugin.clone() {
@@ -532,6 +1003,8 @@ impl Uni {
                         plugin: new,
                         lifecycle: new_lifecycle,
                         generation: new_generation,
+                        install_seq,
+                        guest: false,
                     },
                 );
                 uni_plugin::PluginHandle::new(plugin_id.clone(), new_generation)
@@ -541,37 +1014,91 @@ impl Uni {
             }
         };
 
-        // Step 8: wait for in-flight references to drain. Threshold 2
-        // accounts for the driver's own `old` Arc plus our local
-        // `old_lifecycle`. If captures outlast the wait, surface a
-        // warning but proceed — the new plugin is already live in the
-        // registry.
-        if let Err(e) = driver.wait_for_drain(
-            2,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_secs(30),
-        ) {
-            tracing::warn!(
-                plugin_id = %plugin_id,
-                error = %e,
-                "reload drain wait timed out; proceeding with cutover"
-            );
-        }
+        // Step 8: the old generation is removed. Statements that resolved the
+        // old instance keep it alive through their own `Arc` and finish on it.
         driver.finalize();
 
-        // Step 9: run shutdown on the old plugin object after the
-        // drain. Safe to call even if other Arcs outlive us because
-        // shutdown is on `&self` and `Plugin: Send + Sync`.
-        old_plugin.shutdown();
+        // Step 9: run shutdown on the old plugin object. Those statements may
+        // still be calling it: `shutdown` takes `&self`, and its contract is
+        // that calls can be in flight.
+        shutdown_contained(old_plugin.as_ref());
 
         Ok(new_handle)
     }
 
+    /// The checks, staged registration and `init()` of a reload's new
+    /// plugin, run while the old instance still serves.
+    fn stage_reload<'r>(
+        &'r self,
+        plugin_id: &uni_plugin::PluginId,
+        new: &'r Arc<dyn uni_plugin::Plugin>,
+        guest: bool,
+    ) -> Result<StagedReload<'r>> {
+        use uni_plugin::{PluginInitContext, PluginRegistrar};
+        if guest {
+            return Err(refused(
+                plugin_id,
+                PluginRefusal::GuestReload,
+                "the plugin was loaded through a guest loader; remove it with \
+                 Uni::remove_plugin and load the new artifact with the same loader"
+                    .to_owned(),
+            ));
+        }
+        let manifest = new.manifest();
+        if &manifest.id != plugin_id {
+            return Err(UniError::InvalidArgument {
+                arg: "new_plugin".to_owned(),
+                message: format!(
+                    "reload plugin id mismatch: handle is {plugin_id}, new plugin id is {}",
+                    manifest.id
+                ),
+            });
+        }
+        self.inner
+            .plugin_trust
+            .enforce(manifest)
+            .map_err(plugin_err_to_uni)?;
+        let host_abi_major = self.check_installable(manifest)?;
+        self.check_dependencies(manifest, Some(plugin_id))?;
+        let rejecting: Vec<String> = self
+            .dependents_of(plugin_id)
+            .into_iter()
+            .filter(|(_, req)| {
+                !uni_plugin::PluginDep::new(plugin_id.clone(), req.clone())
+                    .satisfied_by(&manifest.version)
+            })
+            .map(|(d, req)| format!("{d} (requires {req})"))
+            .collect();
+        if !rejecting.is_empty() {
+            return Err(refused(
+                plugin_id,
+                PluginRefusal::InUse,
+                format!(
+                    "new version {} does not satisfy installed dependents: {}",
+                    manifest.version,
+                    rejecting.join(", ")
+                ),
+            ));
+        }
+        let caps = &manifest.capabilities;
+        let mut r = PluginRegistrar::new(plugin_id.clone(), caps, &self.inner.plugin_registry);
+        new.register(&mut r).map_err(plugin_err_to_uni)?;
+        r.check_manifest(manifest).map_err(plugin_err_to_uni)?;
+        new.init(&PluginInitContext::new(caps, plugin_id, host_abi_major))
+            .map_err(|e| {
+                refused(
+                    plugin_id,
+                    PluginRefusal::InitFailed,
+                    format!("init() of the new instance failed; the old one stays installed: {e}"),
+                )
+            })?;
+        Ok(StagedReload { registrar: r })
+    }
+
     /// Re-run the registrar dance for the given plugin object.
     ///
-    /// Used as a best-effort rollback when [`Self::reload_internal`]
-    /// rejects a reload after evicting the old plugin's registry
-    /// footprint.
+    /// Restores the old plugin's registrations when [`Self::reload_internal`]
+    /// refuses a reload after evicting them.
     fn replay_register_for(
         &self,
         plugin: &Arc<dyn uni_plugin::Plugin>,
@@ -583,6 +1110,66 @@ impl Uni {
         plugin.register(&mut r).map_err(plugin_err_to_uni)?;
         r.commit_to_registry().map_err(plugin_err_to_uni)?;
         Ok(())
+    }
+
+    /// What a guest load may do: `host_grants` with the quotas of
+    /// `registrar_caps` and the limits of the database.
+    ///
+    /// Quotas bind the plugin from either set, the lower of two of a kind, so
+    /// that none is accepted and then not enforced.
+    fn guest_grants(
+        &self,
+        runtime: uni_plugin::limits::GuestRuntime,
+        host_grants: &uni_plugin::CapabilitySet,
+        registrar_caps: &uni_plugin::CapabilitySet,
+    ) -> Result<uni_plugin::CapabilitySet> {
+        let mut grants = host_grants.clone();
+        for quota in registrar_caps.iter().filter(|c| c.is_quota()) {
+            grants.insert(quota.clone());
+        }
+        uni_plugin::limits::within_policy(runtime, &grants, &self.inner.config)
+    }
+
+    /// Run a guest loader and track what it loaded like an installed plugin.
+    ///
+    /// The load is refused before anything is committed when its id is
+    /// already installed. On success the plugin is listed by
+    /// [`Self::plugins`] and can be removed with [`Self::remove_plugin`].
+    fn load_guest<T>(
+        &self,
+        placeholder: &str,
+        caps: &uni_plugin::CapabilitySet,
+        load: impl FnOnce(&mut uni_plugin::PluginRegistrar) -> Result<T>,
+        version_of: impl FnOnce(&T) -> String,
+    ) -> Result<T> {
+        use uni_plugin::lifecycle::{LifecycleState, PluginLifecycle};
+        let _admin = self.inner.plugin_admin.lock.lock();
+        let (outcome, plugin_id) = with_loading_registrar(
+            &self.inner.plugin_registry,
+            &self.inner.custom_functions,
+            placeholder,
+            caps,
+            load,
+            |id| self.check_id_free(id),
+        )?;
+        let plugin: Arc<dyn uni_plugin::Plugin> = Arc::new(GuestPlugin::new(
+            plugin_id.clone(),
+            &version_of(&outcome),
+            caps,
+        ));
+        let lifecycle = Arc::new(PluginLifecycle::new(plugin_id.clone()));
+        lifecycle.set(LifecycleState::Active);
+        self.inner.plugins.write().insert(
+            plugin_id,
+            UniPluginEntry {
+                plugin,
+                lifecycle,
+                generation: 0,
+                install_seq: self.inner.plugin_admin.next_seq(),
+                guest: true,
+            },
+        );
+        Ok(outcome)
     }
 
     /// Load an Extism-shaped WASM plugin from raw bytes.
@@ -617,6 +1204,12 @@ impl Uni {
     /// not grant, a taken qname), and [`UniError::Internal`] for host-side
     /// faults.
     ///
+    /// Returns [`UniError::PluginRefused`] when a plugin with the loaded id is
+    /// already installed (`AlreadyInstalled`), or the plugin asks for more than
+    /// its limits (`LimitAboveHost`), and [`UniError::InvalidArgument`] for a
+    /// limit above [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits)
+    /// or one the runtime cannot enforce.
+    ///
     /// # Feature
     ///
     /// Requires the `extism-plugins` feature.
@@ -635,6 +1228,12 @@ impl Uni {
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
 
+        let host_grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Extism,
+            host_grants,
+            registrar_caps,
+        )?;
+
         // The placeholder plugin id is rewritten by the loader with the
         // real id from the manifest into the returned LoadOutcome. We
         // need a non-empty placeholder because QName::namespace()
@@ -642,12 +1241,11 @@ impl Uni {
         // namespace; we let the registrar accept any qname by leaning on
         // `validate_qname`'s `is_builtin` short-circuit (M6a.2 expands
         // this with a per-plugin namespace gate).
-        with_loading_registrar(
-            &self.inner.plugin_registry,
+        self.load_guest(
             "extism.loading",
             registrar_caps,
             |r| {
-                loader.load(bytes, host_grants, r).map_err(|e| match e {
+                loader.load(bytes, &host_grants, r).map_err(|e| match e {
                     uni_plugin_extism::ExtismError::Instantiate(m)
                     | uni_plugin_extism::ExtismError::InvalidPlugin(m)
                     | uni_plugin_extism::ExtismError::ManifestInvalid(m)
@@ -660,9 +1258,11 @@ impl Uni {
                     // The registrar's own refusal (a surface the grants do not
                     // cover, a taken qname): reported as every loader does.
                     uni_plugin_extism::ExtismError::Registration(e) => plugin_err_to_uni(e),
+                    uni_plugin_extism::ExtismError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
+            |outcome| outcome.version.clone(),
         )
     }
 
@@ -690,6 +1290,12 @@ impl Uni {
     /// not grant, a taken qname), and [`UniError::Internal`] for host-side
     /// faults.
     ///
+    /// Returns [`UniError::PluginRefused`] when a plugin with the loaded id is
+    /// already installed (`AlreadyInstalled`), or the plugin asks for more than
+    /// its limits (`LimitAboveHost`), and [`UniError::InvalidArgument`] for a
+    /// limit above [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits)
+    /// or one the runtime cannot enforce.
+    ///
     /// # Feature
     ///
     /// Requires the `wasm-plugins` feature.
@@ -707,12 +1313,16 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(bytes)
             .map_err(plugin_err_to_uni)?;
-        with_loading_registrar(
-            &self.inner.plugin_registry,
+        let host_grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Wasm,
+            host_grants,
+            registrar_caps,
+        )?;
+        self.load_guest(
             "wasm.loading",
             registrar_caps,
             |r| {
-                loader.load(bytes, host_grants, r).map_err(|e| match e {
+                loader.load(bytes, &host_grants, r).map_err(|e| match e {
                     uni_plugin_wasm::WasmError::Instantiate(m)
                     | uni_plugin_wasm::WasmError::Invoke(m)
                     | uni_plugin_wasm::WasmError::InvalidWasm(m)
@@ -720,12 +1330,21 @@ impl Uni {
                         arg: "bytes".to_owned(),
                         message: format!("wasm component: {m}"),
                     },
+                    // A declared world the component does not export.
+                    missing @ uni_plugin_wasm::WasmError::MissingExport { .. } => {
+                        UniError::InvalidArgument {
+                            arg: "bytes".to_owned(),
+                            message: format!("wasm component: {missing}"),
+                        }
+                    }
                     // The registrar's own refusal (a surface the grants do not
                     // cover, a taken qname): reported as every loader does.
                     uni_plugin_wasm::WasmError::Registration(e) => plugin_err_to_uni(e),
+                    uni_plugin_wasm::WasmError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
+            |outcome| outcome.version.clone(),
         )
     }
 
@@ -754,7 +1373,12 @@ impl Uni {
     ///
     /// Wraps [`uni_plugin_rhai::RhaiError`] in
     /// [`UniError::InvalidArgument`] for plugin-side faults and
-    /// [`UniError::Internal`] for host-side faults.
+    /// [`UniError::Internal`] for host-side faults, and
+    /// [`UniError::PluginRefused`] when a plugin with the loaded id is already
+    /// installed (`AlreadyInstalled`) or the script asks for more than its
+    /// limits (`LimitAboveHost`). A limit above
+    /// [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits) is
+    /// [`UniError::InvalidArgument`].
     ///
     /// # Feature
     ///
@@ -772,12 +1396,16 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(script.as_bytes())
             .map_err(plugin_err_to_uni)?;
-        with_loading_registrar(
-            &self.inner.plugin_registry,
-            "rhai.loading",
+        let grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Rhai,
             registrar_caps,
+            registrar_caps,
+        )?;
+        self.load_guest(
+            "rhai.loading",
+            &grants,
             |r| {
-                loader.load(script, r, registrar_caps).map_err(|e| match e {
+                loader.load(script, r, &grants).map_err(|e| match e {
                     uni_plugin_rhai::RhaiError::ParseFailed(m) => UniError::InvalidArgument {
                         arg: "script".to_owned(),
                         message: format!("rhai parse: {m}"),
@@ -789,9 +1417,11 @@ impl Uni {
                         arg: "script".to_owned(),
                         message: format!("rhai plugin: {m}"),
                     },
+                    uni_plugin_rhai::RhaiError::Limits(e) => e,
                     other => UniError::Internal(anyhow::anyhow!(other.to_string())),
                 })
             },
+            |outcome| outcome.version.clone(),
         )
     }
 
@@ -809,17 +1439,23 @@ impl Uni {
     /// onto a fresh [`PluginRegistrar`](uni_plugin::PluginRegistrar)
     /// and committed atomically.
     ///
-    /// **M8 scope:** the plugin is added to the *instance* registry.
-    /// Session-scoped registration (proposal §5.4.2 default) is the
-    /// `M8-followup.session-scope` work item; until then, callers that
-    /// want session-scoped behavior should drop the plugin on session
-    /// drop themselves via `Uni::remove_plugin`.
+    /// The plugin is added to the *instance* registry, for every session,
+    /// and is listed by [`Self::plugins`]: unload it with
+    /// [`Self::remove_plugin`]. To load a Python plugin for one session
+    /// only, use [`crate::api::session::Session::add_python_plugin`], whose
+    /// registrations are dropped with the session.
     ///
     /// # Errors
     ///
     /// - [`UniError::InvalidArgument`] for plugin-side faults (parse,
-    ///   manifest, unknown type name).
+    ///   manifest, unknown type name), and for a limit above
+    ///   [`UniConfig::plugin_limits`](uni_common::UniConfig::plugin_limits) or
+    ///   one Python cannot be held to (fuel, memory, call depth).
+    /// - [`UniError::PluginLimitExceeded`] when the module body itself runs
+    ///   over a limit.
     /// - [`UniError::Internal`] for host-side faults.
+    /// - [`UniError::PluginRefused`] (`AlreadyInstalled`) when a plugin with
+    ///   the loaded id is already installed.
     ///
     /// # Feature
     ///
@@ -839,15 +1475,20 @@ impl Uni {
             .plugin_trust
             .enforce_artifact_pin(module_src.as_bytes())
             .map_err(plugin_err_to_uni)?;
-        with_loading_registrar(
-            &self.inner.plugin_registry,
-            "pyo3.loading",
+        let grants = self.guest_grants(
+            uni_plugin::limits::GuestRuntime::Python,
             registrar_caps,
+            registrar_caps,
+        )?;
+        self.load_guest(
+            "pyo3.loading",
+            &grants,
             |r| {
                 loader
-                    .load(py, module_src, module_name, r, registrar_caps)
+                    .load(py, module_src, module_name, r, &grants)
                     .map_err(|e| py_plugin_err_to_uni("module_src", e))
             },
+            |outcome| outcome.version.clone(),
         )
     }
 }

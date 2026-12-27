@@ -1,0 +1,38 @@
+# Functions and primitives that compare or key values outside
+# crates/uni-common/src/semantics.rs (check_source_patterns.py, rule value-key):
+#
+#   file | spelling | count | owner | reason
+#
+# The owner is the package that moves the site onto `uni_common::semantics` and
+# removes its line, or `stays` for a site that does not decide whether two
+# values are equal. The count is exact, in both directions.
+
+crates/uni-common/src/cypher_value_codec.rs | fn group_key | 1 | stays | orders the groups of a sparse vector's encoding
+crates/uni-common/src/value.rs | .to_bits() | 6 | stays | `Value ==` and `Hash`: structural equality for Rust callers
+crates/uni-query-functions/src/df_udfs.rs | fn create_cypher_equal_udf | 1 | stays | the `=` UDF: numbers natively, the rest by `equals`
+crates/uni-query-functions/src/df_udfs.rs | fn create_cypher_not_equal_udf | 1 | stays | the `<>` UDF: numbers natively, the rest by `equals`
+crates/uni-query-functions/src/df_udfs/float_cmp.rs | fn canonical_cypher_value_key | 1 | stays | a value's own encoding or its `push_key`, by its kind
+crates/uni-query-functions/src/df_udfs/float_cmp.rs | fn canonical_float | 1 | stays | one bit pattern for each float class, for float columns
+crates/uni-query-functions/src/df_udfs/float_cmp.rs | fn canonical_float32 | 1 | stays | one bit pattern for each float class, for float columns
+crates/uni-query-functions/src/df_udfs/float_cmp.rs | fn create_cypher_value_key_udf | 1 | stays | the UDF of `canonical_cypher_value_key`
+crates/uni-query-functions/src/df_udfs/join_key.rs | .to_bits() | 3 | stays | a coarse join bucket; the join checks `=` again
+crates/uni-query-functions/src/df_udfs/join_key.rs | fn encode_cypher_join_key | 1 | stays | a coarse join bucket; the join checks `=` again
+crates/uni-query/src/query/df_graph/apply.rs | fn canonical_params_key | 1 | stays | a cache key: a finer one costs a miss, not an answer
+crates/uni-query/src/query/df_graph/exists_decorrelate.rs | RowConverter::new | 1 | stays | a cache key: a finer one costs a miss, not an answer
+crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash | 1 | stays | hashes the semantics module's key bytes into an id
+crates/uni-query/src/query/df_graph/locy_row_hash.rs | fn row_hash_type | 1 | stays | hashes the semantics module's key bytes into an id
+crates/uni-query/src/query/df_graph/subquery_join.rs | RowConverter::new | 2 | stays | rows of columns that all have a `key_domain`
+crates/uni-query/src/query/df_graph/traverse.rs | fn compute_optional_group_key | 1 | stays | names the source row of an OPTIONAL MATCH, not a value
+crates/uni-query/src/query/df_graph/traverse.rs | fn source_group_key_columns | 1 | stays | names the source row of an OPTIONAL MATCH, not a value
+crates/uni-query/src/query/df_graph/vid_lookup_join.rs | fn values_equal | 1 | stays | the planner sends keys of one exact type only
+crates/uni-query/src/query/df_planner.rs | fn float_equivalence_key | 1 | stays | picks the UDF that keys a column by its type
+crates/uni-query/src/query/df_planner.rs | fn identity_join_key | 1 | stays | rewrites a join of two entities to their ids
+crates/uni-query/src/query/df_planner.rs | fn unify_join_key_types | 1 | stays | casts join columns that share a `key_domain`
+crates/uni-query/src/query/df_planner.rs | fn window_order_key | 1 | stays | picks the UDF that orders a column by its type
+crates/uni-query/src/query/executor/read.rs | fn compare_sort_keys | 1 | stays | orders rows by keys already made
+crates/uni-query/src/query/executor/read.rs | fn evaluate_group_keys | 1 | stays | evaluates the grouping expressions
+crates/uni-store/src/backend/types.rs | .to_bits() | 3 | stays | `==` of a storage filter's literals
+crates/uni-store/src/location.rs | fn canonical_key | 1 | stays | a key of the object store
+crates/uni-store/src/runtime/columnar_scan.rs | fn l0_value_may_equal | 1 | stays | an admission test of unflushed rows; the predicate runs again
+crates/uni-store/src/runtime/columnar_scan.rs | fn l0_value_may_equal_untyped | 1 | stays | an admission test of unflushed rows; the predicate runs again
+crates/uni-store/src/storage/index_keys.rs | fn map_value_key | 1 | stays | the stored form of an index key, which must not change

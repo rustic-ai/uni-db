@@ -64,6 +64,7 @@ fn agg_evaluate_ignores_declared_return_type_int_for_float() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "cnt", sig);
     let mut acc = agg.create_accumulator();
@@ -96,6 +97,7 @@ fn agg_evaluate_unit_finalize_becomes_untyped_null() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "u", sig);
     let mut acc = agg.create_accumulator();
@@ -133,6 +135,7 @@ fn agg_nan_partial_state_silently_lost_on_serialize_merge() {
         state_fields: rhai_state_fields(),
         volatility: Volatility::Immutable,
         supports_partial: true,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
     };
     let agg = RhaiAggregateFn::new(runtime, "s", sig);
 
@@ -246,52 +249,52 @@ async fn procedure_loader_named_yields_align_with_row_maps() {
 }
 
 // ---------------------------------------------------------------------------
-// [5] adapter_procedure.rs:146 — coerce_for casts a Rhai float into an
-// Int64-declared column with a bare `as i64`: NaN→0, fractional truncates,
-// out-of-range saturates — all silently.
+// [5] adapter_procedure.rs:146 — coerce_for cast a Rhai float into an
+// Int64-declared column with a bare `as i64`: NaN→0, fractional truncated,
+// out-of-range saturated — all silently. A first fix truncated 3.9 to 3 and
+// turned NaN and ±1e30 into NULL, still a value the procedure never returned.
+// Under the plugin-boundary contract an integral float converts and every
+// other float is a typed error naming the procedure and the yield.
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn procedure_float_into_int64_silently_casts() {
-    let script = r#"
-        fn rows() {
-            [
-                #{ v: 0.0 / 0.0 },
-                #{ v: 3.9 },
-                #{ v: 1e30 },
-                #{ v: -1e30 },
-            ]
-        }
-    "#;
-    let runtime = build_runtime(script);
+async fn procedure_float_into_int64_converts_exactly_or_fails() {
     let sig = ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("v", DataType::Int64, true)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: String::new(),
     };
-    let proc = RhaiProcedure::new(runtime, "rows", sig);
-    let mut stream = proc.invoke(ProcedureContext::new(), &[]).expect("invoke");
+    let run = |value: &str| {
+        let script = format!("fn rows() {{ [ #{{ v: {value} }} ] }}");
+        let runtime = build_runtime(&script);
+        RhaiProcedure::new(runtime, "rows", sig.clone()).invoke(ProcedureContext::new(), &[])
+    };
+
+    let mut stream = run("4.0").expect("an integral float converts");
     let batch = stream.next().await.unwrap().unwrap();
     let col = batch
         .column(0)
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("Int64 col");
+    assert_eq!(col.value(0), 4);
 
-    // FIXED (adapter_procedure.rs): only a finite, in-range float coerces (3.9 ->
-    // 3). NaN / ±1e30 are NOT silently `as i64`-cast to 0 / i64::MAX / i64::MIN —
-    // they fall out as NULL instead.
-    assert!(col.is_null(0), "NaN must not silently become 0");
-    assert_eq!(col.value(1), 3, "3.9 truncates to 3");
-    assert!(col.is_null(2), "1e30 must not saturate to i64::MAX");
-    assert!(col.is_null(3), "-1e30 must not saturate to i64::MIN");
-    assert!(
-        col.null_count() >= 3,
-        "non-finite/out-of-range floats are nulled"
-    );
+    for value in ["0.0 / 0.0", "3.9", "1e30", "-1e30"] {
+        let err = match run(value) {
+            Err(e) => e.to_string(),
+            Ok(mut stream) => match stream.next().await {
+                Some(Err(e)) => e.to_string(),
+                other => panic!("{value}: expected a type error, got {other:?}"),
+            },
+        };
+        assert!(
+            err.contains("InvalidReturnValue") && err.contains("`v`"),
+            "{value}: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +325,7 @@ fn kms_verify_multibyte_hex_returns_error_not_panic() {
     let mut loader = RhaiLoader::new().with_kms(Arc::new(NoopKms));
     register_default_host_fns(&mut loader);
     let caps = CapabilitySet::from_iter_of([Capability::Kms {
-        key_ids: vec!["*".into()],
+        key_ids: uni_plugin::AllowList::everything(),
     }]);
     let engine = build_engine(&caps, loader.host_fns());
 

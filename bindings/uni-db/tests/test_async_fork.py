@@ -342,3 +342,83 @@ async def test_async_parent_writes_after_fork_invisible_no_flush():
 
     del fork
     await db.drop_fork("scn")
+
+
+# ---------------------------------------------------------------------------
+# Checking
+# ---------------------------------------------------------------------------
+
+
+async def _forked_store(path):
+    """Build a store at `path` with a person and a fork `f` with another."""
+    db = await uni_db.AsyncUni.open(str(path))
+    primary = await _seed_person_schema(db)
+    fork = await primary.fork("f").build()
+    tx = await fork.tx()
+    await tx.execute("CREATE (:Person {name: 'in-fork'})")
+    await tx.commit()
+    await fork.flush()
+    del fork, primary
+    await db.shutdown()
+
+
+async def test_check_forks_of_a_sound_store(tmp_path):
+    await _forked_store(tmp_path / "db")
+    db = await uni_db.AsyncUni.open(str(tmp_path / "db"))
+
+    (check,) = await db.check_forks()
+    assert (check.name, check.state) == ("f", "sound")
+    person = next(t for t in check.tables if t.table == "vertices_Person")
+    assert person.state == "sound"
+    assert person.pinned
+    assert person.base.endswith("vertices_Person.lance")
+    assert (person.missing_data, person.missing_deletions) == (0, 0)
+    assert person.missing_indexes == []
+    assert person.example is None
+    assert repr(check).startswith('ForkCheck(name="f", state="sound"')
+
+    (named,) = await db.check_forks("f")
+    assert named.name == "f"
+    with pytest.raises(uni_db.UniForkNotFoundError) as excinfo:
+        await db.check_forks("absent")
+    assert excinfo.value.name == "absent"
+    await db.shutdown()
+
+
+async def test_a_fork_with_lost_files_raises_fork_damaged(tmp_path):
+    await _forked_store(tmp_path / "db")
+    lost = list((tmp_path / "db/storage/vertices_Person.lance/data").iterdir())
+    assert lost
+    for file in lost:
+        file.unlink()
+    db = await uni_db.AsyncUniBuilder.open(str(tmp_path / "db")).read_only().build()
+
+    (check,) = await db.check_forks("f")
+    assert check.state == "damaged"
+    person = next(t for t in check.tables if t.table == "vertices_Person")
+    assert 0 < person.missing_data <= len(lost)
+    assert "/data/" in person.example
+
+    fork = await db.session().fork("f").build()
+    with pytest.raises(uni_db.UniForkDamagedError) as excinfo:
+        await fork.query("MATCH (n:Person) RETURN n.name AS name")
+    assert excinfo.value.name == "f"
+    assert excinfo.value.state == "damaged"
+    assert excinfo.value.tables == ["vertices_Person"]
+    assert excinfo.value.missing == person.missing_data
+    del fork
+    await db.shutdown()
+
+
+async def test_a_fork_of_a_moved_store_raises_fork_damaged(tmp_path):
+    await _forked_store(tmp_path / "old")
+    (tmp_path / "old").rename(tmp_path / "new")
+    db = await uni_db.AsyncUni.open(str(tmp_path / "new"))
+
+    (check,) = await db.check_forks()
+    assert check.state == "moved"
+    with pytest.raises(uni_db.UniForkDamagedError) as excinfo:
+        await db.session().fork("f").build()
+    assert excinfo.value.state == "moved"
+    assert "vertices" in excinfo.value.tables
+    await db.shutdown()

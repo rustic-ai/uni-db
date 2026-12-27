@@ -22,7 +22,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Item)
@@ -62,7 +62,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -92,7 +92,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -118,7 +118,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         FEATURES s.tier
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -128,8 +128,9 @@ Feature: Phase A + Phase B remaining-items follow-ups
     And the derived relation 'risky' should contain a fact where risk = 0.9
 
   Scenario: Arithmetic feature expression rejected at compile time
-    # Today only plain variables and direct property access are
-    # supported. Arithmetic / nested-call feature exprs surface as
+    # A model argument is a variable, `var.prop`, a graph-structural
+    # function or similar_to/semantic_match. Arithmetic / other nested-call
+    # feature exprs surface as
     # `UnsupportedFeatureExpression` from the compiler — promoting
     # the previously-runtime check to compile-time.
     Given having executed:
@@ -143,7 +144,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/tier_scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Customer)
@@ -184,7 +185,7 @@ Feature: Phase A + Phase B remaining-items follow-ups
         INPUT (s)
         OUTPUT PROB risk
         USING xervo('classify/scorer')
-        CALIBRATION platt_scaling
+        CALIBRATION none
 
       CREATE RULE risky AS
         MATCH (s:Item)

@@ -101,3 +101,59 @@ Feature: Neural model invocation in rule bodies (Phase B Slice 3)
     # Each row got 0.5 from the classifier.
     And the derived relation 'base' should have 2 facts
     And the derived relation 'base' should contain a fact where p = 0.5
+
+  # ── A rule inside an ASSUME body invokes the program's models ──────────
+  #
+  # The body is compiled as its own program; it sees the enclosing
+  # program's CREATE MODEL declarations as it sees its rules.
+
+  Scenario: A rule inside an ASSUME body invokes a model the program declares
+    Given having executed:
+      """
+      CREATE (:Supplier {name: 'A'})
+      """
+    And a registered mock classifier "scorer" returning 0.7
+    When evaluating the following Locy program with neural_predicates_preview:
+      """
+      CREATE MODEL scorer AS
+        INPUT (s)
+        OUTPUT PROB risk
+        USING xervo('classify/scorer')
+
+      ASSUME { CREATE (:Supplier {name: 'H'}) } THEN {
+        CREATE RULE risky AS
+          MATCH (s:Supplier)
+          YIELD KEY s, scorer(s) AS risk PROB
+        QUERY risky RETURN s.name AS name, risk
+      }
+      """
+    Then evaluation should succeed
+    And the command result 0 should be an Assume with 1 results
+    And the result at path 0.0 should be a Query with 2 rows
+    And the result at path 0.0 should be a Query containing row where name = 'H'
+    And the result at path 0.0 should be a Query containing row where risk = 0.7
+
+  Scenario: A declared CALIBRATION applies to a model invoked inside an ASSUME body
+    Given having executed:
+      """
+      CREATE (:Supplier {name: 'A'})
+      """
+    And a counting mock classifier "scorer" returning 0.7
+    When evaluating the following Locy program with neural_predicates_preview:
+      """
+      CREATE MODEL scorer AS
+        INPUT (s)
+        OUTPUT PROB risk
+        USING xervo('classify/scorer')
+        CALIBRATION platt_scaling
+
+      ASSUME { CREATE (:Supplier {name: 'H'}) } THEN {
+        CREATE RULE risky AS
+          MATCH (s:Supplier)
+          YIELD KEY s, scorer(s) AS risk PROB
+        QUERY risky RETURN s.name AS name, risk
+      }
+      """
+    Then evaluation should fail
+    And the evaluation error should be ModelCalibrationNotRegistered for model "scorer" declaring "platt_scaling"
+    And classifier "scorer" should have been called at most 0 times

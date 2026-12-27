@@ -30,16 +30,15 @@
 //! - Subqueries (EXISTS, scalar subqueries)
 //! - Approximate equality (~=) for vectors
 
+use crate::functions::Compiled;
 use anyhow::{Result, anyhow};
 use datafusion::common::{Column, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, col, expr::InList, lit,
-};
+use datafusion::logical_expr::{ColumnarValue, Expr as DfExpr, ScalarFunctionArgs, lit};
 use datafusion::prelude::ExprFunctionExt;
 use std::hash::{Hash, Hasher};
-use std::ops::Not;
+use std::ops::{ControlFlow, Not};
 use std::sync::Arc;
-use uni_common::Value;
+use uni_common::{Value, statement_limits};
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, MapProjectionItem, UnaryOp};
 
 // Internal column names for graph entities
@@ -60,6 +59,32 @@ fn is_primitive_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
             | datafusion::arrow::datatypes::DataType::List(_)
             | datafusion::arrow::datatypes::DataType::LargeList(_)
     )
+}
+
+/// Splits the column `name` into its variable and what it holds of it:
+/// `n._vid` is `_vid` of `n`.
+///
+/// The name of a property may hold dots itself, and so may that of a variable
+/// in a Locy rule. So where a column splits is told by `is_variable`, which is
+/// asked about every prefix, the shortest first: beside `n`, the column `n.a`
+/// is no variable, and `n.a.b` the property `a.b` of `n`. `None` when no prefix
+/// is a variable.
+///
+/// # Examples
+///
+/// ```
+/// use uni_query_functions::df_expr::split_column;
+///
+/// let is_variable = |name: &str| name == "a.b";
+/// assert_eq!(split_column("a.b._vid", is_variable), Some(("a.b", "_vid")));
+/// assert_eq!(split_column("a.b", is_variable), None);
+/// let is_column = |name: &str| ["n", "n.a"].contains(&name);
+/// assert_eq!(split_column("n.a._vid", is_column), Some(("n", "a._vid")));
+/// ```
+pub fn split_column(name: &str, is_variable: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+    name.match_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .find(|(base, _)| is_variable(base))
 }
 
 /// Extract a named field from a struct expression using DataFusion's `get_field` function.
@@ -190,6 +215,20 @@ fn infer_common_scalar_type(scalars: &[ScalarValue]) -> datafusion::arrow::datat
     }
 }
 
+/// Whether a map with these keys has a field only the engine's own node,
+/// relationship and path structs have.
+fn spells_an_entity<'a>(keys: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let is_path = ["nodes", "relationships"]
+        .iter()
+        .all(|part| keys.clone().any(|key| key == *part));
+    if is_path {
+        return true;
+    }
+    let map = keys.map(|key| (key.to_owned(), Value::Int(0))).collect();
+    uni_common::value::entity_ref_from_map(&map).is_some()
+        || map.keys().any(|key| key == "_vid" || key == "_eid")
+}
+
 /// CypherValue list UDF names (LargeBinary-encoded lists).
 const CYPHER_LIST_FUNCS: &[&str] = &[
     "_make_cypher_list",
@@ -294,6 +333,7 @@ impl VariableKind {
 /// // Result: col("n.age") > lit(30)
 /// ```
 pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> Result<DfExpr> {
+    statement_limits::check()?;
     match expr {
         Expr::PatternComprehension { .. } => Err(anyhow!(
             "Pattern comprehensions require fallback executor (graph traversal)"
@@ -312,7 +352,16 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             // When the variable kind is known, return the column representing the whole
             // entity. The struct is built by add_structural_projection() in the planner.
             if let Some(ctx) = context
-                && ctx.variable_kinds.contains_key(name)
+                && (ctx.variable_kinds.contains_key(name) || ctx.loop_variables.contains(name))
+            {
+                return Ok(DfExpr::Column(Column::from_name(name)));
+            }
+
+            // A property column of such a variable (`d.k`, as the expression
+            // compiler spells `d['k']` when the column exists), as in
+            // `translate_property_access`.
+            if context
+                .is_some_and(|ctx| split_column(name, |base| ctx.is_graph_entity(base)).is_some())
             {
                 return Ok(DfExpr::Column(Column::from_name(name)));
             }
@@ -335,23 +384,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             if let Some(ctx) = context
                 && let Some(value) = ctx.parameters.get(name)
             {
-                // Handle batched correlation parameters: Value::List converts to IN list
-                // ONLY for correlation keys (ending with ._vid), not general list parameters
-                match value {
-                    Value::List(values) if name.ends_with("._vid") => {
-                        // Batch mode for correlation parameters: generate IN list
-                        let literals = values
-                            .iter()
-                            .map(|v| value_to_scalar(v).map(lit))
-                            .collect::<Result<Vec<_>>>()?;
-                        return Ok(DfExpr::InList(InList {
-                            expr: Box::new(DfExpr::Column(Column::from_name(name))),
-                            list: literals,
-                            negated: false,
-                        }));
-                    }
-                    other_value => return value_to_scalar(other_value).map(lit),
-                }
+                return value_to_scalar(value).map(lit);
             }
 
             // Priority 4: Column fallback
@@ -362,13 +395,11 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
         Expr::Property(base, prop) => translate_property_access(base, prop, context),
 
         Expr::ArrayIndex { array, index } => {
-            // If array is a variable and index is a string literal, convert to column access
-            // e.g., n['name'] -> n.name column
-            if let Ok(var_name) = extract_variable_name(array)
+            // `n['name']` is `n.name`, a column of its own only for an element.
+            if matches!(array.as_ref(), Expr::Variable(_))
                 && let Expr::Literal(CypherLiteral::String(prop_name)) = index.as_ref()
             {
-                let col_name = format!("{}.{}", var_name, prop_name);
-                return Ok(DfExpr::Column(Column::from_name(col_name)));
+                return translate_property_access(array, prop_name, context);
             }
 
             let array_expr = cypher_expr_to_df(array, context)?;
@@ -409,9 +440,9 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             {
                 return value_to_scalar(value).map(lit);
             }
-            Err(anyhow!(uni_common::UniError::parameter_missing_message([
-                name
-            ])))
+            Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![name.to_string()],
+            }))
         }
 
         Expr::Literal(value) => {
@@ -436,6 +467,13 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
                 args.push(lit(key.clone()));
                 args.push(cypher_expr_to_df(val_expr, context)?);
             }
+            // A struct column with an entity's fields is how the engine holds
+            // a node or relationship it read, and every reader takes it for
+            // one. A map that merely spells those keys is a value of its
+            // writer's, so it is encoded as the map it is.
+            if spells_an_entity(entries.iter().map(|(key, _)| key.as_str())) {
+                return Ok(dummy_udf_expr("_make_cypher_map", args));
+            }
             Ok(datafusion::functions::expr_fn::named_struct(args))
         }
 
@@ -459,9 +497,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
             // If this function has a window spec, it should have been computed by a Window node
             // below in the plan. Treat it as a column reference to that computed result.
             if window_spec.is_some() {
-                // The column name is the string representation of the window function
-                let col_name = expr.to_string_repr();
-                Ok(col(&col_name))
+                Ok(DfExpr::Column(Column::from_name(expr.column_name())))
             } else {
                 translate_function_call(name, args, *distinct, context)
             }
@@ -623,7 +659,7 @@ pub fn cypher_expr_to_df(expr: &Expr, context: Option<&TranslationContext>) -> R
 #[derive(Debug, Clone)]
 pub struct TranslationContext {
     /// Parameter values for query parameterization.
-    pub parameters: std::collections::HashMap<String, Value>,
+    pub parameters: uni_common::Params,
 
     /// Correlated outer values from Apply input rows (for subquery correlation).
     /// These take precedence over parameters during variable resolution to prevent
@@ -635,6 +671,11 @@ pub struct TranslationContext {
 
     /// Variable kinds (node, edge, path) for identity column resolution.
     pub variable_kinds: std::collections::HashMap<String, VariableKind>,
+
+    /// Loop variables of the comprehensions, quantifiers and `reduce`s around
+    /// the expression. Each is a column, whatever a parameter of the same name,
+    /// or of a property of it, holds.
+    pub loop_variables: std::collections::HashSet<String>,
 
     /// Node variable names from CREATE/MERGE patterns (separate from variable_kinds
     /// to avoid affecting property access translation). Used by startNode/endNode UDFs.
@@ -665,19 +706,42 @@ pub struct TranslationContext {
 impl Default for TranslationContext {
     fn default() -> Self {
         Self {
-            parameters: std::collections::HashMap::new(),
+            parameters: uni_common::Params::new(),
             outer_values: std::collections::HashMap::new(),
             variable_labels: std::collections::HashMap::new(),
             variable_kinds: std::collections::HashMap::new(),
+            loop_variables: std::collections::HashSet::new(),
             node_variable_hints: Vec::new(),
             mutation_edge_hints: Vec::new(),
             available_columns: None,
-            statement_time: chrono::Utc::now(),
+            statement_time: uni_common::statement_limits::statement_time(),
         }
     }
 }
 
 impl TranslationContext {
+    /// Whether `var` is a node or relationship bound where the expression runs.
+    ///
+    /// Its properties are then its own columns, whatever a parameter of the
+    /// same dotted name holds: a subquery body receives the enclosing row's
+    /// columns (`d.k`) as parameters.
+    fn is_graph_entity(&self, var: &str) -> bool {
+        matches!(
+            self.variable_kinds.get(var),
+            Some(VariableKind::Node | VariableKind::Edge)
+        )
+    }
+
+    /// Binds the loop variable `name`, which takes the name over from whatever
+    /// it stood for outside.
+    pub fn bind_loop_variable(&mut self, name: &str) {
+        self.variable_kinds.remove(name);
+        self.variable_labels.remove(name);
+        self.node_variable_hints.retain(|hint| hint != name);
+        self.mutation_edge_hints.retain(|hint| hint != name);
+        self.loop_variables.insert(name.to_string());
+    }
+
     /// Create a new empty translation context.
     pub fn new() -> Self {
         Self::default()
@@ -771,9 +835,7 @@ fn translate_property_access(
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
     if let Ok(var_name) = extract_variable_name(base) {
-        let is_graph_entity = context
-            .and_then(|ctx| ctx.variable_kinds.get(&var_name))
-            .is_some_and(|k| matches!(k, VariableKind::Node | VariableKind::Edge));
+        let is_graph_entity = context.is_some_and(|ctx| ctx.is_graph_entity(&var_name));
 
         if !is_graph_entity
             && let Some(expr) =
@@ -786,25 +848,16 @@ fn translate_property_access(
 
         // Check if this property is available as a correlated parameter
         // (e.g., in CALL subqueries where outer columns are injected as params).
+        // A loop variable is another variable than the one of the parameter, and
+        // an entity bound here reads its own columns: `CALL { WITH c MATCH (d:R)
+        // WHERE d.v = 1 … }` next to an outer `d` filtered by the outer one's
+        // `v`.
         if let Some(ctx) = context
+            && !is_graph_entity
+            && !ctx.loop_variables.contains(&var_name)
             && let Some(value) = ctx.parameters.get(&col_name)
         {
-            // Handle batched correlation parameters: Value::List converts to IN list
-            // ONLY for correlation keys (ending with ._vid), not general list parameters
-            match value {
-                Value::List(values) if col_name.ends_with("._vid") => {
-                    let literals = values
-                        .iter()
-                        .map(|v| value_to_scalar(v).map(lit))
-                        .collect::<Result<Vec<_>>>()?;
-                    return Ok(DfExpr::InList(InList {
-                        expr: Box::new(DfExpr::Column(Column::from_name(&col_name))),
-                        list: literals,
-                        negated: false,
-                    }));
-                }
-                other_value => return value_to_scalar(other_value).map(lit),
-            }
+            return value_to_scalar(value).map(lit);
         }
 
         // Nested property access on non-graph variable (e.g., m.a.b where m is a map):
@@ -843,9 +896,9 @@ fn translate_property_access(
                 }
                 return Ok(lit(ScalarValue::Null));
             }
-            return Err(anyhow!(uni_common::UniError::parameter_missing_message([
-                param_name
-            ])));
+            return Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![param_name.to_string()],
+            }));
         }
 
         let base_expr = cypher_expr_to_df(base, context)?;
@@ -933,10 +986,8 @@ fn translate_list_literal(items: &[Expr], context: Option<&TranslationContext>) 
         || has_temporal
         || has_int_and_float
     {
-        // Try to convert all items to JSON values for CypherValue encoding
-        if let Some(json_array) = try_items_to_json(items) {
-            let uni_val: uni_common::Value = serde_json::Value::Array(json_array).into();
-            let cv_bytes = uni_common::cypher_value_codec::encode(&uni_val);
+        if let Some(values) = literal_values(items) {
+            let cv_bytes = uni_common::cypher_value_codec::encode(&Value::List(values));
             return Ok(lit(ScalarValue::LargeBinary(Some(cv_bytes))));
         }
         // Non-literal items (e.g. variables): delegate to _make_cypher_list UDF
@@ -1031,10 +1082,9 @@ fn translate_in_expression(
     // DataFusion's native in_list() requires homogeneous types and would fail
     // for cases like `1 IN ['1', 2]`.
     if let Expr::List(items) = list {
-        if let Some(json_array) = try_items_to_json(items) {
-            // All-literal list -> encode directly as CypherValue (no round-trip through string)
-            let uni_val: uni_common::Value = serde_json::Value::Array(json_array).into();
-            let cv_bytes = uni_common::cypher_value_codec::encode(&uni_val);
+        if let Some(values) = literal_values(items) {
+            // All-literal list -> encode directly as CypherValue
+            let cv_bytes = uni_common::cypher_value_codec::encode(&Value::List(values));
             let list_literal = lit(ScalarValue::LargeBinary(Some(cv_bytes)));
             Ok(dummy_udf_expr("_cypher_in", vec![left_expr, list_literal]))
         } else {
@@ -1050,7 +1100,7 @@ fn translate_in_expression(
         let right_expr = cypher_expr_to_df(list, context)?;
 
         // Use _cypher_in UDF for dynamic arrays. This handles all list
-        // representations (native List, Utf8 json-encoded, LargeBinary CypherValue)
+        // representations (native List, LargeBinary CypherValue)
         // uniformly via Value-level conversion, and implements full Cypher
         // 3-valued IN semantics (null propagation).
         if matches!(right_expr, DfExpr::Literal(ScalarValue::Null, _)) {
@@ -1068,29 +1118,47 @@ fn translate_case_expression(
     else_expr: &Option<Box<Expr>>,
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
-    let mut case_builder = if let Some(match_expr) = operand {
-        let match_df = cypher_expr_to_df(match_expr, context)?;
-        datafusion::logical_expr::case(match_df)
-    } else {
-        datafusion::logical_expr::when(
-            cypher_expr_to_df(&when_then[0].0, context)?,
-            cypher_expr_to_df(&when_then[0].1, context)?,
-        )
-    };
+    let operand = operand
+        .as_deref()
+        .map(|e| cypher_expr_to_df(e, context))
+        .transpose()?;
+    let when_then = when_then
+        .iter()
+        .map(|(w, t)| {
+            Ok((
+                cypher_expr_to_df(w, context)?,
+                cypher_expr_to_df(t, context)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let else_expr = else_expr
+        .as_deref()
+        .map(|e| cypher_expr_to_df(e, context))
+        .transpose()?;
+    Ok(case_expr(operand, when_then, else_expr))
+}
 
-    let start_idx = if operand.is_some() { 0 } else { 1 };
-    for (when_expr, then_expr) in when_then.iter().skip(start_idx) {
-        let when_df = cypher_expr_to_df(when_expr, context)?;
-        let then_df = cypher_expr_to_df(then_expr, context)?;
-        case_builder = case_builder.when(when_df, then_df);
-    }
-
-    if let Some(else_e) = else_expr {
-        let else_df = cypher_expr_to_df(else_e, context)?;
-        Ok(case_builder.otherwise(else_df)?)
-    } else {
-        Ok(case_builder.end()?)
-    }
+/// Build a `CASE` expression whose branches may differ in type.
+///
+/// Not DataFusion's `CaseBuilder`: it refuses, at build time, literal branches
+/// of different types ("CASE expression 'then' values had multiple data
+/// types"), so `CASE … THEN date('2020-01-01') ELSE 0 END` and
+/// `coalesce(date('2020-01-01'), 0)` failed while the same shapes over columns
+/// planned. Branch types are unified later, in `coerce_case_results`, which
+/// handles any mix.
+fn case_expr(
+    operand: Option<DfExpr>,
+    when_then: Vec<(DfExpr, DfExpr)>,
+    else_expr: Option<DfExpr>,
+) -> DfExpr {
+    DfExpr::Case(datafusion::logical_expr::Case::new(
+        operand.map(Box::new),
+        when_then
+            .into_iter()
+            .map(|(w, t)| (Box::new(w), Box::new(t)))
+            .collect(),
+        else_expr.map(Box::new),
+    ))
 }
 
 /// Translate a map projection expression to DataFusion.
@@ -1127,34 +1195,25 @@ fn translate_map_projection(
     Ok(dummy_udf_expr("_map_project", args))
 }
 
-/// Try to convert a slice of Cypher expressions to JSON values.
-/// Returns `None` if any item is not a compile-time-evaluable literal/list/map.
-fn try_expr_to_json(expr: &Expr) -> Option<serde_json::Value> {
+/// The value of a literal, or of a list or map made only of literals.
+///
+/// Returns `None` if any item is not known at compile time.
+fn literal_value(expr: &Expr) -> Option<Value> {
     match expr {
-        Expr::Literal(CypherLiteral::Null) => Some(serde_json::Value::Null),
-        Expr::Literal(CypherLiteral::Bool(b)) => Some(serde_json::Value::Bool(*b)),
-        Expr::Literal(CypherLiteral::Integer(i)) => {
-            Some(serde_json::Value::Number(serde_json::Number::from(*i)))
-        }
-        Expr::Literal(CypherLiteral::Float(f)) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .or(Some(serde_json::Value::Null)),
-        Expr::Literal(CypherLiteral::String(s)) => Some(serde_json::Value::String(s.clone())),
-        Expr::List(items) => try_items_to_json(items).map(serde_json::Value::Array),
-        Expr::Map(entries) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in entries {
-                map.insert(k.clone(), try_expr_to_json(v)?);
-            }
-            Some(serde_json::Value::Object(map))
-        }
+        Expr::Literal(lit) => Some(lit.to_value()),
+        Expr::List(items) => literal_values(items).map(Value::List),
+        Expr::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| Some((k.clone(), literal_value(v)?)))
+            .collect::<Option<_>>()
+            .map(Value::Map),
         _ => None,
     }
 }
 
-/// Try to convert a list of Cypher expressions to JSON values.
-fn try_items_to_json(items: &[Expr]) -> Option<Vec<serde_json::Value>> {
-    items.iter().map(try_expr_to_json).collect()
+/// The values of `items`, if every one is a literal ([`literal_value`]).
+fn literal_values(items: &[Expr]) -> Option<Vec<Value>> {
+    items.iter().map(literal_value).collect()
 }
 
 /// Convert a CypherLiteral to a DataFusion scalar value.
@@ -1263,6 +1322,11 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
                 )))
             }
         }
+        // As for a map literal: a struct with these fields is an element of the
+        // graph to every reader, and this is a value a caller made.
+        Value::Map(map) if spells_an_entity(map.keys().map(String::as_str)) => Ok(
+            ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(value))),
+        ),
         Value::Map(map) => {
             // Convert Map to ScalarValue::Struct
             // Sort keys to ensure deterministic field order
@@ -1362,13 +1426,14 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
                     months,
                     days,
                     nanos,
-                } => Ok(ScalarValue::IntervalMonthDayNano(Some(
-                    arrow::datatypes::IntervalMonthDayNano {
-                        months: *months as i32,
-                        days: *days as i32,
-                        nanoseconds: *nanos,
-                    },
-                ))),
+                } => {
+                    let (months, days, nanos) =
+                        uni_common::datetime::CypherDuration::new(*months, *days, *nanos)
+                            .to_interval_parts()?;
+                    Ok(ScalarValue::IntervalMonthDayNano(Some(
+                        arrow::datatypes::IntervalMonthDayNano::new(months, days, nanos),
+                    )))
+                }
                 TemporalValue::Btic { lo, hi, meta } => {
                     let btic = uni_btic::Btic::new(*lo, *hi, *meta)
                         .map_err(|e| anyhow::anyhow!("invalid BTIC value: {}", e))?;
@@ -1388,7 +1453,9 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
         Value::SparseVector { .. } => Ok(ScalarValue::LargeBinary(Some(
             uni_common::cypher_value_codec::encode(value),
         ))),
-        Value::Bytes(b) => Ok(ScalarValue::LargeBinary(Some(b.clone()))),
+        // Tagged like every other value: a scalar carries no field to mark raw
+        // bytes on, so verbatim bytes that spell a tagged value were read as it
+        // (`RETURN $b` with the bytes 02 05 returned the integer 5).
         // Graph entities encode as CypherValue, like `Value::Vector` above.
         //
         // They used to fall into the JSON catch-all below, which puts a JSON
@@ -1400,13 +1467,11 @@ fn value_to_scalar(value: &Value) -> Result<ScalarValue> {
         Value::Node(_) | Value::Edge(_) | Value::Path(_) => Ok(ScalarValue::LargeBinary(Some(
             uni_common::cypher_value_codec::encode(value),
         ))),
-        // For other complex types, fall back to JSON encoding
-        other => {
-            let json_val: serde_json::Value = other.clone().into();
-            let json_str = serde_json::to_string(&json_val)
-                .map_err(|e| anyhow!("Failed to serialize value: {}", e))?;
-            Ok(ScalarValue::LargeBinary(Some(json_str.into_bytes())))
-        }
+        // Anything else in the same tagged encoding. A binary vector was JSON
+        // text and came back as a list.
+        other => Ok(ScalarValue::LargeBinary(Some(
+            uni_common::cypher_value_codec::encode(other),
+        ))),
     }
 }
 
@@ -1504,56 +1569,9 @@ fn translate_binary_op(left: DfExpr, op: &BinaryOp, right: DfExpr) -> Result<DfE
     }
 }
 
-/// Early-return `Some(Err(...))` from an `Option<Result<...>>` function if the args
-/// slice has fewer than the required number of arguments.
-///
-/// Used by the `translate_*_function` family which returns `Option<Result<DfExpr>>`.
-macro_rules! check_args {
-    (1, $df_args:expr, $name:expr) => {
-        if let Err(e) = require_arg($df_args, $name) {
-            return Some(Err(e));
-        }
-    };
-    ($n:expr, $df_args:expr, $name:expr) => {
-        if let Err(e) = require_args($df_args, $n, $name) {
-            return Some(Err(e));
-        }
-    };
-}
-
-/// Require at least N arguments, returning an error with the function name if insufficient.
-/// When `count` is 1, uses singular "argument" in the error message.
-fn require_args(df_args: &[DfExpr], count: usize, func_name: &str) -> Result<()> {
-    if df_args.len() < count {
-        let noun = if count == 1 { "argument" } else { "arguments" };
-        return Err(anyhow!("{} requires {} {}", func_name, count, noun));
-    }
-    Ok(())
-}
-
-/// Shorthand for `require_args(df_args, 1, func_name)`.
-fn require_arg(df_args: &[DfExpr], func_name: &str) -> Result<()> {
-    require_args(df_args, 1, func_name)
-}
-
 /// Get the first argument, cloned.
 fn first_arg(df_args: &[DfExpr]) -> DfExpr {
     df_args[0].clone()
-}
-
-/// The first argument of a string function, with an untyped NULL literal
-/// made a NULL string.
-///
-/// `lower`, `upper` and the trims have no signature for the `Null` type and
-/// fail to plan ("Unsupported data type NULL for function lower"), where
-/// Cypher's answer is NULL. A NULL literal reaches them from the query text
-/// (`toLower(null)`) and from a parameter or an outer value of a subquery
-/// that is NULL for this row.
-fn first_string_arg(df_args: &[DfExpr]) -> DfExpr {
-    match &df_args[0] {
-        DfExpr::Literal(ScalarValue::Null, _) => lit(ScalarValue::Utf8(None)),
-        other => other.clone(),
-    }
 }
 
 /// Create a cast expression to the specified data type.
@@ -1959,28 +1977,6 @@ fn arithmetic_udf_name(op: datafusion::logical_expr::Operator) -> Option<&'stati
     }
 }
 
-/// Apply a single-argument math function with Float64 casting.
-///
-/// This is a common pattern for trig functions and other math operations
-/// that require Float64 input for Int64 compatibility.
-fn apply_unary_math_f64<F>(df_args: &[DfExpr], func_name: &str, math_fn: F) -> Result<DfExpr>
-where
-    F: FnOnce(DfExpr) -> DfExpr,
-{
-    require_arg(df_args, func_name)?;
-    // Use the Cypher-aware Float64 coercion rather than a raw `CAST(_, Float64)`.
-    // A typed value carried as `LargeBinary` (cv_encoded Duration/Btic/etc.) has
-    // no DataFusion `LargeBinary -> Float64` kernel, so a blind cast fails at
-    // PLAN time and — because Locy plans all rules together — poisons every
-    // co-registered rule (issue #111). `cypher_number_expr` decodes a numeric
-    // CypherValue and fails on a value that is not a number (`exp(duration)`),
-    // as Neo4j and the row evaluator do: it answered NULL for one, so
-    // `ceil('x')` was NULL while `abs('x')` was an error.
-    Ok(math_fn(crate::df_udfs::cypher_number_expr(first_arg(
-        df_args,
-    ))))
-}
-
 /// Apply DISTINCT modifier to an aggregate expression if needed.
 fn maybe_distinct(expr: DfExpr, distinct: bool, name: &str) -> Result<DfExpr> {
     if distinct {
@@ -2000,15 +1996,10 @@ fn translate_aggregate_function(
 ) -> Option<Result<DfExpr>> {
     match name_upper {
         "COUNT" => {
-            let expr = if df_args.is_empty() {
-                datafusion::functions_aggregate::count::count(lit(1i64))
-            } else {
-                datafusion::functions_aggregate::count::count(first_arg(df_args))
-            };
+            let expr = datafusion::functions_aggregate::count::count(first_arg(df_args));
             Some(maybe_distinct(expr, distinct, "COUNT"))
         }
         "SUM" => {
-            check_args!(1, df_args, "SUM");
             let udaf = Arc::new(crate::df_udfs::create_cypher_sum_udaf());
             Some(maybe_distinct(
                 udaf.call(vec![first_arg(df_args)]),
@@ -2017,7 +2008,6 @@ fn translate_aggregate_function(
             ))
         }
         "AVG" => {
-            check_args!(1, df_args, "AVG");
             let udaf = Arc::new(crate::df_udfs::create_cypher_avg_udaf());
             Some(maybe_distinct(
                 udaf.call(vec![first_arg(df_args)]),
@@ -2026,37 +2016,24 @@ fn translate_aggregate_function(
             ))
         }
         "MIN" => {
-            check_args!(1, df_args, "MIN");
             let udaf = Arc::new(crate::df_udfs::create_cypher_min_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "MAX" => {
-            check_args!(1, df_args, "MAX");
             let udaf = Arc::new(crate::df_udfs::create_cypher_max_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "PERCENTILEDISC" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!(
-                    "percentileDisc() requires exactly 2 arguments"
-                )));
-            }
             // Uncast: the aggregate reads exact numbers and rejects the rest.
             let udaf = Arc::new(crate::df_udfs::create_cypher_percentile_disc_udaf());
             Some(Ok(udaf.call(vec![df_args[0].clone(), df_args[1].clone()])))
         }
         "PERCENTILECONT" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!(
-                    "percentileCont() requires exactly 2 arguments"
-                )));
-            }
             // Uncast: the aggregate reads exact numbers and rejects the rest.
             let udaf = Arc::new(crate::df_udfs::create_cypher_percentile_cont_udaf());
             Some(Ok(udaf.call(vec![df_args[0].clone(), df_args[1].clone()])))
         }
         "COLLECT" => {
-            check_args!(1, df_args, "COLLECT");
             // No execution context reaches this translator, so nothing is
             // interned here; the list is carried inline as it always was.
             Some(Ok(crate::df_udfs::create_cypher_collect_expr(
@@ -2067,24 +2044,18 @@ fn translate_aggregate_function(
         }
         // BTIC aggregates
         "BTIC_MIN" => {
-            check_args!(1, df_args, "btic_min");
             let udaf = Arc::new(crate::df_udfs::create_btic_min_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_MAX" => {
-            check_args!(1, df_args, "btic_max");
             let udaf = Arc::new(crate::df_udfs::create_btic_max_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_SPAN_AGG" => {
-            check_args!(1, df_args, "btic_span_agg");
             let udaf = Arc::new(crate::df_udfs::create_btic_span_agg_udaf());
             Some(Ok(udaf.call(vec![first_arg(df_args)])))
         }
         "BTIC_COUNT_AT" => {
-            if df_args.len() != 2 {
-                return Some(Err(anyhow!("btic_count_at requires 2 arguments")));
-            }
             let udaf = Arc::new(crate::df_udfs::create_btic_count_at_udaf());
             Some(Ok(udaf.call(df_args.to_vec())))
         }
@@ -2092,280 +2063,37 @@ fn translate_aggregate_function(
     }
 }
 
-/// Try to translate a string function.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_string_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "TOSTRING" => {
-            check_args!(1, df_args, "toString");
-            Some(Ok(dummy_udf_expr("tostring", df_args.to_vec())))
-        }
-        "TOINTEGER" | "TOINT" => {
-            check_args!(1, df_args, "toInteger");
-            Some(Ok(dummy_udf_expr("toInteger", df_args.to_vec())))
-        }
-        "TOFLOAT" => {
-            check_args!(1, df_args, "toFloat");
-            Some(Ok(dummy_udf_expr("toFloat", df_args.to_vec())))
-        }
-        "TOBOOLEAN" | "TOBOOL" => {
-            check_args!(1, df_args, "toBoolean");
-            Some(Ok(dummy_udf_expr("toBoolean", df_args.to_vec())))
-        }
-        "UPPER" | "TOUPPER" => {
-            check_args!(1, df_args, "upper");
-            Some(Ok(datafusion::functions::string::expr_fn::upper(
-                first_string_arg(df_args),
-            )))
-        }
-        "LOWER" | "TOLOWER" => {
-            check_args!(1, df_args, "lower");
-            Some(Ok(datafusion::functions::string::expr_fn::lower(
-                first_string_arg(df_args),
-            )))
-        }
-        "SUBSTRING" => {
-            check_args!(2, df_args, "substring");
-            Some(Ok(dummy_udf_expr("_cypher_substring", df_args.to_vec())))
-        }
-        "TRIM" => {
-            check_args!(1, df_args, "TRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::btrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "LTRIM" => {
-            check_args!(1, df_args, "LTRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::ltrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "RTRIM" => {
-            check_args!(1, df_args, "RTRIM");
-            Some(Ok(datafusion::functions::string::expr_fn::rtrim(vec![
-                first_string_arg(df_args),
-            ])))
-        }
-        "LEFT" => {
-            check_args!(2, df_args, "left");
-            Some(Ok(datafusion::functions::unicode::expr_fn::left(
-                df_args[0].clone(),
-                df_args[1].clone(),
-            )))
-        }
-        "RIGHT" => {
-            check_args!(2, df_args, "right");
-            Some(Ok(datafusion::functions::unicode::expr_fn::right(
-                df_args[0].clone(),
-                df_args[1].clone(),
-            )))
-        }
-        "REPLACE" => {
-            check_args!(3, df_args, "replace");
-            Some(Ok(datafusion::functions::string::expr_fn::replace(
-                df_args[0].clone(),
-                df_args[1].clone(),
-                df_args[2].clone(),
-            )))
-        }
-        "REVERSE" => {
-            check_args!(1, df_args, "reverse");
-            Some(Ok(dummy_udf_expr("_cypher_reverse", df_args.to_vec())))
-        }
-        "SPLIT" => {
-            check_args!(2, df_args, "split");
-            Some(Ok(dummy_udf_expr("_cypher_split", df_args.to_vec())))
-        }
-        "SIZE" | "LENGTH" => {
-            check_args!(1, df_args, name_upper);
-            Some(Ok(dummy_udf_expr("_cypher_size", df_args.to_vec())))
-        }
-        _ => None,
-    }
-}
-
-/// Try to translate a math function.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_math_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    use datafusion::functions::math::expr_fn;
-
-    // Helper: apply a unary math function that takes a single Float64 arg
-    let unary_f64 =
-        |name: &str, f: fn(DfExpr) -> DfExpr| Some(apply_unary_math_f64(df_args, name, f));
-
-    match name_upper {
-        "ABS" => {
-            check_args!(1, df_args, "abs");
-            // Use Cypher-aware abs to handle cv_encoded (LargeBinary)
-            // arguments from schemaless property arithmetic while
-            // preserving integer/float type semantics.
-            Some(Ok(crate::df_udfs::cypher_abs_expr(first_arg(df_args))))
-        }
-        "CEIL" | "CEILING" => {
-            check_args!(1, df_args, "ceil");
-            // Cypher-aware Float64 coercion: a cv-encoded numeric carried as
-            // LargeBinary would otherwise fail `ceil`'s signature coercion
-            // (issue #111 family). Same for FLOOR/ROUND below.
-            Some(Ok(expr_fn::ceil(crate::df_udfs::cypher_number_expr(
-                first_arg(df_args),
-            ))))
-        }
-        "FLOOR" => {
-            check_args!(1, df_args, "floor");
-            Some(Ok(expr_fn::floor(crate::df_udfs::cypher_number_expr(
-                first_arg(df_args),
-            ))))
-        }
-        "ROUND" => {
-            check_args!(1, df_args, "round");
-            let args = if df_args.len() == 1 {
-                vec![crate::df_udfs::cypher_number_expr(first_arg(df_args))]
-            } else {
-                vec![
-                    crate::df_udfs::cypher_number_expr(df_args[0].clone()),
-                    df_args[1].clone(),
-                ]
-            };
-            Some(Ok(expr_fn::round(args)))
-        }
-        "SIGN" => {
-            check_args!(1, df_args, "sign");
-            let coerced = crate::df_udfs::cypher_number_expr(first_arg(df_args));
-            // An integer, as in Neo4j and the row evaluator; `signum` is a float.
-            Some(Ok(datafusion::logical_expr::cast(
-                expr_fn::signum(coerced),
-                datafusion::arrow::datatypes::DataType::Int64,
-            )))
-        }
-        "POW" | "POWER" => {
-            check_args!(2, df_args, "pow");
-            // The `^` operator's UDF: numbers of any kind (and cv-encoded
-            // ones) in, a float out, as the row evaluator answers.
-            Some(Ok(dummy_udf_expr("_cypher_pow", df_args.to_vec())))
-        }
-        "SQRT" => unary_f64("sqrt", expr_fn::sqrt),
-        "LOG" | "LN" => unary_f64("log", expr_fn::ln),
-        "LOG10" => unary_f64("log10", expr_fn::log10),
-        "EXP" => unary_f64("exp", expr_fn::exp),
-        "SIN" => unary_f64("sin", expr_fn::sin),
-        "COS" => unary_f64("cos", expr_fn::cos),
-        "TAN" => unary_f64("tan", expr_fn::tan),
-        "ASIN" => unary_f64("asin", expr_fn::asin),
-        "ACOS" => unary_f64("acos", expr_fn::acos),
-        "ATAN" => unary_f64("atan", expr_fn::atan),
-        "ATAN2" => {
-            check_args!(2, df_args, "atan2");
-            // Cypher-aware Float64 coercion (see `apply_unary_math_f64`): avoids
-            // the unsupported `LargeBinary -> Float64` cast on cv_encoded args.
-            Some(Ok(expr_fn::atan2(
-                crate::df_udfs::cypher_number_expr(df_args[0].clone()),
-                crate::df_udfs::cypher_number_expr(df_args[1].clone()),
-            )))
-        }
-        "RAND" | "RANDOM" => Some(Ok(expr_fn::random())),
-        "E" if df_args.is_empty() => Some(Ok(lit(std::f64::consts::E))),
-        "PI" if df_args.is_empty() => Some(Ok(lit(std::f64::consts::PI))),
-        _ => None,
-    }
-}
-
-/// Try to translate a temporal function.
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
+/// Translates a call of the date and time function `name`, once while planning
+/// if its arguments are constants.
 fn translate_temporal_function(
-    name_upper: &str,
-    name: &str,
-    df_args: &[DfExpr],
+    name: &'static str,
+    df_args: Vec<DfExpr>,
     context: Option<&TranslationContext>,
-) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "DATE"
-        | "TIME"
-        | "LOCALTIME"
-        | "LOCALDATETIME"
-        | "DATETIME"
-        | "DURATION"
-        | "YEAR"
-        | "MONTH"
-        | "DAY"
-        | "HOUR"
-        | "MINUTE"
-        | "SECOND"
-        | "DURATION.BETWEEN"
-        | "DURATION.INMONTHS"
-        | "DURATION.INDAYS"
-        | "DURATION.INSECONDS"
-        | "DATETIME.FROMEPOCH"
-        | "DATETIME.FROMEPOCHMILLIS"
-        | "DATE.TRUNCATE"
-        | "TIME.TRUNCATE"
-        | "DATETIME.TRUNCATE"
-        | "LOCALDATETIME.TRUNCATE"
-        | "LOCALTIME.TRUNCATE"
-        | "DATETIME.TRANSACTION"
-        | "DATETIME.STATEMENT"
-        | "DATETIME.REALTIME"
-        | "DATE.TRANSACTION"
-        | "DATE.STATEMENT"
-        | "DATE.REALTIME"
-        | "TIME.TRANSACTION"
-        | "TIME.STATEMENT"
-        | "TIME.REALTIME"
-        | "LOCALTIME.TRANSACTION"
-        | "LOCALTIME.STATEMENT"
-        | "LOCALTIME.REALTIME"
-        | "LOCALDATETIME.TRANSACTION"
-        | "LOCALDATETIME.STATEMENT"
-        | "LOCALDATETIME.REALTIME" => {
-            // Try constant-folding first: if all args are literals, evaluate at planning time.
-            // For zero-arg temporal constructors (statement clock), use the frozen
-            // statement_time from the translation context.
-            let stmt_time = context.map(|c| c.statement_time);
-            if can_constant_fold(name_upper, df_args)
-                && let Ok(folded) = try_constant_fold_temporal(name_upper, df_args, stmt_time)
-            {
-                return Some(Ok(folded));
-            }
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        _ => None,
+) -> DfExpr {
+    // A zero-argument constructor reads the statement's clock, from the
+    // translation context. Without one the expression outlives the statement
+    // it is translated in (a trigger's predicate is compiled once), so the
+    // call stays and reads the clock of the statement that evaluates it.
+    let stmt_time = context.map(|c| c.statement_time);
+    if can_constant_fold(name, &df_args, stmt_time.is_some())
+        && let Ok(folded) = try_constant_fold_temporal(name, &df_args, stmt_time)
+    {
+        return folded;
     }
+    dummy_udf_expr(name, df_args)
 }
 
-/// Check if a temporal function call can be constant-folded (all args are literals).
-fn can_constant_fold(name: &str, args: &[DfExpr]) -> bool {
-    // `.realtime()` variants must always read the wall clock — never constant-fold.
-    if name.contains("REALTIME") {
-        return false;
-    }
-    // Zero-arg temporal constructors (time(), date(), datetime(), localtime(),
-    // localdatetime()) represent the OpenCypher *statement clock* — they return the
-    // same value within a single statement.  Constant-folding at planning time is
-    // correct because planning IS the start of the statement.
-    //
-    // `.statement()` and `.transaction()` variants are semantically identical for
-    // single-statement transactions (the common case) and can also be folded.
+/// Whether a call of the temporal function `name` has one value for the plan.
+fn can_constant_fold(name: &str, args: &[DfExpr], has_clock: bool) -> bool {
     if args.is_empty() {
-        return matches!(
-            name,
-            "DATE"
-                | "TIME"
-                | "LOCALTIME"
-                | "LOCALDATETIME"
-                | "DATETIME"
-                | "DATE.STATEMENT"
-                | "TIME.STATEMENT"
-                | "LOCALTIME.STATEMENT"
-                | "LOCALDATETIME.STATEMENT"
-                | "DATETIME.STATEMENT"
-                | "DATE.TRANSACTION"
-                | "TIME.TRANSACTION"
-                | "LOCALTIME.TRANSACTION"
-                | "LOCALDATETIME.TRANSACTION"
-                | "DATETIME.TRANSACTION"
-        );
+        has_clock && crate::functions::reads_statement_clock(name)
+    } else {
+        // `date.truncate('year')` truncates the current date.
+        let reads_a_clock = name.ends_with(".truncate") && args.len() == 1;
+        !reads_a_clock
+            && !crate::functions::reads_wall_clock(name)
+            && args.iter().all(is_constant_expr)
     }
-    // All args must be constant expressions (literals or named_struct with all-literal args)
-    args.iter().all(is_constant_expr)
 }
 
 /// Check if a DataFusion expression is a constant (evaluable at planning time).
@@ -2390,6 +2118,8 @@ fn try_constant_fold_temporal(
     args: &[DfExpr],
     stmt_time: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<DfExpr> {
+    let name = name.to_ascii_uppercase();
+    let name = name.as_str();
     // Extract DfExpr args → Value args
     let val_args: Vec<Value> = args
         .iter()
@@ -2444,76 +2174,66 @@ fn extract_constant_value(expr: &DfExpr) -> Result<Value> {
     }
 }
 
-/// Try to translate a BTIC function (btic_lo, btic_hi, btic_overlaps, etc.).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_btic_function(
-    name_upper: &str,
-    name: &str,
-    df_args: &[DfExpr],
-) -> Option<Result<DfExpr>> {
-    // Accept the dot-namespaced spelling `btic.<fn>` as an alias for the
-    // underscore-registered UDF `btic_<fn>` — mirroring `duration.<fn>` /
-    // `datetime()`. Without this, `btic.contains(...)` (as written in #113) is
-    // unrecognized, falls through translation, and the planner produces a
-    // Null-typed predicate ("Filter predicate must return BOOLEAN, got Null").
-    let canonical_upper = name_upper
-        .strip_prefix("BTIC.")
-        .map(|rest| format!("BTIC_{rest}"));
-    let lookup_upper = canonical_upper.as_deref().unwrap_or(name_upper);
-    if crate::expr_eval::is_btic_function(lookup_upper) {
-        // The registered UDF names are lowercase underscore (`btic_contains`).
-        let canonical_name = name
-            .strip_prefix("btic.")
-            .or_else(|| name.strip_prefix("BTIC."))
-            .map(|rest| format!("btic_{}", rest.to_lowercase()));
-        let udf_name = canonical_name.as_deref().unwrap_or(name);
-        Some(Ok(dummy_udf_expr(udf_name, df_args.to_vec())))
-    } else {
-        None
-    }
-}
-
-/// Try to translate a list function (HEAD, LAST, TAIL, RANGE).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_list_function(name_upper: &str, df_args: &[DfExpr]) -> Option<Result<DfExpr>> {
-    match name_upper {
-        "HEAD" => {
-            check_args!(1, df_args, "head");
-            Some(Ok(dummy_udf_expr("head", df_args.to_vec())))
-        }
-        "LAST" => {
-            check_args!(1, df_args, "last");
-            Some(Ok(dummy_udf_expr("last", df_args.to_vec())))
-        }
-        "TAIL" => {
-            check_args!(1, df_args, "tail");
-            Some(Ok(dummy_udf_expr("_cypher_tail", df_args.to_vec())))
-        }
-        "RANGE" => {
-            check_args!(2, df_args, "range");
-            Some(Ok(dummy_udf_expr("range", df_args.to_vec())))
-        }
-        _ => None,
-    }
-}
-
-/// Try to translate a graph function (ID, LABELS, KEYS, TYPE, PROPERTIES, etc.).
-/// Returns `Some(result)` if the function name matches, `None` otherwise.
-fn translate_graph_function(
-    name_upper: &str,
+/// Translates a function whose expression depends on what is known of its
+/// arguments: the variables, their columns, the literals.
+///
+/// `name` is the function's first name in [`crate::functions`].
+fn translate_planned_function(
     name: &str,
     df_args: &[DfExpr],
     args: &[Expr],
     context: Option<&TranslationContext>,
 ) -> Option<Result<DfExpr>> {
-    match name_upper {
+    use datafusion::functions::math::expr_fn;
+
+    match name {
+        // DF 52+ rewrites coalesce → CASE WHEN during simplification, but
+        // our plans may bypass the optimizer. Build the CASE directly:
+        //   CASE WHEN a1 IS NOT NULL THEN a1
+        //        WHEN a2 IS NOT NULL THEN a2 ... ELSE last END
+        "coalesce" => {
+            let (last, init) = df_args.split_last()?;
+            if init.is_empty() {
+                return Some(Ok(last.clone()));
+            }
+            let when_then = init
+                .iter()
+                .map(|arg| (arg.clone().is_not_null(), arg.clone()))
+                .collect();
+            Some(Ok(case_expr(None, when_then, Some(last.clone()))))
+        }
+        // `nullIf(a, b)` is `a` unless `a = b`, under Cypher equality.
+        // DataFusion's `nullif` coerces both arguments to one type, so it
+        // refused a pair of different types at planning ("Binary and Int64
+        // is not comparable") or at run time (`Int64 == Utf8`), where
+        // Cypher equality is just false. As a CASE, the comparison and the
+        // result take the Cypher coercions every `=` and CASE get.
+        "nullif" => Some(Ok(case_expr(
+            None,
+            vec![(
+                df_args[0].clone().eq(df_args[1].clone()),
+                lit(ScalarValue::Null),
+            )],
+            Some(df_args[0].clone()),
+        ))),
+        // Cypher-aware Float64 coercion: a typed value carried as
+        // `LargeBinary` has no DataFusion cast to Float64, so a blind cast
+        // fails at PLAN time and, because Locy plans all rules together,
+        // poisons every co-registered rule (issue #111).
+        "atan2" => Some(Ok(expr_fn::atan2(
+            crate::df_udfs::cypher_number_expr(df_args[0].clone()),
+            crate::df_udfs::cypher_number_expr(df_args[1].clone()),
+        ))),
+        "rand" => Some(Ok(expr_fn::random())),
+        "e" => Some(Ok(lit(std::f64::consts::E))),
+        "pi" => Some(Ok(lit(std::f64::consts::PI))),
         // Use the same identity conversion for columns, structs and encoded
         // entities; there is no separate elementid UDF to fall back to.
-        "ELEMENTID" => Some(
-            translate_graph_function("ID", "id", df_args, args, context)?
+        "elementid" => Some(
+            translate_planned_function("id", df_args, args, context)?
                 .map(|id| cast_expr(id, datafusion::arrow::datatypes::DataType::Utf8)),
         ),
-        "ID" => {
+        "id" => {
             // When called with a bare variable (ID(n)), rewrite to the internal
             // identity column reference (_vid for nodes, _eid for edges).
             if let Some(Expr::Variable(var)) = args.first() {
@@ -2549,12 +2269,12 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr("id", df_args.to_vec())))
             }
         }
-        "CREATED_AT" | "UPDATED_AT" => {
+        "created_at" | "updated_at" => {
             // Rewrite `created_at(n)` / `updated_at(n)` to the underlying
             // `n._created_at` / `n._updated_at` column reference. Same column
             // name on vertex and edge tables, so no node/edge dispatch needed.
             if let Some(Expr::Variable(var)) = args.first() {
-                let suffix = if name_upper == "CREATED_AT" {
+                let suffix = if name == "created_at" {
                     "_created_at"
                 } else {
                     "_updated_at"
@@ -2567,14 +2287,7 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
             }
         }
-        "LABELS" | "KEYS" => {
-            // labels(n)/keys(n) expect the struct column representing the whole entity.
-            // The struct is built by add_structural_projection() and exposed as Column("n").
-            // df_args already has the correct resolution via the Variable case which
-            // returns Column("n") when variable_kinds context is present.
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        "TYPE" => {
+        "type" => {
             // type(r) returns the edge type name as a string.
             // When context provides the edge type via variable_labels, emit a string literal.
             // Wrap in CASE WHEN to handle null (OPTIONAL MATCH produces null relationships).
@@ -2608,12 +2321,7 @@ fn translate_graph_function(
             }
             Some(Ok(dummy_udf_expr("type", df_args.to_vec())))
         }
-        "PROPERTIES" => {
-            // properties(n) receives the struct column representing the entity,
-            // same as keys(n). The struct is built by add_structural_projection().
-            Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
-        }
-        "UNI.TEMPORAL.VALIDAT" => {
+        "uni.temporal.validat" => {
             // Expand uni.temporal.validAt(entity, start_prop, end_prop, timestamp)
             // into: entity.start_prop <= timestamp AND (entity.end_prop IS NULL OR entity.end_prop > timestamp)
             if let (
@@ -2644,7 +2352,7 @@ fn translate_graph_function(
                 Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
             }
         }
-        "STARTNODE" | "ENDNODE" => {
+        "startnode" | "endnode" => {
             // startNode(r)/endNode(r): pass edge + all known node variables
             // so the UDF can find the matching node by VID at runtime.
             let mut udf_args = df_args.to_vec();
@@ -2685,13 +2393,9 @@ fn translate_graph_function(
                     }
                 }
             }
-            Some(Ok(dummy_udf_expr(&name_upper.to_lowercase(), udf_args)))
+            Some(Ok(dummy_udf_expr(name, udf_args)))
         }
-        "NODES" | "RELATIONSHIPS" => Some(Ok(dummy_udf_expr(name, df_args.to_vec()))),
-        "HASLABEL" => {
-            if let Err(e) = require_args(df_args, 2, "hasLabel") {
-                return Some(Err(e));
-            }
+        "haslabel" => {
             // First arg should be a variable, second should be the label string
             if let Some(Expr::Variable(var)) = args.first() {
                 if let Some(Expr::Literal(CypherLiteral::String(label))) = args.get(1) {
@@ -2731,106 +2435,139 @@ fn translate_function_call(
         .map(|arg| cypher_expr_to_df(arg, context))
         .collect::<Result<Vec<_>>>()?;
 
-    let name_upper = name.to_uppercase();
-
-    // Try each function category in order.
-    // All category functions borrow df_args to avoid unnecessary cloning;
-    // they only clone individual elements when they match a function name.
-    if let Some(result) = translate_aggregate_function(&name_upper, &df_args, distinct) {
-        return result;
-    }
-
-    if let Some(result) = translate_string_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_math_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_temporal_function(&name_upper, name, &df_args, context) {
-        return result;
-    }
-
-    if let Some(result) = translate_btic_function(&name_upper, name, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_list_function(&name_upper, &df_args) {
-        return result;
-    }
-
-    if let Some(result) = translate_graph_function(&name_upper, name, &df_args, args, context) {
-        return result;
-    }
-
-    // Null handling functions (standalone)
-    match name_upper.as_str() {
-        "COALESCE" => {
-            require_arg(&df_args, "coalesce")?;
-            // DF 52+ rewrites coalesce → CASE WHEN during simplification, but
-            // our plans may bypass the optimizer. Build the CASE directly:
-            //   CASE WHEN a1 IS NOT NULL THEN a1
-            //        WHEN a2 IS NOT NULL THEN a2 ... ELSE last END
-            if df_args.len() == 1 {
-                return Ok(df_args.into_iter().next().unwrap());
-            }
-            let n = df_args.len();
-            let (init, last) = df_args.split_at(n - 1);
-            let mut builder = datafusion::logical_expr::conditional_expressions::CaseBuilder::new(
-                None,
-                vec![],
-                vec![],
-                None,
-            );
-            for arg in init {
-                builder.when(arg.clone().is_not_null(), arg.clone());
-            }
-            return Ok(builder.otherwise(last[0].clone())?);
+    crate::functions::check_call(name, args)?;
+    match crate::functions::compile(name, &df_args) {
+        Some(Compiled::Call(call)) => return Ok(call),
+        Some(Compiled::Udf(udf)) => return Ok(dummy_udf_expr(udf, df_args)),
+        Some(Compiled::Temporal(name)) => {
+            return Ok(translate_temporal_function(name, df_args, context));
         }
-        "NULLIF" => {
-            require_args(&df_args, 2, "nullif")?;
-            return Ok(datafusion::functions::expr_fn::nullif(
-                df_args[0].clone(),
-                df_args[1].clone(),
-            ));
+        Some(Compiled::Planner(name)) => {
+            return translate_planned_function(name, &df_args, args, context)
+                .unwrap_or_else(|| Err(anyhow!("{name}() has no translation")));
         }
-        _ => {}
+        None => {}
+    }
+    if let Some(result) =
+        translate_aggregate_function(&name.to_ascii_uppercase(), &df_args, distinct)
+    {
+        return result;
     }
 
-    // Similarity functions → registered UDFs
-    match name_upper.as_str() {
-        "SIMILAR_TO" | "VECTOR_SIMILARITY" | "SPARSE_SIMILAR_TO" => {
-            return Ok(dummy_udf_expr(&name_upper.to_lowercase(), df_args));
-        }
-        _ => {}
-    }
-
-    // Unknown function - try as a UDF
+    // A plugin's or a user's function, or an unknown one.
     Ok(dummy_udf_expr(name, df_args))
 }
 
-/// Dummy UDF placeholder for graph-specific functions.
+/// Placeholder for a function the translator does not implement inline.
 ///
-/// These functions should be properly registered in the SessionContext.
-/// This is a placeholder that will fail at execution time if not replaced.
+/// The planner replaces it with the UDF registered under its name
+/// ([`resolve_placeholders`]), and refuses one no registered UDF claims as an
+/// unknown function. It accepts any number
+/// of arguments, zero included, so that refusal is what a call to an unknown
+/// function meets: with `VariadicAny` alone a zero-argument call failed type
+/// coercion first, as "does not support zero arguments".
 #[derive(Debug)]
 struct DummyUdf {
     name: String,
+    /// The name as the query spelled it, for the unknown-function error.
+    display: String,
     signature: datafusion::logical_expr::Signature,
     ret_type: datafusion::arrow::datatypes::DataType,
 }
 
 impl DummyUdf {
-    fn new(name: String) -> Self {
+    fn new(display: &str) -> Self {
+        let name = display.to_lowercase();
         let ret_type = dummy_udf_return_type(&name);
         Self {
             name,
-            signature: datafusion::logical_expr::Signature::variadic_any(
+            display: display.to_owned(),
+            signature: datafusion::logical_expr::Signature::one_of(
+                vec![
+                    datafusion::logical_expr::TypeSignature::Nullary,
+                    datafusion::logical_expr::TypeSignature::VariadicAny,
+                ],
                 datafusion::logical_expr::Volatility::Immutable,
             ),
             ret_type,
         }
+    }
+}
+
+/// The function name `udf` stands for when it is a placeholder (a function
+/// the translator left to the registered UDFs), as the query spelled it;
+/// `None` for a real UDF.
+///
+/// A placeholder left after UDF resolution names a function nothing
+/// registers: the planner refuses it as an unknown function.
+#[must_use]
+pub fn unregistered_function_name(udf: &datafusion::logical_expr::ScalarUDF) -> Option<&str> {
+    udf.inner()
+        .as_ref()
+        .downcast_ref::<DummyUdf>()
+        .map(|d| d.display.as_str())
+}
+
+/// Replaces each placeholder in `expr` by the function `registered` under its
+/// name.
+///
+/// Only placeholders are looked up: a function the planner put there itself
+/// stays, whatever a plugin of the same name does.
+///
+/// # Errors
+///
+/// [`unknown_function`] for a placeholder nothing is registered for, so that a
+/// call is refused while planning and not by the first row that reaches it.
+pub fn resolve_placeholders(
+    expr: DfExpr,
+    registered: &std::collections::HashMap<String, Arc<datafusion::logical_expr::ScalarUDF>>,
+) -> Result<DfExpr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    let mut unknown = None;
+    let resolved = expr.transform_up(|node| {
+        let DfExpr::ScalarFunction(call) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(name) = unregistered_function_name(&call.func) else {
+            return Ok(Transformed::no(DfExpr::ScalarFunction(call)));
+        };
+        let Some(function) = registered.get(call.func.name()) else {
+            unknown.get_or_insert_with(|| name.to_owned());
+            return Ok(Transformed::no(DfExpr::ScalarFunction(call)));
+        };
+        Ok(Transformed::yes(function.call(call.args)))
+    })?;
+    match unknown {
+        Some(name) => Err(anyhow::Error::new(unknown_function(&name))),
+        None => Ok(resolved.data),
+    }
+}
+
+/// The error for a call to `name`, a function no translator arm and no
+/// registered UDF implements.
+#[must_use]
+pub fn unknown_function_error(name: &str) -> String {
+    format!(
+        "SyntaxError: UnknownFunction - Unknown function '{name}': no built-in function, \
+         registered plugin function or user-defined function has that name. Check the \
+         spelling, or register the function (a plugin, or a session-scoped plugin on \
+         this session) before calling it"
+    )
+}
+
+/// The refusal of a call to `name` when nothing registers it: a typed
+/// [`uni_common::UniError::Parse`] carrying [`unknown_function_error`]'s
+/// message (openCypher's `SyntaxError: UnknownFunction`), so every layer that
+/// wraps it keeps the kind (`UniError::recover`) instead of re-reading text.
+#[must_use]
+pub fn unknown_function(name: &str) -> uni_common::UniError {
+    uni_common::UniError::Parse {
+        message: unknown_function_error(name),
+        position: None,
+        line: None,
+        column: None,
+        context: None,
     }
 }
 
@@ -2860,6 +2597,7 @@ fn dummy_udf_return_type(name: &str) -> datafusion::arrow::datatypes::DataType {
         | "_cypher_list_concat"
         | "_cypher_list_append"
         | "_make_cypher_list"
+        | "_make_cypher_map"
         | "_map_project"
         | "_cypher_list_to_cv"
         | "_cypher_tail"
@@ -2901,7 +2639,7 @@ impl Hash for DummyUdf {
 pub fn dummy_udf_expr(name: &str, args: Vec<DfExpr>) -> DfExpr {
     DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction {
         func: Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
-            DummyUdf::new(name.to_lowercase()),
+            DummyUdf::new(name),
         )),
         args,
     })
@@ -2944,9 +2682,8 @@ impl datafusion::logical_expr::ScalarUDFImpl for DummyUdf {
         &self,
         _args: ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
-        Err(datafusion::error::DataFusionError::Plan(format!(
-            "UDF '{}' is not registered. Register it via SessionContext.",
-            self.name
+        Err(datafusion::error::DataFusionError::External(Box::new(
+            unknown_function(&self.display),
         )))
     }
 }
@@ -3163,6 +2900,46 @@ fn contains_division(expr: &DfExpr) -> bool {
     }
 }
 
+/// The functions typed by [`crate::df_udfs::cypher_arith_return_type`], as
+/// placeholders and once resolved.
+const ARITHMETIC_UDFS: [&str; 5] = [
+    "_cypher_add",
+    "_cypher_sub",
+    "_cypher_mul",
+    "_cypher_div",
+    "_cypher_mod",
+];
+
+/// The type of `expr`.
+///
+/// As `ExprSchemable::get_type`, but a Cypher function whose type its name or
+/// the types of its arguments decide answers from those. The library's own
+/// answer builds a field, name included, for everything below each call: a
+/// chain of `n` additions, typed at each of its levels, took on the order of
+/// `n³` steps (`1+1+..` of 256 terms planned for minutes).
+fn type_of(
+    expr: &DfExpr,
+    schema: &datafusion::common::DFSchema,
+) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> {
+    use datafusion::logical_expr::ExprSchemable;
+    if let DfExpr::ScalarFunction(call) = expr {
+        let name = call.func.name();
+        if ARITHMETIC_UDFS.contains(&name) {
+            let args = call
+                .args
+                .iter()
+                .map(|arg| type_of(arg, schema))
+                .collect::<datafusion::error::Result<Vec<_>>>()?;
+            return Ok(crate::df_udfs::cypher_arith_return_type(&args));
+        }
+        let fixed = dummy_udf_return_type(name);
+        if !fixed.is_null() {
+            return Ok(fixed);
+        }
+    }
+    expr.get_type(schema)
+}
+
 /// Apply type coercion to a DataFusion expression.
 ///
 /// Resolves numeric type mismatches (e.g., Int32 vs Int64, Boolean vs Int64)
@@ -3170,8 +2947,9 @@ fn contains_division(expr: &DfExpr) -> bool {
 /// declare properties as one numeric type while literals are a different type.
 pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
+    // Typing a node walks what is below it, so a deep expression takes long.
+    statement_limits::check()?;
     match expr {
         DfExpr::BinaryExpr(binary) => coerce_binary_expr(binary, schema),
         DfExpr::ScalarFunction(func) => coerce_scalar_function(func, schema),
@@ -3183,8 +2961,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
                 .iter()
                 .map(|e| apply_type_coercion(e, schema))
                 .collect::<Result<Vec<_>>>()?;
-            let expr_type = coerced_expr
-                .get_type(schema)
+            let expr_type = type_of(&coerced_expr, schema)
                 .map_err(|e| anyhow!("Failed to get IN expr type: {}", e))?;
             crate::cypher_type_coerce::build_cypher_in_list(
                 coerced_expr,
@@ -3196,21 +2973,7 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         }
         DfExpr::Not(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
-            let inner_type = coerced_inner.get_type(schema).ok();
-            let final_inner = if inner_type
-                .as_ref()
-                .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8))
-            {
-                datafusion::logical_expr::cast(coerced_inner, DataType::Boolean)
-            } else if inner_type
-                .as_ref()
-                .is_some_and(|t| matches!(t, DataType::LargeBinary))
-            {
-                dummy_udf_expr("_cv_to_bool", vec![coerced_inner])
-            } else {
-                coerced_inner
-            };
-            Ok(DfExpr::Not(Box::new(final_inner)))
+            Ok(DfExpr::Not(Box::new(as_condition(coerced_inner, schema))))
         }
         DfExpr::IsNull(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
@@ -3222,20 +2985,15 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
         }
         DfExpr::Negative(inner) => {
             let coerced_inner = apply_type_coercion(inner, schema)?;
-            let inner_type = coerced_inner.get_type(schema).ok();
-            // A CypherValue, or a temporal point (Arrow negates a timestamp's
-            // epoch offset, where openCypher has no negative date): the
-            // Cypher evaluator, which negates a number and rejects the rest.
-            if inner_type.as_ref().is_some_and(|t| {
-                matches!(t, DataType::LargeBinary)
-                    || (is_temporal_type(t) && !matches!(t, DataType::Interval(_)))
-            }) {
-                Ok(dummy_udf_expr(
-                    "_cypher_mul",
-                    vec![coerced_inner, lit(ScalarValue::Int64(Some(-1)))],
-                ))
-            } else {
+            let inner_type = type_of(&coerced_inner, schema).ok();
+            // A float's negative is always a float. Everything else goes through
+            // the Cypher operator: Arrow's wraps the smallest integer around,
+            // and negates a timestamp's epoch offset, where openCypher has no
+            // negative date.
+            if inner_type.as_ref().is_some_and(DataType::is_floating) {
                 Ok(DfExpr::Negative(Box::new(coerced_inner)))
+            } else {
+                Ok(crate::df_udfs::cypher_negate_expr(coerced_inner))
             }
         }
         DfExpr::Cast(cast) => {
@@ -3264,67 +3022,72 @@ pub fn apply_type_coercion(expr: &DfExpr, schema: &datafusion::common::DFSchema)
     }
 }
 
-/// Coerce AND/OR operands to Boolean when they are Null, Utf8, or LargeBinary.
+/// `expr` as a condition: true, false or null, and an error for a row where it
+/// is anything else. openCypher converts nothing to a boolean, a text least.
+///
+/// A type that is not known here is that of a comparison this pass made, which
+/// is a boolean, or null.
+fn as_condition(expr: DfExpr, schema: &datafusion::common::DFSchema) -> DfExpr {
+    use datafusion::arrow::datatypes::DataType;
+
+    match type_of(&expr, schema) {
+        Ok(DataType::Boolean) | Err(_) => expr,
+        Ok(DataType::Null) => datafusion::logical_expr::cast(expr, DataType::Boolean),
+        Ok(_) => dummy_udf_expr("_cv_to_bool", vec![expr]),
+    }
+}
+
+/// `AND` and `OR` over operands that are not both known to be booleans.
+///
+/// Breaks with the coerced expression, or continues with the operands when
+/// there is nothing to coerce. They are moved and not cloned: each holds everything below it, and a chain of `n`
+/// terms has `n` levels.
 fn coerce_logical_operands(
     left: DfExpr,
     right: DfExpr,
     op: datafusion::logical_expr::Operator,
     schema: &datafusion::common::DFSchema,
-) -> Option<DfExpr> {
+) -> ControlFlow<DfExpr, (DfExpr, DfExpr)> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
+    use datafusion::logical_expr::Operator;
 
-    if !matches!(
-        op,
-        datafusion::logical_expr::Operator::And | datafusion::logical_expr::Operator::Or
-    ) {
-        return None;
-    }
-    let left_type = left.get_type(schema).ok();
-    let right_type = right.get_type(schema).ok();
-    let left_needs_cast = left_type
-        .as_ref()
-        .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8));
-    let right_needs_cast = right_type
-        .as_ref()
-        .is_some_and(|t| t.is_null() || matches!(t, DataType::Utf8 | DataType::LargeUtf8));
-    // A CypherValue, or a value no boolean cast reads (a temporal, a number
-    // from a function call): the per-row evaluator, which lets a dominating
-    // operand decide (`true OR date(..)` is true) and otherwise rejects it.
-    let dynamic = |t: &Option<DataType>| {
-        t.as_ref().is_some_and(|t| {
-            !t.is_null() && !matches!(t, DataType::Boolean | DataType::Utf8 | DataType::LargeUtf8)
-        })
+    let name = match op {
+        Operator::And => "_cypher_and",
+        Operator::Or => "_cypher_or",
+        _ => return ControlFlow::Continue((left, right)),
     };
-    let left_is_lb = dynamic(&left_type);
-    let right_is_lb = dynamic(&right_type);
-    if !(left_needs_cast || right_needs_cast || left_is_lb || right_is_lb) {
-        return None;
+    // An `AND` or `OR` below was coerced already: its operands are booleans or
+    // of no known type, which counts for nothing here. Typing it again at each
+    // level above it walked the chain once per term.
+    let type_of_operand = |operand: &DfExpr| match operand {
+        DfExpr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+            Some(DataType::Boolean)
+        }
+        operand => type_of(operand, schema).ok(),
+    };
+    let types = [type_of_operand(&left), type_of_operand(&right)];
+    if types.iter().flatten().all(|t| *t == DataType::Boolean) {
+        return ControlFlow::Continue((left, right));
     }
-    if left_is_lb || right_is_lb {
-        // A dynamically typed operand: evaluate per row with openCypher's
-        // rules. DataFusion's own `AND`/`OR` over `_cv_to_bool` skipped the
+    if types
+        .iter()
+        .flatten()
+        .any(|t| !t.is_null() && *t != DataType::Boolean)
+    {
+        // An operand of another type, or of one that is only known for each
+        // row: evaluate per row with openCypher's rules, where a deciding
+        // operand decides (`true OR date(..)` is true) and any other is an
+        // error. DataFusion's own `AND`/`OR` over `_cv_to_bool` skipped the
         // right operand when the left one decided the whole batch, so
         // `true OR n.i` answered true or a type error depending on which
         // rows shared a batch.
-        let name = if op == datafusion::logical_expr::Operator::And {
-            "_cypher_and"
-        } else {
-            "_cypher_or"
-        };
-        return Some(dummy_udf_expr(name, vec![left, right]));
+        return ControlFlow::Break(dummy_udf_expr(name, vec![left, right]));
     }
-    let coerced_left = if left_needs_cast {
-        datafusion::logical_expr::cast(left, DataType::Boolean)
-    } else {
-        left
-    };
-    let coerced_right = if right_needs_cast {
-        datafusion::logical_expr::cast(right, DataType::Boolean)
-    } else {
-        right
-    };
-    Some(binary_expr(coerced_left, op, coerced_right))
+    ControlFlow::Break(binary_expr(
+        as_condition(left, schema),
+        op,
+        as_condition(right, schema),
+    ))
 }
 
 /// Handle LargeBinary (CypherValue) operands in binary expressions.
@@ -3410,10 +3173,9 @@ fn coerce_temporal_comparisons(
         return None;
     }
 
-    // Durations have no order (a month has no fixed length): `<` between two
-    // is null, as in Neo4j and the row evaluator. Two duration literals were
-    // compared natively, field by field (`duration('P1D') < duration('P2D')`
-    // was true while the same comparison over properties was null).
+    // Durations have no order (a month has no fixed length): two that differ do
+    // not compare, and two that are equal are `<=` and `>=` each other. Arrow
+    // compares them field by field.
     if matches!(left_type, DataType::Interval(_))
         && matches!(right_type, DataType::Interval(_))
         && matches!(
@@ -3421,7 +3183,7 @@ fn coerce_temporal_comparisons(
             Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
         )
     {
-        return Some(lit(ScalarValue::Boolean(None)));
+        return comparison_udf_name(op).map(|name| dummy_udf_expr(name, vec![left, right]));
     }
 
     // A local datetime (a timestamp without a zone) against a zoned
@@ -3439,19 +3201,7 @@ fn coerce_temporal_comparisons(
     if (is_local_ts(left_type) && is_other(right_type))
         || (is_other(left_type) && is_local_ts(right_type))
     {
-        let answer = match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        };
-        return Some(DfExpr::Case(datafusion::logical_expr::expr::Case {
-            expr: None,
-            when_then_expr: vec![(
-                Box::new(left.is_null().or(right.is_null())),
-                Box::new(lit(ScalarValue::Boolean(None))),
-            )],
-            else_expr: Some(Box::new(answer)),
-        }));
+        return Some(compare_across_kinds(left, right, op));
     }
 
     // DateTime struct comparisons
@@ -3529,14 +3279,39 @@ fn coerce_temporal_comparisons(
 
     if (left_is_duration && right_is_temporal_like) || (right_is_duration && left_is_temporal_like)
     {
-        return Some(match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        });
+        return Some(compare_across_kinds(left, right, op));
     }
 
     None
+}
+
+/// `left op right` for operands of two kinds that are never equal and never
+/// compare: `=` is false, `<>` true and the others are null. Any of them is null
+/// when an operand is.
+fn compare_across_kinds(
+    left: DfExpr,
+    right: DfExpr,
+    op: datafusion::logical_expr::Operator,
+) -> DfExpr {
+    use datafusion::logical_expr::Operator;
+    let null = || lit(ScalarValue::Boolean(None));
+    let answer = match op {
+        Operator::Eq => lit(false),
+        Operator::NotEq => lit(true),
+        _ => return null(),
+    };
+    let is_value = |e: &DfExpr| matches!(e, DfExpr::Literal(v, _) if !v.is_null());
+    if is_value(&left) && is_value(&right) {
+        return answer;
+    }
+    DfExpr::Case(datafusion::logical_expr::expr::Case {
+        expr: None,
+        when_then_expr: vec![(
+            Box::new(left.is_null().or(right.is_null())),
+            Box::new(null()),
+        )],
+        else_expr: Some(Box::new(answer)),
+    })
 }
 
 /// Handle type-mismatched binary expressions: numeric coercion, timestamp vs string,
@@ -3609,35 +3384,6 @@ fn coerce_mismatched_types(
         }
     }
 
-    // List comparison with different numeric inner types of one family.
-    // An integer list against a float list is not cast: widening the integers
-    // to `f64` rounds above 2^53, so `[9007199254740993] = [9007199254740992.0]`
-    // was true. It is left to the list comparison UDFs, which compare the
-    // elements by exact value.
-    if is_comparison
-        && let (DataType::List(l_field), DataType::List(r_field)) = (left_type, right_type)
-    {
-        let l_inner = l_field.data_type();
-        let r_inner = r_field.data_type();
-        if l_inner.is_numeric()
-            && r_inner.is_numeric()
-            && l_inner != r_inner
-            && l_inner.is_floating() == r_inner.is_floating()
-        {
-            let target_inner = wider_numeric_type(l_inner, r_inner);
-            let target_type = DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new(
-                "item",
-                target_inner,
-                true,
-            )));
-            return Some(Ok(binary_expr(
-                datafusion::logical_expr::cast(left, target_type.clone()),
-                op,
-                datafusion::logical_expr::cast(right, target_type),
-            )));
-        }
-    }
-
     // Unified primitive type coercion
     if is_primitive_type(left_type) && is_primitive_type(right_type) {
         if op == Operator::Plus {
@@ -3646,6 +3392,10 @@ fn coerce_mismatched_types(
             ));
         }
         if is_comparison {
+            use crate::cypher_type_coerce::{TypeCompat, type_compat};
+            if type_compat(left_type, right_type) == TypeCompat::Incomparable {
+                return Some(Ok(compare_across_kinds(left, right, op)));
+            }
             return Some(Ok(crate::cypher_type_coerce::build_cypher_comparison(
                 left, left_type, right, right_type, op,
             )));
@@ -3653,16 +3403,7 @@ fn coerce_mismatched_types(
     }
 
     if is_comparison && is_map_vs_other(left_type, right_type) {
-        let null = lit(ScalarValue::Boolean(None));
-        return match op {
-            Operator::Eq | Operator::NotEq => Some(
-                datafusion::logical_expr::when(left.is_null().or(right.is_null()), null)
-                    .otherwise(lit(op == Operator::NotEq))
-                    .map_err(|e| anyhow!("{e}")),
-            ),
-            Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => Some(Ok(null)),
-            _ => None,
-        };
+        return Some(Ok(compare_across_kinds(left, right, op)));
     }
 
     None
@@ -3737,6 +3478,14 @@ fn coerce_list_comparisons(
         ));
     }
 
+    // Two vectors: Arrow tells `-0.0` from `0.0`, and matches a NaN with itself.
+    if matches!(
+        (left_type, right_type),
+        (DataType::FixedSizeList(..), DataType::FixedSizeList(..))
+    ) {
+        return comparison_udf_name(op).map(|name| dummy_udf_expr(name, vec![left, right]));
+    }
+
     // List equality
     if left_is_list && right_is_list && matches!(op, Operator::Eq | Operator::NotEq) {
         let udf_name =
@@ -3749,17 +3498,12 @@ fn coerce_list_comparisons(
         && !matches!(left_type, DataType::Null)
         && !matches!(right_type, DataType::Null)
     {
-        return Some(match op {
-            Operator::Eq => lit(false),
-            Operator::NotEq => lit(true),
-            _ => lit(ScalarValue::Boolean(None)),
-        });
+        return Some(compare_across_kinds(left, right, op));
     }
 
     None
 }
 
-/// Coerce a binary expression's operands for type compatibility.
 /// Whether `dt` holds a Cypher temporal value: a date, time, timestamp or
 /// interval, or the struct a `datetime` / `time` with an offset lowers to.
 fn is_temporal_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
@@ -3782,47 +3526,132 @@ fn is_temporal_type(dt: &datafusion::arrow::datatypes::DataType) -> bool {
     }
 }
 
-/// Whether arithmetic over a temporal operand must be evaluated per row by
-/// the Cypher UDF rather than an Arrow kernel.
+/// Whether arithmetic must be evaluated per row by the Cypher UDF rather than
+/// an Arrow kernel: any with a temporal operand.
 ///
 /// Arrow answers `date - date` as an integer day count where openCypher
 /// answers a duration, renders a duration Arrow's way when concatenated
 /// (`'ab' + duration('P1D')` was `'ab1 days'`, not `'abP1D'`), has no kernel
 /// for a `datetime` / `time` struct or for `duration * number`, and rejects
-/// `date - 1` with a kernel error rather than a type error. Only a date,
-/// local time or local datetime plus or minus a duration, and duration plus
-/// or minus duration, stay native: those kernels answer what the row path
-/// answers.
+/// `date - 1` with a kernel error rather than a type error. Where it has a
+/// kernel, a second arithmetic would decide what is out of range:
+/// `uni_common::datetime` does, alone.
 fn needs_cypher_temporal_arithmetic(
     left: &datafusion::arrow::datatypes::DataType,
-    op: datafusion::logical_expr::Operator,
     right: &datafusion::arrow::datatypes::DataType,
 ) -> bool {
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::Operator;
-    if !is_temporal_type(left) && !is_temporal_type(right) {
-        return false;
-    }
-    let is_interval = |t: &DataType| matches!(t, DataType::Interval(_));
-    let is_point = |t: &DataType| matches!(t, DataType::Date32 | DataType::Timestamp(_, None));
-    let native = match op {
-        Operator::Plus => {
-            (is_point(left) && is_interval(right))
-                || (is_interval(left) && is_point(right))
-                || (is_interval(left) && is_interval(right))
-        }
-        Operator::Minus => (is_point(left) || is_interval(left)) && is_interval(right),
-        _ => false,
-    };
-    !native
+    is_temporal_type(left) || is_temporal_type(right)
 }
 
+/// The Cypher function for `left op right` if a text among the operands may be
+/// a datetime no value can hold.
+///
+/// Such a datetime is typed as the text that carries it
+/// ([`carried_instant`](uni_common::datetime::carried_instant)), so the types
+/// alone say that `datetime('3000-01-02T00:00Z') - datetime('3000-01-01T00:00Z')`
+/// subtracts two texts, and Arrow would order two of them by their characters.
+/// A literal that is no such text leaves the operator to Arrow.
+fn carried_datetime_operator(
+    left: (&DfExpr, &datafusion::arrow::datatypes::DataType),
+    right: (&DfExpr, &datafusion::arrow::datatypes::DataType),
+    op: datafusion::logical_expr::Operator,
+) -> Option<&'static str> {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::Operator;
+
+    let literal = |e: &DfExpr| match e {
+        DfExpr::Literal(ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s), _) => {
+            Some(s.as_deref().is_some_and(is_carried_datetime))
+        }
+        _ => None,
+    };
+    let may_carry = |(e, t): (&DfExpr, &DataType)| {
+        crate::cypher_type_coerce::is_string_type(t) && literal(e).unwrap_or(true)
+    };
+    // `text` against a datetime. A column of zoned timestamps reads other text
+    // as a timestamp, so there the text must be known.
+    let against_datetime = |text: (&DfExpr, &DataType), other: &DataType| {
+        may_carry(text)
+            && match other {
+                DataType::Timestamp(_, Some(_)) => literal(text.0) == Some(true),
+                DataType::Timestamp(_, None) => true,
+                other => uni_common::core::schema::is_datetime_struct(other),
+            }
+    };
+    match op {
+        Operator::Minus if may_carry(left) && may_carry(right) => arithmetic_udf_name(op),
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            if (may_carry(left) && may_carry(right))
+                || against_datetime(left, right.1)
+                || against_datetime(right, left.1) =>
+        {
+            comparison_udf_name(op)
+        }
+        // Read as a timestamp, as other text is, it would be out of range.
+        Operator::Eq | Operator::NotEq
+            if [(left, right.1), (right, left.1)]
+                .into_iter()
+                .any(|(text, other)| {
+                    matches!(other, DataType::Timestamp(_, Some(_)))
+                        && literal(text.0) == Some(true)
+                }) =>
+        {
+            comparison_udf_name(op)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` is a datetime no value can hold.
+pub(crate) fn is_carried_datetime(text: &str) -> bool {
+    uni_common::datetime::carried_instant(text).is_some()
+}
+
+/// Refuses arithmetic on a type that has none, before a row is read.
+///
+/// It is asked once nothing else has taken the operator: what joins texts or
+/// lists, moves a temporal, or is only known for each row is decided by then.
+///
+/// # Errors
+///
+/// `InvalidArgumentType` if an operand is a boolean, a text, a list or a map
+/// (TCK Quantifier1 \[15\]).
+fn check_arithmetic_types(
+    op: datafusion::logical_expr::Operator,
+    left: &datafusion::arrow::datatypes::DataType,
+    right: &datafusion::arrow::datatypes::DataType,
+) -> Result<()> {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::Operator;
+
+    let has_none = |t: &DataType| match t {
+        DataType::Boolean => true,
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(..)
+        | DataType::Struct(_) => op != Operator::Plus,
+        _ => false,
+    };
+    if has_none(left) || has_none(right) {
+        let name = crate::df_udfs::column_type_name;
+        return Err(anyhow!(
+            "SyntaxError: InvalidArgumentType - `{op}` requires numbers, got {} and {}",
+            name(left),
+            name(right)
+        ));
+    }
+    Ok(())
+}
+
+/// Coerce a binary expression's operands for type compatibility.
 fn coerce_binary_expr(
     binary: &datafusion::logical_expr::expr::BinaryExpr,
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
     use datafusion::logical_expr::Operator;
 
     let left = apply_type_coercion(&binary.left, schema)?;
@@ -3843,12 +3672,13 @@ fn coerce_binary_expr(
     );
 
     // AND/OR with Null, Utf8, or LargeBinary operands: coerce to Boolean.
-    if let Some(result) = coerce_logical_operands(left.clone(), right.clone(), binary.op, schema) {
-        return Ok(result);
-    }
+    let (left, right) = match coerce_logical_operands(left, right, binary.op, schema) {
+        ControlFlow::Break(coerced) => return Ok(coerced),
+        ControlFlow::Continue(operands) => operands,
+    };
 
     if is_comparison || is_arithmetic {
-        let left_type = match left.get_type(schema) {
+        let left_type = match type_of(&left, schema) {
             Ok(t) => t,
             Err(e) => {
                 if let Some(t) = resolve_column_type_fallback(&left, schema) {
@@ -3859,7 +3689,7 @@ fn coerce_binary_expr(
                 }
             }
         };
-        let right_type = match right.get_type(schema) {
+        let right_type = match type_of(&right, schema) {
             Ok(t) => t,
             Err(e) => {
                 if let Some(t) = resolve_column_type_fallback(&right, schema) {
@@ -3875,7 +3705,12 @@ fn coerce_binary_expr(
         let left_is_null = left_type.is_null();
         let right_is_null = right_type.is_null();
         if left_is_null && right_is_null {
-            return Ok(lit(ScalarValue::Boolean(None)));
+            // As a boolean, the sum in `null + null + 1` would be no number.
+            return Ok(lit(if is_arithmetic {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Boolean(None)
+            }));
         }
         if left_is_null || right_is_null {
             let target = if left_is_null {
@@ -3920,10 +3755,17 @@ fn coerce_binary_expr(
             return result;
         }
 
-        // Temporal arithmetic Arrow's kernels cannot answer as openCypher does.
-        if is_arithmetic && needs_cypher_temporal_arithmetic(&left_type, binary.op, &right_type) {
+        // Temporal arithmetic is never Arrow's.
+        if is_arithmetic && needs_cypher_temporal_arithmetic(&left_type, &right_type) {
             let name = arithmetic_udf_name(binary.op)
                 .expect("is_arithmetic guarantees a valid arithmetic operator");
+            return Ok(dummy_udf_expr(name, vec![left, right]));
+        }
+
+        // Text that may be a datetime out of range is neither Arrow's.
+        if let Some(name) =
+            carried_datetime_operator((&left, &left_type), (&right, &right_type), binary.op)
+        {
             return Ok(dummy_udf_expr(name, vec![left, right]));
         }
 
@@ -3988,6 +3830,10 @@ fn coerce_binary_expr(
             );
         }
 
+        if is_arithmetic {
+            check_arithmetic_types(binary.op, &left_type, &right_type)?;
+        }
+
         // Type mismatch handling
         if let Some(result) = coerce_mismatched_types(
             left.clone(),
@@ -4039,9 +3885,8 @@ fn coerce_scalar_function(
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
-    let coerced_args: Vec<DfExpr> = func
+    let mut coerced_args: Vec<DfExpr> = func
         .args
         .iter()
         .map(|a| apply_type_coercion(a, schema))
@@ -4063,7 +3908,7 @@ fn coerce_scalar_function(
     if func.func.name().eq_ignore_ascii_case("make_array") && coerced_args.len() > 1 {
         let types: Vec<_> = coerced_args
             .iter()
-            .filter_map(|a| a.get_type(schema).ok())
+            .filter_map(|a| type_of(a, schema).ok())
             .filter(|t| !matches!(t, DataType::Null))
             .collect();
         let has_mixed_types = types.windows(2).any(|w| w[0] != w[1]);
@@ -4072,12 +3917,21 @@ fn coerce_scalar_function(
             // through `Value`, so the arguments need no casting first.
             return Ok(dummy_udf_expr("_make_cypher_list", coerced_args));
         }
+        // `make_array` does not bring an untyped NULL to the type of its
+        // siblings (`[null, 1.0 + 1.0]` was an internal error), so do that here.
+        if let Some(common) = types.first().cloned() {
+            for arg in &mut coerced_args {
+                if matches!(type_of(arg, schema), Ok(DataType::Null)) {
+                    *arg = cast_expr(arg.clone(), common.clone());
+                }
+            }
+        }
     }
 
     if func.func.name().eq_ignore_ascii_case("coalesce") && coerced_args.len() > 1 {
         let types: Vec<_> = coerced_args
             .iter()
-            .filter_map(|a| a.get_type(schema).ok())
+            .filter_map(|a| type_of(a, schema).ok())
             .collect();
         let has_mixed_types = types.windows(2).any(|w| w[0] != w[1]);
         if has_mixed_types {
@@ -4117,12 +3971,16 @@ fn coerce_scalar_function(
 
     let coerced_args = decode_cypher_value_arguments(func, coerced_args, schema);
 
-    Ok(DfExpr::ScalarFunction(
-        datafusion::logical_expr::expr::ScalarFunction {
-            func: func.func.clone(),
-            args: coerced_args,
-        },
-    ))
+    let call = DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction {
+        func: func.func.clone(),
+        args: coerced_args,
+    });
+    // Several library functions answer text as `Utf8View`, which nothing above
+    // reads as text: `=` answered false for equal text and `<` null.
+    if matches!(type_of(&call, schema), Ok(DataType::Utf8View)) {
+        return Ok(cast_expr(call, DataType::Utf8));
+    }
+    Ok(call)
 }
 
 /// What a callee would coerce these argument types to, or an error if it
@@ -4170,7 +4028,6 @@ fn decode_cypher_value_arguments(
     schema: &datafusion::common::DFSchema,
 ) -> Vec<DfExpr> {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
 
     let decodable: Vec<usize> = args
         .iter()
@@ -4184,7 +4041,7 @@ fn decode_cypher_value_arguments(
 
     let Ok(arg_types) = args
         .iter()
-        .map(|a| a.get_type(schema))
+        .map(|a| type_of(a, schema))
         .collect::<Result<Vec<_>, _>>()
     else {
         return args;
@@ -4271,16 +4128,13 @@ fn coerce_case_expr(
     case: &datafusion::logical_expr::expr::Case,
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::ExprSchemable;
-
     let coerced_operand = case
         .expr
         .as_ref()
         .map(|e| apply_type_coercion(e, schema).map(Box::new))
         .transpose()?;
     // A searched CASE (`CASE WHEN <bool> THEN ...`, no operand) has boolean WHEN
-    // conditions, so a schemaless LargeBinary CypherValue WHEN is coerced to bool.
+    // conditions, and one that is not is an error where a row reaches it.
     // A simple CASE (`CASE <operand> WHEN <value> THEN ...`) instead compares the
     // operand against each WHEN *value* — that value is NOT a boolean. Wrapping it
     // in `_cv_to_bool` (whose UDF return type is Null) makes the comparison the
@@ -4293,10 +4147,7 @@ fn coerce_case_expr(
         .map(|(w, t)| {
             let cw = apply_type_coercion(w, schema)?;
             let cw = if is_searched_case {
-                match cw.get_type(schema).ok() {
-                    Some(DataType::LargeBinary) => dummy_udf_expr("_cv_to_bool", vec![cw]),
-                    _ => cw,
-                }
+                as_condition(cw, schema)
             } else {
                 cw
             };
@@ -4335,7 +4186,6 @@ fn coerce_aggregate_function(
     agg: &datafusion::logical_expr::expr::AggregateFunction,
     schema: &datafusion::common::DFSchema,
 ) -> Result<DfExpr> {
-    use datafusion::logical_expr::ExprSchemable;
     let coerced_args: Vec<DfExpr> = agg
         .params
         .args
@@ -4346,14 +4196,16 @@ fn coerce_aggregate_function(
             // a bit-exact float comparison gets wrong for `-0.0` / `0.0` and
             // for NaNs of either sign; key the argument on its class.
             //
-            // Not for `collect`, whose accumulator dedups by class itself: the
-            // key would replace each value, so `collect(DISTINCT x)` over
-            // `[1.0, 1]` listed the class key `1` rather than the first value
-            // seen, `1.0`, which `RETURN DISTINCT` keeps.
+            // The key replaces the value, so a CypherValue, list or map is
+            // keyed for `count` alone, which reads no value. Every other
+            // aggregate over one dedups by class itself (`distinct_udaf`, and
+            // `collect`'s accumulator) and folds the first value seen: keyed,
+            // `collect(DISTINCT x)` over `[1.0, 1]` listed `1` rather than
+            // `1.0`, and a long list's key is a digest, not a list.
             Ok(
                 if !agg.params.distinct || agg.func.name() == "_cypher_collect" {
                     a
-                } else if a.get_type(schema).is_ok_and(|t| {
+                } else if type_of(&a, schema).is_ok_and(|t| {
                     matches!(
                         t,
                         datafusion::arrow::datatypes::DataType::Float32
@@ -4361,7 +4213,11 @@ fn coerce_aggregate_function(
                     )
                 }) {
                     dummy_udf_expr(crate::df_udfs::CYPHER_FLOAT_KEY_UDF, vec![a])
-                } else if is_decodable_cypher_value(&a, schema) {
+                } else if agg.func.name() == "count"
+                    && (is_decodable_cypher_value(&a, schema)
+                        || type_of(&a, schema)
+                            .is_ok_and(|t| crate::df_udfs::nested_value_needs_key(&t)))
+                {
                     dummy_udf_expr(crate::df_udfs::CYPHER_VALUE_KEY_UDF, vec![a])
                 } else {
                     a
@@ -4536,6 +4392,72 @@ mod tests {
     }
 
     use super::*;
+    use datafusion::logical_expr::col;
+
+    /// `type_of` answers from the table, also for a call already resolved.
+    #[test]
+    fn a_fixed_return_type_is_the_functions_own() {
+        use datafusion::arrow::datatypes::DataType;
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        crate::df_udfs::register_cypher_udfs(&ctx).unwrap();
+        let mut checked = 0;
+        for (name, udf) in ctx.state().scalar_functions() {
+            let fixed = dummy_udf_return_type(name);
+            if fixed.is_null() || ARITHMETIC_UDFS.contains(&name.as_str()) {
+                continue;
+            }
+            for arg in [DataType::LargeBinary, DataType::Int64, DataType::Float64] {
+                for arity in 1..=3 {
+                    if let Ok(own) = udf.return_type(&vec![arg.clone(); arity]) {
+                        assert_eq!(own, fixed, "{name} of {arity} {arg}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 60, "{checked}");
+    }
+
+    /// Arithmetic keeps the type of its operands, however deep, as a
+    /// placeholder and once resolved.
+    #[test]
+    fn the_type_of_arithmetic_is_the_librarys_answer() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{ExprSchemable, col};
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        crate::df_udfs::register_cypher_udfs(&ctx).unwrap();
+        let schema = datafusion::common::DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("v", DataType::LargeBinary, true),
+        ]))
+        .unwrap();
+        for name in ARITHMETIC_UDFS {
+            let resolved = Arc::clone(&ctx.state().scalar_functions()[name]);
+            for (a, b, c) in [
+                ("i", "i", "i"),
+                ("i", "f", "i"),
+                ("f", "f", "f"),
+                ("i", "v", "f"),
+                ("i", "i", "v"),
+            ] {
+                let nested = resolved.call(vec![resolved.call(vec![col(a), col(b)]), col(c)]);
+                let placeholder = dummy_udf_expr(
+                    name,
+                    vec![dummy_udf_expr(name, vec![col(a), col(b)]), col(c)],
+                );
+                for expr in [nested, placeholder] {
+                    assert_eq!(
+                        type_of(&expr, &schema).unwrap(),
+                        expr.get_type(&schema).unwrap(),
+                        "{expr}"
+                    );
+                }
+            }
+        }
+    }
     use arrow_array::{
         Array, Int32Array, StringArray, Time64NanosecondArray, TimestampNanosecondArray,
     };
@@ -5249,6 +5171,29 @@ mod tests {
             matches!(scalar, ScalarValue::Struct(_)),
             "expected Struct scalar for map input"
         );
+    }
+
+    /// A struct with these fields is how the engine holds an element.
+    #[test]
+    fn a_map_spelled_like_an_element_is_no_struct() {
+        for keys in [
+            vec!["_vid"],
+            vec!["_eid", "w"],
+            vec!["nodes", "relationships"],
+        ] {
+            let map = keys
+                .iter()
+                .map(|k| ((*k).to_owned(), Value::Int(1)))
+                .collect();
+            let value = Value::Map(map);
+            let Ok(ScalarValue::LargeBinary(Some(bytes))) = value_to_scalar(&value) else {
+                panic!("{keys:?} became a struct");
+            };
+            assert_eq!(
+                uni_common::cypher_value_codec::decode(&bytes).unwrap(),
+                value
+            );
+        }
     }
 
     #[test]

@@ -46,7 +46,8 @@ async fn test_candle_embedding_basic() -> Result<()> {
     // 2. Create vector index with Candle auto-embedding
     // all-MiniLM-L6-v2 produces 384-dimensional embeddings
     let tx = db.session().tx().await?;
-    tx.execute("CREATE LABEL Document (content STRING)").await?;
+    tx.execute("CREATE LABEL Document (content STRING, embedding VECTOR(384))")
+        .await?;
     tx.execute(
         r#"
         CREATE VECTOR INDEX doc_embed_idx
@@ -98,7 +99,7 @@ async fn test_candle_multiple_embeddings() -> Result<()> {
         .await?;
 
     let tx = db.session().tx().await?;
-    tx.execute("CREATE LABEL Article (title STRING, body STRING)")
+    tx.execute("CREATE LABEL Article (title STRING, body STRING, embedding VECTOR(384))")
         .await?;
     tx.execute(
         r#"
@@ -200,7 +201,8 @@ mod fastembed_tests {
         // 3. Insert a document - this triggers auto-embedding
         // Without the stack overflow fix, this would crash
         let tx = db.session().tx().await?;
-        tx.execute("CREATE LABEL Document (content STRING)").await?;
+        tx.execute("CREATE LABEL Document (content STRING, embedding VECTOR(384))")
+            .await?;
         tx.execute(
             r#"
             CREATE VECTOR INDEX doc_embed_idx
@@ -252,7 +254,7 @@ mod fastembed_tests {
             .await?;
 
         let tx = db.session().tx().await?;
-        tx.execute("CREATE LABEL Article (title STRING, body STRING)")
+        tx.execute("CREATE LABEL Article (title STRING, body STRING, embedding VECTOR(384))")
             .await?;
         tx.execute(
             r#"

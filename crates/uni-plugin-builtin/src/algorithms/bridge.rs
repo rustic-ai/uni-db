@@ -25,7 +25,10 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use uni_algo::algo::procedures::{AlgoContext, AlgoProcedure, AlgoResultRow, ValueType};
 use uni_algo::algo::projection::{GraphProjection, ProjectionBuilder};
+use uni_common::Value;
+use uni_common::arrow_value::{CrdtCodec, encode_column};
 use uni_common::core::id::Vid;
+use uni_plugin::allow::{AllowList, ScopePattern};
 use uni_plugin::traits::algorithm::{
     AlgorithmContext, AlgorithmHost, AlgorithmProvider, AlgorithmSignature, GraphProjectionSpec,
     GraphScopeSpec, GraphView,
@@ -181,20 +184,43 @@ impl AlgorithmHostBridge {
         self
     }
 
-    /// Whether the effective `HostQuery` grant names a restricting scope (a
-    /// non-empty prefix list that is not the universal `**`/`*` wildcard).
-    fn host_query_scope_restricted(&self) -> bool {
-        let scopes: Vec<String> = self
-            .effective_caps
+    /// Checks a Native projection against the granted `HostQuery` scopes.
+    ///
+    /// Every projected label and edge type must be admitted. Under anything
+    /// but an unrestricted grant both lists must be named, because an empty
+    /// one projects every label or every edge type of the schema; `project_all`
+    /// does not override that.
+    fn check_scopes(
+        spec: &GraphProjectionSpec,
+        scopes: &AllowList<ScopePattern>,
+        context: &str,
+    ) -> Result<(), FnError> {
+        if scopes.is_everything() {
+            return Ok(());
+        }
+        let granted = scopes.to_strings().join(", ");
+        if spec.node_labels.is_empty() || spec.edge_types.is_empty() {
+            return Err(FnError::new(
+                0x804,
+                format!(
+                    "{context}: an unscoped projection is not allowed under restricted \
+                     HostQuery scopes [{granted}]; name both nodeLabels and edgeTypes \
+                     explicitly (projectAll does not override a restricting scope)"
+                ),
+            ));
+        }
+        match spec
+            .node_labels
             .iter()
-            .find_map(|c| match c {
-                Capability::HostQuery { scopes, .. } => {
-                    Some(scopes.iter().map(ToString::to_string).collect())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        !scopes.is_empty() && !scopes.iter().any(|p| p == "**" || p == "*")
+            .chain(&spec.edge_types)
+            .find(|name| !scopes.admits_name(name))
+        {
+            Some(name) => Err(FnError::new(
+                0x804,
+                format!("{context}: `{name}` is outside the granted HostQuery scopes [{granted}]"),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Builds a concrete projection for GraphCompute kernels, gated on caps.
@@ -246,20 +272,14 @@ impl AlgorithmHostBridge {
                 ))
             });
         }
-        if !self
-            .effective_caps
-            .contains_variant(&Capability::HostQuery {
-                read_only: false,
-                scopes: Vec::new(),
-            })
-        {
+        let Some(scopes) = self.effective_caps.host_query_scopes() else {
             return Box::pin(async {
                 Err(FnError::new(
                     0x804,
                     "GraphCompute: `project` additionally requires `HostQuery`",
                 ))
             });
-        }
+        };
 
         // Cypher/Named graphRef (issue #151 P3): resolved by the injected
         // uni-query resolver in this async context, since the bridge cannot reach
@@ -267,7 +287,7 @@ impl AlgorithmHostBridge {
         // cannot be checked against a query-defined subgraph, so reject
         // fail-closed and require an unscoped grant.
         if let (Some(resolver), Some(graph_ref)) = (self.resolver.clone(), graph_ref) {
-            let restricted = self.host_query_scope_restricted();
+            let restricted = !scopes.is_everything();
             return Box::pin(async move {
                 if restricted {
                     return Err(FnError::new(
@@ -280,31 +300,11 @@ impl AlgorithmHostBridge {
             });
         }
 
-        // Enforce the HostQuery scope restriction (E5): when the grant names
-        // scopes (label / edge-type prefixes), every projected label and edge
-        // type must match one — a plugin scoped to `Person` cannot project the
-        // whole graph. An empty scope list is unrestricted (the default).
-        let scope_prefixes: Vec<String> = self
-            .effective_caps
-            .iter()
-            .find_map(|c| match c {
-                Capability::HostQuery { scopes, .. } => {
-                    Some(scopes.iter().map(ToString::to_string).collect())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        // A `**`/`*` scope (the default `HostQuery` grant, and what the Python
-        // `"HostQuery"` grant string parses to) is unrestricted; only a narrower
-        // prefix list actually gates which labels a guest may project.
-        let scope_restricted =
-            !scope_prefixes.is_empty() && !scope_prefixes.iter().any(|p| p == "**" || p == "*");
-
         // Fail-loud (G9): projecting the whole graph must be a deliberate choice,
         // not the silent default. Regardless of grant width, an unscoped
         // projection (empty node_labels AND edge_types) requires either explicit
         // nodeLabels/edgeTypes or an explicit `projectAll: true`. The #151 guard
-        // below only fired under a *restricted* scope, so under the default `**`
+        // below only fires under a *restricted* scope, so under the default `**`
         // grant an unscoped projection used to silently pull in every declared
         // label — corrupting index-keyed kernels when unrelated data (e.g. a
         // coexisting MCTS search tree) shares the store. First-party providers
@@ -320,42 +320,10 @@ impl AlgorithmHostBridge {
                 ))
             });
         }
-        if scope_restricted {
-            // Fail-closed (issue #151): a whole-graph projection under a restricted
-            // HostQuery grant defeats the scope, so it is rejected even when the
-            // caller opted in via `projectAll` — the opt-in cannot override a
-            // restricting scope. The guest must name in-scope labels / edge types.
-            if spec.node_labels.is_empty() && spec.edge_types.is_empty() {
-                let scopes = scope_prefixes.join(", ");
-                return Box::pin(async move {
-                    Err(FnError::new(
-                        0x804,
-                        format!(
-                            "GraphCompute: an unscoped projection is not allowed under restricted \
-                             HostQuery scopes [{scopes}]; name nodeLabels/edgeTypes explicitly \
-                             (projectAll does not override a restricting scope)"
-                        ),
-                    ))
-                });
-            }
-            let in_scope = |name: &str| scope_prefixes.iter().any(|p| name.starts_with(p.as_str()));
-            let denied = spec
-                .node_labels
-                .iter()
-                .chain(spec.edge_types.iter())
-                .find(|name| !in_scope(name));
-            if let Some(name) = denied {
-                let name = name.clone();
-                let scopes = scope_prefixes.join(", ");
-                return Box::pin(async move {
-                    Err(FnError::new(
-                        0x804,
-                        format!(
-                            "GraphCompute: `{name}` is outside the granted HostQuery scopes [{scopes}]"
-                        ),
-                    ))
-                });
-            }
+        // Enforce the HostQuery scopes (E5, issue #151): a plugin scoped to
+        // `Person` cannot project the whole graph.
+        if let Err(refusal) = Self::check_scopes(spec, &scopes, "GraphCompute") {
+            return Box::pin(async move { Err(refusal) });
         }
         // G11: a whole-graph projection (no nodeLabels/edgeTypes named) must not
         // silently omit vertices whose label is present in storage/L0 but absent
@@ -378,10 +346,7 @@ impl AlgorithmHostBridge {
                 .into_iter()
                 .collect();
             if let Some(l0) = &self.algo_ctx.l0_manager {
-                let mut bufs = l0.get_pending_flush();
-                bufs.push(l0.get_current());
-                bufs.extend(l0.transaction_l0().cloned());
-                for buf in bufs {
+                for buf in l0.chain(l0.transaction_l0()).newest_first() {
                     present.extend(buf.read().label_to_vids.keys().cloned());
                 }
             }
@@ -464,21 +429,16 @@ impl AlgorithmHost for AlgorithmHostBridge {
         &self,
         spec: &GraphProjectionSpec,
     ) -> BoxFuture<'static, Result<Arc<dyn GraphView>, FnError>> {
-        // Gate topology access on `HostQuery` (variant match; payload
-        // attenuation is applied at registration-time intersection).
-        if !self
-            .effective_caps
-            .contains_variant(&Capability::HostQuery {
-                read_only: false,
-                scopes: Vec::new(),
-            })
-        {
-            return Box::pin(async {
-                Err(FnError::new(
-                    0x804,
-                    "AlgorithmHost::project: capability `HostQuery` not granted",
-                ))
-            });
+        // Gate topology access on `HostQuery` and its scopes.
+        let checked = match self.effective_caps.host_query_scopes() {
+            Some(scopes) => Self::check_scopes(spec, &scopes, "AlgorithmHost::project"),
+            None => Err(FnError::new(
+                0x804,
+                "AlgorithmHost::project: capability `HostQuery` not granted",
+            )),
+        };
+        if let Err(refusal) = checked {
+            return Box::pin(async move { Err(refusal) });
         }
 
         // Clone owned inputs into the `'static` future so it can be moved
@@ -600,6 +560,7 @@ impl AlgorithmProvider for AlgoProviderBridge {
         )
         .with_property_manager(bridge.algo_ctx.property_manager.clone());
         let proc = Arc::clone(&self.proc);
+        let proc_name = self.proc.name().to_owned();
         let yields = self.yields.clone();
         let fields = self.signature.output_fields.clone();
         let out_schema = Arc::new(Schema::new(fields.clone()));
@@ -633,7 +594,7 @@ impl AlgorithmProvider for AlgoProviderBridge {
                     .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
                 rows.push(row);
             }
-            build_record_batch(&rows, &yields, &fields)
+            build_record_batch(&proc_name, &rows, &yields, &fields)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
@@ -645,99 +606,47 @@ fn value_type_to_arrow(vt: &ValueType) -> DataType {
         ValueType::Float => DataType::Float64,
         ValueType::String => DataType::Utf8,
         ValueType::Bool => DataType::Boolean,
-        ValueType::List | ValueType::Map | ValueType::Path => DataType::LargeBinary,
+        ValueType::List | ValueType::Map | ValueType::Path | ValueType::Any => {
+            DataType::LargeBinary
+        }
         ValueType::Node => DataType::Int64,
         ValueType::Relationship => DataType::Int64,
-        ValueType::Any => DataType::Utf8,
     }
 }
 
+/// The columns of an algorithm's rows, under the plugin-boundary contract: a
+/// value its declared yield cannot hold is an error, never a null.
 fn build_record_batch(
+    algorithm: &str,
     rows: &[AlgoResultRow],
     yields: &[(&'static str, ValueType)],
     fields: &[Field],
 ) -> Result<RecordBatch, datafusion::error::DataFusionError> {
-    use arrow_array::{BooleanArray, Float64Array, Int64Array, LargeBinaryArray, StringArray};
     let schema = Arc::new(Schema::new(fields.to_vec()));
     if rows.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-    for (idx, (_name, vt)) in yields.iter().enumerate() {
-        let col: ArrayRef = match vt {
-            ValueType::Int | ValueType::Node | ValueType::Relationship => {
-                let v: Vec<Option<i64>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values
-                            .get(idx)
-                            .and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|u| u as i64)))
-                    })
-                    .collect();
-                Arc::new(Int64Array::from(v))
-            }
-            ValueType::Float => {
-                let v: Vec<Option<f64>> = rows
-                    .iter()
-                    .map(|r| r.values.get(idx).and_then(|x| x.as_f64()))
-                    .collect();
-                Arc::new(Float64Array::from(v))
-            }
-            ValueType::Bool => {
-                let v: Vec<Option<bool>> = rows
-                    .iter()
-                    .map(|r| r.values.get(idx).and_then(|x| x.as_bool()))
-                    .collect();
-                Arc::new(BooleanArray::from(v))
-            }
-            ValueType::String | ValueType::Any => {
-                // #233 Tier 1: a JSON null used to render as the literal
-                // string "null" here, while the Int/Float/Bool arms correctly
-                // produce a NULL cell. `to_string` stays as the fallback for
-                // genuinely non-string values, which is the documented
-                // stringify behaviour for `Any`.
-                let v: Vec<Option<String>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values.get(idx).and_then(|x| {
-                            if x.is_null() {
-                                None
-                            } else {
-                                Some(
-                                    x.as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| x.to_string()),
-                                )
-                            }
-                        })
-                    })
-                    .collect();
-                Arc::new(StringArray::from(v))
-            }
-            ValueType::List | ValueType::Map | ValueType::Path => {
-                // #233 Tier 1: `unwrap_or_default()` wrote a ZERO-LENGTH blob
-                // when serialization failed (`serde_json` refuses NaN and
-                // +/-inf), so a list or map that could not be encoded decoded
-                // downstream as an empty one rather than surfacing.
-                let v: Vec<Option<Vec<u8>>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.values
-                            .get(idx)
-                            .map(|x| {
-                                serde_json::to_vec(x).map_err(|e| {
-                                    datafusion::error::DataFusionError::Execution(format!(
-                                        "cannot encode a {vt:?} yield value: {e}"
-                                    ))
-                                })
-                            })
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<Option<Vec<u8>>>, _>>()?;
-                Arc::new(LargeBinaryArray::from_iter(v.iter().map(|o| o.as_deref())))
-            }
-        };
-        cols.push(col);
+    for (idx, (field, (_, kind))) in fields.iter().zip(yields).enumerate() {
+        let id = matches!(kind, ValueType::Node | ValueType::Relationship);
+        let values: Vec<Option<Value>> = rows
+            .iter()
+            .map(|row| {
+                let json = row.values.get(idx)?;
+                Some(match json.as_u64() {
+                    // An id keeps its bits: a virtual one has the highest set.
+                    Some(bits) if id => Value::from_id_bits(bits),
+                    _ => Value::from(json.clone()),
+                })
+            })
+            .collect();
+        let cells: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
+        cols.push(encode_column(&cells, field, CrdtCodec::NONE).map_err(|e| {
+            let message = format!("{algorithm}: output `{}`: {e}", field.name());
+            datafusion::error::DataFusionError::External(Box::new(
+                FnError::new(FnError::CODE_TYPE_COERCION, message).with_cause(e),
+            ))
+        })?);
     }
     RecordBatch::try_new(schema, cols)
         .map_err(|e| datafusion::error::DataFusionError::ArrowError(Box::new(e), None))
@@ -755,6 +664,20 @@ pub fn host_bridge_from_storage(
     effective_caps: CapabilitySet,
 ) -> AlgorithmHostBridge {
     AlgorithmHostBridge::new(AlgoContext::new(storage, l0), effective_caps)
+}
+
+/// The error of `algorithm` when its projection failed with `e`.
+///
+/// A typed cause (a policy refused what the projection reads) stays behind it,
+/// so the caller gets that variant instead of its text.
+#[must_use]
+pub fn projection_error(algorithm: &str, mut e: FnError) -> datafusion::error::DataFusionError {
+    use datafusion::error::DataFusionError;
+    if std::error::Error::source(&e).is_none() {
+        return DataFusionError::Execution(format!("{algorithm}: {e}"));
+    }
+    e.message = format!("{algorithm}: {}", e.message);
+    DataFusionError::External(Box::new(e))
 }
 
 /// The primary projection plus every pre-declared named scope for one CALL.
@@ -782,7 +705,9 @@ impl ProjectionPlan {
     ///
     /// # Errors
     /// Returns `0x86E` when a `scopes` map is malformed — an unnamed scope, a
-    /// non-object scope value, or a scope called `graph`.
+    /// non-object scope value, or a scope called `graph` — or when a
+    /// projection key of the primary or a scope is refused by
+    /// [`GraphProjectionSpec::from_config_object`].
     pub fn take_from_args(args: &mut Vec<serde_json::Value>) -> Result<Self, FnError> {
         let Some(cfg) = GraphProjectionSpec::take_config_from_args(args) else {
             return Ok(Self {
@@ -799,12 +724,87 @@ impl ProjectionPlan {
         })?;
         let primary_graph_ref = GraphProjectionSpec::is_query_graph_ref(&cfg)
             .then(|| serde_json::Value::Object(cfg.clone()));
+        let primary = GraphProjectionSpec::from_config_object(&cfg).map_err(|e| {
+            FnError::new(
+                crate::algorithms::graph_compute::error::ARG_VALIDATION,
+                e.to_string(),
+            )
+            .with_cause(e)
+        })?;
         Ok(Self {
-            primary: GraphProjectionSpec::from_config_object(&cfg),
+            primary,
             primary_graph_ref,
             scopes,
         })
     }
+}
+
+/// Reads a first-party provider's config object through
+/// [`uni_common::options::OptionMap`]: `nodeLabels` / `edgeTypes` (a list of
+/// names, or one name), then the provider's own keys through `extra`, then
+/// refuses every key nobody read.
+///
+/// The returned spec keeps the first-party whole-graph default
+/// (`project_all: true`, G9); a named `nodeLabels` / `edgeTypes` still scopes
+/// it. `null` or an absent config reads as an empty one.
+///
+/// # Errors
+///
+/// `0x86E` (`ARG_VALIDATION`) carrying the `InvalidOption:` tag, so the API
+/// reports `UniError::InvalidArgument { arg: procedure }`: a config that is
+/// not a map, a `scopes` map, a mistyped value, or an unknown key.
+pub(crate) fn read_provider_config<T>(
+    procedure: &str,
+    config: Option<&serde_json::Value>,
+    extra: impl FnOnce(
+        &mut uni_common::options::OptionMap<'static>,
+    ) -> Result<T, uni_common::options::OptionError>,
+) -> Result<(GraphProjectionSpec, T), FnError> {
+    use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
+    let refuse = |e: OptionError| {
+        FnError::new(
+            crate::algorithms::graph_compute::error::ARG_VALIDATION,
+            e.to_string(),
+        )
+        .with_cause(e)
+    };
+    let empty = serde_json::Map::new();
+    let cfg = match config {
+        None | Some(serde_json::Value::Null) => &empty,
+        Some(serde_json::Value::Object(cfg)) => cfg,
+        Some(other) => {
+            return Err(refuse(OptionError::new(
+                procedure,
+                None,
+                OptionErrorKind::NotAMap,
+                format!("the config argument must be a map, got {other}"),
+            )));
+        }
+    };
+    GraphProjectionSpec::reject_scopes(cfg, procedure)?;
+    let mut opts = OptionMap::from_json_map(procedure, cfg).map_err(refuse)?;
+    let names = |opts: &mut OptionMap<'static>, key: &str| -> Result<Vec<String>, OptionError> {
+        match opts.take_value(key) {
+            None => Ok(Vec::new()),
+            Some(v) => match v.as_ref() {
+                uni_common::Value::String(one) => Ok(vec![one.clone()]),
+                other => opts.read::<Vec<String>>(key, other),
+            },
+        }
+    };
+    let node_labels = names(&mut opts, "nodeLabels").map_err(refuse)?;
+    let edge_types = names(&mut opts, "edgeTypes").map_err(refuse)?;
+    let rest = extra(&mut opts).map_err(refuse)?;
+    opts.finish().map_err(refuse)?;
+    Ok((
+        GraphProjectionSpec {
+            node_labels,
+            edge_types,
+            project_all: true,
+            ..GraphProjectionSpec::default()
+        },
+        rest,
+    ))
 }
 
 impl std::fmt::Debug for BoundProjections {
@@ -904,9 +904,10 @@ pub async fn await_projections(futures: ProjectionFutures) -> Result<BoundProjec
     let primary = futures.primary.await?;
     let mut named = Vec::with_capacity(futures.named.len());
     for (name, fut) in futures.named {
-        let g = fut
-            .await
-            .map_err(|e| FnError::new(e.code, format!("graph scope `{name}`: {}", e.message)))?;
+        let g = fut.await.map_err(|mut e| {
+            e.message = format!("graph scope `{name}`: {}", e.message);
+            e
+        })?;
         named.push((name, g));
     }
     Ok(BoundProjections { primary, named })

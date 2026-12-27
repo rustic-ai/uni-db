@@ -53,6 +53,10 @@ WHERE `the paper`.`order` = $`min order`
 RETURN `the paper`.`has``tick` AS `a``b`   // property has`tick, column a`b
 ```
 
+A dot in a quoted variable is part of its name: after ``WITH a, 5 AS `a.id` ``, `a.id`
+is the property of `a` and `` `a.id` `` is 5. In a Locy rule, two such names cannot be
+used together.
+
 The quoted and the bare spelling of a name are the same name: `` `p` `` and
 `p` are one variable.
 
@@ -154,7 +158,6 @@ RETURN path, length(path) AS hops
 The relationship variable of a variable-length pattern holds a **list** of
 relationships, so list functions and comprehensions apply to it:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH (a:Paper)-[r:CITES*1..3]->(b:Paper)
 RETURN size(r) AS hops, [e IN r | e.year] AS years
@@ -162,7 +165,6 @@ RETURN size(r) AS hops, [e IN r | e.year] AS years
 
 The same is true of `shortestPath` and `allShortestPaths`:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH p = shortestPath((a:Author {name: 'Alice'})-[r:COAUTHOR*]-(b:Author {name: 'Bob'}))
 RETURN size(r) AS hops, [e IN r | e.paper] AS papers
@@ -237,7 +239,6 @@ endpoints instead.
 A quantified path pattern repeats a whole sub-pattern, rather than a single
 relationship:
 
-<!-- doctest: skip -->
 ```cypher
 // Alice, then two rounds of "co-authored a paper that cites another paper"
 MATCH (a:Author {name: 'Alice'})((x)-[:AUTHORED]->(p:Paper)-[:CITES]->(y)){2}(b)
@@ -256,7 +257,6 @@ need them.
 Every variable declared inside a quantified pattern binds a **list** with one
 element per iteration of the quantifier — a *group variable*, following GQL:
 
-<!-- doctest: skip -->
 ```cypher
 MATCH (a:Author {name: 'Alice'})((x)-[r:AUTHORED]->(p:Paper)){3}(b)
 RETURN [n IN p | n.title] AS papers, size(r) AS steps
@@ -289,7 +289,6 @@ and each node where one iteration ends and the next begins. A label on a later
 inner node holds for that node on every iteration. Each inner node may carry at
 most one label; filter extra labels in `WHERE`.
 
-<!-- doctest: skip -->
 ```cypher
 // Every node a hop starts from is a Person; the final node may be anything.
 MATCH (a {name: 'Alice'})((x:Person)-[:KNOWS]->(y)){1,3}(b)
@@ -309,20 +308,19 @@ The `WHERE` clause filters matched patterns.
 
 ### Comparison Operators
 
-<!-- doctest: skip -->
 ```cypher
 // Equality
-WHERE p.year = 2023
+MATCH (p:Paper) WHERE p.year = 2023 RETURN p
 
 // Inequality
-WHERE p.year <> 2020
-WHERE p.year != 2020
+MATCH (p:Paper) WHERE p.year <> 2020 RETURN p
+MATCH (p:Paper) WHERE p.year != 2020 RETURN p
 
 // Comparison
-WHERE p.year > 2020
-WHERE p.year >= 2020
-WHERE p.year < 2025
-WHERE p.year <= 2025
+MATCH (p:Paper) WHERE p.year > 2020 RETURN p
+MATCH (p:Paper) WHERE p.year >= 2020 RETURN p
+MATCH (p:Paper) WHERE p.year < 2025 RETURN p
+MATCH (p:Paper) WHERE p.year <= 2025 RETURN p
 ```
 
 Floats compare numerically, as openCypher specifies: `-0.0 = 0.0` is true and
@@ -343,33 +341,48 @@ under `DISTINCT` and `UNION`, one group, and one element of
 `1.0`, and `collect(DISTINCT x)` is `[1.0]`. `UNION` of an integer column with
 a float column keeps each row's own type.
 
+The same rules hold inside lists and maps, on stored and computed values alike:
+
+- Two `datetime` or `time` values with an offset are equal when they are the same
+  instant. `DISTINCT`, grouping, `UNION`, joins and `MERGE` treat them as one
+  value and show the first one seen, with its offset.
+- A node or a relationship is the same value as long as it is the same element,
+  whatever its properties were when a row read it. Two nodes with equal
+  properties are two values. A path is its nodes and relationships in order.
+- `null` inside a list or a map makes `=` unknown: `[1, null] = [1, 2]` and
+  `[null] = [null]` are null, `[1, null] = [2, null]` is false. `DISTINCT` and
+  grouping do treat `[null]` and `[null]` as one value.
+- Values of different types are not equal, and `<` between them is null. A date
+  is not equal to its text: write `n.day = date('2024-01-15')`.
+- Two durations are equal when their months, days and seconds are. Only equal
+  ones compare: `duration('P1M') < duration('P31D')` is null.
+- A condition is a boolean or null. `WHERE n.name` on a text is an error.
+
 ### Boolean Logic
 
-<!-- doctest: skip -->
 ```cypher
 // AND
-WHERE p.year > 2020 AND p.venue = 'NeurIPS'
+MATCH (p:Paper) WHERE p.year > 2020 AND p.venue = 'NeurIPS' RETURN p
 
 // OR
-WHERE p.venue = 'NeurIPS' OR p.venue = 'ICML'
+MATCH (p:Paper) WHERE p.venue = 'NeurIPS' OR p.venue = 'ICML' RETURN p
 
 // NOT
-WHERE NOT p.is_retracted
+MATCH (p:Paper) WHERE NOT p.is_retracted RETURN p
 
 // Parentheses for grouping
-WHERE (p.year > 2020 AND p.venue = 'NeurIPS') OR p.citations > 1000
+MATCH (p:Paper) WHERE (p.year > 2020 AND p.venue = 'NeurIPS') OR p.citations > 1000 RETURN p
 ```
 
 ### NULL Handling
 
-<!-- doctest: skip -->
 ```cypher
 // Check for NULL
-WHERE p.doi IS NULL
-WHERE p.doi IS NOT NULL
+MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
+MATCH (p:Paper) WHERE p.doi IS NOT NULL RETURN p
 
 // COALESCE (use default if NULL)
-RETURN COALESCE(p.nickname, p.name) AS display_name
+MATCH (p:Person) RETURN COALESCE(p.nickname, p.name) AS display_name
 ```
 
 Operators follow openCypher's NULL rules, whether an operand is a literal, a
@@ -389,43 +402,42 @@ declared property or a schemaless one:
 
 ### String Operations
 
-<!-- doctest: skip -->
 ```cypher
 // Starts with
-WHERE p.title STARTS WITH 'Attention'
+MATCH (p:Paper) WHERE p.title STARTS WITH 'Attention' RETURN p
 
 // Ends with
-WHERE p.title ENDS WITH 'Networks'
+MATCH (p:Paper) WHERE p.title ENDS WITH 'Networks' RETURN p
 
-// Contains (uses JSON FTS index if available)
-WHERE p.title CONTAINS 'Transformer'
+// Contains: substring match
+MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
 
-// Full-text search on JSON document column (requires JSON FTS index)
-WHERE a._doc CONTAINS 'graph database'
+// Substring match on a JSON document column (a JSON FTS index narrows the scan)
+MATCH (a:Article) WHERE a._doc CONTAINS 'graph database' RETURN a
 
-// Path-specific JSON FTS search
-WHERE a._doc.title CONTAINS 'graph'
+// Substring match on one path of a JSON document column
+MATCH (a:Article) WHERE a._doc.title CONTAINS 'graph' RETURN a
 
 // Regular expression matching: the pattern must match the WHOLE title
-WHERE p.title =~ '.*Transform.*'
+MATCH (p:Paper) WHERE p.title =~ '.*Transform.*' RETURN p
 
 // Case-insensitive regex
-WHERE p.email =~ '(?i)john@.*'
+MATCH (p:Paper) WHERE p.email =~ '(?i)john@.*' RETURN p
 
 // Email pattern matching (anchors are implied)
-WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
+MATCH (p:Paper) WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+' RETURN p
 ```
 
-**Note:** The `CONTAINS` operator is automatically routed to JSON FTS indexes when the column has an FTS index, enabling BM25-based full-text search with relevance ranking.
+**Note:** `CONTAINS` is always a plain substring test and produces no relevance score. On a JSON column that has a JSON full-text index, the index is used only as a prefilter: it narrows the scan to candidate rows and the substring test still runs on each of them, so the result is the same with or without the index. For BM25-ranked full-text search use the `uni.fts.query` procedure or `similar_to` (see [Full-Text + JSON Search](../features/full-text-json-search.md#fts-query-procedure)).
 
 **Regex Notes:**
-- `=~` matches the **whole** string, as in Neo4j (Java's `Pattern.matches`):
+- `=~` matches the **whole** string (Java's `Pattern.matches` semantics):
   `'abc' =~ 'b'` is `false` and `'abc' =~ '.*b.*'` is `true`. Write `.*` on
   either side to search inside a string.
 - The end of the pattern is the absolute end of the string: `'abc\n' =~ 'abc'`
   and `'abc\n' =~ 'abc$'` are `false`, also under `(?m)`. Alternation is
   decided over the whole string, so `'ab' =~ 'a|ab'` is `true`.
-- Patterns use Java's `java.util.regex` syntax and defaults, as Neo4j does
+- Patterns use Java's `java.util.regex` syntax and defaults
   (`Pattern.compile(p)` with no flags):
   - `\w`, `\d`, `\s`, `\b` and the POSIX classes (`\p{Lower}`, `\p{Alpha}`, …)
     are ASCII: `'é' =~ '\\w'` is `false`. `(?U)` makes them Unicode.
@@ -467,7 +479,7 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
   - Where Java's matcher itself throws on an input (it can read past the end
     of the string, as `\b{g}` does after a look-ahead that reached the end:
     `'ab' =~ '(?=ab)a\b{g}b'`), the query fails with an error naming the
-    exception, as it does in Neo4j.
+    exception, as a Java matcher would.
 - **Backtrack limit.** The backtracking matcher stops after
   `regex_backtrack_limit` backtracking steps per match (default 10,000,000,
   about 0.1–0.3 s for a refused match) and the query fails with `UniError::RegexBacktrackLimit`
@@ -487,10 +499,8 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
   recursion (`a*`, `(?:ab)*`) and patterns the automaton answers have no
   such limit. A pattern nested more than 2,000 groups deep is rejected with
   Java's "Stack overflow during pattern compilation".
-- **Reference JVM and Unicode version.** The semantics are pinned to Java 21,
-  the minimum JVM the current Neo4j release (2026.09) supports ("Java SE 21
-  and Java SE 25 Platform Specification", [Neo4j Operations Manual, system
-  requirements](https://neo4j.com/docs/operations-manual/current/installation/requirements/)).
+- **Reference JVM and Unicode version.** The semantics are pinned to Java 21
+  and Unicode 15.0.
   Character classes, properties, scripts, blocks, character names, case
   folding, grapheme clusters and canonical equivalence use Java 21's
   Unicode 15.0 data, generated from that JDK, whatever the Rust toolchain:
@@ -510,25 +520,36 @@ WHERE p.email =~ '[\\w.-]+@[\\w.-]+\\.\\w+'
 
 ### List Operations
 
-<!-- doctest: skip -->
 ```cypher
 // IN list
-WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR']
+MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 
 // Not in list
-WHERE NOT p.venue IN ['Workshop', 'Demo']
+MATCH (p:Paper) WHERE NOT p.venue IN ['Workshop', 'Demo'] RETURN p
 ```
+
+A node or relationship is also found in a list of integer ids: `n IN [7]` is
+`id(n) IN [7]`. This is an extension; `n = 7` is not true, and a text such as
+`'7'` is no id.
 
 ### Property Existence
 
-<!-- doctest: skip -->
 ```cypher
 // Check if property exists
-WHERE p.abstract IS NOT NULL
+MATCH (p:Paper) WHERE p.abstract IS NOT NULL RETURN p
 
 // Check if property is absent
-WHERE p.doi IS NULL
+MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
+
+// The openCypher 9 function form: the same test as `p.abstract IS NOT NULL`
+MATCH (p:Paper) WHERE exists(p.abstract) RETURN p
 ```
+
+`exists()` takes exactly one property (`variable.prop`, on a node, a
+relationship or a map). Any other argument is a parse error. In particular
+`exists((a)-[:CITES]->(b))` is not openCypher 9 and is refused: write the
+pattern as a predicate (`WHERE (a)-[:CITES]->(b)`) or as an existential
+subquery (`WHERE EXISTS { (a)-[:CITES]->(b) }`).
 
 ---
 
@@ -538,7 +559,6 @@ The `RETURN` clause specifies output columns.
 
 ### Basic Projections
 
-<!-- doctest: skip -->
 ```cypher
 // Single property
 RETURN p.title
@@ -585,9 +605,17 @@ RETURN 2 ^ 3   // 8.0
 // Temporal arithmetic takes durations; subtracting two values of one
 // temporal type gives a duration, and a number is not a duration
 RETURN date('2020-01-02') - date('2020-01-01')   // P1D
-RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is the duration from b to a)
+RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is duration.between(b, a))
+RETURN date('2021-01-04') - date('2020-01-01')   // P1Y3D: months, then days
+RETURN datetime('2021-01-04T00:00Z') - datetime('2020-01-01T00:00Z')
+                                                  // P1YT72H: months, then time
 RETURN duration('P1D') * 2                        // P2D
 // date('2020-01-02') + 1 is a type error
+
+// Text is text, even if it looks like a date or a duration
+RETURN '2020-01-01' + 'P1D'    // '2020-01-01P1D'
+RETURN '10' < '9'              // true
+// 'P1D' * 2 is an error: write duration('P1D') * 2
 
 // Conditional (CASE)
 RETURN CASE
@@ -596,6 +624,60 @@ RETURN CASE
   ELSE 'Low Impact'
 END AS impact_level
 ```
+
+### Temporal values from components
+
+`date()`, `localtime()`, `time()`, `localdatetime()` and `datetime()` take a
+map of components. A component left out takes its smallest value, but a
+larger one may not be left out when a smaller one is given, and a date is
+given by one set of components (openCypher):
+
+| Date set | Example |
+|----------|---------|
+| calendar | `date({year: 1984, month: 10, day: 11})` |
+| week | `date({year: 1984, week: 10, dayOfWeek: 3})` |
+| quarter | `date({year: 1984, quarter: 3, dayOfQuarter: 45})` |
+| ordinal | `date({year: 1984, ordinalDay: 202})` |
+
+A time is `hour`, `minute`, `second`, then any of `millisecond`,
+`microsecond`, `nanosecond` (they add up). A `localdatetime` or `datetime`
+with a time part names a whole day: a complete date set, or a date projected
+with `date:`. These are refused with an `InvalidArgument` error naming the
+key: `date({year: 2020, day: 5})` (`day` without `month`),
+`date({year: 2020, month: 3, week: 10})` (two date sets),
+`localtime({minute: 5})` (`minute` without `hour`),
+`localdatetime({year: 2020, hour: 1})` (no whole day). A projected value
+(`{date: d, ...}`, `{time: t, ...}`, `{datetime: dt, ...}`) supplies the
+components the map leaves out, so `date({date: d, day: 28})` and
+`localtime({time: t, second: 42})` are fine; two date sets are still refused.
+Beside `week`, `year` is the week-based year; `weekYear` (only when
+projecting a date) means the same and is not given with `year`.
+
+### Datetimes outside the supported range
+
+A `datetime` or `localdatetime` is a 64-bit count of nanoseconds, from
+`1677-09-21T00:12:43.145224192Z` to `2262-04-11T23:47:16.854775807Z`. The
+constructors accept an instant outside that range but return it as text:
+
+- **Written to a declared `DATETIME` or `TIMESTAMP` property**, it is a type
+  error that names the property, the value and the range.
+- **Written to an undeclared property**, it is stored as that text. Declaring
+  the property as `DATETIME` later is refused while such a value is there.
+- **Compared with a datetime of its type**, it is the instant it spells:
+  `datetime('1600-01-01T00:00Z') < datetime('2000-01-01T00:00Z')` is true. A
+  `datetime` and a `localdatetime` still compare to `NULL`.
+
+It can still be moved by a duration, subtracted and sorted among the datetimes,
+since the text stands for one. That holds for any text that spells a date *and* a
+time outside the range, also for text you wrote yourself: no other text is taken
+for a date. `'1600-01-01T00:00Z' + duration('P1D')` is therefore a day later, and
+`'1600-01-01T00:00+05:00' < '1600-01-01T00:00Z'` compares the instants. `=` compares
+the characters, as of any text. `'1600-01-01'` has no time and is only text. Arithmetic on durations that leaves 64 bits, or a
+date moved past the last year there is, is an error.
+
+A `date` covers every year: `date('1600-01-01') < date('2000-01-01')` is `true`,
+and a declared `DATE` property stores it. For a time of day in those years, use
+an [interval](temporal-intervals.md).
 
 ### DISTINCT
 
@@ -626,13 +708,17 @@ Uni supports standard aggregation functions.
 | `MAX(x)` | Maximum, in `ORDER BY` order | `RETURN MAX(p.year)` |
 | `COLLECT(x)` | Collect into list | `RETURN COLLECT(p.title)` |
 
+`DISTINCT` inside the parentheses applies to aggregate functions only;
+`toUpper(DISTINCT x)` and any other scalar function with `DISTINCT` is a
+syntax error (it used to be ignored).
+
 `SUM` over integers is an exact integer, whatever the column's type (a
 declared `Int`, a schemaless property, a list element): `9007199254740992 + 1`
 sums to `9007199254740993`, not to a rounded float. If the total leaves the
 64-bit integer range, the sum continues as a float rather than wrapping or
 failing — `sum` over `[9223372036854775807, 1]` is `9.223372036854776e18` —
 and stays a float from there. A float among the inputs makes the sum a float.
-This is Neo4j's behaviour; the `+` operator, unlike `sum`, raises an error on
+Sum overflow widens to a float; the `+` operator, unlike `sum`, raises an error on
 integer overflow. The same holds for a window `sum`, and for Locy's FOLD
 `SUM` / `MSUM` and `QUERY ... RETURN sum(...)`.
 
@@ -669,6 +755,7 @@ Window functions perform calculations across a set of rows related to the curren
 
 ### Basic Syntax
 
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 function_name(args) OVER (
   [PARTITION BY partition_expr, ...]
@@ -728,13 +815,31 @@ RETURN venue, papers, venue_rank, all_papers
 ORDER BY venue_rank
 ```
 
+**Windows in expressions:** arguments, partition keys and order keys can be any
+expression, and a window can be part of a larger one.
+```cypher
+MATCH (p:Paper)
+RETURN p.title,
+       p.citations * 100.0 / sum(p.citations) OVER (PARTITION BY p.year / 10) AS share
+ORDER BY share DESC
+```
+
+A window function stands in the items or the `ORDER BY` of `RETURN` and `WITH`.
+In a `WHERE` or another clause, inside an aggregate or another window function,
+or in the body of a comprehension it is refused with
+`SyntaxError: InvalidWindowFunction`: compute it in a `WITH` and use its alias.
+The offset and default of `lag()` and `lead()`, the count of `ntile()` and the
+position of `nth_value()` are constants or parameters.
+
 ---
 
 ## Scalar Functions
 
-Uni provides a comprehensive set of scalar functions for data transformation.
+Uni provides a comprehensive set of scalar functions for data transformation. A call with too few or too many arguments is a syntax error, and so is a call of a function that does not exist. A function gives the same answer in every clause, in Locy and in a declared function.
 
 ### String Functions
+
+String functions take strings: `NULL` gives `NULL`, and any other value is a type error, so write `toUpper(toString(n.year))`. The start, length and count arguments must be non-negative integers.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -764,19 +869,20 @@ Math functions take numbers: `NULL` gives `NULL`, and any other value (a string,
 | `ceil(n)` | Round up | `RETURN ceil(4.2)` → `5` |
 | `floor(n)` | Round down | `RETURN floor(4.8)` → `4` |
 | `round(n)` | Round to nearest | `RETURN round(4.5)` → `5` |
-| `sqrt(n)` | Square root | `RETURN sqrt(16)` → `4` |
+| `sqrt(n)` | Square root; `NULL` for a negative number | `RETURN sqrt(16)` → `4` |
 | `sign(n)` | Sign (-1, 0, 1) | `RETURN sign(-5)` → `-1` |
-| `log(n)` | Natural logarithm | `RETURN log(2.718)` → `~1` |
-| `log10(n)` | Base-10 logarithm | `RETURN log10(100)` → `2` |
+| `log(n)` / `ln(n)` | Natural logarithm; `NULL` unless `n` is above 0 | `RETURN log(2.718)` → `~1` |
+| `log10(n)` | Base-10 logarithm; `NULL` unless `n` is above 0 | `RETURN log10(100)` → `2` |
 | `exp(n)` | e^n | `RETURN exp(1)` → `~2.718` |
 | `power(base, exp)` / `pow(base, exp)` | Exponentiation of any numbers, always a float; `base ^ exp` is the operator form | `RETURN pow(2, 3)` → `8.0`; `RETURN 2 ^ 3` → `8.0` |
 | `sin(n)`, `cos(n)`, `tan(n)` | Trigonometric | `RETURN sin(0)` → `0` |
+| `asin(n)`, `acos(n)`, `atan(n)` | Inverse trigonometric; `asin` and `acos` give `NULL` outside -1 to 1 | `RETURN asin(0)` → `0` |
 
 ### List Functions
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `size(list)` | Length of list/string/map | `RETURN size([1,2,3])` → `3` |
+| `size(list)` | Length of a list or a string; an error for a map, where `size(keys(map))` counts the keys | `RETURN size([1,2,3])` → `3` |
 | `head(list)` | First element | `RETURN head([1,2,3])` → `1` |
 | `tail(list)` | All but first element | `RETURN tail([1,2,3])` → `[2,3]` |
 | `last(list)` | Last element | `RETURN last([1,2,3])` → `3` |
@@ -883,34 +989,33 @@ RETURN p.title
 
 ### Sorting
 
-<!-- doctest: skip -->
 ```cypher
 // Ascending (default)
-ORDER BY p.year
+MATCH (p:Paper) RETURN p.title ORDER BY p.year
 
 // Descending
-ORDER BY p.year DESC
+MATCH (p:Paper) RETURN p.title ORDER BY p.year DESC
 
 // Multiple columns
-ORDER BY p.year DESC, p.title ASC
+MATCH (p:Paper) RETURN p.title ORDER BY p.year DESC, p.title ASC
 
 // By alias
+MATCH (p:Paper)
 RETURN p.title, p.citations AS cites
 ORDER BY cites DESC
 ```
 
 ### Pagination
 
-<!-- doctest: skip -->
 ```cypher
 // First 10 results
-LIMIT 10
+MATCH (p:Paper) RETURN p.title LIMIT 10
 
 // Skip first 20, take next 10
-SKIP 20
-LIMIT 10
+MATCH (p:Paper) RETURN p.title SKIP 20 LIMIT 10
 
 // Combined
+MATCH (p:Paper)
 RETURN p.title
 ORDER BY p.year DESC
 SKIP 100
@@ -942,6 +1047,10 @@ RETURN p
 CREATE (a:Author {name: 'Alice'}), (b:Author {name: 'Bob'})
 ```
 
+A pattern predicate (`CREATE (n:Paper WHERE n.year > 2000)`) is refused in
+`CREATE` and `MERGE`: only `MATCH` patterns filter. Give property values in the
+pattern map instead.
+
 ### Creating Relationships
 
 ```cypher
@@ -952,6 +1061,10 @@ CREATE (p)-[:AUTHORED_BY {position: 1}]->(a)
 // Create node and relationship together
 CREATE (p:Paper {title: 'New Paper'})-[:AUTHORED_BY]->(a:Author {name: 'New Author'})
 ```
+
+A relationship needs both of its nodes. If a variable at an end is null, for
+example after an `OPTIONAL MATCH` that found nothing, `CREATE` and `MERGE` are
+refused with a type error. Leave such rows out first: `WITH a WHERE a IS NOT NULL`.
 
 ### Returning Created Elements
 
@@ -964,7 +1077,7 @@ RETURN p.title, p.year
 
 `tx.execute(...)` returns an `ExecuteResult` whose counters describe what the
 statement changed. openCypher does not specify execution counters; these
-follow Neo4j's query statistics, with the TCK's (entity, key, value) rule for
+match the reference openCypher behaviour (measured), with the TCK's (entity, key, value) rule for
 properties:
 
 | Counter | Counts |
@@ -972,8 +1085,8 @@ properties:
 | `nodes_created` / `nodes_deleted` | Nodes created or deleted. A `SET`, `REMOVE` or `MERGE ... ON MATCH` on an existing node creates nothing. |
 | `relationships_created` / `relationships_deleted` | The same for relationships, including those `DETACH DELETE` removes. |
 | `properties_set` | Properties added, or overwritten with a different value. Assigning the value a property already has counts nothing. |
-| `properties_removed` | Properties removed by an explicit `REMOVE` or `SET ... = null`, or overwritten with a different value. The properties of a deleted node or relationship are not counted, as in Neo4j. |
-| `labels_added` / `labels_removed` | Per node whose label set changes, like Neo4j's `labelsAdded` / `labelsRemoved`. Deleting a node does not count its labels. |
+| `properties_removed` | Properties removed by an explicit `REMOVE` or `SET ... = null`, or overwritten with a different value. The properties of a deleted node or relationship are not counted. |
+| `labels_added` / `labels_removed` | Per node whose label set changes (`labelsAdded` / `labelsRemoved`). Deleting a node does not count its labels. |
 
 An entity created and changed in one statement reports only its final state,
 and an entity named twice in one `DELETE` is counted once.
@@ -1064,9 +1177,12 @@ A `CALL` can stand alone or follow other clauses. Standalone, `YIELD` is
 optional and every result column is returned. Inside a query, the procedure
 runs once per input row, and a procedure that returns results must name the
 ones it uses with `YIELD`; only a procedure with no results may be called
-without it. Each yielded column has the type the procedure declares.
+without it. Each yielded column has the type the procedure declares, and a
+`YIELD` of a name the procedure does not declare is a compile-time error
+(`UndefinedVariable`) listing its outputs; it used to return a column of NULLs.
+The search procedures (`uni.vector.query`, `uni.fts.query`, …) are the
+exception: any other name they are asked for yields the matched node.
 
-<!-- doctest: skip -->
 ```cypher
 UNWIND ['1', '2'] AS s
 CALL uni.number.parseInt(s) YIELD result
@@ -1074,6 +1190,8 @@ RETURN s, result + 1 AS next
 ```
 
 ### Vector Search
+
+These need a declared `VECTOR(N)` property with a vector index, as in the `CREATE LABEL Paper` and `CREATE VECTOR INDEX` snippets under [Schema DDL](#schema-ddl) and [Create Indexes](#create-indexes).
 
 ```cypher
 // Basic vector search
@@ -1094,7 +1212,6 @@ With a kniv v7 model in the Xervo catalog, extract facts and entities from
 text, or analyse it word by word and sentence by sentence. See
 [NLP Extraction](../features/nlp-extraction.md).
 
-<!-- doctest: skip -->
 ```cypher
 // Facts, with relations taken from the declared edge types
 MATCH (d:Document)
@@ -1151,7 +1268,11 @@ CREATE INDEX paper_year_idx FOR (p:Paper) ON (p.year)
 // Named index
 CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 
-// Vector index
+// Another scalar kind (OPTIONS: type = btree | hash | bitmap | label_list)
+CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue) OPTIONS {type: 'bitmap'}
+
+// Vector index: the property must be declared VECTOR(N) first
+CREATE LABEL Paper (title STRING, year INT32, tags LIST<STRING>, embedding VECTOR(768))
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
 OPTIONS {type: 'hnsw'}
@@ -1166,6 +1287,11 @@ CREATE INVERTED INDEX paper_tags
 FOR (p:Paper) ON (p.tags)
 OPTIONS {normalize: true}
 ```
+
+Every index kind refuses an `OPTIONS` key it does not read, and a value of the
+wrong type. A scalar index over a predicate (`CREATE INDEX … WHERE …`) is
+refused: scalar indexes cover every row. See
+[Indexing](../concepts/indexing.md) for each kind's options.
 
 ### Drop Indexes
 
@@ -1201,9 +1327,10 @@ RETURN p.title
 
 ### CLI Usage
 
+`uni query` takes only the statement and `--path`; it has no parameter flag. Write values inline on the command line, and pass parameters through the API (`.param("year", 2023)` on a query builder in Rust, `params={"year": 2023}` in Python):
+
 ```bash
-uni query "MATCH (p:Paper) WHERE p.year = \$year RETURN p" \
-    --params '{"year": 2023}' \
+uni query "MATCH (p:Paper) WHERE p.year = 2023 RETURN p" \
     --path ./storage
 ```
 
@@ -1282,6 +1409,9 @@ MATCH (e:Event)
 WHERE e VALID_AT datetime('2024-06-15T12:00:00Z')
 RETURN e.name
 ```
+
+`VALID_AT` binds like any other comparison: `e VALID_AT t AND e.active` means
+`(e VALID_AT t) AND e.active`.
 
 ### Custom Property Names
 
@@ -1424,6 +1554,9 @@ MATCH (p:Person)
 REMOVE p:Employee
 ```
 
+`REMOVE p:A:B` removes both labels. `REMOVE p:A|B` is refused, as `SET p:A|B`
+is: `|` selects one of several labels in a pattern and lists nothing to remove.
+
 ---
 
 ## MERGE Clause
@@ -1492,6 +1625,20 @@ WITH n, r
 WHERE r IS NULL
 RETURN n.name
 ```
+
+A `WHERE` written directly after an `OPTIONAL MATCH` is part of it: a match it rejects becomes
+`null`. A `WHERE` on any later clause filters rows, whichever clause bound its variables:
+
+```cypher
+MATCH (p:Person)
+OPTIONAL MATCH (p)-[:KNOWS]->(friend:Person)
+MATCH (c:Company)
+WHERE friend.age > 30   // drops people without such a friend
+RETURN p.name, friend.name, c.name
+```
+
+The second form reads every friend before filtering. When the condition belongs to the
+optional pattern, write it there: the lookup can then use an index.
 
 ### With Variable-Length Paths
 
@@ -1673,14 +1820,21 @@ with `plan_text` (the same tree), `index_usage` (for each scan: label or type, p
 index type, whether the index is used and why), `cost_estimates` (`estimated_rows`,
 `estimated_cost`), `warnings`, and `suggestions` (indexes that would help).
 
+`warnings` lists what the planner could not do: a correlated subquery it could not
+plan as a join (`rewrite declined [decorrelate.…]`, which then runs once per outer
+row), a filtered property no index covers (`No index available for filter on
+Paper.year, using full scan`), and an index that exists but is not online yet. An
+empty list means none of those apply.
+
 ```python
 explain = session.query_with(
     "MATCH (p:Paper) WHERE p.year > 2020 RETURN p.title"
 ).explain()
 
 for usage in explain.index_usage:
-    print(usage["property"], usage["index_type"], usage["used"], usage["reason"])
+    print(usage["property"], usage["index_type"], usage["used"], usage.get("reason"))  # "reason" is present only when set
 print(explain.cost_estimates["estimated_rows"])
+print(explain.warnings)  # e.g. ['No index available for filter on Paper.year, using full scan']
 ```
 
 ---
@@ -1707,9 +1861,12 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
         profile.logical_planning_ms, profile.physical_planning_ms, profile.physical_plans
     );
 
-    // Per-operator statistics
+    // Per-operator statistics; `None` means unmeasured, never zero
     for op in &profile.runtime_stats {
-        println!("{}: {:.3}ms, {} rows", op.operator, op.time_ms, op.actual_rows);
+        println!("{op}"); // "SortExec  8192 rows  time unmeasured"
+        if let (Some(ms), Some(rows)) = (op.time_ms, op.actual_rows) {
+            println!("  {:.3} ms for {rows} rows", ms);
+        }
     }
     ```
 
@@ -1724,6 +1881,7 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
     print(f"Total time: {profile.total_time_ms}ms")
     print(f"Peak memory: {profile.peak_memory_bytes} bytes")
     for op in profile.operators:
+        # time_ms / actual_rows are None when unmeasured
         print(op["operator"], op["time_ms"], op["actual_rows"])
     ```
 
@@ -1731,7 +1889,19 @@ and returns the result together with a `ProfileOutput` of runtime statistics.
 
 The profile includes:
 - **total_time_ms**: Total query execution time
-- **runtime_stats** (Python: `operators`): Per-operator breakdown with timing and row counts
+- **runtime_stats** (Python: `operators`): Per-operator breakdown, children before
+  parents. `actual_rows` is the rows the operator produced and `time_ms` its **own compute
+  time**: the time spent in its children is charged to them, not to it, so on a
+  single-partition plan the operator times sum to at most `total_time_ms` (a plan that runs
+  several partitions in parallel can exceed it). Time an operator spends waiting for input
+  is its input's. Both fields are optional (`Option` in Rust, `None` in Python) and `None`
+  means *unmeasured*, never zero: an operator that ran and produced nothing reports `0`.
+  Two DataFusion figures known to be wrong are reported as `None`: a full `ORDER BY` sort
+  (no `LIMIT`), whose metric misses the sort, and hash, cross and nested-loop joins,
+  whose metric includes their build side's time. A bounded `ORDER BY … LIMIT` sort is
+  timed.
+  An operator that runs sub-plans per row (a correlated `CALL { … }`, a Locy fixpoint)
+  counts that work as its own, since those plans are not its children.
 - **logical_planning_ms** / **physical_planning_ms** / **physical_plans** (Rust): planning cost.
   `physical_plans` is one for the query plus one per sub-plan built while it runs, so a
   correlated `CALL { ... }` body planned once per outer row shows up as a count that grows
@@ -1801,7 +1971,7 @@ RETURN path
   different search.
 
 **When there is no path.** A mandatory `MATCH` drops a pair that has no path
-between its endpoints, as in openCypher and Neo4j; `OPTIONAL MATCH` keeps the
+between its endpoints, as openCypher specifies; `OPTIONAL MATCH` keeps the
 row with the path `NULL`. This applies to `shortestPath`, `allShortestPaths`
 and the unnamed form `MATCH shortestPath(...)`. A node is its own target only
 through the zero-length path, so `(a)-[*]->(a)` finds nothing and `*0..` finds
@@ -1883,33 +2053,35 @@ RETURN p.title, cites
 
 ## Graph Algorithms
 
-Uni provides 36 high-performance graph algorithms available via the `algo` namespace.
+Uni provides graph algorithms as `uni.algo.*` procedures. Most take the node labels and relationship types to project as their first two arguments, followed by algorithm-specific arguments. See [Graph Algorithms](../features/graph-algorithms.md) for more.
+
+They also take a `(graphRef, config)` pair of maps, such as `uni.algo.pageRank({nodeLabels: ['User'], edgeTypes: ['FOLLOWS']}, {dampingFactor: 0.9})`. Every key of both maps is validated: an unknown, mistyped or unsupported key (a negative iteration count, `write` on `labelPropagation`, which is read-only) is refused with an `InvalidArgument` error that lists the accepted keys. See [Configuration Maps](../features/graph-algorithms.md#configuration-maps).
 
 ### Centrality Algorithms
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| PageRank | `algo.pageRank` | Importance based on incoming links |
-| Betweenness | `algo.betweenness` | Nodes on shortest paths |
-| Closeness | `algo.closeness` | Average distance to all nodes |
-| Degree Centrality | `algo.degreeCentrality` | Connection count |
-| Harmonic Centrality | `algo.harmonicCentrality` | Harmonic mean distance |
-| Eigenvector Centrality | `algo.eigenvectorCentrality` | Influence via neighbors |
-| Katz Centrality | `algo.katzCentrality` | Weighted path influence |
+| PageRank | `uni.algo.pageRank` | Importance based on incoming links |
+| Betweenness | `uni.algo.betweenness` | Nodes on shortest paths |
+| Closeness | `uni.algo.closeness` | Average distance to all nodes |
+| Degree Centrality | `uni.algo.degreeCentrality` | Connection count |
+| Harmonic Centrality | `uni.algo.harmonicCentrality` | Harmonic mean distance |
+| Eigenvector Centrality | `uni.algo.eigenvectorCentrality` | Influence via neighbors |
+| Katz Centrality | `uni.algo.katzCentrality` | Weighted path influence |
 
 ```cypher
 // PageRank
-CALL algo.pageRank(['Paper'], ['CITES'])
+CALL uni.algo.pageRank(['Paper'], ['CITES'])
 YIELD nodeId, score
 RETURN nodeId, score
 ORDER BY score DESC
 
 // Betweenness Centrality
-CALL algo.betweenness(['Author'], ['COAUTHOR'], true, 100)
+CALL uni.algo.betweenness(['Author'], ['COAUTHOR'], true, 100)
 YIELD nodeId, score
 
 // Closeness Centrality
-CALL algo.closeness(['Station'], ['CONNECTS'])
+CALL uni.algo.closeness(['Station'], ['CONNECTS'])
 YIELD nodeId, score
 ```
 
@@ -1917,36 +2089,36 @@ YIELD nodeId, score
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Louvain | `algo.louvain` | Modularity-based community detection |
-| Label Propagation | `algo.labelPropagation` | Fast community detection |
-| WCC | `algo.wcc` | Weakly connected components |
-| SCC | `algo.scc` | Strongly connected components |
-| K-Core | `algo.kCore` | K-core decomposition |
-| Triangle Count | `algo.triangleCount` | Count triangles per node |
+| Louvain | `uni.algo.louvain` | Modularity-based community detection |
+| Label Propagation | `uni.algo.labelPropagation` | Fast community detection |
+| WCC | `uni.algo.wcc` | Weakly connected components |
+| SCC | `uni.algo.scc` | Strongly connected components |
+| K-Core | `uni.algo.kCore` | K-core decomposition |
+| Triangle Count | `uni.algo.triangleCount` | Count triangles per node |
 
 ```cypher
 // Louvain
-CALL algo.louvain(['User'], ['INTERACTS'])
+CALL uni.algo.louvain(['User'], ['INTERACTS'])
 YIELD nodeId, communityId
 
 // Label Propagation
-CALL algo.labelPropagation(['User'], ['INTERACTS'])
+CALL uni.algo.labelPropagation(['User'], ['INTERACTS'])
 YIELD nodeId, communityId
 
 // Weakly Connected Components
-CALL algo.wcc(['User'], ['INTERACTS'])
+CALL uni.algo.wcc(['User'], ['INTERACTS'])
 YIELD nodeId, componentId
 
 // Strongly Connected Components
-CALL algo.scc(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.scc(['Task'], ['DEPENDS_ON'])
 YIELD nodeId, componentId
 
 // K-Core Decomposition
-CALL algo.kCore(['User'], ['FRIEND'], 3)
+CALL uni.algo.kCore(['User'], ['FRIEND'], 3)
 YIELD nodeId, coreNumber
 
 // Triangle Count
-CALL algo.triangleCount(['User'], ['FRIEND'])
+CALL uni.algo.triangleCount(['User'], ['FRIEND'])
 YIELD nodeId, triangleCount
 ```
 
@@ -1954,44 +2126,48 @@ YIELD nodeId, triangleCount
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Dijkstra | `algo.dijkstra` | Shortest weighted path |
-| Bellman-Ford | `algo.bellmanFord` | Shortest path with negative weights |
-| A* | `algo.astar` | Heuristic shortest path |
-| Bidirectional Dijkstra | `algo.bidirectionalDijkstra` | Two-way shortest path |
-| K-Shortest Paths | `algo.kShortestPaths` | Multiple shortest paths |
-| All Simple Paths | `algo.allSimplePaths` | All paths between nodes |
-| APSP | `algo.allPairsShortestPath` | All pairs shortest path |
+| Dijkstra | `uni.algo.dijkstra` | Shortest weighted path |
+| Bellman-Ford | `uni.algo.bellmanFord` | Shortest path with negative weights |
+| A* | `uni.algo.astar` | Heuristic shortest path |
+| Bidirectional Dijkstra | `uni.algo.bidirectionalDijkstra` | Two-way shortest path |
+| K-Shortest Paths | `uni.algo.kShortestPaths` | Multiple shortest paths |
+| All Simple Paths | `uni.algo.allSimplePaths` | All paths between nodes |
+| APSP | `uni.algo.allPairsShortestPath` | All pairs shortest path |
 
 ```cypher
 // Dijkstra shortest path
-CALL algo.dijkstra(['Station'], ['CONNECTS'], $startId, $endId, 'distance')
-YIELD path, cost
+CALL uni.algo.dijkstra(['Station'], ['CONNECTS'], $startId, $endId, 'distance')
+YIELD path, distance
 
 // K-Shortest Paths
-CALL algo.kShortestPaths(['Station'], ['CONNECTS'], $startId, $endId, 5)
+CALL uni.algo.kShortestPaths(['Station'], ['CONNECTS'], $startId, $endId, 5)
 YIELD path, cost
 
 // All Pairs Shortest Path
-CALL algo.allPairsShortestPath(['Station'], ['CONNECTS'])
+CALL uni.algo.allPairsShortestPath(['Station'], ['CONNECTS'])
 YIELD sourceNodeId, targetNodeId, distance
 ```
+
+With `endNode`, `uni.algo.dijkstra` returns one row for that node, or no row when it cannot be reached or is farther than `maxDistance`. Without it, it returns every node within `maxDistance`.
+
+`uni.algo.bellmanFord`, `sssp`, `allPairsShortestPath`, `diameter` and `metrics` accept negative edge weights, and fail on a cycle of negative weight, where no shortest path exists. `dijkstra`, `bidirectionalDijkstra`, `kShortestPaths` and `harmonicCentrality` are undefined for a negative distance, `maxFlow` and `fordFulkerson` for a negative capacity, and `randomWalk` for a negative probability: they refuse one with an `InvalidArgument` error that names the edge.
 
 ### Similarity & Traversal Algorithms
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Node Similarity | `algo.nodeSimilarity` | Jaccard similarity |
-| Random Walk | `algo.randomWalk` | Random graph traversal |
-| Maximal Cliques | `algo.maximalCliques` | Find all maximal cliques |
-| Graph Coloring | `algo.graphColoring` | Vertex coloring |
+| Node Similarity | `uni.algo.nodeSimilarity` | Jaccard similarity |
+| Random Walk | `uni.algo.randomWalk` | Random graph traversal |
+| Maximal Cliques | `uni.algo.maximalCliques` | Find all maximal cliques |
+| Graph Coloring | `uni.algo.graphColoring` | Vertex coloring |
 
 ```cypher
 // Node Similarity (Jaccard)
-CALL algo.nodeSimilarity(['Product'], ['PURCHASED'])
+CALL uni.algo.nodeSimilarity(['Product'], ['PURCHASED'])
 YIELD node1, node2, similarity
 
 // Random Walk
-CALL algo.randomWalk(['Page'], ['LINKS'], 10, 5)
+CALL uni.algo.randomWalk(['Page'], ['LINKS'], 10, 5)
 YIELD path
 ```
 
@@ -1999,39 +2175,39 @@ YIELD path
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Topological Sort | `algo.topologicalSort` | DAG ordering |
-| Cycle Detection | `algo.cycleDetection` | Find cycles |
-| Bipartite Check | `algo.bipartiteCheck` | Test bipartiteness |
-| Bridges | `algo.bridges` | Find bridge edges |
-| Articulation Points | `algo.articulationPoints` | Find cut vertices |
-| Elementary Circuits | `algo.elementaryCircuits` | Find all simple cycles |
+| Topological Sort | `uni.algo.topoSort` | DAG ordering |
+| Cycle Detection | `uni.algo.hasCycle` | Find cycles |
+| Bipartite Check | `uni.algo.isBipartite` | Test bipartiteness |
+| Bridges | `uni.algo.bridges` | Find bridge edges |
+| Articulation Points | `uni.algo.articulationPoints` | Find cut vertices |
+| Elementary Circuits | `uni.algo.elementaryCircuits` | Find all simple cycles |
 
 ```cypher
 // Topological sort (for DAGs)
-CALL algo.topologicalSort(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.topoSort(['Task'], ['DEPENDS_ON'])
 YIELD nodeId, order
 
 // Find articulation points
-CALL algo.articulationPoints(['Router'], ['CONNECTS'])
-YIELD nodeId
+CALL uni.algo.articulationPoints(['Router'], ['CONNECTS'])
+YIELD node
 ```
 
 ### Flow & Matching Algorithms
 
 | Algorithm | Procedure | Description |
 |-----------|-----------|-------------|
-| Maximum Matching | `algo.maxMatching` | Maximum cardinality matching |
-| Minimum Spanning Tree | `algo.mst` | MST using Prim/Kruskal |
-| Dinic's Algorithm | `algo.dinic` | Maximum flow |
-| Ford-Fulkerson | `algo.fordFulkerson` | Maximum flow |
+| Maximum Matching | `uni.algo.maxMatching` | Maximum cardinality matching |
+| Minimum Spanning Tree | `uni.algo.mst` | MST using Prim/Kruskal |
+| Maximum Flow (Dinic) | `uni.algo.maxFlow` | Maximum flow |
+| Ford-Fulkerson | `uni.algo.fordFulkerson` | Maximum flow |
 
 ```cypher
 // Minimum Spanning Tree
-CALL algo.mst(['City'], ['ROAD'], 'distance')
-YIELD edge, cost
+CALL uni.algo.mst(['City'], ['ROAD'], 'distance')
+YIELD source, target, weight
 
 // Maximum Matching
-CALL algo.maxMatching(['Worker', 'Job'], ['CAN_DO'])
+CALL uni.algo.maxMatching(['Worker', 'Job'], ['CAN_DO'])
 YIELD node1, node2
 ```
 
@@ -2061,6 +2237,8 @@ CREATE LABEL Author (
 ```
 
 A `DEFAULT` is stored when an insert does not name the property: Cypher `CREATE` and `MERGE`, bulk loads and `COPY FROM` alike, on labels and edge types. It is evaluated once, when the DDL runs, and must be a constant expression: literals, lists, maps, operators and functions of constants (`DEFAULT date('2020-01-01')`, `DEFAULT 3 + 4`). Variables, parameters, property reads, aggregates and functions without a fixed result (`rand()`, `timestamp()`, `datetime()`) are refused, as is a value the declared type cannot hold. An explicit `NULL` in a write is kept as NULL (a `NOT NULL` property then refuses it). Rows that exist before the default is declared are not backfilled: `ALTER LABEL ... ADD PROPERTY p T DEFAULT v` fills `p` for new rows only.
+
+`NOT NULL` means the same on an edge type as on a label: every write of a relationship (`CREATE`, `MERGE` and its `ON CREATE SET` / `ON MATCH SET`, `SET r.p = null`, `REMOVE r.p`, `SET r = {..}`, `COPY FROM`, bulk loads) that leaves the property missing or null is refused with a constraint error naming the property and the edge type. A `NOT NULL` property declared on a label or edge type that already holds rows applies to every later write: those rows keep reading `null` (they have no value for it), a new row without it is refused, and so is an update that leaves an old row without it.
 
 #### Parameterized container types
 
@@ -2107,6 +2285,19 @@ ALTER LABEL Paper DROP PROPERTY deprecated_field
 ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
 ```
 
+`RENAME PROPERTY` and `DROP PROPERTY` change the stored nodes or relationships with the schema: after a rename every value is under the new name, and after a drop it is gone, also if you add a property of that name later. A dropped value comes back only by restoring a snapshot taken before.
+
+- `NOT NULL`, `DEFAULT` and the description follow the new name.
+- A label and an edge type with the same name share their properties. Adding, renaming or dropping one with either `ALTER LABEL` or `ALTER EDGE TYPE` does it for the nodes and the relationships. While only the edge type is declared, it says nothing about nodes with a label of that name; declaring the label checks their values.
+- Both are refused with `UniError::PropertyChangeBlocked` (Python `UniPropertyChangeBlockedError`), which names everything in the way, while:
+    - an index, a constraint or a generated column uses the property; drop it first, and declare it again on the new name;
+    - the database has a fork; drop it first, since a fork keeps the names it was created with;
+    - a node with the label has another label that declares the property, or the new name, too;
+    - a node or relationship has a value under the new name already, in a property that was never declared; remove that value first;
+    - the transaction that runs the `ALTER` gave a stored node the label, or changed the labels of a node that has it; commit that first.
+- Both write out what is in memory and rewrite the stored property map of every row with the label or type, so on a large label they take a while. Other statements wait meanwhile. A statement, cursor, transaction or bulk load that began before ends with `UniError::StoreRestored` and can be begun again; the transaction that runs the `ALTER` goes on. Like other schema changes, they stay if that transaction is rolled back.
+- If the statement times out or is canceled while it waits or looks at the rows, nothing has changed. Once it has begun to change the rows it goes on in the background to its end, although the statement ends with the timeout or cancel error: the next statement waits for it and sees the new names, and closing the database waits for it too. So check the schema before you run it again after a timeout, or give it a longer one.
+
 ### Drop Schema Elements
 
 ```cypher
@@ -2141,7 +2332,17 @@ CREATE CONSTRAINT paper_year_valid
 ON (p:Paper) ASSERT p.year >= 1900
 ```
 
-CHECK enforcement covers a single `property <op> literal` comparison, where `<op>` is one of `=`, `!=`/`<>`, `>`, `<`, `>=`, `<=` and the literal is a single whitespace-free token. Spacing around the operator does not matter — `ASSERT p.age>=18` and `ASSERT p.age >= 18` are the same constraint. (Before, the expression was split on whitespace and had to be exactly three tokens, so the unspaced form was silently never enforced.) An expression that does not reduce to those three tokens — one joined with `AND`/`OR`, for instance — is still accepted and listed by `SHOW CONSTRAINTS`, but it logs a warning and permits the write rather than rejecting it, so do not rely on it to enforce a compound rule. Split it into one constraint per comparison instead. Do not point the right-hand side at a second property either: `ASSERT p.year >= p.min_year` reduces to three tokens but compares against the *string* `p.min_year`, and the operands cannot be ordered, so the write fails with a comparison error rather than either passing or reporting a constraint violation. Numeric comparisons, including `=` and `!=`, coerce across `Int` and `Float`, so `ASSERT p.score = 5` holds for a stored `5.0`. A missing property passes; use an `EXISTS(p.prop)` constraint to require presence (`ASSERT p.prop IS NOT NULL` does not reduce to a comparison, so it is not enforced).
+A constraint targets a declared label (`ON (p:Paper)`) or a declared edge type (`ON ()-[r:CITES]-()`); declaring one on a label or edge type the schema does not declare is refused, since schemaless data is not checked. Every kind is enforced for edges as for vertices, on every write path: Cypher `CREATE`, `MERGE`, `SET` and `REMOVE`, `COPY ... FROM`, `bulk_insert_edges`, the bulk writer, forks and promote. A violation fails the write with a constraint error (`UniError::Constraint`, `UniConstraintError` in Python). `SET n:Label` holds the node to that label's constraints as a create would, and `REMOVE n:Label` frees the keys it held.
+
+**When two keys are equal.** UNIQUE and NODE KEY compare values as `=` does: `1` and `1.0` collide, and so do `0.0` and `-0.0`, `[1, 2]` and `[1.0, 2]`, or one instant written in two time zones. `1` and `'1'` do not, nor do `'a'` and `'A'`, two Unicode forms of one text, or a date and its text. `null` and NaN equal nothing, so UNIQUE accepts any number of rows without the property, with `null` or with NaN. NODE KEY requires every property to be present and not null.
+
+`CREATE CONSTRAINT` checks the rows that already exist, flushed or not, before it records anything. When a row breaks the constraint the statement fails with a constraint error that names the constraint and a violating row (for UNIQUE, two rows and their shared value), and the catalog is unchanged: fix or delete those rows and declare it again. A transaction that was open while the constraint was declared is held to it when it commits. A UNIQUE or NODE KEY constraint names only declared properties.
+
+CHECK covers a single `property <op> literal` comparison, where `<op>` is one of `=`, `!=`/`<>`, `>`, `<`, `>=`, `<=` and the literal is an integer, a float, `true`, `false` or a quoted string without spaces. Spacing around the operator does not matter: `ASSERT p.age>=18` and `ASSERT p.age >= 18` are the same constraint. Any other expression is refused when the constraint is declared, with the reason: a comparison joined with `AND`/`OR` (declare one constraint per comparison instead), a function call, or a right-hand side that names a property (`ASSERT p.year >= p.min_year`). Numeric comparisons, including `=` and `!=`, coerce across `Int` and `Float`, so `ASSERT p.score = 5` holds for a stored `5.0`. NaN compares as in a query: it satisfies no comparison except `<>`, so `ASSERT p.score >= 0` refuses it. A missing, `null` or removed property passes; use an `EXISTS(p.prop)` constraint to require presence.
+
+`CREATE CONSTRAINT IF NOT EXISTS` does nothing when a constraint with that name, or one stating the same rule, already exists; without `IF NOT EXISTS` either case is an error. A constraint declared without a name is named after what it states: `{target}_{properties}_unique`, `{target}_{properties}_node_key`, `{target}_{property}_exists` or `{target}_{property}_check` (the name `CREATE LABEL ... UNIQUE` gives). When a different rule already holds that name (a second CHECK on the same property), the name is followed by a digest of the rule, so two constraints never share a name. A `UNIQUE` in a property definition of `CREATE LABEL`, `CREATE EDGE TYPE` or `ALTER ... ADD PROPERTY` declares the same constraint, checked against existing values the same way.
+
+Constraint DDL on a forked session is refused: declare the constraint on primary. A fork opened after that is held to it, and promoting a fork's rows to primary enforces it.
 
 ### Show Constraints
 
@@ -2157,6 +2358,7 @@ SHOW CONSTRAINTS ON (Paper)
 
 ```cypher
 DROP CONSTRAINT paper_doi_unique
+DROP CONSTRAINT IF EXISTS paper_doi_unique   // no error when it does not exist
 ```
 
 ---
@@ -2194,6 +2396,10 @@ Flush and compact all L1 runs into L2 for storage hygiene.
 ```cypher
 VACUUM
 ```
+
+An `AuthzPolicy` sees the action `dbms` for `BACKUP`, `VACUUM` and `COPY`; `BACKUP` and
+`COPY … TO` also need `read`, and `COPY … FROM` `write`. `CHECKPOINT` needs `write`. See
+[Authorizing statements](../plugins/trust-and-capabilities.md#authorizing-statements).
 
 ### Running administrative procedures
 
@@ -2291,11 +2497,17 @@ CALL uni.schema.relationshipTypes()
 YIELD type, sourceLabels, targetLabels, propertyCount
 RETURN type
 
+// sourceLabels and targetLabels are lists
+CALL uni.schema.relationshipTypes()
+YIELD type, sourceLabels
+WHERE 'Paper' IN sourceLabels
+RETURN type
+
 // List all edge types (alias)
 CALL uni.schema.edgeTypes()
 YIELD type, sourceLabels, targetLabels, propertyCount
 
-// List all indexes
+// List all indexes; `properties` is a list
 CALL uni.schema.indexes()
 YIELD name, type, label, properties, state
 WHERE type = 'VECTOR'
@@ -2345,8 +2557,9 @@ CALL uni.schema.createIndex('Product', 'embedding', {
   type: 'VECTOR'
 })
 
-// Create a constraint
+// Create a constraint on a label or an edge type ('UNIQUE', 'NODE_KEY' or 'EXISTS')
 CALL uni.schema.createConstraint('Product', 'UNIQUE', ['sku'])
+CALL uni.schema.createConstraint('CITES', 'EXISTS', ['year'])
 
 // Drop operations
 CALL uni.schema.dropLabel('TempLabel')
@@ -2359,8 +2572,11 @@ Property types in `createLabel` and `createEdgeType` are `STRING`, `INT` (`INTEG
 `INT64`), `INT32`, `FLOAT` (`FLOAT64`, `DOUBLE`), `FLOAT32`, `BOOL` (`BOOLEAN`),
 `DATETIME`, `DATE`, `BTIC`, `VECTOR`, `LIST<T>` and `MAP<STRING, V>`. The drop procedures
 take the name alone; an index or constraint created by a procedure without a `name` is
-named `{label}_{property}_{type}` (for example `Product_name_btree`) or
-`{label}_unique_{property}`, as `SHOW INDEXES` and `SHOW CONSTRAINTS` list.
+named `{label}_{property}_{type}` (for example `Product_name_btree`), and a constraint
+as Cypher names it (`Product_sku_unique`), as `SHOW INDEXES` and `SHOW CONSTRAINTS` list.
+`createConstraint` targets a declared label or a declared edge type (a name declared as
+both is refused as ambiguous: use `CREATE CONSTRAINT`), checks the rows the target already
+holds like `CREATE CONSTRAINT`, and does nothing when the same rule is already recorded.
 
 ---
 
@@ -2370,19 +2586,25 @@ Uni supports CRDT (Conflict-free Replicated Data Type) properties for distribute
 
 ### Schema Definition
 
-Define CRDT properties in your schema:
+Declare CRDT properties with the schema builder:
 
-```json
-{
-  "properties": {
-    "Paper": {
-      "title": { "type": "String", "nullable": false },
-      "view_count": { "type": "Crdt", "crdt_type": "GCounter" },
-      "tags": { "type": "Crdt", "crdt_type": "ORSet" },
-      "metadata": { "type": "Crdt", "crdt_type": "LWWMap" }
-    }
-  }
-}
+```rust
+use uni_db::{CrdtType, DataType};
+
+db.schema()
+    .label("Paper")
+        .property("title", DataType::String)
+        .property_nullable("view_count", DataType::Crdt(CrdtType::GCounter))
+        .property_nullable("tags", DataType::Crdt(CrdtType::ORSet))
+        .property_nullable("metadata", DataType::Crdt(CrdtType::LWWMap))
+    .apply()
+    .await?;
+```
+
+In Python the type is `DataType.crdt(CrdtType.G_COUNTER)` (also `OR_SET`, `LWW_MAP`, and so on). Cypher DDL accepts only `GCOUNTER` and `LWWREGISTER`:
+
+```cypher
+CREATE LABEL Page (title STRING, views GCOUNTER)
 ```
 
 ### Supported CRDT Types
@@ -2425,7 +2647,7 @@ The built-in kinds (`crates/uni-plugin-builtin/src/crdts.rs`) are:
 
 | Kind id | Semantics |
 |---|---|
-| `lww-register` | Last-writer-wins single value |
+| `lww-register` | Last-writer-wins single value (equal timestamps keep the larger value, so merge order does not matter) |
 | `or-set` | Observed-remove set (add wins over concurrent remove) |
 | `g-counter` | Grow-only counter |
 | `mv-register` | Multi-value register (keeps concurrent siblings) |
@@ -2500,7 +2722,7 @@ For detailed CRDT semantics and merge behavior, see [CRDT Types](../concepts/crd
 | Database Management (BACKUP, COPY, compaction) | Stable |
 | Snapshots (create, list, restore) | Stable |
 | Schema Introspection (`uni.schema.*`) | Stable |
-| Inverted Index (`uni.schema.createIndex` type `INVERTED`; not yet used by the planner) | Built only |
+| Inverted Index (`CREATE INVERTED INDEX`, or `uni.schema.createIndex` type `INVERTED`; the planner uses it to narrow scans to candidate rows) | Used as a scan prefilter |
 | OPTIONAL MATCH | Stable |
 | Subqueries (EXISTS, CALL) | Stable |
 | WITH RECURSIVE (CTEs) | Stable |

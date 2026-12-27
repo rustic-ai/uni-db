@@ -60,70 +60,17 @@ pub fn register_into(r: &mut PluginRegistrar<'_>) -> Result<(), PluginError> {
 // Shared helpers
 // =========================================================================
 
-/// Convert row `row_idx` of Arrow column `col` to a [`uni_common::Value`].
+/// The value in row `row_idx` of the aggregated column `col`.
 ///
-/// Ported verbatim from the pre-trait `FoldExec` executor so `COLLECT`
-/// produces byte-identical `cypher_value_codec` payloads. `LargeBinary`
-/// cells are decoded back through the codec; unsupported types map to
-/// [`uni_common::Value::Null`].
+/// # Errors
+///
+/// A cell that does not decode: a null in its place would be a value that is
+/// not in the data.
 fn cell_value(col: &dyn Array, row_idx: usize) -> Result<uni_common::Value, FnError> {
-    if col.is_null(row_idx) {
-        return Ok(uni_common::Value::Null);
-    }
-    Ok(match col.data_type() {
-        DataType::Int64 => {
-            let arr = col.as_any().downcast_ref::<Int64Array>().unwrap();
-            uni_common::Value::Int(arr.value(row_idx))
-        }
-        DataType::Float64 => {
-            let arr = col.as_any().downcast_ref::<Float64Array>().unwrap();
-            uni_common::Value::Float(arr.value(row_idx))
-        }
-        DataType::Utf8 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<arrow_array::StringArray>()
-                .unwrap();
-            uni_common::Value::String(arr.value(row_idx).to_string())
-        }
-        DataType::LargeUtf8 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<arrow_array::LargeStringArray>()
-                .unwrap();
-            uni_common::Value::String(arr.value(row_idx).to_string())
-        }
-        DataType::Boolean => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<arrow_array::BooleanArray>()
-                .unwrap();
-            uni_common::Value::Bool(arr.value(row_idx))
-        }
-        DataType::LargeBinary => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<arrow_array::LargeBinaryArray>()
-                .unwrap();
-            let bytes = arr.value(row_idx);
-            // #233 Tier 1: a failed decode used to become `Value::Null`, so a
-            // COLLECT list carried a null in place of a value that exists and
-            // could not be read — indistinguishable from a genuine null.
-            uni_common::cypher_value_codec::decode(bytes).map_err(|e| {
-                FnError::new(
-                    CODE_UNREADABLE_CELL,
-                    format!("COLLECT: cannot decode a non-null cell: {e}"),
-                )
-            })?
-        }
-        // #233 Tier 1: an unsupported type used to collapse to `Value::Null`,
-        // silently replacing every value in the column.
-        other => {
-            return Err(FnError::new(
-                CODE_UNREADABLE_CELL,
-                format!("COLLECT: cannot read a non-null cell of type {other}"),
-            ));
-        }
+    use uni_common::arrow_value::{CellType, CrdtCodec, cell_to_value};
+    cell_to_value(col, row_idx, CellType::tagged(CrdtCodec::NONE)).map_err(|e| {
+        let message = format!("cannot decode a non-null cell: {e}");
+        FnError::new(CODE_UNREADABLE_CELL, message).with_cause(e)
     })
 }
 
@@ -137,7 +84,7 @@ fn downcast_state<S: LocyAggState + 'static>(other: &dyn LocyAggState) -> Result
 }
 
 // =========================================================================
-// MIN / MAX — idem ∧ comm ∧ assoc ∧ monotone ∧ has_top; input-type-preserving
+// MIN / MAX — comm ∧ assoc ∧ monotone; input-type-preserving
 // =========================================================================
 
 /// `MIN` aggregate — bounded floor with monotonic-decreasing semantics.
@@ -380,7 +327,7 @@ fn scalar_from_array(col: &dyn Array, i: usize) -> Result<ScalarValue, FnError> 
 /// `SUM` aggregate — Cypher's `sum`.
 ///
 /// Integers sum to an exact integer, continuing as a float only if the total
-/// leaves the 64-bit range (Neo4j's rule); floats sum to a float; a Cypher
+/// leaves the 64-bit range (sum overflow widens); floats sum to a float; a Cypher
 /// value column takes numbers or durations. Not monotone in general
 /// (negative inputs can decrease totals). The compiler should reject
 /// recursive use unless inputs are constrained non-negative; the
@@ -415,7 +362,7 @@ impl LocyAggregate for SumAgg {
 /// Identical runtime to [`SumAgg`], numbers only, but declares
 /// [`Semilattice::monotone_join`] = `true` (the caller guarantees
 /// non-negative inputs, so the running sum is monotone across fixpoint
-/// iterations and sound in recursive Locy strata). `has_top` is `false`.
+/// iterations and sound in recursive Locy strata). It is unbounded.
 #[derive(Debug)]
 pub struct MSumAgg;
 
@@ -429,11 +376,9 @@ impl LocyAggregate for MSumAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: false,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: false,
         }
     }
     fn output_type(&self) -> DataType {
@@ -892,12 +837,10 @@ pub struct CollectAgg;
 impl LocyAggregate for CollectAgg {
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: false,
             commutative: true,
             associative: true,
             // Monotone under multiset inclusion — adding rows never shrinks.
             monotone_join: true,
-            has_top: false,
         }
     }
     fn output_type(&self) -> DataType {
@@ -963,11 +906,9 @@ impl LocyAggregate for MnorAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: true,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: true,
         }
     }
     fn output_type(&self) -> DataType {
@@ -1088,11 +1029,9 @@ impl LocyAggregate for MprodAgg {
 
     fn semilattice(&self) -> Semilattice {
         Semilattice {
-            idempotent: true,
             commutative: true,
             associative: true,
             monotone_join: true,
-            has_top: true,
         }
     }
     fn output_type(&self) -> DataType {
@@ -1746,8 +1685,6 @@ mod tests {
         assert_eq!(CountAllAgg.semilattice(), Semilattice::COUNT);
         assert_eq!(AvgAgg.semilattice(), Semilattice::NON_MONOTONE);
         assert!(MnorAgg.semilattice().monotone_join);
-        assert!(MnorAgg.semilattice().has_top);
         assert!(MprodAgg.semilattice().monotone_join);
-        assert!(MprodAgg.semilattice().has_top);
     }
 }

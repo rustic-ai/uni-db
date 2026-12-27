@@ -17,6 +17,7 @@ use tempfile::tempdir;
 use tokio::sync::Barrier;
 use uni_common::core::schema::SchemaManager;
 use uni_store::runtime::writer::Writer;
+use uni_store::storage::adjacency_manager::PublishedThrough;
 use uni_store::storage::compaction::Compactor;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
@@ -69,9 +70,14 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
     writer.flush_to_l1(None).await?;
 
     let am = storage.adjacency_manager();
+    // Readers warm and hold a lease on the CSR they read; compaction folds
+    // the overlay into that CSR without a window where the edge is missing.
+    let _lease = storage
+        .warm_adjacency_coalesced(edge_type_id, Direction::Outgoing, None)
+        .await?;
 
     // Verify edges are readable before compaction
-    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(
         neighbors_before.len(),
         1,
@@ -80,6 +86,10 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
 
     // Setup concurrent reader that runs during compaction
     let am_clone = am.clone();
+    // The reader task leases the CSR it reads itself.
+    let reader_lease = am
+        .lease(edge_type_id, Direction::Outgoing)
+        .expect("warmed above");
     let barrier = Arc::new(Barrier::new(2));
     let barrier_clone = barrier.clone();
 
@@ -89,7 +99,8 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
 
         // Read continuously during compaction (should never see zero edges)
         for _ in 0..100 {
-            let neighbors = am_clone.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+            let neighbors =
+                am_clone.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &reader_lease);
             assert!(
                 !neighbors.is_empty(),
                 "Visibility gap detected: zero edges during compaction"
@@ -102,7 +113,7 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
     let am_compact = am.clone();
     let compact_handle = tokio::spawn(async move {
         barrier.wait().await;
-        am_compact.compact();
+        am_compact.compact(&PublishedThrough::everything());
     });
 
     // Wait for both tasks
@@ -110,7 +121,7 @@ async fn test_no_visibility_gap_during_compaction() -> Result<()> {
     compact_handle.await?;
 
     // Verify edges are still readable after compaction
-    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease);
     assert_eq!(neighbors_after.len(), 1, "Expected 1 edge after compaction");
 
     Ok(())
@@ -165,13 +176,15 @@ async fn test_rewarm_after_storage_compaction() -> Result<()> {
     let am = storage.adjacency_manager();
 
     // Warm adjacency manager (load from L1 delta)
-    am.warm(&storage, edge_type_id, Direction::Outgoing, None)
+    let _lease_1 = am
+        .warm(&storage, edge_type_id, Direction::Outgoing, None)
         .await?;
-    am.warm(&storage, edge_type_id, Direction::Incoming, None)
+    let _lease_2 = am
+        .warm(&storage, edge_type_id, Direction::Incoming, None)
         .await?;
 
     // Verify data is readable before compaction
-    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_before = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease_1);
     assert_eq!(
         neighbors_before.len(),
         1,
@@ -188,11 +201,12 @@ async fn test_rewarm_after_storage_compaction() -> Result<()> {
 
     // WITHOUT re-warm, in-memory CSR is stale (this is the bug)
     // Re-warm to sync with new L2 storage
-    am.warm(&storage, edge_type_id, Direction::Outgoing, None)
+    let _lease_3 = am
+        .warm(&storage, edge_type_id, Direction::Outgoing, None)
         .await?;
 
     // Verify data is still readable after re-warm
-    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors_after = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_lease_3);
     assert_eq!(
         neighbors_after.len(),
         1,
@@ -295,9 +309,18 @@ async fn test_frozen_segments_readable_until_csr_installed() -> Result<()> {
     writer.flush_to_l1(None).await?;
 
     let am = storage.adjacency_manager();
+    // Both directions warmed (and leased), so compaction folds every frozen
+    // segment into a Main CSR. A direction with no Main CSR keeps its overlay
+    // entries in a residual segment instead (`compact_cold_key_keeps_edges_in_overlay`).
+    let _out = storage
+        .warm_adjacency_coalesced(edge_type_id, Direction::Outgoing, None)
+        .await?;
+    let _in = storage
+        .warm_adjacency_coalesced(edge_type_id, Direction::Incoming, None)
+        .await?;
 
     // Compact (freezes active overlay, builds CSR, then clears frozen segments)
-    am.compact();
+    am.compact(&PublishedThrough::everything());
 
     // Verify frozen segments are cleared after compaction
     let frozen_count_after = am.frozen_segment_count();
@@ -307,7 +330,7 @@ async fn test_frozen_segments_readable_until_csr_installed() -> Result<()> {
     );
 
     // Verify data is still accessible via Main CSR
-    let neighbors = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing);
+    let neighbors = am.get_neighbors(vid_a, edge_type_id, Direction::Outgoing, &_out);
     assert_eq!(
         neighbors.len(),
         1,

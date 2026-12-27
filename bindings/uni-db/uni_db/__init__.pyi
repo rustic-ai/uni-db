@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import builtins  # qualify annotations where methods shadow builtins (e.g. Value.bool)
 from collections.abc import Awaitable, Callable, Iterator
-from datetime import datetime, timedelta
-from enum import Enum
-from typing import Any, Literal, TypeVar
+from datetime import date, datetime, time, timedelta, tzinfo
+from typing import Any, ClassVar, Literal, NamedTuple, Self, final, overload
 
 from typing_extensions import deprecated
 
-_T = TypeVar("_T")
+# `datetime.date` and `datetime.time`, for a class whose methods have the names.
+_Date = date
+_Time = time
 
 # =============================================================================
 # Typed Exception Hierarchy
@@ -120,6 +121,28 @@ class UniQueryError(UniError):
 
     ...
 
+class UniEphemeralWriteError(UniQueryError):
+    """A write targeted an ephemeral (in-query, return-only) node or edge.
+
+    ``kind`` is ``"node"`` or ``"edge"``; ``id`` is its transient id.
+    """
+
+    kind: str
+    id: int
+
+class UniModelCalibrationNotRegisteredError(UniQueryError):
+    """A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
+    classifier registered under its name carries no calibrator of that
+    method (or none is registered). Raised before any rule is evaluated.
+
+    Fit one with ``CALIBRATE`` and register the classifier with
+    ``LocyConfig.register_classifier(name, fn, calibrator=...)``.
+    """
+
+    model: str
+    declared: str
+    registered: str
+
 class UniParameterMissingError(UniQueryError):
     """A query refers to a ``$parameter`` the call did not supply.
 
@@ -149,6 +172,15 @@ class UniUncommittedWritesError(UniTransactionError):
 
     operation: str
     reason: str
+
+class UniTransactionRollbackOnlyError(UniTransactionError):
+    """A previous statement in this transaction failed; it can only be rolled back.
+
+    Every further statement and ``commit()`` raises this. Roll back and retry
+    in a fresh transaction.
+    """
+
+    ...
 
 class UniTransactionConflictError(UniError):
     """Transaction serialization conflict."""
@@ -187,15 +219,15 @@ class UniLockTimeoutError(UniError):
 # Conflict-retry helpers (mirror Rust's Session::transact_with_retry).
 RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...]
 
-def transact_with_retry(
+def transact_with_retry[T](
     session: Session,
-    fn: Callable[[Transaction], _T],
+    fn: Callable[[Transaction], T],
     *,
     max_attempts: int = 5,
     base_backoff: float = 0.0002,
     max_backoff: float = 0.05,
     jitter: float = 0.5,
-) -> _T: ...
+) -> T: ...
 def execute_with_retry(
     session: Session,
     cypher: str,
@@ -206,15 +238,15 @@ def execute_with_retry(
     max_backoff: float = 0.05,
     jitter: float = 0.5,
 ) -> ExecuteResult: ...
-async def async_transact_with_retry(
+async def async_transact_with_retry[T](
     session: AsyncSession,
-    fn: Callable[[AsyncTransaction], Awaitable[_T]],
+    fn: Callable[[AsyncTransaction], Awaitable[T]],
     *,
     max_attempts: int = 5,
     base_backoff: float = 0.0002,
     max_backoff: float = 0.05,
     jitter: float = 0.5,
-) -> _T: ...
+) -> T: ...
 async def async_execute_with_retry(
     session: AsyncSession,
     cypher: str,
@@ -224,7 +256,16 @@ async def async_execute_with_retry(
     base_backoff: float = 0.0002,
     max_backoff: float = 0.05,
     jitter: float = 0.5,
-) -> ApplyResult | Any: ...
+) -> ExecuteResult: ...
+
+# Host probe (pure Python, `uni_db._probe`) and the wheel variant name.
+VARIANT: str
+
+def probe() -> dict[str, Any]:
+    """Report the installed wheel variant and its host runtime checks."""
+
+def recommend() -> str:
+    """Name the published uni-db wheel best suited to this host."""
 
 # Resource limits
 class UniMemoryLimitExceededError(UniError):
@@ -292,6 +333,16 @@ class UniPermissionDeniedError(UniError):
 
     ...
 
+class UniAuthorizationDeniedError(UniPermissionDeniedError):
+    """An authorization policy denied the operation for the session's principal."""
+
+    reason: str
+
+class UniAuthenticationError(UniError):
+    """The credentials matched no authentication provider, or it rejected them."""
+
+    reason: str
+
 # Storage & I/O
 class UniStorageError(UniError):
     """Storage layer error."""
@@ -351,6 +402,12 @@ class UniHookRejectedError(UniError):
 
     ...
 
+class UniTriggerRejectedError(UniError):
+    """A synchronous before-mutation or before-commit trigger rejected the commit."""
+
+    trigger: str
+    reason: str
+
 class UniLocyCompileError(UniError):
     """Locy program compilation error."""
 
@@ -360,6 +417,20 @@ class UniLocyRuntimeError(UniError):
     """Locy program runtime error."""
 
     ...
+
+class UniGraphComputeIncompleteError(UniError):
+    """A graph algorithm stopped before completing.
+
+    ``reason`` is ``"timeout"`` (raise the deadline), ``"iteration_limit"``
+    (did not converge) or ``"exhausted"`` (its native-work budget ran out).
+    """
+
+    reason: str
+    algorithm: str
+    elapsed_ms: int
+    iterations: int
+    work_charged: int
+    work_budget: int
 
 class UniLocyIncompleteError(UniError):
     """Locy evaluation stopped early (timeout or iteration/depth limit).
@@ -459,7 +530,7 @@ class DataType:
 class Vid:
     """Vertex identifier (64-bit sequential ID)."""
 
-    def __init__(self, id: int) -> None: ...
+    def __new__(cls, id: int) -> Vid: ...
     def as_int(self) -> int: ...
     def __int__(self) -> int: ...
     def __index__(self) -> int: ...
@@ -470,7 +541,7 @@ class Vid:
 class Eid:
     """Edge identifier (64-bit sequential ID)."""
 
-    def __init__(self, id: int) -> None: ...
+    def __new__(cls, id: int) -> Eid: ...
     def as_int(self) -> int: ...
     def __int__(self) -> int: ...
     def __index__(self) -> int: ...
@@ -481,7 +552,7 @@ class Eid:
 class UniId:
     """Universal content-addressed identifier (SHA3-256, multibase-encoded)."""
 
-    def __init__(self, multibase: str) -> None: ...
+    def __new__(cls, multibase: str) -> UniId: ...
     def to_multibase(self) -> str: ...
     def as_bytes(self) -> bytes: ...
     def __eq__(self, other: object) -> bool: ...
@@ -533,7 +604,7 @@ class Value:
 class SparseVector:
     """Learned-sparse vector (term-id -> weight) for SPLADE/BGE-M3 retrieval."""
 
-    def __init__(self, indices: list[int], values: list[float]) -> None: ...
+    def __new__(cls, indices: list[int], values: list[float]) -> SparseVector: ...
     @staticmethod
     def from_dict(mapping: dict[int, float]) -> SparseVector: ...
     @property
@@ -548,7 +619,7 @@ class SparseVector:
 class Btic:
     """Bitemporal interval `[lo, hi)` (ms since epoch) with granularity/certainty."""
 
-    def __init__(self, literal: str) -> None: ...
+    def __new__(cls, literal: str) -> Btic: ...
     @staticmethod
     def from_raw(lo: int, hi: int, meta: int) -> Btic: ...
     @property
@@ -585,6 +656,278 @@ class Btic:
     def span(self, other: Btic) -> Btic: ...
     def gap(self, other: Btic) -> Btic | None: ...
 
+class DurationParts(NamedTuple):
+    """The counts a duration was written with, each on its own."""
+
+    months: int
+    days: int
+    seconds: int
+    nanoseconds: int
+
+class Duration(timedelta):
+    """A ``timedelta`` that keeps nanoseconds, and its days apart from its hours.
+
+    A query returns a plain ``timedelta`` for a duration that one holds as it
+    was written, and a ``Duration`` for one it would change: ``PT24H``, which is
+    not ``P1D`` to the database, ``P1DT-1H``, or a part of a microsecond.
+
+    It compares, hashes and calculates by its length, like any ``timedelta``:
+    ``PT24H`` equals ``timedelta(days=1)``. ``parts`` has the counts as they
+    were written, and those are what the database gets back. ``nanoseconds``
+    (0 to 999) is what lies past ``microseconds``.
+    """
+
+    def __new__(
+        cls,
+        days: float = 0,
+        seconds: float = 0,
+        microseconds: float = 0,
+        milliseconds: float = 0,
+        minutes: float = 0,
+        hours: float = 0,
+        weeks: float = 0,
+        *,
+        nanoseconds: float = 0,
+    ) -> Self: ...
+    @classmethod
+    def of(cls, value: str | timedelta) -> Self: ...
+    @classmethod
+    def fromisoformat(cls, duration_string: str, /) -> Self: ...
+    def isoformat(self) -> str: ...
+    @property
+    def parts(self) -> DurationParts: ...
+    @property
+    def nanoseconds(self) -> int: ...
+    def __add__(self, other: timedelta, /) -> Duration: ...
+    def __radd__(self, other: timedelta, /) -> Duration: ...
+    def __sub__(self, other: timedelta, /) -> Duration: ...
+    def __rsub__(self, other: timedelta, /) -> Duration: ...
+    def __mul__(self, other: float, /) -> Duration: ...
+    def __rmul__(self, other: float, /) -> Duration: ...
+    @overload
+    def __floordiv__(self, other: timedelta, /) -> int: ...
+    @overload
+    def __floordiv__(self, other: int, /) -> Duration: ...
+    @overload
+    def __truediv__(self, other: timedelta, /) -> float: ...
+    @overload
+    def __truediv__(self, other: float, /) -> Duration: ...
+    def __mod__(self, other: timedelta, /) -> Duration: ...
+    def __divmod__(self, other: timedelta, /) -> tuple[int, Duration]: ...
+    def __neg__(self) -> Duration: ...
+    def __pos__(self) -> Duration: ...
+    def __abs__(self) -> Duration: ...
+    def __rfloordiv__(self, other: timedelta, /) -> int: ...
+    def __rtruediv__(self, other: timedelta, /) -> float: ...
+    def __rmod__(self, other: timedelta, /) -> Duration: ...
+    def __rdivmod__(self, other: timedelta, /) -> tuple[int, Duration]: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any: ...
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: Any, handler: Any
+    ) -> dict[str, Any]: ...
+
+class CalendarDuration:
+    """A duration with months, or one too long for a ``timedelta``.
+
+    A month has no fixed number of days, so this is no ``timedelta``: it has no
+    length, and no order. Two are equal when all their counts are. Use it to
+    pass a duration with months to a query, which can add it to a date.
+    """
+
+    def __new__(
+        cls,
+        *,
+        years: int = 0,
+        months: int = 0,
+        weeks: int = 0,
+        days: int = 0,
+        hours: int = 0,
+        minutes: int = 0,
+        seconds: int = 0,
+        nanoseconds: int = 0,
+    ) -> Self: ...
+    @classmethod
+    def of(cls, value: str | timedelta | CalendarDuration) -> Self: ...
+    @classmethod
+    def fromisoformat(cls, duration_string: str, /) -> Self: ...
+    def isoformat(self) -> str: ...
+    @property
+    def months(self) -> int: ...
+    @property
+    def days(self) -> int: ...
+    @property
+    def seconds(self) -> int: ...
+    @property
+    def nanoseconds(self) -> int: ...
+    @property
+    def parts(self) -> DurationParts: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+    def __add__(self, other: timedelta | CalendarDuration, /) -> CalendarDuration: ...
+    def __radd__(self, other: timedelta, /) -> CalendarDuration: ...
+    def __sub__(self, other: timedelta | CalendarDuration, /) -> CalendarDuration: ...
+    def __rsub__(self, other: timedelta, /) -> CalendarDuration: ...
+    def __mul__(self, other: int, /) -> CalendarDuration: ...
+    def __rmul__(self, other: int, /) -> CalendarDuration: ...
+    def __neg__(self) -> CalendarDuration: ...
+    def __pos__(self) -> CalendarDuration: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any: ...
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: Any, handler: Any
+    ) -> dict[str, Any]: ...
+
+class Time(time):
+    """A ``datetime.time`` with nanoseconds.
+
+    A query returns a plain ``time`` for a value of whole microseconds, and
+    this for any other. ``nanosecond`` is what lies past ``microsecond``, so
+    0 to 999. It equals, and hashes like, a plain ``time`` when it is 0.
+    """
+
+    def __new__(
+        cls,
+        hour: int = 0,
+        minute: int = 0,
+        second: int = 0,
+        microsecond: int = 0,
+        tzinfo: tzinfo | None = None,
+        *,
+        nanosecond: int = 0,
+        fold: int = 0,
+    ) -> Self: ...
+    @classmethod
+    def of(cls, value: str | time) -> Self: ...
+    @classmethod
+    def fromisoformat(cls, time_string: str, /) -> Self: ...
+    @property
+    def nanosecond(self) -> int: ...
+    def replace(
+        self, *args: Any, nanosecond: int | None = None, **changes: Any
+    ) -> Self: ...
+    def __replace__(
+        self, *args: Any, nanosecond: int | None = None, **changes: Any
+    ) -> Self: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any: ...
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: Any, handler: Any
+    ) -> dict[str, Any]: ...
+
+class DateTime(datetime):
+    """A ``datetime.datetime`` with nanoseconds.
+
+    A query returns a plain ``datetime`` for a value of whole microseconds, and
+    this for any other. ``nanosecond`` is what lies past ``microsecond``, so
+    0 to 999. It equals, and hashes like, a plain ``datetime`` when it is 0.
+
+    Adding a ``Duration`` keeps its nanoseconds, and the difference of two is a
+    ``Duration``. Python itself adds to a *plain* ``datetime`` and rounds to
+    microseconds: write ``duration + at`` or ``DateTime.of(at) + duration``.
+    """
+
+    def __new__(
+        cls,
+        year: int,
+        month: int,
+        day: int,
+        hour: int = 0,
+        minute: int = 0,
+        second: int = 0,
+        microsecond: int = 0,
+        tzinfo: tzinfo | None = None,
+        *,
+        nanosecond: int = 0,
+        fold: int = 0,
+    ) -> Self: ...
+    @classmethod
+    def of(cls, value: str | datetime) -> Self: ...
+    @classmethod
+    def fromisoformat(cls, date_string: str, /) -> Self: ...
+    @property
+    def nanosecond(self) -> int: ...
+    def replace(
+        self, *args: Any, nanosecond: int | None = None, **changes: Any
+    ) -> Self: ...
+    def time(self) -> Time: ...
+    def timetz(self) -> Time: ...
+    @overload  # type: ignore[override]
+    def __sub__(self, other: timedelta, /) -> Self: ...
+    @overload
+    def __sub__(self, other: datetime, /) -> Duration: ...
+    def __rsub__(self, other: datetime, /) -> Duration: ...
+    def __replace__(
+        self, *args: Any, nanosecond: int | None = None, **changes: Any
+    ) -> Self: ...
+    @classmethod
+    def combine(
+        cls, date: _Date, time: _Time, tzinfo: tzinfo | Literal[True] | None = True
+    ) -> Self: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any: ...
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: Any, handler: Any
+    ) -> dict[str, Any]: ...
+
+class WideDate:
+    """A date whose year no ``datetime.date`` has: before 1 or after 9999.
+
+    It holds every date of the database, and equals and orders with a ``date``
+    by the day it stands for.
+    """
+
+    def __new__(cls, year: int, month: int, day: int) -> Self: ...
+    @classmethod
+    def of(cls, value: str | date | WideDate) -> Self: ...
+    @classmethod
+    def fromisoformat(cls, date_string: str, /) -> Self: ...
+    @classmethod
+    def fromordinal(cls, ordinal: int, /) -> Self: ...
+    @property
+    def year(self) -> int: ...
+    @property
+    def month(self) -> int: ...
+    @property
+    def day(self) -> int: ...
+    def toordinal(self) -> int: ...
+    def isoformat(self) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __lt__(self, other: date | WideDate, /) -> bool: ...
+    def __le__(self, other: date | WideDate, /) -> bool: ...
+    def __gt__(self, other: date | WideDate, /) -> bool: ...
+    def __ge__(self, other: date | WideDate, /) -> bool: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any: ...
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: Any, handler: Any
+    ) -> dict[str, Any]: ...
+
+class ZoneOffset(tzinfo):
+    """The offset of a named zone, where this Python has no rules for it.
+
+    A query returns a ``datetime`` with this ``tzinfo`` when ``zoneinfo`` does
+    not know the zone, or gives it another offset at that instant than the
+    database has stored. ``key`` is the name, as of a ``zoneinfo.ZoneInfo``;
+    the offset is that of the one value, not of the zone at other times.
+    """
+
+    def __init__(self, key: str, offset: timedelta) -> None: ...
+    @property
+    def key(self) -> str: ...
+    def utcoffset(self, dt: datetime | None, /) -> timedelta: ...
+    def dst(self, dt: datetime | None, /) -> None: ...
+    def tzname(self, dt: datetime | None, /) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class Calibrator:
     """Probability calibration function (e.g. Platt scaling) for Locy scores."""
 
@@ -603,7 +946,7 @@ class Row:
 
     @property
     def columns(self) -> list[str]: ...
-    def get(self, column: str) -> Any: ...
+    def get(self, column: str, default: Any = None) -> Any: ...
     def to_dict(self) -> dict[str, Any]: ...
     def __getitem__(self, key: str | int) -> Any: ...
     def __contains__(self, key: str) -> bool: ...
@@ -637,7 +980,9 @@ class QueryMetrics:
     """Lance I/O operations issued by the query's scans (physical reads;
     moves across a compaction and is sensitive to caching)."""
     subquery_executions: int
-    """Sub-plan executions performed by per-row expression fallbacks."""
+    """Sub-plan executions performed per outer row: correlated subqueries
+    evaluated per row and expression fallbacks. A subquery planned as a join
+    reads zero."""
     physical_plans: int
     """Physical plans built: one for the query plus one per execution-time
     sub-plan (a correlated subquery body per outer row, a Locy clause body per
@@ -652,11 +997,20 @@ class QueryMetrics:
     """Per-vertex adjacency lookups made by ``shortestPath`` /
     ``allShortestPaths``: bounded by the vertices searched, not by the paths
     emitted."""
+    rewrites_declined: int
+    """Optimizer rewrites tried and declined for this query (for example a
+    correlated subquery left per row); their reasons are listed by EXPLAIN."""
+    rewrites_declined_by_reason: dict[str, int]
+    """``rewrites_declined`` by reason code (for example
+    ``decorrelate.correlated_predicate``)."""
 
 class QueryWarning:
     """A query warning emitted during execution (e.g., missing index)."""
 
     code: str
+    """``index_unavailable``, ``no_index_for_filter``, ``name_in_other_case``
+    (a read names a label or relationship type that is known only in another
+    case, as ``paper`` for ``Paper``) or ``other``."""
     message: str
 
 class Node:
@@ -757,7 +1111,10 @@ class QueryResult:
     @property
     def rows(self) -> list[Row]: ...
     def __len__(self) -> int: ...
+    @overload
     def __getitem__(self, idx: int) -> Row: ...
+    @overload
+    def __getitem__(self, idx: slice) -> list[Row]: ...
     def __iter__(self) -> Iterator[Row]: ...
     def __bool__(self) -> bool: ...
 
@@ -780,6 +1137,15 @@ class ProfileOutput:
     peak_memory_bytes: int
     plan_text: str
     operators: Any
+    """One dict per physical operator, children before parents: ``operator``
+    (str), ``actual_rows`` (``int | None``), ``time_ms`` (``float | None``),
+    ``memory_bytes`` (int) and, when reported, ``index_hits``.
+
+    ``None`` means unmeasured, never zero: an operator that ran and produced
+    nothing reports ``0``. ``time_ms`` is the operator's own compute time,
+    excluding its children; it reads ``None`` for a full sort (DataFusion 54's
+    metric misses the sort, #364) and for hash, cross and nested-loop joins
+    (their metric includes the build side's time)."""
     logical_planning_ms: float
     """Logical planning time (Cypher AST to logical plan), in milliseconds.
     Measured before execution, so not part of ``total_time_ms``."""
@@ -789,6 +1155,10 @@ class ProfileOutput:
     physical_plans: int
     """Physical plans built: one for the query plus one per execution-time
     sub-plan."""
+    warnings: list[str]
+    """Planner warnings: EXPLAIN's (index advice, each optimizer rewrite
+    declined with its reason code in brackets) plus the rewrites physical
+    planning declined while the query ran."""
 
 class LocyExplainOutput:
     """Typed output from ``session.locy_with(program).explain()``."""
@@ -817,7 +1187,8 @@ class LocyProfileOutput:
     """Compile-time plan text (identical to ``locy_with(...).explain()``)."""
     strata: list[dict[str, Any]]
     """Per-stratum / per-rule / per-iteration profile as nested dicts and lists
-    (snake_case keys; operators carry ``operator``, ``actual_rows``, ``time_ms``).
+    (snake_case keys; operators carry ``operator``, ``actual_rows`` and
+    ``time_ms``, each ``None`` when unmeasured).
     Each iteration dict also carries ``planning_ms`` (physical planning time for
     that rule in that iteration) and ``plans`` (physical plans built)."""
     phases: list[dict[str, Any]]
@@ -846,6 +1217,9 @@ class PropertyInfo:
     #: (Before 3.5 this was a Rust ``Debug`` rendering, e.g.
     #: ``"BinaryVector { dimensions: 64 }"``, which nothing accepted.)
     data_type: str
+    #: Whether a write may leave the property null. ``False`` for a property
+    #: declared NOT NULL, including one declared over rows that already
+    #: existed (those rows read null; every later write must supply it).
     nullable: bool
     is_indexed: bool
     description: str | None
@@ -1091,7 +1465,7 @@ class LocyResult:
     @property
     def timed_out(self) -> bool: ...
     @property
-    def incomplete(self) -> bool: ...
+    def incomplete(self) -> dict[str, Any] | None: ...
 
 class CompiledProgram:
     """A compiled Locy program ready for evaluation."""
@@ -1160,6 +1534,28 @@ class DatabaseMetrics:
     total_commits: int
     storage_metadata_cache_bytes: int
     storage_index_cache_bytes: int
+    adjacency_cache_bytes: int
+    """Bytes of cached adjacency CSRs, leased or not, across the database,
+    its forks and pinned views. At or under ``adjacency_cache_max_bytes``
+    whenever no query holds a CSR."""
+    adjacency_cache_max_bytes: int
+    """The adjacency cache budget (``cache_size``)."""
+    adjacency_cache_evictions: int
+    """Cached CSRs evicted to stay within the budget."""
+    adjacency_cache_warms: int
+    """CSRs built from storage (cache misses). Rising steadily under a
+    repeated workload means the working set exceeds the budget."""
+    adjacency_cache_oversize_admissions: int
+    """CSRs built although each alone exceeded the budget."""
+    adjacency_overlay_bytes: int
+    """Estimated bytes of edges held in the in-memory overlay (not charged
+    to the budget)."""
+    adjacency_shadow_bytes: int
+    """Estimated bytes of deleted-edge history kept for pinned readers (not
+    charged to the budget)."""
+    property_cache_bytes: int
+    """Estimated bytes held by the property cache, bounded by
+    ``cache_size``."""
 
 class SessionMetrics:
     """Metrics for a session's lifetime."""
@@ -1227,7 +1623,12 @@ class ApplyResult:
     """Result of applying a DerivedFactSet to a transaction."""
 
     facts_applied: int
+    """Changes applied, without ``facts_unmatched``."""
+    facts_unmatched: int
+    """Changes that did nothing: what they match is not in the transaction's
+    snapshot. ``warnings`` then says so."""
     version_gap: int
+    warnings: list[QueryWarning]
 
 # =============================================================================
 # Data Classes — Xervo (ML Runtime)
@@ -1239,7 +1640,7 @@ class Message:
     role: str
     content: str
 
-    def __init__(self, role: str, content: str) -> None: ...
+    def __new__(cls, role: str, content: str) -> Message: ...
     @staticmethod
     def user(text: str) -> Message: ...
     @staticmethod
@@ -1391,6 +1792,12 @@ class CommitNotification:
     non-idempotent per-commit work must check it, or use the CDC surface, which
     guarantees a contiguous feed.
     """
+    redacted: bool
+    """Whether an authorization policy hid part of the commit from this session.
+
+    The hidden labels and edge types are left out and ``mutation_count`` is 0. A
+    commit that touched nothing the session may read is not delivered.
+    """
 
 class CancellationToken:
     """A cooperative cancellation token for long-running operations."""
@@ -1477,9 +1884,9 @@ class CommitStream:
     def __enter__(self) -> CommitStream: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class WatchBuilder:
@@ -1580,6 +1987,18 @@ class LabelBuilder:
         A malformed config raises instead of creating the index without it.
         """
         ...
+    def unique(self, properties: str | builtins.list[str]) -> LabelBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two vertices of the label may hold the same values for all of them (a vertex
+        missing one of them is not checked). Named ``{label}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing vertices of the label
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 
@@ -1588,10 +2007,32 @@ class EdgeTypeBuilder:
 
     def property(
         self, name: str, data_type: str | DataType, *, description: str | None = None
-    ) -> EdgeTypeBuilder: ...
+    ) -> EdgeTypeBuilder:
+        """Declare a NOT NULL property of the edge type.
+
+        Every relationship of the type must carry a non-null value for it on
+        every write path, as for a label's NOT NULL property; a write that
+        leaves it missing or null raises ``UniConstraintError``. Declared on an
+        edge type that already holds relationships, those relationships keep
+        reading null and every later write is held to it. Use
+        ``property_nullable`` for an optional property.
+        """
+        ...
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> EdgeTypeBuilder: ...
+    def unique(self, properties: str | builtins.list[str]) -> EdgeTypeBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two edges of the type may hold the same values for all of them (a edge
+        missing one of them is not checked). Named ``{edge_type}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing edges of the type
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 
@@ -1608,7 +2049,7 @@ class SessionQueryBuilder:
     def max_memory(self, bytes: int) -> SessionQueryBuilder: ...
     def cancellation_token(self, token: CancellationToken) -> SessionQueryBuilder: ...
     def fetch_all(self) -> QueryResult: ...
-    def fetch_one(self) -> dict[str, Any] | None: ...
+    def fetch_one(self) -> Row | None: ...
     def cursor(self) -> QueryCursor: ...
     def explain(self) -> ExplainOutput: ...
     def profile(self) -> tuple[QueryResult, ProfileOutput]: ...
@@ -1658,7 +2099,7 @@ class TxQueryBuilder:
     def cancellation_token(self, token: CancellationToken) -> TxQueryBuilder: ...
     def profile(self) -> tuple[QueryResult, ProfileOutput]: ...
     def fetch_all(self) -> QueryResult: ...
-    def fetch_one(self) -> dict[str, Any] | None: ...
+    def fetch_one(self) -> Row | None: ...
     def execute(self) -> ExecuteResult: ...
     def cursor(self) -> QueryCursor: ...
 
@@ -1709,9 +2150,22 @@ class BulkWriter:
     def load_id(self) -> str:
         """The load's id; still readable after ``commit`` or ``abort``."""
         ...
-    def insert_vertices(
-        self, label: str, vertices: list[dict[str, Any]]
-    ) -> list[int]: ...
+    def insert_vertices(self, label: str, vertices: list[dict[str, Any]]) -> list[int]:
+        """Stage ``vertices`` of ``label``; returns their vertex ids.
+
+        Each row gets the label's DDL defaults, is put in its declared form
+        (a float list in a vector column becomes a vector, a CRDT the
+        validated CRDT) and has its auto-embedded columns filled by the
+        database's embedding runtime, as a Cypher ``CREATE`` would; a vector
+        the row supplies is kept. Vector dimensions are always checked;
+        NOT NULL / UNIQUE / CHECK only with ``validate_constraints``.
+
+        A failed call stages nothing (earlier calls stay staged). Raises when
+        auto-embedding fails (no runtime configured, model error, wrong
+        output width), a CRDT is invalid, a vector has the wrong length, or
+        a constraint fails.
+        """
+        ...
     def insert_edges(
         self,
         edge_type: str,
@@ -1725,9 +2179,9 @@ class BulkWriter:
     def __enter__(self) -> BulkWriter: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -1735,9 +2189,18 @@ class BulkWriter:
 # =============================================================================
 
 class StreamingAppender:
-    """Streaming data appender for a single label."""
+    """Streaming data appender for a single label.
 
-    def append(self, properties: dict[str, Any]) -> None: ...
+    Threads may share one appender: their calls run one after the other.
+    """
+
+    def append(self, properties: dict[str, Any]) -> None:
+        """Buffer one row, staging the buffer once it is full.
+
+        A full buffer is staged as ``BulkWriter.insert_vertices`` stages rows
+        (declared form, auto-embedding, checks) and raises as it does; none of
+        a failed buffer's rows is staged."""
+        ...
     def write_batch(self, batch: Any) -> None: ...
     def finish(self) -> BulkStats: ...
     def abort(self) -> None: ...
@@ -1745,9 +2208,9 @@ class StreamingAppender:
     def __enter__(self) -> StreamingAppender: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -1778,18 +2241,18 @@ class QueryCursor:
 
     @property
     def columns(self) -> list[str]: ...
-    def fetch_one(self) -> dict[str, Any] | None: ...
-    def fetch_many(self, n: int) -> list[dict[str, Any]]: ...
-    def fetch_all(self) -> list[dict[str, Any]]: ...
+    def fetch_one(self) -> Row | None: ...
+    def fetch_many(self, n: int) -> list[Row]: ...
+    def fetch_all(self) -> list[Row]: ...
     def close(self) -> None: ...
     def __iter__(self) -> QueryCursor: ...
-    def __next__(self) -> dict[str, Any]: ...
+    def __next__(self) -> Row: ...
     def __enter__(self) -> QueryCursor: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -1969,13 +2432,18 @@ class Session:
     def set_plugin_id(self, plugin_id: str) -> None: ...
     def set_plugin_version(self, version: str) -> None: ...
     def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def finalize_plugin(
         self,
         plugin_id: str,
         version: str | None = None,
         grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def scalar_fn(
         self,
@@ -1984,21 +2452,52 @@ class Session:
         returns: str,
         vectorized: bool = False,
         determinism: str = "pure",
-    ) -> Callable[..., Any]: ...
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare a scalar function of the plugin under construction.
+
+        A null argument makes the result null without calling the function;
+        with ``null_handling="user_handled"`` it is called with ``None``.
+        """
+        ...
     def aggregate_fn(
-        self, name: str, args: Any, returns: str, determinism: str = "pure"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        returns: str,
+        determinism: str = "pure",
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare an aggregate of the plugin under construction.
+
+        A row with a null argument is skipped; with
+        ``null_handling="user_handled"`` it is accumulated with ``None``.
+        """
+        ...
     def procedure(
-        self, name: str, args: Any, yields: Any, mode: str = "read"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        yields: Any,
+        mode: str = "read",
+        null_handling: str = "user_handled",
+    ) -> Callable[..., Any]:
+        """Declare a procedure of the plugin under construction.
+
+        A yield is a type (``"int"``, named ``col0``, ``col1``, ...) or
+        ``"name:type"``, the name being the key of the dicts it returns. With
+        ``null_handling="propagate"`` a call with a null argument yields
+        nothing.
+        """
+        ...
 
     # --- Context Manager ---
     def __enter__(self) -> Session: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2074,29 +2573,52 @@ class Transaction:
     def __enter__(self) -> Transaction: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class TxBulkWriterBuilder:
     """Builder for configuring bulk data loading within a transaction."""
-    def defer_vector_indexes(self, defer: bool) -> TxBulkWriterBuilder: ...
-    def defer_scalar_indexes(self, defer: bool) -> TxBulkWriterBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> TxBulkWriterBuilder:
+        """``True``: the loaded labels' vector, multi-vector and sparse-vector
+        indexes are marked stale at commit and rebuilt by the background
+        index worker. ``False``: rebuilt before ``commit`` returns. Unset:
+        follows ``async_indexes``."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> TxBulkWriterBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index (scalar,
+        full-text, JSON full-text, inverted)."""
+        ...
     def batch_size(self, size: int) -> TxBulkWriterBuilder: ...
-    def async_indexes(self, async_: bool) -> TxBulkWriterBuilder: ...
+    def async_indexes(self, async_: bool) -> TxBulkWriterBuilder:
+        """Rebuild indexes in the background after commit: the default for
+        each index kind whose own ``defer_*_indexes`` flag is unset."""
+        ...
     def validate_constraints(self, validate: bool) -> TxBulkWriterBuilder: ...
     def max_buffer_size_bytes(self, size: int) -> TxBulkWriterBuilder: ...
     def on_progress(
         self, callback: Callable[[BulkProgress], None]
-    ) -> TxBulkWriterBuilder: ...
+    ) -> TxBulkWriterBuilder:
+        """Call ``callback`` as the load progresses, from inside the insert or
+        commit. Calling the same writer from it raises ``RuntimeError``; an
+        exception it raises goes to ``sys.unraisablehook`` and the load goes
+        on."""
+        ...
     def skip_before_triggers(self, skip: bool) -> TxBulkWriterBuilder: ...
     def build(self) -> BulkWriter: ...
 
 class TxAppenderBuilder:
     """Builder for configuring a StreamingAppender within a transaction."""
     def batch_size(self, size: int) -> TxAppenderBuilder: ...
-    def defer_vector_indexes(self, defer: bool) -> TxAppenderBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> TxAppenderBuilder:
+        """``True``: the label's vector indexes are rebuilt by the background
+        index worker after ``finish``; unset or ``False``: before ``finish``
+        returns."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> TxAppenderBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index."""
+        ...
     def max_buffer_size_bytes(self, size: int) -> TxAppenderBuilder: ...
     def skip_before_triggers(self, skip: bool) -> TxAppenderBuilder: ...
     def build(self) -> StreamingAppender: ...
@@ -2107,8 +2629,8 @@ class TxAppenderBuilder:
 
 class LocyConfig:
     """Configuration for Locy program evaluation."""
-    def __init__(
-        self,
+    def __new__(
+        cls,
         max_iterations: int | None = None,
         timeout_secs: float | None = None,
         allow_partial: bool | None = None,
@@ -2123,7 +2645,6 @@ class LocyConfig:
         exact_probability: bool | None = None,
         max_bdd_variables: int | None = None,
         top_k_proofs: int | None = None,
-        top_k_proofs_training: int | None = None,
         # "auto" (the default) | "off" | "on" | "shadow", matched
         # case-insensitively; anything else raises ValueError.
         goal_directed: str | None = None,
@@ -2133,7 +2654,7 @@ class LocyConfig:
         # "all" (the default) | "none" | a list of rule names: the rules
         # whose facts the result carries. Commands are answered the same.
         returned_rules: str | list[str] | None = None,
-    ) -> None: ...
+    ) -> LocyConfig: ...
     @property
     def max_iterations(self) -> int: ...
     @property
@@ -2162,17 +2683,22 @@ class LocyConfig:
     @property
     def top_k_proofs(self) -> int: ...
     @property
-    def top_k_proofs_training(self) -> int | None: ...
-    @property
     def goal_directed(self) -> Literal["auto", "off", "on", "shadow"]: ...
     @property
     def returned_rules(self) -> Literal["all", "none"] | list[str]: ...
-    @property
     def classifier_aliases(self) -> list[str]: ...
     # Parameter is named `callable` at runtime (src/classifier.rs). It shadows
     # the builtin, which is presumably why the stub renamed it -- but the stub
     # does not get a vote: `register_classifier(classifier=...)` is a TypeError.
-    def register_classifier(self, alias: str, callable: Callable[..., Any]) -> None:
+    # `calibrator` (a CALIBRATE result's "calibrator") wraps the callable so
+    # the model serves calibrated probabilities; a model declaring
+    # `CALIBRATION <method>` requires one of that method.
+    def register_classifier(
+        self,
+        alias: str,
+        callable: Callable[..., Any],
+        calibrator: Calibrator | None = None,
+    ) -> None:
         ...
 
         # =============================================================================
@@ -2373,6 +2899,15 @@ class Uni:
     # Fork Management & Diff/Promote
     def list_forks(self) -> list[ForkInfo]: ...
     def fork_info(self, name: str) -> ForkInfo | None: ...
+    def check_forks(self, name: str | None = None) -> list[ForkCheck]:
+        """Check that forks find the files they inherited.
+
+        Checks the fork ``name``, or every active fork, by name. Opens no
+        fork, reads no rows and changes nothing, so a read-only handle can run
+        it. Raises ``UniForkNotFoundError`` if there is no active fork
+        ``name``.
+        """
+        ...
     def drop_fork(self, name: str) -> None: ...
     def drop_fork_cascade(self, name: str) -> None: ...
     def tag_fork(self, fork_name: str, tag: str) -> None: ...
@@ -2398,22 +2933,31 @@ class Uni:
 
     # Plugins
     def load_rhai_plugin(
-        self, script: str, grants: list[str] | None = None
+        self,
+        script: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def load_wasm_component(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def load_wasm_extism(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
     # Context Manager
     def __enter__(self) -> Uni: ...
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2421,10 +2965,33 @@ class Uni:
         # Async API — Uni Builder
         # =============================================================================
 
+    def recovery_trigger_skips(self) -> list[dict[str, Any]]:
+        """Triggers that did not fire for the commits this open recovered from the WAL.
+
+        Each entry has ``trigger``, ``reason`` (the predicate's compile error)
+        and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
+        function registered only after the open cannot be routed for them.
+        A bulk load the open completed counts as one commit.
+        """
+        ...
     def background_task_count(self) -> int: ...
     def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
+    def plugins(self) -> list[tuple[str, int, str]]:
+        """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
+        ...
+    def remove_plugin(self, plugin_id: str) -> None:
+        """Unload the installed plugin ``plugin_id``.
+
+        Raises ``UniPluginError`` (reason ``not_installed``) for an unknown id and
+        ``UniPluginInUseError`` while another installed plugin depends on it.
+        """
+        ...
 
 class AsyncUniBuilder:
     """Async builder for creating and configuring an AsyncUni instance."""
@@ -2500,14 +3067,29 @@ class AsyncUni:
 
     # Plugins
     async def load_rhai_plugin(
-        self, script: str, grants: list[str] | None = None
+        self,
+        script: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def load_wasm_component(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def load_wasm_extism(
-        self, wasm_bytes: bytes, grants: list[str] | None = None
+        self,
+        wasm_bytes: bytes,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
+    async def plugins(self) -> list[tuple[str, int, str]]:
+        """Installed plugins in install order, as ``(plugin_id, generation, state)``."""
+        ...
+    async def remove_plugin(self, plugin_id: str) -> None:
+        """Unload the installed plugin ``plugin_id``."""
+        ...
 
     # Schema DDL & Inspection
     def schema(self) -> AsyncSchemaBuilder: ...
@@ -2544,6 +3126,15 @@ class AsyncUni:
     # Fork Management & Diff/Promote
     async def list_forks(self) -> list[ForkInfo]: ...
     async def fork_info(self, name: str) -> ForkInfo | None: ...
+    async def check_forks(self, name: str | None = None) -> list[ForkCheck]:
+        """Check that forks find the files they inherited.
+
+        Checks the fork ``name``, or every active fork, by name. Opens no
+        fork, reads no rows and changes nothing, so a read-only handle can run
+        it. Raises ``UniForkNotFoundError`` if there is no active fork
+        ``name``.
+        """
+        ...
     async def drop_fork(self, name: str) -> None: ...
     async def drop_fork_cascade(self, name: str) -> None: ...
     async def tag_fork(self, fork_name: str, tag: str) -> None: ...
@@ -2571,9 +3162,9 @@ class AsyncUni:
     async def __aenter__(self) -> AsyncUni: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2581,9 +3172,22 @@ class AsyncUni:
         # Async API — Session
         # =============================================================================
 
+    def recovery_trigger_skips(self) -> list[dict[str, Any]]:
+        """Triggers that did not fire for the commits this open recovered from the WAL.
+
+        Each entry has ``trigger``, ``reason`` (the predicate's compile error)
+        and ``recovered_commits``. A trigger whose ``WHEN`` predicate calls a
+        function registered only after the open cannot be routed for them.
+        A bulk load the open completed counts as one commit.
+        """
+        ...
     def background_task_count(self) -> int: ...
     async def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
 class AsyncSession:
@@ -2652,7 +3256,10 @@ class AsyncSession:
     async def watch_with(self) -> WatchBuilder: ...
 
     # --- Cancellation ---
-    async def cancel(self) -> None: ...
+    async def cancel(self) -> None:
+        """Cancel the statements in flight, without waiting for them; they
+        raise ``UniCancelledError`` where they are awaited."""
+        ...
     async def cancellation_token(self) -> CancellationToken: ...
 
     # --- Observability ---
@@ -2664,13 +3271,18 @@ class AsyncSession:
     def set_plugin_id(self, plugin_id: str) -> None: ...
     def set_plugin_version(self, version: str) -> None: ...
     async def load_python_plugin(
-        self, module_src: str, module_name: str, grants: list[str] | None = None
+        self,
+        module_src: str,
+        module_name: str,
+        grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     async def finalize_plugin(
         self,
         plugin_id: str,
         version: str | None = None,
         grants: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     def scalar_fn(
         self,
@@ -2679,21 +3291,52 @@ class AsyncSession:
         returns: str,
         vectorized: bool = False,
         determinism: str = "pure",
-    ) -> Callable[..., Any]: ...
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare a scalar function of the plugin under construction.
+
+        A null argument makes the result null without calling the function;
+        with ``null_handling="user_handled"`` it is called with ``None``.
+        """
+        ...
     def aggregate_fn(
-        self, name: str, args: Any, returns: str, determinism: str = "pure"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        returns: str,
+        determinism: str = "pure",
+        null_handling: str = "propagate",
+    ) -> Callable[..., Any]:
+        """Declare an aggregate of the plugin under construction.
+
+        A row with a null argument is skipped; with
+        ``null_handling="user_handled"`` it is accumulated with ``None``.
+        """
+        ...
     def procedure(
-        self, name: str, args: Any, yields: Any, mode: str = "read"
-    ) -> Callable[..., Any]: ...
+        self,
+        name: str,
+        args: Any,
+        yields: Any,
+        mode: str = "read",
+        null_handling: str = "user_handled",
+    ) -> Callable[..., Any]:
+        """Declare a procedure of the plugin under construction.
+
+        A yield is a type (``"int"``, named ``col0``, ``col1``, ...) or
+        ``"name:type"``, the name being the key of the dicts it returns. With
+        ``null_handling="propagate"`` a call with a null argument yields
+        nothing.
+        """
+        ...
 
     # --- Context Manager ---
     async def __aenter__(self) -> AsyncSession: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool:
         ...
 
@@ -2746,7 +3389,7 @@ class AsyncTransaction:
         require_fresh: bool = True,
         max_version_gap: int | None = None,
     ) -> ApplyResult: ...
-    async def apply_with(self, derived: DerivedFactSet) -> AsyncApplyBuilder: ...
+    def apply_with(self, derived: DerivedFactSet) -> AsyncApplyBuilder: ...
 
     # --- Rule Management ---
     def rules(self) -> RuleRegistry: ...
@@ -2776,22 +3419,38 @@ class AsyncTransaction:
     async def __aenter__(self) -> AsyncTransaction: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncTxBulkWriterBuilder:
     """Async builder for configuring bulk data loading within a transaction."""
-    def defer_vector_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder: ...
-    def defer_scalar_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder:
+        """``True``: the loaded labels' vector, multi-vector and sparse-vector
+        indexes are marked stale at commit and rebuilt by the background
+        index worker. ``False``: rebuilt before ``commit`` returns. Unset:
+        follows ``async_indexes``."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> AsyncTxBulkWriterBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index (scalar,
+        full-text, JSON full-text, inverted)."""
+        ...
     def batch_size(self, size: int) -> AsyncTxBulkWriterBuilder: ...
-    def async_indexes(self, async_: bool) -> AsyncTxBulkWriterBuilder: ...
+    def async_indexes(self, async_: bool) -> AsyncTxBulkWriterBuilder:
+        """Rebuild indexes in the background after commit: the default for
+        each index kind whose own ``defer_*_indexes`` flag is unset."""
+        ...
     def validate_constraints(self, validate: bool) -> AsyncTxBulkWriterBuilder: ...
     def max_buffer_size_bytes(self, size: int) -> AsyncTxBulkWriterBuilder: ...
     def on_progress(
         self, callback: Callable[[BulkProgress], None]
-    ) -> AsyncTxBulkWriterBuilder: ...
+    ) -> AsyncTxBulkWriterBuilder:
+        """Call ``callback`` as the load progresses, from inside the insert or
+        commit. Calling the same writer from it raises ``RuntimeError``; an
+        exception it raises goes to ``sys.unraisablehook`` and the load goes
+        on."""
+        ...
     def skip_before_triggers(self, skip: bool) -> AsyncTxBulkWriterBuilder: ...
     async def build(self) -> AsyncBulkWriter: ...
 
@@ -2810,7 +3469,7 @@ class AsyncSessionQueryBuilder:
         self, token: CancellationToken
     ) -> AsyncSessionQueryBuilder: ...
     async def fetch_all(self) -> QueryResult: ...
-    async def fetch_one(self) -> dict[str, Any] | None: ...
+    async def fetch_one(self) -> Row | None: ...
     async def cursor(self) -> AsyncQueryCursor: ...
     async def explain(self) -> ExplainOutput: ...
     async def profile(self) -> tuple[QueryResult, ProfileOutput]: ...
@@ -2853,7 +3512,7 @@ class AsyncTxQueryBuilder:
     def cancellation_token(self, token: CancellationToken) -> AsyncTxQueryBuilder: ...
     async def profile(self) -> tuple[QueryResult, ProfileOutput]: ...
     async def fetch_all(self) -> QueryResult: ...
-    async def fetch_one(self) -> dict[str, Any] | None: ...
+    async def fetch_one(self) -> Row | None: ...
     async def execute(self) -> ExecuteResult: ...
     async def cursor(self) -> AsyncQueryCursor: ...
 
@@ -2900,7 +3559,12 @@ class AsyncApplyBuilder:
 # =============================================================================
 
 class AsyncBulkWriter:
-    """Async bulk writer for high-throughput data ingestion."""
+    """Async bulk writer for high-throughput data ingestion.
+
+    Tasks and threads may share one writer: their calls run one after the
+    other. The getters are not awaitable; called while an insert is running
+    they block the calling thread until it has ended.
+    """
 
     @property
     def load_id(self) -> str:
@@ -2908,7 +3572,22 @@ class AsyncBulkWriter:
         ...
     async def insert_vertices(
         self, label: str, vertices: list[dict[str, Any]]
-    ) -> list[int]: ...
+    ) -> list[int]:
+        """Stage ``vertices`` of ``label``; returns their vertex ids.
+
+        Each row gets the label's DDL defaults, is put in its declared form
+        (a float list in a vector column becomes a vector, a CRDT the
+        validated CRDT) and has its auto-embedded columns filled by the
+        database's embedding runtime, as a Cypher ``CREATE`` would; a vector
+        the row supplies is kept. Vector dimensions are always checked;
+        NOT NULL / UNIQUE / CHECK only with ``validate_constraints``.
+
+        A failed call stages nothing (earlier calls stay staged). Raises when
+        auto-embedding fails (no runtime configured, model error, wrong
+        output width), a CRDT is invalid, a vector has the wrong length, or
+        a constraint fails.
+        """
+        ...
     async def insert_edges(
         self,
         edge_type: str,
@@ -2922,9 +3601,9 @@ class AsyncBulkWriter:
     async def __aenter__(self) -> AsyncBulkWriter: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 # =============================================================================
@@ -2932,9 +3611,20 @@ class AsyncBulkWriter:
 # =============================================================================
 
 class AsyncStreamingAppender:
-    """Async streaming data appender for a single label."""
+    """Async streaming data appender for a single label.
 
-    async def append(self, properties: dict[str, Any]) -> None: ...
+    Tasks and threads may share one appender: their calls run one after the
+    other. ``buffered_count`` is not awaitable; called while an append is
+    running it blocks the calling thread until that has ended.
+    """
+
+    async def append(self, properties: dict[str, Any]) -> None:
+        """Buffer one row, staging the buffer once it is full.
+
+        A full buffer is staged as ``BulkWriter.insert_vertices`` stages rows
+        (declared form, auto-embedding, checks) and raises as it does; none of
+        a failed buffer's rows is staged."""
+        ...
     async def write_batch(self, batch: Any) -> None: ...
     async def finish(self) -> BulkStats: ...
     async def abort(self) -> None: ...
@@ -2942,16 +3632,23 @@ class AsyncStreamingAppender:
     async def __aenter__(self) -> AsyncStreamingAppender: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncTxAppenderBuilder:
     """Async builder for a StreamingAppender within a transaction."""
 
     def batch_size(self, size: int) -> AsyncTxAppenderBuilder: ...
-    def defer_vector_indexes(self, defer: bool) -> AsyncTxAppenderBuilder: ...
+    def defer_vector_indexes(self, defer: bool) -> AsyncTxAppenderBuilder:
+        """``True``: the label's vector indexes are rebuilt by the background
+        index worker after ``finish``; unset or ``False``: before ``finish``
+        returns."""
+        ...
+    def defer_scalar_indexes(self, defer: bool) -> AsyncTxAppenderBuilder:
+        """As ``defer_vector_indexes``, for every non-vector index."""
+        ...
     def max_buffer_size_bytes(self, size: int) -> AsyncTxAppenderBuilder: ...
     def skip_before_triggers(self, skip: bool) -> AsyncTxAppenderBuilder: ...
     async def build(self) -> AsyncStreamingAppender: ...
@@ -2976,18 +3673,18 @@ class AsyncQueryCursor:
 
     @property
     def columns(self) -> list[str]: ...
-    async def fetch_one(self) -> dict[str, Any] | None: ...
-    async def fetch_many(self, n: int) -> list[dict[str, Any]]: ...
-    async def fetch_all(self) -> list[dict[str, Any]]: ...
+    async def fetch_one(self) -> Row | None: ...
+    async def fetch_many(self, n: int) -> list[Row]: ...
+    async def fetch_all(self) -> list[Row]: ...
     async def close(self) -> None: ...
     async def __aiter__(self) -> AsyncQueryCursor: ...
-    async def __anext__(self) -> dict[str, Any]: ...
+    async def __anext__(self) -> Row: ...
     async def __aenter__(self) -> AsyncQueryCursor: ...
     async def __aexit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any = None,
     ) -> bool: ...
 
 class AsyncCommitStream:
@@ -3049,6 +3746,18 @@ class AsyncLabelBuilder:
         A malformed config raises instead of creating the index without it.
         """
         ...
+    def unique(self, properties: str | builtins.list[str]) -> AsyncLabelBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two vertices of the label may hold the same values for all of them (a vertex
+        missing one of them is not checked). Named ``{label}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing vertices of the label
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> AsyncSchemaBuilder: ...
     async def apply(self) -> None: ...
 
@@ -3057,10 +3766,32 @@ class AsyncEdgeTypeBuilder:
 
     def property(
         self, name: str, data_type: str | DataType, *, description: str | None = None
-    ) -> AsyncEdgeTypeBuilder: ...
+    ) -> AsyncEdgeTypeBuilder:
+        """Declare a NOT NULL property of the edge type.
+
+        Every relationship of the type must carry a non-null value for it on
+        every write path, as for a label's NOT NULL property; a write that
+        leaves it missing or null raises ``UniConstraintError``. Declared on an
+        edge type that already holds relationships, those relationships keep
+        reading null and every later write is held to it. Use
+        ``property_nullable`` for an optional property.
+        """
+        ...
     def property_nullable(
         self, name: str, data_type: str | DataType, *, description: str | None = None
     ) -> AsyncEdgeTypeBuilder: ...
+    def unique(self, properties: str | builtins.list[str]) -> AsyncEdgeTypeBuilder:
+        """Declare a UNIQUE constraint over one property or a list of properties.
+
+        No two edges of the type may hold the same values for all of them (a edge
+        missing one of them is not checked). Named ``{edge_type}_{properties}_unique``
+        and recorded in the same schema change as the rest of the batch;
+        applying it again is a no-op. ``apply()`` raises
+        :class:`UniConstraintError`, recording nothing, when existing edges of the type
+        already break it, and :class:`UniSchemaError` when a property is not
+        declared.
+        """
+        ...
     def done(self) -> AsyncSchemaBuilder: ...
     async def apply(self) -> None: ...
 
@@ -3165,13 +3896,18 @@ class ForkId:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
-class ForkStatus(Enum):
-    """Lifecycle status of a fork in the registry."""
+class ForkStatus:
+    """Lifecycle status of a fork in the registry.
 
-    Pending = ...
-    Active = ...
-    Tombstoned = ...
-    Unknown = ...
+    A PyO3 enum: its members are class attributes holding instances of the
+    class (``ForkStatus.Active``), compared with ``==``; it is not an
+    ``enum.Enum``.
+    """
+
+    Pending: ClassVar[ForkStatus]
+    Active: ClassVar[ForkStatus]
+    Tombstoned: ClassVar[ForkStatus]
+    Unknown: ClassVar[ForkStatus]
 
 class ForkInfo:
     """Registry record for a single fork."""
@@ -3185,6 +3921,39 @@ class ForkInfo:
     schema_version_at_creation: int
     datasets: dict[str, str]
     status: ForkStatus
+
+@final
+class ForkTableCheck:
+    """What `check_forks` found for one table of a fork.
+
+    ``state`` is one of ``"sound"``; ``"at_risk"`` (every file is there, but
+    nothing keeps it from being cleaned up); ``"damaged"`` (files are missing);
+    ``"moved"`` (the store was moved since the fork was made); ``"copied"``
+    (the store is a copy, and its fork reads the files of the original).
+    ``base`` is where the fork looks for the files that decided it, and
+    ``example`` the address of one that is missing.
+    """
+
+    table: str
+    state: Literal["sound", "at_risk", "damaged", "moved", "copied"]
+    base: str
+    pinned: bool
+    missing_data: int
+    missing_deletions: int
+    missing_indexes: list[str]
+    example: str | None
+
+    def __repr__(self) -> str: ...
+
+@final
+class ForkCheck:
+    """What `check_forks` found for one fork. ``state`` is the worst of its tables."""
+
+    name: str
+    state: Literal["sound", "at_risk", "damaged", "moved", "copied"]
+    tables: list[ForkTableCheck]
+
+    def __repr__(self) -> str: ...
 
 class ForkBuilder:
     """Sync builder returned by `Session.fork(name)`. Drive via `.build()`."""
@@ -3312,23 +4081,26 @@ class ForkDiff:
     def total_rows(self) -> int: ...
     def invert(self) -> ForkDiff: ...
 
-class ConflictPolicy(Enum):
-    """How a baseline-aware promote resolves concurrent divergent edits."""
+class ConflictPolicy:
+    """How a baseline-aware promote resolves concurrent divergent edits.
 
-    Skip = ...
-    Overwrite = ...
+    A PyO3 enum, like :class:`ForkStatus`.
+    """
+
+    Skip: ClassVar[ConflictPolicy]
+    Overwrite: ClassVar[ConflictPolicy]
 
 class PromoteOptions:
     """Options for `Uni.promote_from_fork_with_options`."""
 
     upsert: bool
     delete_promotion: bool
-    def __init__(
-        self,
+    def __new__(
+        cls,
         upsert: bool = False,
         delete_promotion: bool = False,
         on_conflict: ConflictPolicy = ...,
-    ) -> None: ...
+    ) -> PromoteOptions: ...
 
 class PromotePattern:
     """Selector for which rows `Uni.promote_from_fork` copies up."""
@@ -3347,7 +4119,6 @@ class PromoteReport:
     vertices_inserted: int
     vertices_updated: int
     vertices_skipped_no_op: int
-    vertices_inserted_unverified: int
     vertices_deleted: int
     vertices_skipped_no_ext_id_for_delete: int
     vertices_conflicting: int
@@ -3356,8 +4127,6 @@ class PromoteReport:
     edges_skipped: int
     edges_skipped_duplicate: int
     edges_skipped_no_endpoint: int
-    edges_inserted_unverified: int
-    vertices_deletes_unverified: int
     per_pattern_inserted: list[int]
 
 # Phase 4b — fork-related typed exceptions
@@ -3366,6 +4135,11 @@ class UniForkNotFoundError(UniError):
     """Fork with the given name does not exist."""
 
     name: str
+
+class UniForkNameInvalidError(UniInvalidArgumentError):
+    """The fork name is empty, all whitespace, too long, or has control characters."""
+
+    reason: str
 
 class UniForkAlreadyExistsError(UniError):
     """`Session.fork(name).new_()` called against an existing fork."""
@@ -3399,6 +4173,38 @@ class UniRestoreBlockedByForksError(UniError):
 
     forks: list[str]
 
+class UniRestoreBlockedError(UniError):
+    """`restore_snapshot` refused because of what runs beside it.
+
+    An open transaction, a bulk load that is publishing, or an earlier flush
+    that failed; ``reason`` says which. Nothing was restored.
+    """
+
+    reason: str
+
+class UniStoreRestoredError(UniError):
+    """A snapshot was restored, or a property renamed or dropped, since the work began.
+
+    Raised by a statement, transaction or bulk load that began before a
+    ``restore_snapshot``, or before ``ALTER ... RENAME PROPERTY`` or ``DROP
+    PROPERTY``: the state it was reading is gone. Nothing of it was applied.
+    Begin it again on the state served now; retriable.
+    """
+
+class UniPropertyChangeBlockedError(UniError):
+    """`ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused.
+
+    ``blockers`` names everything in the way: an index, constraint or
+    generated column on the property, a fork, rows that have a value under the
+    new name already. Nothing was changed. ``change`` is ``"rename"`` or
+    ``"drop"``, and ``entity`` the label or edge type.
+    """
+
+    entity: str
+    property: str
+    change: str
+    blockers: list[str]
+
 class UniForkTaggedError(UniError):
     """`drop_fork` / `drop_fork_cascade` refused because a fork has tags.
 
@@ -3407,6 +4213,21 @@ class UniForkTaggedError(UniError):
 
     name: str
     tags: list[str]
+
+class UniForkDamagedError(UniError):
+    """Opening or reading a fork failed because files it needs are not there.
+
+    ``state`` says why: ``"damaged"`` (files are gone), ``"moved"`` (the store
+    was moved) or ``"copied"`` (the store is a copy whose original lost files).
+    ``tables`` are the tables concerned and ``missing`` the files with rows that
+    are missing; ``"damaged"`` with none means only an index is missing. The
+    primary graph and the fork's other tables still read. See ``check_forks``.
+    """
+
+    name: str
+    state: Literal["damaged", "moved", "copied"]
+    tables: list[str]
+    missing: int
 
 class UniForkSubtreeInUseError(UniError):
     """`drop_fork_cascade` refused because the subtree has live sessions / open tx."""
@@ -3446,3 +4267,70 @@ class UniBulkCommitOutcomeUnknownError(UniError):
 
     load_id: str
     reason: str
+
+class UniBulkLoadFailedError(UniError):
+    """An insert, append or flush of a bulk load failed after it had taken rows.
+
+    The failing call raised the cause; every later call on the load except
+    ``abort()`` raises this. Nothing of the load was stored; start a new load.
+    ``reason`` is the first failure.
+    """
+
+    load_id: str
+    reason: str
+
+class UniBulkLoadBlockedByTriggerError(UniError):
+    """A bulk load was refused because a synchronous before-trigger watches it.
+
+    A load's events are emitted only once it is visible, too late for the
+    trigger to veto it. Nothing of the load was written. Load with
+    ``skip_before_triggers(True)`` to load anyway without running those triggers.
+    ``target`` is ``label 'A'`` or ``edge type 'R'``.
+    """
+
+    trigger: str
+    target: str
+
+class UniBulkLoadUnsupportedError(UniError):
+    """The storage backend cannot run a bulk load (it cannot stage rows)."""
+
+    reason: str
+
+class UniForkWritesNotYetSupportedError(UniError):
+    """A write through a fork was refused because the fork cannot take writes."""
+
+class UniPluginError(UniError):
+    """A plugin install, reload or removal was refused.
+
+    ``reason`` is one of ``already_installed``, ``not_installed``,
+    ``abi_unsupported``, ``scope_unsupported``, ``dependency_missing``,
+    ``in_use``, ``init_failed``, ``surface_unsupported``, ``manifest_mismatch``,
+    ``guest_reload``, ``trigger_predicate``, ``limit_above_host``.
+    """
+
+    plugin: str
+    reason: str
+
+class UniPluginInitError(UniPluginError):
+    """A plugin's ``init()`` failed; nothing of it was installed."""
+
+class UniPluginInUseError(UniPluginError):
+    """Another installed plugin depends on this one; remove the dependents first."""
+
+class UniPluginDependencyError(UniPluginError):
+    """A non-optional ``depends_on`` entry is not installed at a satisfying version."""
+
+class UniPluginAbiError(UniPluginError):
+    """The manifest's ``abi`` range matches no ABI the host supports."""
+
+class UniPluginLimitError(UniError):
+    """A call into a guest plugin went over a limit and was stopped.
+
+    ``limit`` is the ``plugin_limits`` key that sets it: ``call_timeout``,
+    ``fuel_per_call``, ``max_memory_bytes``, ``max_output_bytes``,
+    ``max_call_depth`` or ``max_concurrent_calls`` (``max_result_rows`` for a
+    ``MaxResultRows`` grant).
+    """
+
+    plugin: str
+    limit: str

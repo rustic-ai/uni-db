@@ -69,7 +69,10 @@ fn print_profile(label: &str, profile: &uni_query::ProfileOutput) {
     for s in &profile.runtime_stats {
         eprintln!(
             "{:<40} {:>10} {:>10.3}",
-            s.operator, s.actual_rows, s.time_ms
+            s.operator,
+            s.actual_rows
+                .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+            s.time_ms.unwrap_or(f64::NAN)
         );
     }
 }
@@ -79,7 +82,7 @@ fn scan_rows(profile: &uni_query::ProfileOutput) -> usize {
         .runtime_stats
         .iter()
         .find(|s| s.operator.contains("GraphScanExec"))
-        .map(|s| s.actual_rows)
+        .map(|s| s.actual_rows.expect("GraphScanExec rows measured"))
         .expect("expected a GraphScanExec operator in the plan")
 }
 

@@ -16,6 +16,7 @@
 
 // Rust guideline compliant
 
+use object_store::ObjectStoreExt as _;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -52,9 +53,19 @@ pub async fn new_for_fork(
     config: UniConfig,
 ) -> Result<Writer> {
     let store = storage.store();
-    let allocator =
-        id_alloc::new_for_fork_arc(store.clone(), fork_id, id_alloc::DEFAULT_FORK_BATCH_SIZE)
-            .await?;
+    let allocator = Arc::new(
+        id_alloc::open_for_fork(
+            store.clone(),
+            fork_id,
+            id_alloc::DEFAULT_FORK_BATCH_SIZE,
+            id_floor(&storage, fork_id).await?,
+        )
+        .await?,
+    );
+    // So that the fork's manifests record how far it reserved, as primary's do.
+    storage
+        .snapshot_manager()
+        .set_id_allocator(allocator.clone());
     // Local stores get fsync-on-flush for the fork WAL, same as the primary.
     let wal =
         Arc::new(fork_wal::new_for_fork(store, fork_id).with_local_root(storage.local_fs_root()));
@@ -79,6 +90,45 @@ pub async fn new_for_fork(
         Some(*fork_id),
     )
     .await
+}
+
+/// The lowest `(vid, eid)` a fork's allocator may start at, whatever its file
+/// says.
+///
+/// As on the primary: what the fork's latest manifest records as reserved, and
+/// never below the fork point. With the counter file gone these alone may miss
+/// ids in use, so the tables the fork reads decide too, scanned once. Ids that
+/// are only in the fork's WAL are added after the replay
+/// ([`Writer::raise_id_floor_from_l0`]).
+async fn id_floor(storage: &Arc<StorageManager>, fork_id: &ForkId) -> Result<(u64, u64)> {
+    let mut floor = storage.fork_scope().map_or((0, 0), |scope| {
+        let info = scope.fork_info();
+        (info.fork_point_vid_hwm, info.fork_point_eid_hwm)
+    });
+    let mut raise = |vid: u64, eid: u64| floor = (floor.0.max(vid), floor.1.max(eid));
+    if let Some(manifest) = storage.snapshot_manager().load_latest_snapshot().await? {
+        raise(
+            manifest.next_vid.unwrap_or(0),
+            manifest.next_eid.unwrap_or(0),
+        );
+    }
+    let file = id_alloc::id_allocator_path(fork_id);
+    if storage.fork_scope().is_some()
+        && matches!(
+            storage.store().head(&file).await,
+            Err(object_store::Error::NotFound { .. })
+        )
+    {
+        let (vid, eid) = storage.scan_id_floor().await?;
+        raise(vid, eid);
+        tracing::warn!(
+            %fork_id,
+            vid,
+            eid,
+            "the fork's ID allocator file is missing; allocation resumes above the ids in its tables"
+        );
+    }
+    Ok(floor)
 }
 
 #[cfg(test)]

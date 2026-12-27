@@ -3,8 +3,7 @@
 
 //! `uni.graph.project` inside a transaction.
 //!
-//! The projection catalog is per database and not transactional (as in Neo4j
-//! GDS): a projection is visible to every session as soon as it is built and is
+//! The projection catalog is per database and not transactional: a projection is visible to every session as soon as it is built and is
 //! not undone by a rollback. Built inside a transaction with uncommitted
 //! writes, it captured those writes -- other sessions saw them before commit,
 //! the projection outlived a rollback, and `pageRank` over it returned vertex

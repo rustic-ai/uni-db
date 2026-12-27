@@ -183,6 +183,9 @@ nav:
           - "Locy: Supply Chain Provenance": examples/rust/locy_supply_chain_provenance.md
           - "Locy: Fraud Risk Propagation": examples/rust/locy_fraud_risk_propagation.md
           - "Locy: Probabilistic Risk Scoring": examples/rust/locy_probabilistic_risk_scoring.md
+          - "Locy: Adverse Drug Reaction": examples/rust/locy_adverse_drug_reaction.md
+          - "Locy: Drug-Drug Interaction": examples/rust/locy_drug_drug_interaction.md
+          - "Locy: Predictive Maintenance": examples/rust/locy_predictive_maintenance.md
   - Internals:
       - Overview: internals/index.md
       - Vectorized Execution: internals/vectorized-execution.md

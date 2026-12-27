@@ -84,7 +84,7 @@ def _metadata() -> dict[str, Any]:
             "name": "python",
             "nbconvert_exporter": "python",
             "pygments_lexer": "ipython3",
-            "version": "3.11.0",
+            "version": "3.12.0",
         },
     }
 

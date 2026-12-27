@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use uni_common::core::names::NameKind;
 use uni_common::core::schema::{EdgeTypeMeta, LabelMeta};
 use uni_common::{Result, UniError};
 
@@ -96,6 +97,12 @@ impl<'a> ForkSchemaBuilder<'a> {
     /// so a mid-batch failure leaves the fork in a consistent state
     /// (the partial additions before the failure remain, both
     /// in-memory and on disk).
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] on a session that is not a fork's, and
+    /// for a label or edge type a catalog or replacement scan serves, before
+    /// any change is made. Otherwise the first change that fails.
     pub async fn apply(self) -> Result<()> {
         let scope = self
             .session
@@ -106,7 +113,25 @@ impl<'a> ForkSchemaBuilder<'a> {
                     "fork_schema() requires a forked session; use db.schema() for primary schema changes"
                         .into(),
             })?;
+        let mut fields = uni_query::authz::AuthzFields::default();
+        fields.add_operation("schema");
+        for change in &self.pending {
+            match change {
+                ForkSchemaChange::AddLabel { name, .. } => fields.add_label(name),
+                ForkSchemaChange::AddEdgeType { name, .. } => fields.add_rel_type(name),
+            }
+        }
+        self.session.authorize_action(
+            uni_query::authz::AuthzVerb::Schema,
+            "<fork-schema>",
+            &fields,
+        )?;
         let manager = self.session.db().schema.clone();
+        let names = self.pending.iter().map(|change| match change {
+            ForkSchemaChange::AddLabel { name, .. } => (NameKind::Label, name.as_str()),
+            ForkSchemaChange::AddEdgeType { name, .. } => (NameKind::EdgeType, name.as_str()),
+        });
+        manager.refuse_claimed(names, "declare")?;
         for change in self.pending {
             match change {
                 ForkSchemaChange::AddLabel { name, description } => {
@@ -121,7 +146,7 @@ impl<'a> ForkSchemaBuilder<'a> {
                         .map_err(|e| UniError::Schema {
                             message: e.to_string(),
                         })?;
-                    let meta = manager.schema().labels.get(&name).cloned().ok_or_else(|| {
+                    let meta = manager.schema().resolve_label(&name).cloned().ok_or_else(|| {
                         UniError::Internal(anyhow::anyhow!(
                             "fork_schema: label {name} not visible in fork SchemaManager after add"
                         ))
@@ -160,8 +185,7 @@ impl<'a> ForkSchemaBuilder<'a> {
                         })?;
                     let meta = manager
                         .schema()
-                        .edge_types
-                        .get(&name)
+                        .resolve_edge_type(&name)
                         .cloned()
                         .ok_or_else(|| UniError::Internal(anyhow::anyhow!(
                             "fork_schema: edge type {name} not visible in fork SchemaManager after add"

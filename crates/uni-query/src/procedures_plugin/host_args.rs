@@ -9,14 +9,13 @@
 //!   uniform error.
 //! - Convert `&[ColumnarValue]` (what the plugin invoke receives) back
 //!   into the `Vec<uni_common::Value>` shape the legacy `run_*`
-//!   helpers expect. Complex types travel as LargeBinary JSON between
-//!   the dispatcher (`value_to_columnar`) and us; decode them back.
+//!   helpers expect.
 
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use uni_common::Value;
 use uni_plugin::FnError;
-use uni_plugin::traits::procedure::{NamedArgType, ProcedureContext};
+use uni_plugin::traits::procedure::{ArgNames, NamedArgType, ProcedureContext};
 use uni_plugin::traits::scalar::ArgType;
 
 use crate::query::executor::procedure_host::QueryProcedureHost;
@@ -27,9 +26,18 @@ use crate::query::executor::procedure_host::QueryProcedureHost;
 pub(super) fn arg(name: &str, ty: ArgType, doc: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: ArgNames::Nothing,
         ty,
         default: None,
         doc: doc.to_owned(),
+    }
+}
+
+/// Build a required argument whose value names something in the catalog.
+pub(super) fn naming_arg(name: &str, ty: ArgType, names: ArgNames, doc: &str) -> NamedArgType {
+    NamedArgType {
+        names,
+        ..arg(name, ty, doc)
     }
 }
 
@@ -42,10 +50,16 @@ pub(super) fn arg_with_default(
 ) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: ArgNames::Nothing,
         ty,
         default: Some(default),
         doc: doc.to_owned(),
     }
+}
+
+/// The default of an argument that is an empty map.
+pub(super) fn empty_map() -> ScalarValue {
+    uni_plugin::convert::dynamic_scalar(&Value::Map(Default::default()))
 }
 
 /// Down-cast the procedure's host to a [`QueryProcedureHost`] or return a
@@ -66,39 +80,41 @@ pub(super) fn require_host<'a>(
         })
 }
 
-/// Convert a `ColumnarValue` (`ScalarValue::*` literal or `LargeBinary`
-/// JSON envelope produced by `procedure_call::value_to_columnar`) back
-/// into a `uni_common::Value`.
-pub(super) fn columnar_to_value(cv: &ColumnarValue) -> Value {
-    match cv {
-        ColumnarValue::Scalar(ScalarValue::Null) => Value::Null,
-        ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => Value::Bool(*b),
-        ColumnarValue::Scalar(ScalarValue::Boolean(None)) => Value::Null,
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(i))) => Value::Int(*i),
-        ColumnarValue::Scalar(ScalarValue::Int32(Some(i))) => Value::Int(i64::from(*i)),
-        ColumnarValue::Scalar(ScalarValue::UInt64(Some(u))) => {
-            i64::try_from(*u).map(Value::Int).unwrap_or(Value::Null)
-        }
-        ColumnarValue::Scalar(ScalarValue::Float64(Some(f))) => Value::Float(*f),
-        ColumnarValue::Scalar(ScalarValue::Float32(Some(f))) => Value::Float(f64::from(*f)),
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s))) => Value::String(s.clone()),
-        ColumnarValue::Scalar(ScalarValue::Binary(Some(b))) => Value::Bytes(b.clone()),
-        ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(b))) => {
-            // The dispatcher encodes complex Cypher values (List / Map /
-            // Vector / Node / Edge) as LargeBinary serde_json bytes via
-            // `procedure_call::value_to_columnar`. Decode back via the
-            // existing `From<serde_json::Value> for Value` impl.
-            match serde_json::from_slice::<serde_json::Value>(b) {
-                Ok(json) => json.into(),
-                Err(_) => Value::Null,
-            }
-        }
-        _ => Value::Null,
-    }
+/// Convert every arg in one shot.
+///
+/// # Errors
+///
+/// An argument that does not decode or has no Cypher value. It used to reach
+/// the procedure as NULL, as though the caller had left it out.
+pub(super) fn columnar_args_to_values(args: &[ColumnarValue]) -> Result<Vec<Value>, FnError> {
+    args.iter()
+        .map(uni_plugin::convert::argument_value)
+        .collect()
 }
 
-/// Convert every arg in one shot.
-pub(super) fn columnar_args_to_values(args: &[ColumnarValue]) -> Vec<Value> {
-    args.iter().map(columnar_to_value).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_argument_that_cannot_be_read_is_an_error_not_null() {
+        for bad in [
+            ScalarValue::LargeBinary(Some(b"{\"not\":\"codec\"}".to_vec())),
+            ScalarValue::UInt64(Some(u64::MAX)),
+            ScalarValue::Decimal128(Some(1), 5, 2),
+        ] {
+            let args = [ColumnarValue::Scalar(bad.clone())];
+            assert!(columnar_args_to_values(&args).is_err(), "{bad:?}");
+        }
+        let nulls = [
+            ScalarValue::Null,
+            ScalarValue::Int64(None),
+            ScalarValue::Date32(None),
+        ];
+        let nulls: Vec<_> = nulls.into_iter().map(ColumnarValue::Scalar).collect();
+        assert_eq!(
+            columnar_args_to_values(&nulls).unwrap(),
+            vec![Value::Null; 3]
+        );
+    }
 }

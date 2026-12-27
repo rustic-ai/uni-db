@@ -114,10 +114,10 @@ fn extract_signature() -> &'static ProcedureSignature {
             text("model_alias"),
             text("model_id"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Extract facts (head --relation--> tail, with polarity, modality, holder, \
                time and margin) from text with a kniv v7 model."
             .to_owned(),
@@ -142,10 +142,10 @@ fn entities_signature() -> &'static ProcedureSignature {
             text("model_alias"),
             text("model_id"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Extract typed entities, grouped across their mentions, from text with a \
                kniv v7 model."
             .to_owned(),
@@ -191,10 +191,10 @@ fn words_signature() -> &'static ProcedureSignature {
             text("model_alias"),
             text("model_id"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Analyse text word by word with a kniv v7 model: part of speech, \
                morphology, lemma, and dependency head and relation."
             .to_owned(),
@@ -221,10 +221,10 @@ fn sentences_signature() -> &'static ProcedureSignature {
             text("model_alias"),
             text("model_id"),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "Analyse text sentence by sentence with a kniv v7 model: sentiment and \
                dialogue acts."
             .to_owned(),
@@ -355,15 +355,17 @@ fn build_batch<R>(
     let mut columns = Vec::with_capacity(yield_items.len());
     for (i, (name, _alias)) in yield_items.iter().enumerate() {
         let values: Vec<Value> = rows.iter().map(|r| value(r, name)).collect();
-        let data_type = schema
-            .fields()
-            .get(i)
-            .map_or(DataType::Utf8, |f| f.data_type().clone());
+        let field = schema.fields().get(i).map_or_else(
+            || Field::new(name, DataType::Utf8, true),
+            |f| f.as_ref().clone(),
+        );
         columns.push(build_typed_column(
+            "uni.nlp",
+            name,
             values.iter().map(|v| (!v.is_null()).then_some(v)),
             rows.len(),
-            &data_type,
-        ));
+            &field,
+        )?);
     }
     if columns.is_empty() {
         return RecordBatch::try_new_with_options(
@@ -377,8 +379,27 @@ fn build_batch<R>(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
+/// An extraction error as a DataFusion error. Malformed input and refused
+/// options are typed `UniError::InvalidArgument`, kept as the source so the
+/// caller gets that variant; a missing runtime or a model failure is text.
 fn to_df_error(proc_name: &str, err: NlpExtractError) -> DataFusionError {
-    DataFusionError::Execution(format!("{proc_name}: {err}"))
+    let message = format!("{proc_name}: {err}");
+    let typed = match err {
+        NlpExtractError::InvalidOption { context, detail } => {
+            uni_common::UniError::InvalidArgument {
+                arg: context,
+                message: detail,
+            }
+        }
+        NlpExtractError::InvalidArgument(detail) => uni_common::UniError::InvalidArgument {
+            arg: proc_name.to_owned(),
+            message: detail,
+        },
+        NlpExtractError::NotConfigured | NlpExtractError::Model(_) => {
+            return DataFusionError::Execution(message);
+        }
+    };
+    crate::typed_error::df_error_with(message, typed)
 }
 
 async fn run(

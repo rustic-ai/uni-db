@@ -9,8 +9,7 @@
 //
 // The fix folds the values of any LIMIT/SKIP-bound parameters into the cache
 // key, so each distinct value gets its own entry. These tests cover both the
-// read path (`Session::execute_cached`) and the transaction write path
-// (`UniInner::execute_internal_with_tx_l0`).
+// session's cache and the one the transactions of a database share.
 // Rust guideline compliant
 
 use anyhow::Result;
@@ -136,8 +135,7 @@ async fn read_path_parameterized_limit_expr_not_frozen() -> Result<()> {
     Ok(())
 }
 
-/// Transaction write path: the same fold happens in
-/// `execute_internal_with_tx_l0`; a `LIMIT $n` read inside a tx must not freeze.
+/// Transaction path: the same fold happens for the cache of the database; a `LIMIT $n` read inside a tx must not freeze.
 #[tokio::test]
 async fn tx_path_parameterized_limit_not_frozen_by_cache() -> Result<()> {
     let db = Uni::in_memory().build().await?;

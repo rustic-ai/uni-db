@@ -403,3 +403,49 @@ fn materialization_program_keeps_the_rules_and_their_dependencies() {
     // The catalog is kept whole: a reference resolves as it did.
     assert_eq!(reach.rule_catalog.len(), program.rule_catalog.len());
 }
+
+/// The rules of a long chain are ordered on a small stack.
+///
+/// An overflow aborts the process, so the test runs in a child process.
+#[test]
+fn a_long_rule_chain_is_ordered_on_a_small_stack() {
+    const CHILD_ENV: &str = "UNI_TEST_CHILD";
+    const N: usize = 500;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
+            .arg(std::env::current_exe().expect("current exe"))
+            .arg("magic::tests::a_long_rule_chain_is_ordered_on_a_small_stack")
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("running 1 test"), "child ran nothing: {text}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {err}", out.status);
+        return;
+    }
+    let mut src = String::from("CREATE RULE r0 AS MATCH (a:N)-[:E]->(b:N) YIELD KEY a, KEY b\n");
+    for i in 1..N {
+        src.push_str(&format!(
+            "CREATE RULE r{i} AS MATCH (a:N) WHERE a IS r{} TO b YIELD KEY a, KEY b\n",
+            i - 1
+        ));
+    }
+    // The dependent rule first, so that the search starts at the far end.
+    let mut rules: Vec<CompiledRule> = compiled(&src)
+        .strata
+        .into_iter()
+        .flat_map(|s| s.rules)
+        .collect();
+    rules.reverse();
+    let order = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || strongly_connected(&rules))
+        .expect("spawn")
+        .join()
+        .expect("ordered");
+    let want: Vec<Vec<String>> = (0..N).map(|i| vec![format!("r{i}")]).collect();
+    assert_eq!(order, want, "dependencies first");
+}

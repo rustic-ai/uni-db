@@ -1,6 +1,6 @@
 # Rust API Reference
 
-Reference for the current Uni 6.0.0 source API. Consult Rustdoc for the full
+Reference for the current Uni 7.0.0 source API. Consult Rustdoc for the full
 public surface; this page explains the main types and workflows.
 
 ## Quick Start
@@ -74,10 +74,12 @@ The top-level database handle. Created via builder methods.
 // Open or create at path
 let db = Uni::open("./my-graph").build().await?;
 
-// Open existing only (fails if missing)
+// Open existing only: fails with NotFound when no database is stored there
+// (a missing or empty directory, or an empty object-store prefix)
 let db = Uni::open_existing("./my-graph").build().await?;
 
-// Create new (fails if already exists)
+// Create new: fails when a database is already stored there (an empty
+// directory or prefix is fine)
 let db = Uni::create("./new-graph").build().await?;
 
 // In-memory / temporary database
@@ -124,6 +126,7 @@ All `async`. Forks are created and opened through `Session::fork`.
 |--------|---------|-------------|
 | `list_forks()` | `Vec<ForkInfo>` | Every known fork. |
 | `fork_info(name)` | `Result<ForkInfo>` | One fork's metadata (`UniError::ForkNotFound` if absent). |
+| `check_forks(name)` | `Result<Vec<ForkCheck>>` | Whether the fork `name`, or with `None` every active fork, finds the files it inherited. Opens no fork and changes nothing. A read of a fork that needs a missing file fails with `UniError::ForkDamaged { name, state, tables, missing }`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store). |
 | `drop_fork(name)` / `drop_fork_cascade(name)` | `Result<()>` | Drop a leaf fork / a fork and its subtree. A tagged fork (anywhere in the subtree) is refused with `UniError::ForkTagged { name, tags }`, and nothing is tombstoned. |
 | `tag_fork(fork, tag)` / `untag_fork(fork, tag)` | `Result<()>` | Flush the fork and pin its current version / remove the fork's own tag. A tagged fork cannot be dropped: untag first. `tag_fork` errors with `ForkLifecycle { stage: "tag" }` on a fork with no branched datasets. |
 | `list_fork_tags(fork)` | `Result<Vec<String>>` | This fork's tags; never another fork's tag of the same name. |
@@ -135,7 +138,11 @@ All `async`. Forks are created and opened through `Session::fork`.
 
 | Method | Description |
 |--------|-------------|
-| `add_plugin(plugin)` | Register a compiled-in `uni_plugin::Plugin`. |
+| `add_plugin(plugin)` | Install a compiled-in `uni_plugin::Plugin`: trust, ABI, `scope = instance`, duplicate-id and dependency checks, `register()`, manifest checks, `init()`, atomic commit. A refusal is `UniError::PluginRefused { plugin, reason, message }` and installs nothing. See [Lifecycle](../plugins/authoring-rust.md#lifecycle). |
+| `plugins()` | `Vec<(PluginId, PluginHandle, LifecycleState)>` of installed plugins, guest-loaded ones included (built-ins are not listed). |
+| `plugin(id)` | `Option<PluginHandle>` for an installed id. |
+| `remove_plugin(handle)` | Unregister a plugin and run its `shutdown()`. Refused (`InUse`) while another plugin depends on it; `NotInstalled` for an unknown id. |
+| `reload(handle, plugin)` | Swap in a new instance under the same id; returns the new `PluginHandle`. Any refusal leaves the old plugin installed and active. A guest-loaded plugin cannot be reloaded this way (`GuestReload`). |
 | `load_rhai_plugin(loader, script, registrar_caps)` | Load a Rhai script plugin (`rhai-plugins` feature). |
 | `load_wasm_component(loader, bytes, host_grants, registrar_caps)` | Load a WASM component plugin (`wasm-plugins` feature). |
 | `load_wasm_extism(loader, bytes, host_grants, registrar_caps)` | Load an Extism plugin (`extism-plugins` feature). |
@@ -151,7 +158,7 @@ All `async`. Forks are created and opened through `Session::fork`.
 | `list_edge_types()` | `Result<Vec<String>>` | List all edge type names. |
 | `get_label_info(name)` | `Result<Option<LabelInfo>>` | Detailed label info (properties, indexes, constraints, count). |
 | `get_edge_type_info(name)` | `Result<Option<EdgeTypeInfo>>` | Detailed edge type info. |
-| `load_schema(path)` | `Result<()>` | Load schema from a JSON file. |
+| `load_schema(path)` | `Result<()>` | Declare the schema in a JSON file (the form of `catalog/schema.json`). Decoded strictly: a key the format lacks is refused, naming its path. |
 | `save_schema(path)` | `Result<()>` | Save current schema to a JSON file. |
 
 ---
@@ -174,7 +181,7 @@ let db = Uni::open("./my-graph")
 
 | Method | Description |
 |--------|-------------|
-| `schema_file(path)` | Load schema from JSON file on initialization. |
+| `schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens, as `load_schema` does. The file is decoded strictly: a key the format lacks fails `build()`, as do an unreadable file, a refused declaration, and a `read_only()` handle. |
 | `config(config)` | Set `UniConfig` options (includes `strict_schema`, timeouts, cache, etc.). |
 | `read_only()` | Open in read-only mode (no writer created). |
 | `set_aside_stale_wal()` | Hybrid mode: when the local WAL belongs to an earlier writer of the store (`UniError::StaleWal`), move it to `wal_set_aside/` and open. |
@@ -182,7 +189,7 @@ let db = Uni::open("./my-graph")
 | `xervo_catalog(catalog)` | Set Uni-Xervo model catalog. |
 | `xervo_runtime(runtime)` | Set pre-built Xervo `ModelRuntime` directly (for testing or advanced use). |
 | `cloud_storage(config)` | Typed object-store configuration (endpoint, credentials, region) for a remote-only or hybrid store. |
-| `storage_option(key, value)` / `storage_options(map)` | Raw `object_store` options passed to both storage clients; highest precedence. |
+| `storage_option(key, value)` / `storage_options(map)` | Raw storage options for an object-store URI, passed to both storage clients; highest precedence. A key must be an `object_store` option of the URI's provider (aliases included) or a Lance storage option (`allow_http`, `block_size`, `download_retry_count`, `client_max_retries`, `client_retry_timeout`, `expires_at_millis`, `refresh_offset_millis`, `use_opendal`, `google_storage_token`, `dynamodb_endpoint`); any other key is refused, since neither client would read it. `lance.<key>` passes `<key>` to Lance alone, unchecked. A local path takes no storage options. |
 | `hybrid(remote_url)` | Hybrid mode: data at `remote_url`, WAL and ID allocator in the opened directory. |
 | `remote_storage(url, config)` | Deprecated: `hybrid(url).cloud_storage(config)`. |
 | `skip_invalid_locy_rules(bool)` | Skip persisted Locy rules that no longer compile instead of failing the open. |
@@ -215,7 +222,7 @@ let db = Uni::open("./my_db")
 
 The primary read scope. Created via `db.session()`. Cheap, synchronous, infallible. Implements `Clone` (clones share the plan cache).
 
-`session.query()` is **read-only** — mutation clauses (CREATE, SET, DELETE, MERGE, REMOVE) return an error. Use `session.tx()` for writes.
+`session.query()` is **read-only** — mutation clauses (CREATE, SET, DELETE, MERGE, REMOVE, FOREACH) return an error, at any depth: inside a `FOREACH` body, a `CALL { }` body or a `UNION` arm too. Use `session.tx()` for writes.
 
 ```rust
 let session = db.session();
@@ -278,7 +285,7 @@ let session2 = session.clone();
 | `fork(name)` | `ForkBuilder` | Open or create a fork; `.ttl(..)`, then `.await`. Returns a forked `Session`. |
 | `fork_schema()` | `ForkSchemaBuilder` | Fork-local schema additions on a forked session. |
 | `is_forked()` | `bool` | Whether this session is scoped to a fork. |
-| `flush()` | `Result<()>` | Flush this session's database (on a fork, the fork's) to storage. |
+| `flush()` | `Result<()>` | Flush this session's database (on a fork, the fork's) to storage. Needs the `write` verb when an `AuthzPolicy` is registered. |
 
 ### Scoped Parameters
 
@@ -311,8 +318,10 @@ let rows = session.query("MATCH (n) WHERE n.tenant = $session.tenant RETURN n").
 ```rust
 let mut session = db.session();
 
-// Pin to a named snapshot (read-only after pinning)
-session.pin_to_version("snapshot_20240101").await?;
+// Pin to a snapshot by ID (read-only after pinning). `create_snapshot`
+// returns the ID; the snapshot's name is not accepted here.
+let snapshot_id = db.create_snapshot("before-import").await?;
+session.pin_to_version(&snapshot_id).await?;
 
 // Pin to a timestamp
 session.pin_to_timestamp(chrono::Utc::now() - chrono::Duration::hours(1)).await?;
@@ -323,7 +332,7 @@ session.refresh().await?;
 
 | Method | Description |
 |--------|-------------|
-| `pin_to_version(snapshot_id)` | Pin session to a specific snapshot. Writes rejected while pinned. |
+| `pin_to_version(snapshot_id)` | Pin session to the snapshot with this ID (as returned by `create_snapshot` / `list_snapshots`, not its name). Writes rejected while pinned. |
 | `pin_to_timestamp(ts)` | Pin to the closest snapshot at or before the given timestamp. |
 | `refresh()` | Unpin and return to the live database state. |
 | `is_pinned()` | Returns `true` if pinned. |
@@ -362,6 +371,7 @@ Deprecated: register hooks with `Uni::add_plugin(uni_plugin_host::hooks::Builtin
 | `capabilities()` | `SessionCapabilities` | Query what the session can do in its current mode. |
 | `cancel()` | `()` | Cancel all in-flight queries and Locy evaluations. Session remains usable after. |
 | `cancellation_token()` | `CancellationToken` | Get a clone of the session's cancellation token. |
+| `cancel_handle()` | `SessionCancelHandle` | A handle that cancels the session's queries without access to the session, for a session kept behind a lock. |
 
 ---
 
@@ -502,7 +512,13 @@ let result = session.locy("
     WHERE mid IS reachable TO b
     YIELD KEY a, KEY b
 
-    DERIVE reachable
+    // DERIVE writes only through a rule with a DERIVE head
+    CREATE RULE reach_edge AS
+    MATCH (a:Node)
+    WHERE a IS reachable TO b
+    DERIVE (a)-[:REACHABLE]->(b)
+
+    DERIVE reach_edge
 ").await?;
 
 // Apply the derived facts inside a transaction
@@ -530,8 +546,10 @@ tx.commit().await?;
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `facts_applied` | `usize` | Number of mutation queries replayed. |
+| `facts_applied` | `usize` | Number of changes replayed, without the unmatched ones. A `MERGE` that found what it would create counts. |
+| `facts_unmatched` | `usize` | Number of changes that did nothing, because what they match is not in the transaction's snapshot. A change that calls a procedure or subquery before it writes is never counted here. |
 | `version_gap` | `u64` | Versions committed between DERIVE and apply. 0 = fresh. |
+| `warnings` | `Vec<QueryWarning>` | Warnings of the replayed statements, each once, and one that says how many changes matched nothing. |
 
 ### Locy Evaluation (within Transaction)
 
@@ -663,6 +681,7 @@ db.schema()
 | `property_nullable(name, data_type)` | `Self` | Add a nullable property. |
 | `vector(name, dimensions)` | `Self` | Add a vector property (shorthand for `DataType::Vector`). |
 | `index(property, index_type)` | `Self` | Add an index on a property. |
+| `unique(&[properties])` | `Self` | Declare a UNIQUE constraint `{label}_{properties}_unique`, recorded with the rest of the batch; `apply` fails with `UniError::Constraint` and records nothing when existing vertices break it. Applying it again is a no-op. |
 | `done()` | `SchemaBuilder` | Return to the parent builder. |
 | `label(name)` | `LabelBuilder` | Chain to another label (calls `done()` first). |
 | `edge_type(name, from, to)` | `EdgeTypeBuilder` | Chain to an edge type. |
@@ -674,6 +693,7 @@ db.schema()
 |--------|---------|-------------|
 | `property(name, data_type)` | `Self` | Add a required property. |
 | `property_nullable(name, data_type)` | `Self` | Add a nullable property. |
+| `unique(&[properties])` | `Self` | Declare a UNIQUE constraint `{edge_type}_{properties}_unique`; checked against existing edges as for labels. |
 | `done()` | `SchemaBuilder` | Return to the parent builder. |
 | `label(name)` | `LabelBuilder` | Chain to a label. |
 | `edge_type(name, from, to)` | `EdgeTypeBuilder` | Chain to another edge type. |
@@ -682,6 +702,7 @@ db.schema()
 ### DataType Enum
 
 ```rust
+#[non_exhaustive]
 pub enum DataType {
     String,
     Int32,
@@ -720,6 +741,7 @@ pub enum IndexType {
     Sparse { dimensions: usize, quantize: bool, embedding: Option<EmbeddingCfg>, idf: bool },
 }
 
+#[non_exhaustive]
 pub enum ScalarType {
     BTree,
     Hash,
@@ -733,6 +755,7 @@ pub struct VectorIndexCfg {
     pub embedding: Option<EmbeddingCfg>,
 }
 
+#[non_exhaustive]
 pub enum VectorAlgo {
     Flat,
     IvfFlat { partitions: u32 },
@@ -748,6 +771,7 @@ pub enum VectorAlgo {
     Muvera { k_sim: u32, reps: u32, d_proj: u32, seed: u64, inner: Box<VectorAlgo> },
 }
 
+#[non_exhaustive]
 pub enum VectorMetric {
     Cosine,
     L2,
@@ -790,7 +814,7 @@ containing punctuation (such as `.` or a backtick), leading digits, or non-ASCII
 characters count correctly. Counting failures propagate as an `Err` rather than
 being reported as `count: 0`.
 
-**`PropertyInfo`:** `name: String`, `data_type: String`, `nullable: bool`, `is_indexed: bool`, `description: Option<String>`
+**`PropertyInfo`:** `name: String`, `data_type: String`, `nullable: bool`, `is_indexed: bool`, `description: Option<String>`. `nullable` is whether a write may leave the property null: `false` for a property declared `NOT NULL`, including one declared over rows that already existed (those rows read null; every later write must supply it).
 
 **`IndexInfo`:** `name: String`, `index_type: String`, `properties: Vec<String>`, `status: String`
 
@@ -824,7 +848,8 @@ let vids = writer.insert_vertices("Person", vec![
 ]).await?;
 
 writer.insert_edges("KNOWS", vec![
-    EdgeData::new(vids[0], vids[1], HashMap::new()),
+    // `since` is declared with `.property(..)`, so NOT NULL: every edge needs it.
+    EdgeData::new(vids[0], vids[1], HashMap::from([("since".into(), Value::from("2020-01-01"))])),
 ]).await?;
 
 let stats = writer.commit().await?;
@@ -838,9 +863,9 @@ tx.commit().await?;
 | Method | Description |
 |--------|-------------|
 | `batch_size(n)` | Rows to buffer before flush (default: 10,000). |
-| `defer_vector_indexes(bool)` | Defer vector index building until commit (default: true). |
-| `defer_scalar_indexes(bool)` | Defer scalar index building until commit (default: true). |
-| `async_indexes(bool)` | Build indexes asynchronously after commit (default: false). |
+| `defer_vector_indexes(bool)` | `true`: vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker; `false`: rebuilt before `commit()` returns. Unset: follows `async_indexes`. |
+| `defer_scalar_indexes(bool)` | The same for every other index (scalar, full-text, JSON full-text, inverted). |
+| `async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background after commit (default: false). |
 | `validate_constraints(bool)` | Validate NOT NULL, UNIQUE, CHECK constraints (default: true). |
 | `max_buffer_size_bytes(n)` | Trigger checkpoint when buffer exceeds this (default: 1 GB). |
 | `on_progress(callback)` | Set progress callback. |
@@ -850,7 +875,7 @@ tx.commit().await?;
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `insert_vertices(label, data)` | `Result<Vec<Vid>>` | Insert vertices. Accepts `Vec<HashMap>` or `RecordBatch`. |
+| `insert_vertices(label, data)` | `Result<Vec<Vid>>` | Insert vertices. Accepts `Vec<HashMap>` or `RecordBatch`. Applies defaults, the declared form and auto-embedding as a Cypher `CREATE` does; errors if auto-embedding fails (e.g. no Xervo runtime), a CRDT is invalid or a vector has the wrong length. A failed call stages nothing. |
 | `insert_edges(type, edges)` | `Result<Vec<Eid>>` | Insert edges via `Vec<EdgeData>`. |
 | `commit()` | `Result<BulkStats>` | Flush and commit. Rebuilds deferred indexes. |
 | `abort()` | `Result<()>` | Discard all changes and roll back. |
@@ -896,7 +921,8 @@ tx.commit().await?;
 | Method | Description |
 |--------|-------------|
 | `batch_size(n)` | Auto-flush threshold (default: 5000). |
-| `defer_vector_indexes(bool)` | Defer vector index building (default: true). |
+| `defer_vector_indexes(bool)` | `true`: the label's vector indexes are rebuilt in the background after `finish()` (default: before `finish()` returns). |
+| `defer_scalar_indexes(bool)` | The same for every other index. |
 | `max_buffer_size_bytes(n)` | Max buffer size before checkpoint. |
 | `build()` | Build the `StreamingAppender`. Returns `Result<StreamingAppender>`. |
 
@@ -962,7 +988,7 @@ A cancelled evaluation returns `UniError::Cancelled`. The session's own token
 
 ### TxLocyBuilder (Transaction-level)
 
-Created by `tx.locy_with(program)`. Same API as `LocyBuilder` but sees the transaction's uncommitted writes. DERIVE commands and Cypher writes apply to the private L0, and later commands of the program read them.
+Created by `tx.locy_with(program)`. Same API as `LocyBuilder` except that it has no `explain()` (explain the program from the session with `session.locy_with(program).explain()`), and it sees the transaction's uncommitted writes. DERIVE commands and Cypher writes apply to the private L0, and later commands of the program read them.
 
 ### LocyResult
 
@@ -1044,7 +1070,19 @@ let result = prepared.bind()
 
 // Can be shared across threads via Arc
 let shared = Arc::new(prepared);
+
+// SKIP / LIMIT parameters stay parameters until execution
+let page = session
+    .prepare("MATCH (n:Person) RETURN n.name AS name ORDER BY name SKIP $s LIMIT $k")
+    .await?;
+let first = page.execute(&[("s", Value::from(0)), ("k", Value::from(10))]).await?;
+let second = page.execute(&[("s", Value::from(10)), ("k", Value::from(10))]).await?;
 ```
+
+A prepared statement plans under the same configuration as `query_with`:
+the database's catalog providers, the session's replacement-scan setting, and
+deferred `SKIP`/`LIMIT` parameters resolved per execution. A missing parameter
+fails `execute` with `UniError::ParameterMissing { names }`.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
@@ -1147,6 +1185,10 @@ guarantee; `dropped_before` exists so you find out you need it.
 See [Triggers & CDC](../features/triggers-cdc.md) for the CDC surface,
 its event rows and its costs.
 
+With an `AuthzPolicy` registered the stream shows only labels and edge types the
+session's principal may `read`. A commit that also touched others arrives with
+their names left out, `redacted == true` and `mutation_count == 0`.
+
 The checkpoint is persisted asynchronously, off the commit path, and may lag
 the last delivered commit. On reopen the provider's `start` receives the
 persisted position; the host delivers only commits made after the stream
@@ -1201,11 +1243,17 @@ Intercept queries and commits at the session level. Useful for audit logging, au
 
 ```rust
 pub trait SessionHook: Send + Sync {
-    /// Called before a query. Return Err to reject.
+    /// Called before every statement. Return Err to reject.
     fn before_query(&self, ctx: &HookContext) -> Result<()> { Ok(()) }
 
-    /// Called after a query completes. Panics are caught and logged.
+    /// Called when a statement ends, also by failing. Panics are caught and logged.
     fn after_query(&self, ctx: &HookContext, metrics: &QueryMetrics) {}
+
+    /// The same, with how it ended: Completed, Failed or Cancelled. This is the
+    /// method that is called; the default calls `after_query`.
+    fn after_query_outcome(
+        &self, ctx: &HookContext, metrics: &QueryMetrics, outcome: StatementOutcome,
+    ) { self.after_query(ctx, metrics) }
 
     /// Called before commit. Return Err to reject.
     fn before_commit(&self, ctx: &CommitHookContext) -> Result<()> { Ok(()) }
@@ -1263,6 +1311,24 @@ session.add_hook("audit", AuditHook);
 `Session::add_hook` and the other hook methods are deprecated; a hook registered
 as a plugin (`Uni::add_plugin(uni_plugin_host::hooks::BuiltinHookPlugin::new(...))`)
 fires for every session.
+
+The query hooks run once for every statement that the authorization policies
+allowed: queries, writes, cursors, EXPLAIN, PROFILE, prepared statements and
+Locy programs, in a session or a transaction. `Transaction::apply` is one
+statement with the text `<locy-apply>`. For a statement that fails or is
+cancelled, the hook gets its duration and no other metrics. Implement
+`after_query_outcome` instead of `after_query` to learn how a statement ended; a
+phased hook reads `ctx.outcome`.
+
+A plugin can also implement the phased `uni_plugin::traits::hook::SessionHook`
+directly. Its `on_execute_start` runs once per statement, after parse and logical
+planning and right before execution (also for plan-cache hits, cursors and
+PROFILE; once per Locy program; not for EXPLAIN, and not when parse or planning
+fails); `HookOutcome::Reject` stops the statement with `UniError::HookRejected`.
+`on_abort` runs once when a transaction ends without committing, with
+`ctx.reason` set to `"rollback"`, `"dropped without commit"` or
+`"commit failed: <error>"`. `on_analyze` and `on_plan` are deprecated and never
+called.
 
 ---
 
@@ -1418,8 +1484,8 @@ let session = template.create();
 | `param(key, value)` | `Self` | Bind a parameter for all sessions. |
 | `rules(program)` | `Result<Self>` | Pre-compile Locy rules (eager compilation). |
 | `hook(name, hook)` | `Self` | Attach a named session hook (a `SessionHook`; see [Session Hooks](#session-hooks)). |
-| `query_timeout(duration)` | `Self` | Default query timeout. |
-| `transaction_timeout(duration)` | `Self` | Default transaction timeout. |
+| `query_timeout(duration)` | `Self` | Default query timeout of the sessions it creates, in place of `UniConfig::query_timeout`: applies to `query`, `run`, `query_with`, `locy` / `locy_with` (as the Locy timeout when none is set), statements in their transactions, prepared queries and profiles. An explicit `.timeout(..)` on a builder wins. |
+| `transaction_timeout(duration)` | `Self` | Default timeout of the transactions its sessions open, through `tx()`, `tx_with()` (unless `.timeout(..)` is given) and `scratch()`. |
 | `build()` | `Result<SessionTemplate>` | Build the template. |
 
 **`SessionTemplate` methods:**
@@ -1457,10 +1523,18 @@ println!("Total queries: {}", m.total_queries);
 | `compaction_status` | `CompactionStatus` | Current compaction state. |
 | `wal_size_bytes` | `u64` | WAL size in bytes. |
 | `wal_lsn` | `u64` | Highest flushed WAL log sequence number. |
-| `total_queries` | `u64` | Total queries across all sessions. |
+| `total_queries` | `u64` | Cypher statements run by all sessions and their transactions, failed ones included. |
 | `total_commits` | `u64` | Total committed transactions. |
 | `storage_metadata_cache_bytes` | `u64` | Bytes held by the storage engine's (Lance) metadata cache; bounded by `UniConfig::lance_metadata_cache_bytes`. |
 | `storage_index_cache_bytes` | `u64` | Bytes held by the storage engine's index cache; bounded by `UniConfig::lance_index_cache_bytes`. |
+| `adjacency_cache_bytes` | `u64` | Bytes of cached adjacency CSRs across the database, its forks and pinned views (one shared budget); at or under `adjacency_cache_max_bytes` whenever no running query holds a CSR. |
+| `adjacency_cache_max_bytes` | `u64` | The adjacency cache budget, `UniConfig::cache_size`. |
+| `adjacency_cache_evictions` | `u64` | Cached CSRs evicted to stay within the budget. |
+| `adjacency_cache_warms` | `u64` | CSRs built from storage (cache misses); rising steadily under a repeated workload means the working set does not fit. |
+| `adjacency_cache_oversize_admissions` | `u64` | CSRs built although each alone exceeded the budget (admitted for the query, evicted after). |
+| `adjacency_overlay_bytes` | `u64` | Estimated bytes of edges in the in-memory overlay not yet folded into a CSR; not charged to the budget. |
+| `adjacency_shadow_bytes` | `u64` | Estimated bytes of deleted-edge history kept for pinned readers; not charged to the budget. |
+| `property_cache_bytes` | `u64` | Estimated bytes held by the property cache, bounded by `UniConfig::cache_size`. |
 
 ### SessionMetrics
 
@@ -1470,8 +1544,8 @@ Returned by `session.metrics()`.
 |-------|------|-------------|
 | `session_id` | `String` | The session ID. |
 | `active_since` | `Instant` | When the session was created. |
-| `queries_executed` | `u64` | Number of queries. |
-| `locy_evaluations` | `u64` | Number of Locy evaluations. |
+| `queries_executed` | `u64` | Cypher statements of the session and its transactions, failed ones and EXPLAIN included. |
+| `locy_evaluations` | `u64` | Locy programs of the session and its transactions, and calls of `apply`. |
 | `total_query_time` | `Duration` | Cumulative query execution time. |
 | `transactions_committed` | `u64` | Committed transactions. |
 | `transactions_rolled_back` | `u64` | Rolled-back transactions. |
@@ -1543,9 +1617,9 @@ already has counts nothing. A `SET`, `REMOVE` or `MERGE` action on an
 existing node is not a node creation. An entity created and changed in one
 statement reports only its final state. `properties_removed` counts explicit
 `REMOVE` / `SET ... = null` (and overwrites) only: the properties of a deleted
-node or relationship are not counted, as in Neo4j. `labels_added` /
-`labels_removed` count per node whose label set actually changes (Neo4j's
-`labelsAdded`). The TCK's side effects are a graph diff taken by its harness,
+node or relationship are not counted. `labels_added` /
+`labels_removed` count per node whose label set actually changes
+(`labelsAdded`). The TCK's side effects are a graph diff taken by its harness,
 not these counters. See [Write Counters](../guides/cypher-querying.md#write-counters).
 
 ### Row
@@ -1589,6 +1663,7 @@ while let Some(batch) = cursor.next_batch().await {
 The `Value` enum represents all data types in Uni:
 
 ```rust
+#[non_exhaustive]
 pub enum Value {
     Null,
     Bool(bool),
@@ -1707,6 +1782,8 @@ Manage pre-compiled Locy rules at database, session, or transaction scope. Rules
 
 Database-level rules are durable: their source is persisted to
 `catalog/locy_rules.json` and recompiled on open, so they survive restarts.
+A change is made only once it is stored: when the write fails, the call returns
+the error and the rules are as they were.
 Session-, transaction-, and fork-scoped rules are ephemeral. Mutating methods
 are `async` because the database-level variants persist.
 

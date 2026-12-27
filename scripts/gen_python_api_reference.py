@@ -74,9 +74,73 @@ def is_public(name: str) -> bool:
     return not name.startswith("_") or name in {"__enter__", "__exit__", "__getitem__"}
 
 
+def class_constants(cls: ast.ClassDef) -> list[str]:
+    """Names of a class's members typed as the class itself (enum members).
+
+    A PyO3 enum's variants are class attributes holding instances of the
+    class; the stub spells each as ``Name: ClassVar[Cls]``.
+    """
+    names = []
+    for n in cls.body:
+        if not (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)):
+            continue
+        ann = n.annotation
+        if (
+            isinstance(ann, ast.Subscript)
+            and isinstance(ann.value, ast.Name)
+            and ann.value.id == "ClassVar"
+            and isinstance(ann.slice, ast.Name)
+            and ann.slice.id == cls.name
+        ):
+            names.append(n.target.id)
+    return names
+
+
+def module_symbols(tree: ast.Module) -> list[str]:
+    """Markdown for the module-level functions and constants of the stub."""
+    functions = [
+        n
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(n.name)
+    ]
+    constants = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.AnnAssign)
+        and isinstance(n.target, ast.Name)
+        and is_public(n.target.id)
+    ]
+    out: list[str] = []
+    if not functions and not constants:
+        return out
+    out.append("## Module `uni_db`\n")
+    out.append("Functions and constants importable from `uni_db` itself.\n")
+    if functions:
+        out.append("| Signature | Description |")
+        out.append("|---|---|")
+        for fn in functions:
+            out.append(f"| `{render_signature(fn)}` | {first_line(fn) or '—'} |")
+        out.append("")
+    if constants:
+        out.append("**Constants**\n")
+        out.append("| Name | Type |")
+        out.append("|---|---|")
+        for c in constants:
+            assert isinstance(c.target, ast.Name)
+            out.append(f"| `{c.target.id}` | `{ast.unparse(c.annotation)}` |")
+        out.append("")
+    out.append("---\n")
+    return out
+
+
 def build() -> str:
     tree = ast.parse(PYI.read_text())
     classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+    n_functions = sum(
+        1
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(n.name)
+    )
 
     out: list[str] = [
         BANNER,
@@ -87,9 +151,10 @@ def build() -> str:
         "This page is exhaustive and always in sync with the type stubs — it is "
         "regenerated in CI. For narrative documentation, worked examples and the "
         "recommended patterns, start at the [Python API guide](python-api.md).\n",
-        f"**{len(classes)} classes.**\n",
+        f"**{len(classes)} classes, {n_functions} module functions.**\n",
         "---\n",
     ]
+    out.extend(module_symbols(tree))
 
     for cls in sorted(classes, key=lambda c: c.name):
         if not is_public(cls.name):
@@ -122,12 +187,18 @@ def build() -> str:
                 )
             out.append("")
 
+        members = class_constants(cls)
+        if members:
+            out.append("**Members**\n")
+            out.append(", ".join(f"`{cls.name}.{m}`" for m in members) + "\n")
+
         fields = [
             n
             for n in cls.body
             if isinstance(n, ast.AnnAssign)
             and isinstance(n.target, ast.Name)
             and is_public(n.target.id)
+            and n.target.id not in members
         ]
         if fields:
             out.append("**Attributes**\n")

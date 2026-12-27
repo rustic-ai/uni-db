@@ -131,7 +131,7 @@ type EntityScopes = HashMap<String, Option<PatternScope>>;
 ///
 /// Used to resolve a property-access expression's declared type from the graph
 /// schema (e.g. `a.id` where `a` is `(:Node)` → `Node.id`).
-fn clause_var_labels(clause: &CompiledClause) -> EntityScopes {
+fn clause_var_labels(clause: &CompiledClause, schema: &Schema) -> EntityScopes {
     use uni_cypher::ast::LabelExpr;
     fn bind(scopes: &mut EntityScopes, var: &str, scope: Option<PatternScope>) {
         let Some(existing) = scopes.get_mut(var) else {
@@ -153,6 +153,14 @@ fn clause_var_labels(clause: &CompiledClause) -> EntityScopes {
     let scope_of = |labels: &LabelExpr, node: bool| match labels {
         LabelExpr::Empty if node => PatternScope::AllOf(Vec::new()),
         LabelExpr::Empty => PatternScope::OneOf(Vec::new()),
+        // A label that types no nodes adds no type, and as one of several
+        // leaves none.
+        LabelExpr::Conjunction(v) if node => {
+            PatternScope::AllOf(schema.typing_labels(v).into_owned())
+        }
+        LabelExpr::Disjunction(v) if node && schema.typing_labels(v).len() < v.len() => {
+            PatternScope::OneOf(Vec::new())
+        }
         LabelExpr::Conjunction(v) => PatternScope::AllOf(v.clone()),
         LabelExpr::Disjunction(v) => PatternScope::OneOf(v.clone()),
     };
@@ -268,7 +276,7 @@ fn along_column_types(clauses: &[CompiledClause], schema: &Schema) -> HashMap<St
         .collect();
     let mut kinds: HashMap<String, Kind> = HashMap::new();
     for clause in clauses {
-        let labels = clause_var_labels(clause);
+        let labels = clause_var_labels(clause, schema);
         for binding in &clause.along {
             let k = kind(&binding.expr, schema, &labels);
             let slot = kinds.entry(binding.name.clone()).or_insert(Kind::Neutral);
@@ -390,7 +398,7 @@ fn infer_yield_type(
     schema: &Schema,
     var_labels: &EntityScopes,
 ) -> DataType {
-    let mut visited = HashSet::new();
+    let mut visited = VisitedColumns::new();
     infer_yield_type_rec(
         name,
         first_clause,
@@ -419,7 +427,7 @@ fn infer_yield_type_rec(
     is_key: bool,
     schema: &Schema,
     var_labels: &EntityScopes,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> DataType {
     // FOLD outputs — type depends on the aggregate function.
     // COUNT/MCOUNT produce Int64; SUM/MSUM/AVG produce Float64, but SUM/MSUM
@@ -640,7 +648,7 @@ fn arithmetic_yield_type(
     rule_catalog: &HashMap<String, CompiledRule>,
     schema: &Schema,
     var_labels: &EntityScopes,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> Option<DataType> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Kind {
@@ -657,7 +665,7 @@ fn arithmetic_yield_type(
         rule_catalog: &HashMap<String, CompiledRule>,
         schema: &Schema,
         var_labels: &EntityScopes,
-        visited: &mut HashSet<String>,
+        visited: &mut VisitedColumns,
     ) -> Option<Kind> {
         let of_type = |dt: DataType| match dt {
             DataType::Int64 | DataType::Int32 | DataType::UInt64 => Some(Kind::Int),
@@ -705,6 +713,23 @@ fn arithmetic_yield_type(
                 var_labels,
                 visited,
             ),
+            // `abs()` answers a number of its argument's type.
+            Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("abs") => {
+                let [arg] = args.as_slice() else {
+                    return None;
+                };
+                kind(
+                    arg,
+                    clause,
+                    node_vars,
+                    along_types,
+                    rule_catalog,
+                    schema,
+                    var_labels,
+                    visited,
+                )
+                .or_else(|| of_type(infer_expr_type(arg, node_vars)))
+            }
             Expr::BinaryOp { left, op, right } => {
                 use uni_cypher::ast::BinaryOp::{Add, Div, Mod, Mul, Pow, Sub};
                 if !matches!(op, Add | Sub | Mul | Div | Mod | Pow) {
@@ -742,7 +767,10 @@ fn arithmetic_yield_type(
     }
     // Only an expression: a bare property or variable is typed by the
     // caller's own rules.
-    if !matches!(expr, Expr::BinaryOp { .. } | Expr::UnaryOp { .. }) {
+    if !matches!(
+        expr,
+        Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::FunctionCall { .. }
+    ) {
         return None;
     }
     let k = kind(
@@ -771,14 +799,20 @@ fn infer_is_ref_value_col_type(
     clause: &CompiledClause,
     rule_catalog: &HashMap<String, CompiledRule>,
     schema: &Schema,
-    visited: &mut HashSet<String>,
+    visited: &mut VisitedColumns,
 ) -> Option<DataType> {
     let (rule_name, col) = plan_sourced_column(clause, var)?;
     let rule = rule_catalog.get(rule_name)?;
-    if !visited.insert(format!("{rule_name}::{col}")) {
-        return Some(DataType::LargeUtf8); // cycle guard
-    }
-    let Some(src_clause) = rule.clauses.first() else {
+    let id = format!("{rule_name}::{col}");
+    // The type the rule declares, over all its clauses; while that is being
+    // worked out, a reference back to the column takes its first clause's.
+    let clauses = match visited.get(&id) {
+        Some(ColumnVisit::Done(dt)) => return Some(dt.clone()),
+        Some(ColumnVisit::FirstClause) => return Some(DataType::LargeUtf8), // cycle guard
+        Some(ColumnVisit::AllClauses) => 1,
+        None => rule.clauses.len(),
+    };
+    let Some(first_clause) = rule.clauses.first() else {
         return Some(DataType::LargeUtf8);
     };
     let is_key = rule
@@ -786,21 +820,94 @@ fn infer_is_ref_value_col_type(
         .iter()
         .any(|yc| yc.is_key && yc.name == col);
     let src_node_vars = collect_node_vars(&rule.clauses);
-    let src_fold: HashSet<&str> = src_clause.fold.iter().map(|fb| fb.name.as_str()).collect();
     let src_along = along_column_types(&rule.clauses, schema);
-    let src_var_labels = clause_var_labels(src_clause);
-    Some(infer_yield_type_rec(
-        col,
-        src_clause,
-        &src_node_vars,
-        &src_fold,
-        &src_along,
-        rule_catalog,
-        is_key,
-        schema,
-        &src_var_labels,
-        visited,
-    ))
+    let clauses = if clauses < 2
+        || src_along.contains_key(col)
+        || rule_fold_layout(rule).iter().any(|(_, name)| name == col)
+        || clause_folds_into(first_clause, col)
+    {
+        std::slice::from_ref(first_clause)
+    } else {
+        &rule.clauses[..]
+    };
+    visited.insert(
+        id.clone(),
+        if clauses.len() > 1 {
+            ColumnVisit::AllClauses
+        } else {
+            ColumnVisit::FirstClause
+        },
+    );
+    let types: Vec<DataType> = clauses
+        .iter()
+        .map(|src_clause| {
+            let src_fold: HashSet<&str> =
+                src_clause.fold.iter().map(|fb| fb.name.as_str()).collect();
+            infer_yield_type_rec(
+                col,
+                src_clause,
+                &src_node_vars,
+                &src_fold,
+                &src_along,
+                rule_catalog,
+                is_key,
+                schema,
+                &clause_var_labels(src_clause, schema),
+                visited,
+            )
+        })
+        .collect();
+    let is_prob = rule
+        .yield_schema
+        .iter()
+        .any(|yc| yc.is_prob && yc.name == col);
+    let dt = unify_column_types(&types, is_prob);
+    visited.insert(id, ColumnVisit::Done(dt.clone()));
+    Some(dt)
+}
+
+/// Whether a YIELD item of `clause` fills `column` from one of its FOLDs.
+fn clause_folds_into(clause: &CompiledClause, column: &str) -> bool {
+    let RuleOutput::Yield(yc) = &clause.output else {
+        return false;
+    };
+    let fold_names: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
+    resolve_yield_column_names(&yc.items)
+        .iter()
+        .zip(&yc.items)
+        .any(|(name, item)| name == column && expr_references_fold_output(&item.expr, &fold_names))
+}
+
+/// The one type of a column whose clauses compute `types`.
+///
+/// Integers beside floats keep their own spelling and their exact value in a
+/// Cypher value, as in Cypher's `UNION`; `numeric`, for a probability or an
+/// aggregate's input, makes them floats instead.
+fn unify_column_types(types: &[DataType], numeric: bool) -> DataType {
+    match types {
+        [first, rest @ ..] if rest.iter().all(|t| t == first) => first.clone(),
+        _ if numeric
+            && types
+                .iter()
+                .all(|t| matches!(t, DataType::Int64 | DataType::Float64)) =>
+        {
+            DataType::Float64
+        }
+        _ => DataType::LargeBinary,
+    }
+}
+
+/// How far the type of a rule's column has been worked out, by `rule::column`.
+type VisitedColumns = HashMap<String, ColumnVisit>;
+
+/// See [`VisitedColumns`].
+#[derive(Debug, Clone)]
+enum ColumnVisit {
+    /// Its clauses are being typed.
+    AllClauses,
+    /// Its first clause is being typed, for a reference back to it.
+    FirstClause,
+    Done(DataType),
 }
 
 /// The Arrow type a YIELD expression computes, as the expression compiler
@@ -926,33 +1033,13 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
         }
         // Function calls: infer return type from function name.
         Expr::FunctionCall { name, .. } => {
-            match name.to_uppercase().as_str() {
-                // Numeric functions → Float64
-                "SIMILAR_TO" | "ABS" | "SQRT" | "LOG" | "LOG10" | "EXP" | "CEIL" | "FLOOR"
-                | "ROUND" | "SIGN" | "RAND" | "TOFLOAT" | "TODOUBLE" | "COS" | "SIN" | "TAN"
-                | "ACOS" | "ASIN" | "ATAN" | "ATAN2" | "DEGREES" | "RADIANS" | "PI" | "E"
-                | "DISTANCE" => DataType::Float64,
-                // Integer-returning functions
-                "TOINTEGER" | "LENGTH" | "SIZE" | "ID" => DataType::Int64,
-                // String-returning functions
-                "TOSTRING" | "TOLOWER" | "TOUPPER" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
-                | "SUBSTRING" | "LEFT" | "RIGHT" | "REVERSE" | "TYPE" => DataType::Utf8,
-                // Boolean-returning functions
-                "EXISTS" | "STARTSWITH" | "ENDSWITH" | "CONTAINS" | "TOBOOLEAN" => {
-                    DataType::Boolean
-                }
-                // No aggregate arm: this types YIELD items, and an aggregate
-                // there is a compile error (`check_no_aggregate_outside_fold`
-                // in uni-locy's typecheck); a FOLD output is typed by
-                // `infer_yield_type_rec`. The arm typed `sum` Float64, which
-                // an integer sum is not.
-                //
-                // Any other function (`labels`, `keys`, `properties`,
-                // `elementId`, `head`, `coalesce`, a temporal constructor, a
-                // plugin function) returns what it returns; its first
-                // argument does not say what that is.
-                _ => DataType::LargeBinary,
-            }
+            // No aggregate: this types YIELD items, and an aggregate there is
+            // a compile error (`check_no_aggregate_outside_fold` in uni-locy's
+            // typecheck); a FOLD output is typed by `infer_yield_type_rec`.
+            //
+            // A plugin function returns what it returns; its first argument
+            // does not say what that is.
+            uni_query_functions::functions::result_type(name).unwrap_or(DataType::LargeBinary)
         }
         // Lists and maps and the expressions that build or read them, a
         // parameter, a variable no caller typed: a Cypher value.
@@ -962,9 +1049,7 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
 
 use super::df_graph::common::build_edge_list_field;
 use super::df_graph::locy_fixpoint::{DerivedScanEntry, DerivedScanRegistry, DerivedScanView};
-use super::planner::{
-    LogicalPlan, QueryPlanner, VariableInfo, WhereScope, collect_expr_variables, is_var_in_scope,
-};
+use super::planner::{LogicalPlan, QueryPlanner, WhereScope, collect_expr_variables};
 use super::planner_locy_types::{
     DERIV_EVENT_COL, DERIV_ISNOT_COL_PREFIX, DERIV_ISPROB_COL_PREFIX, DERIV_ISREF_COL_PREFIX,
     FOLD_DISCRIMINATOR_COL_PREFIX, ISNOT_VID_COL_PREFIX, ISPROB_COL_PREFIX, LIN_EVENT_COL,
@@ -972,6 +1057,7 @@ use super::planner_locy_types::{
     LIN_SUPP_COL_PREFIX, LocyClausePlan, LocyCommand, LocyIsRef, LocyRulePlan, LocyStratum,
     LocyYieldColumn, NegatedLineageRef, NegationKey, PositiveProbRef, ProbRead, SupportRef,
 };
+use super::scope::{VariableInfo, is_var_in_scope};
 
 // ---------------------------------------------------------------------------
 // DerivedScanHandle
@@ -1050,11 +1136,6 @@ fn reused_stratum_stub(stratum: &Stratum) -> LocyStratum {
 pub struct LocyPlanBuilder<'a> {
     planner: &'a QueryPlanner,
     derived_scan_handles: RefCell<Vec<DerivedScanHandle>>,
-    /// Plugin registry used to resolve Locy aggregates for the recursive-stratum
-    /// monotonicity check. Defaults to the process-wide built-in registry; hosts
-    /// with user-registered aggregates should override via
-    /// [`Self::with_plugin_registry`].
-    plugin_registry: std::sync::Arc<uni_plugin::PluginRegistry>,
     /// Positions of strata whose facts the run copies from an earlier
     /// evaluation (incremental `ASSUME` / `ABDUCE`). They are never
     /// evaluated, so their clause bodies are not planned; see
@@ -1839,9 +1920,9 @@ fn rule_fold_layout(rule: &CompiledRule) -> Vec<(String, String)> {
 /// Each clause infers its column types from its own expressions, and the
 /// clauses' batches are then unioned, so two clauses typing one column
 /// differently fail ("concatenate arrays of different data types"): `r.w` of
-/// a property no schema declares is a Cypher value, `e.w + 1` a float. Mixed
-/// integers and floats unify to a float, anything else to a Cypher value,
-/// which carries any value. A column every clause types the same is absent,
+/// a property no schema declares is a Cypher value, `e.w + 1` a float. They
+/// unify to a Cypher value, which carries any value; only the integers and
+/// floats of a PROB column or a FOLD input unify to a float. A column every clause types the same is absent,
 /// so a rule whose clauses agree plans as before. Seeded FOLD columns and
 /// ALONG columns are unified separately (`fold_input_column_types`,
 /// `along_column_types`); `COLLECT` keeps its elements' type.
@@ -1864,12 +1945,18 @@ fn clause_column_types(
     // MATCH `p`, and unify a node column into a Cypher value.
     let node_vars = collect_node_vars(&rule.clauses);
     let mut types: HashMap<String, Vec<DataType>> = HashMap::new();
+    let mut numeric: HashSet<String> = rule
+        .yield_schema
+        .iter()
+        .filter(|yc| yc.is_prob)
+        .map(|yc| yc.name.clone())
+        .collect();
     for clause in &rule.clauses {
         let RuleOutput::Yield(yc) = &clause.output else {
             continue;
         };
         let fold_names: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
-        let var_labels = clause_var_labels(clause);
+        let var_labels = clause_var_labels(clause, schema);
         let infer = |name: &str, is_key: bool| {
             infer_yield_type(
                 name,
@@ -1901,6 +1988,7 @@ fn clause_column_types(
             if !has_argument || fold_function_name(&fb.aggregate).as_deref() == Some("COLLECT") {
                 continue;
             }
+            numeric.insert(fb.name.clone());
             types
                 .entry(fb.name.clone())
                 .or_default()
@@ -1911,14 +1999,7 @@ fn clause_column_types(
         .into_iter()
         .filter(|(_, tys)| tys.iter().any(|t| *t != tys[0]))
         .map(|(name, tys)| {
-            let numeric = tys
-                .iter()
-                .all(|t| matches!(t, DataType::Int64 | DataType::Float64));
-            let ty = if numeric {
-                DataType::Float64
-            } else {
-                DataType::LargeBinary
-            };
+            let ty = unify_column_types(&tys, numeric.contains(&name));
             (name, ty)
         })
         .collect()
@@ -1948,7 +2029,7 @@ fn fold_input_column_types(
     let fold_names: HashSet<&str> = fold_clause.fold.iter().map(|f| f.name.as_str()).collect();
     let mut node_vars = HashSet::new();
     collect_match_node_vars(fold_clause, &mut node_vars);
-    let var_labels = clause_var_labels(fold_clause);
+    let var_labels = clause_var_labels(fold_clause, schema);
     // By name: the rule's schema is in binding order, the clause's items in
     // YIELD order.
     let item_by_name: HashMap<String, &uni_cypher::locy_ast::LocyYieldItem> =
@@ -2029,7 +2110,6 @@ impl<'a> LocyPlanBuilder<'a> {
         Self {
             planner,
             derived_scan_handles: RefCell::new(Vec::new()),
-            plugin_registry: crate::query::df_graph::locy_fold::default_locy_plugin_registry(),
             reused_strata: std::collections::BTreeSet::new(),
             provenance: false,
         }
@@ -2062,16 +2142,6 @@ impl<'a> LocyPlanBuilder<'a> {
     #[must_use]
     pub fn with_reused_strata(mut self, positions: std::collections::BTreeSet<usize>) -> Self {
         self.reused_strata = positions;
-        self
-    }
-
-    /// Replace the plugin registry used for aggregate monotonicity resolution.
-    #[must_use]
-    pub fn with_plugin_registry(
-        mut self,
-        registry: std::sync::Arc<uni_plugin::PluginRegistry>,
-    ) -> Self {
-        self.plugin_registry = registry;
         self
     }
 
@@ -2233,7 +2303,6 @@ impl<'a> LocyPlanBuilder<'a> {
             top_k_proofs,
             semiring_kind,
             classifier_registry,
-            classifier_cache,
             classifier_provenance_store,
         };
 
@@ -2489,7 +2558,9 @@ impl<'a> LocyPlanBuilder<'a> {
             .unwrap_or_default();
         let graph_schema = self.planner.schema();
         let along_types = along_column_types(&rule.clauses, graph_schema);
-        let var_labels = first_clause.map(clause_var_labels).unwrap_or_default();
+        let var_labels = first_clause
+            .map(|c| clause_var_labels(c, graph_schema))
+            .unwrap_or_default();
 
         let yield_schema: Vec<LocyYieldColumn> = rule
             .yield_schema
@@ -2603,7 +2674,7 @@ impl<'a> LocyPlanBuilder<'a> {
         let classifier_provenance_store = classifiers.provenance_store.as_ref().map(Arc::clone);
 
         // Reject non-monotone FOLD aggregates in recursive strata using the
-        // plugin registry's Semilattice metadata. Defense in depth: the
+        // Semilattice metadata of the statement's plugin registry. Defense in depth: the
         // uni-locy typecheck pass usually rejects this upstream, but
         // direct LocyPlanBuilder consumers (in-process tests, future API
         // surfaces) might bypass that pass.
@@ -2619,7 +2690,7 @@ impl<'a> LocyPlanBuilder<'a> {
                     }
                 };
                 match crate::query::df_graph::locy_fold::locy_monotonicity_verdict(
-                    &self.plugin_registry,
+                    &self.planner.env().plugin_registry,
                     &fname,
                 ) {
                     Some(true) => {}
@@ -3278,8 +3349,8 @@ impl<'a> LocyPlanBuilder<'a> {
 
         let mut projections = Vec::new();
         let mut target_types = Vec::new();
-        let var_labels = clause_var_labels(clause);
         let graph_schema = self.planner.schema();
+        let var_labels = clause_var_labels(clause, graph_schema);
         // A clause that seeds a sibling FOLD lays its columns out as the FOLD
         // clause does: the other YIELD columns in order, then each seeded
         // column under its FOLD variable, in FOLD order (`rule_fold_layout`).
@@ -4082,9 +4153,7 @@ impl Produced {
     fn reads(&self, name: &str) -> bool {
         self.columns.contains(name)
             || self.entities.contains(name)
-            || name
-                .split_once('.')
-                .is_some_and(|(entity, _)| self.entities.contains(entity))
+            || super::df_expr::split_column(name, |base| self.entities.contains(base)).is_some()
     }
 
     fn extend(&mut self, other: Self) {
@@ -4566,7 +4635,7 @@ fn rewrite_locy_expr(
 /// prevent. Locy reaches all of them: `locy_yield_item` and `fold_expression`
 /// re-parse an arbitrary Cypher `expression` wholesale.
 ///
-/// Four positions are deliberately NOT rewritten:
+/// Three positions are deliberately NOT rewritten:
 ///
 /// * **Subquery bodies** (`Exists`, `CountSubquery`, `CollectSubquery`) own a
 ///   `Box<Query>`, not an `Expr`. A `Fn(&str) -> Option<Expr>` cannot express a
@@ -4581,9 +4650,6 @@ fn rewrite_locy_expr(
 ///   variable its `pattern` binds rather than a single field.
 /// * **`MapProjectionItem::Variable`** holds a `String`, not an `Expr`, so
 ///   `n{w}` cannot receive an expression-valued rewrite.
-/// * **`FunctionCall::window_spec`** (its `partition_by` / `order_by`
-///   expressions) is not visited. That is an upstream gap in
-///   `Expr::map_children` shared by every consumer, not specific to Locy.
 fn map_variables(expr: Expr, f: &dyn Fn(&str) -> Option<Expr>) -> Expr {
     match expr {
         Expr::Variable(name) => f(&name).unwrap_or(Expr::Variable(name)),
@@ -4675,16 +4741,26 @@ fn yield_schema_to_arrow_from_rule(
         .map(|c| c.fold.iter().map(|fb| fb.name.as_str()).collect())
         .unwrap_or_default();
     let along_types = along_column_types(&target_rule.clauses, schema);
-    let var_labels = first_clause.map(clause_var_labels).unwrap_or_default();
+    let var_labels = first_clause
+        .map(|c| clause_var_labels(c, schema))
+        .unwrap_or_default();
     // A column some clause folds into is typed by that fold, even when the
     // first clause only seeds it; see `fold_input_column_types`.
     let fold_types = fold_input_column_types(target_rule, rule_catalog, schema);
+    // As `build_rule` declares a column its clauses type differently.
+    let unified = clause_column_types(target_rule, rule_catalog, schema);
 
     let fields: Vec<Field> = target_rule
         .yield_schema
         .iter()
         .map(|yc| {
             if let Some(dt) = fold_types.get(&yc.name).filter(|_| !yc.is_key) {
+                return Field::new(&yc.name, dt.clone(), true);
+            }
+            if let Some(dt) = unified
+                .get(&yc.name)
+                .filter(|_| !fold_names.contains(yc.name.as_str()))
+            {
                 return Field::new(&yc.name, dt.clone(), true);
             }
             let dt = match first_clause {
@@ -4772,7 +4848,7 @@ mod tests {
     }
 
     fn test_planner() -> QueryPlanner {
-        QueryPlanner::new(test_schema())
+        crate::query::planner::PlannerEnv::detached(test_schema()).planner()
     }
 
     fn test_classifier_ctx() -> ClassifierContext {
@@ -7618,7 +7694,8 @@ mod tests {
 
     /// Compiles `src` and plans it with an empty graph schema.
     fn plan_source(src: &str) -> Result<(CompiledProgram, LogicalPlan)> {
-        let ast = uni_cypher::parse_locy(src).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let ast = uni_cypher::parse_locy(src)
+            .map_err(|e| crate::typed_error::anyhow_with(format!("{e:?}"), e))?;
         let program = uni_locy::compile(&ast)?;
         let planner = test_planner();
         let builder = LocyPlanBuilder::new(&planner);

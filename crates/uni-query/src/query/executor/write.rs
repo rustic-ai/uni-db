@@ -2,15 +2,26 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use super::core::*;
-use crate::query::df_graph::mutation_common::Prefetch;
+use super::read::not_an_entity;
+use crate::query::df_expr::split_column;
+use crate::query::df_graph::mutation_common::{
+    Prefetch, WriteMark, set_item_variable, sync_flat_properties,
+};
 use crate::query::planner::LogicalPlan;
 use anyhow::{Result, anyhow};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uni_common::DataType;
+use uni_common::UniError;
 use uni_common::core::id::{Eid, Vid};
-use uni_common::core::schema::{Constraint, ConstraintTarget, ConstraintType};
+use uni_common::core::name_claims::read_only_name;
+use uni_common::core::names::{self, NameKind};
+use uni_common::core::schema::{
+    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, ScalarIndexConfig,
+    SchemaDraft, SchemaManager, dry_run_draft, no_widening,
+};
+use uni_common::semantics::{equals, push_key};
 use uni_common::{Path, Value};
 use uni_cypher::ast::{
     AlterAction, AlterEdgeType, AlterLabel, BinaryOp, ConstraintType as AstConstraintType,
@@ -25,6 +36,34 @@ use uni_store::runtime::l0_visibility;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::declared_values::DeclaredEntity;
+use uni_store::storage::property_change::PropertyChange;
+
+/// Records the UNIQUE constraint a `UNIQUE` property definition declares,
+/// named `{target}_{property}_unique` (see `Constraint::derived_name`).
+///
+/// Declaring a property UNIQUE that an equivalent constraint already covers
+/// records nothing.
+///
+/// # Errors
+/// As `Schema::name_new_constraint` and `SchemaDraft::add_constraint`.
+pub(crate) fn add_unique_property_constraint(
+    draft: &mut SchemaDraft<'_>,
+    target: ConstraintTarget,
+    property: &str,
+) -> Result<()> {
+    let decision = draft.schema().name_new_constraint(
+        None,
+        target,
+        ConstraintType::Unique {
+            properties: vec![property.to_string()],
+        },
+        true,
+    )?;
+    if let ConstraintDeclaration::Add(constraint) = decision {
+        draft.add_constraint(constraint)?;
+    }
+    Ok(())
+}
 
 /// Whether `key` is a user property for side-effect counting: the storage
 /// columns and `ext_id` are not observable as properties (they are excluded
@@ -65,18 +104,10 @@ fn removal_effects(
         .collect()
 }
 
-/// Canonical, hashable key for a single-node MERGE: the key properties as a
-/// `(name, value)` list sorted by name. Used to group existing vertices by key
-/// for the index fast path (issue #69).
-type MergeKey = Vec<(String, Value)>;
-
-/// Identity fields extracted from a map-encoded edge.
-struct EdgeIdentity {
-    eid: Eid,
-    src: Vid,
-    dst: Vid,
-    edge_type_id: u32,
-}
+/// Key of a single-node MERGE: the equality keys of its property values, in the
+/// order of their sorted names. Groups existing vertices for the index fast path
+/// (issue #69).
+type MergeKey = Vec<u8>;
 
 /// Per-variable accumulator for SetItem::Property items targeting a vertex.
 ///
@@ -127,7 +158,7 @@ fn reject_if_ephemeral_vid(vid: Vid) -> Result<()> {
 }
 
 /// Returns a short variant name for a `Value`, used in type-mismatch error messages.
-fn value_type_name(val: &Value) -> &'static str {
+pub(crate) fn value_type_name(val: &Value) -> &'static str {
     match val {
         Value::Null => "Null",
         Value::Bool(_) => "Bool",
@@ -143,6 +174,22 @@ fn value_type_name(val: &Value) -> &'static str {
         Value::Vector(_) => "Vector",
         Value::Temporal(_) => "Temporal",
         _ => "value",
+    }
+}
+
+/// The error of a `DELETE` whose value is no node, relationship or path.
+pub(crate) fn not_deletable(val: &Value) -> anyhow::Error {
+    anyhow::Error::from(uni_common::UniError::Type {
+        expected: "a node, relationship or path to DELETE".to_owned(),
+        actual: value_type_name(val).to_owned(),
+    })
+}
+
+/// The id of a node value.
+fn node_vid(val: &Value) -> Option<Vid> {
+    match val {
+        Value::Node(node) => Some(node.vid),
+        _ => None,
     }
 }
 
@@ -166,10 +213,9 @@ fn reject_if_ephemeral_eid(eid: Eid) -> Result<()> {
 /// no write-back path through `CatalogTable::scan` to the originating
 /// provider, so silently allowing SET/DELETE would leave ghosted state
 /// on the host side that diverges from the external catalog. The
-/// planner already rejects CREATE/MERGE on virtual labels via
-/// `Planner::reject_virtual_label_writes`; this helper is the
-/// equivalent gate on the runtime write path for SET-label-add and
-/// DELETE.
+/// planner already refuses the names a statement writes
+/// (`QueryPlanner::refuse_claimed`); this helper is for the labels a
+/// matched node turns out to carry, which only a row tells.
 ///
 /// `op` names the offending operation for the error message (e.g.
 /// `"SET"`, `"DELETE"`).
@@ -189,10 +235,7 @@ fn reject_virtual_label_write(
     };
     for label in labels {
         if registry.virtual_label_by_name(label).is_some() {
-            return Err(anyhow!(
-                "Cannot {op} on virtual (catalog-resolved) label `{label}` — virtual \
-                 labels are read-only; write back via the originating catalog instead"
-            ));
+            return Err(read_only_name(NameKind::Label, label, &format!("{op} on")).into());
         }
     }
     Ok(())
@@ -216,11 +259,8 @@ fn reject_virtual_edge_type_write(
         return Ok(());
     };
     if let Some(entry) = registry.virtual_edge_type_by_id(edge_type_id) {
-        return Err(anyhow!(
-            "Cannot {op} on virtual (catalog-resolved) edge type `{}` — virtual edge \
-             types are read-only; write back via the originating catalog instead",
-            entry.name
-        ));
+        let op = format!("{op} on");
+        return Err(read_only_name(NameKind::EdgeType, &entry.name, &op).into());
     }
     Ok(())
 }
@@ -240,7 +280,67 @@ struct MergeRelKeyedShape<'p> {
     rel_var: Option<String>,
 }
 
+/// Whether `expr` names one of `vars`, at any depth outside a subquery.
+fn references_any_variable(expr: &Expr, vars: &HashSet<String>) -> bool {
+    if let Expr::Variable(name) = expr
+        && vars.contains(name)
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.for_each_child(&mut |child| found = found || references_any_variable(child, vars));
+    found
+}
+
+/// The declaration of `label`, which `strict_schema` requires.
+fn strict_label<'a>(
+    schema: &'a uni_common::core::schema::Schema,
+    label: &str,
+) -> Result<&'a uni_common::core::schema::LabelMeta> {
+    schema.resolve_label(label).ok_or_else(|| {
+        anyhow!(
+            "Label '{label}' is not defined in the schema (strict_schema is enabled). \
+             Declare it with db.schema().label(...).apply() first{}",
+            schema.label_hint(label)
+        )
+    })
+}
+
 impl Executor {
+    /// The context a write probes adjacency through, outside any plan.
+    ///
+    /// It reads the statement's storage and L0 view, stops with the
+    /// statement's deadline and token, and counts into its counters.
+    fn probe_context(
+        &self,
+        prop_manager: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> crate::query::df_graph::GraphExecutionContext {
+        use crate::query::df_graph::{GraphExecutionContext, L0Context};
+
+        let properties = self.prop_manager_arc.clone().unwrap_or_else(|| {
+            Arc::new(PropertyManager::new(
+                self.storage.clone(),
+                self.storage.schema_manager_arc(),
+                prop_manager.cache_size(),
+            ))
+        });
+        let mut probe = GraphExecutionContext::with_l0_context(
+            self.effective_storage(),
+            ctx.map_or_else(L0Context::empty, L0Context::from_query_context),
+            properties,
+            Arc::clone(&self.planner_env),
+        )
+        .with_counters(Some(self.counters.clone()));
+        if let Some(deadline) = ctx.and_then(|c| c.deadline) {
+            probe = probe.with_deadline(deadline);
+        }
+        if let Some(token) = ctx.and_then(|c| c.cancellation_token.clone()) {
+            probe = probe.with_cancellation_token(token);
+        }
+        probe
+    }
+
     /// Extracts labels from a node value.
     ///
     /// Handles both `Value::Map` (with a `_labels` list field) and
@@ -277,6 +377,67 @@ impl Executor {
             .unwrap_or_default()
     }
 
+    /// Refuses a write to a node the graph does not store.
+    ///
+    /// Such a node is a row of a catalog table, or one that
+    /// `uni.create.vNode` made for the result. Both have ids of the ephemeral
+    /// range, so a write to either would be kept under an id nothing reads.
+    ///
+    /// # Errors
+    ///
+    /// Names the catalog label, else [`uni_common::UniError::EphemeralWriteAttempt`].
+    pub(crate) fn reject_unstored_node(&self, vid: Vid, labels: &[String], op: &str) -> Result<()> {
+        if !vid.is_ephemeral() {
+            return Ok(());
+        }
+        let registry = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry());
+        reject_virtual_label_write(registry.as_ref(), labels, op)?;
+        reject_if_ephemeral_vid(vid)
+    }
+
+    /// Refuses a `CREATE` or `MERGE` pattern bound to a node the graph does
+    /// not store.
+    ///
+    /// Such a node, a catalog's or one a procedure made up, can only be an
+    /// endpoint here. A relationship stored at its id is one no read finds.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::reject_unstored_node`].
+    fn reject_unstored_endpoints(
+        &self,
+        pattern: &Pattern,
+        row: &HashMap<String, Value>,
+    ) -> Result<()> {
+        for element in pattern.paths.iter().flat_map(|path| &path.elements) {
+            if let PatternElement::Node(n) = element
+                && let Some(Value::Node(node)) = n.variable.as_ref().and_then(|v| row.get(v))
+            {
+                self.reject_unstored_node(node.vid, &node.labels, "create a relationship")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a write to an edge of a type a catalog table provides.
+    ///
+    /// The ids of such edges are not of the ephemeral range, so
+    /// [`reject_if_ephemeral_eid`] does not find them.
+    ///
+    /// # Errors
+    ///
+    /// Names the edge type.
+    fn reject_catalog_edge(&self, edge_type_id: u32, op: &str) -> Result<()> {
+        let registry = self
+            .procedure_registry
+            .as_ref()
+            .and_then(|pr| pr.plugin_registry());
+        reject_virtual_edge_type_write(registry.as_ref(), edge_type_id, op)
+    }
+
     /// Gives every binding of `vid` in `row` the label set `labels`.
     ///
     /// openCypher binds a node by reference, so after `SET a:X` a second
@@ -291,14 +452,23 @@ impl Executor {
 
     /// Extracts user-visible properties from a value that represents a node or edge.
     ///
-    /// Strips internal bookkeeping keys (those prefixed with `_` or named
-    /// `ext_id`) from map-encoded entities and returns only the user-facing
-    /// property key-value pairs.
+    /// Strips the engine's own fields and columns
+    /// ([`is_reserved_property_name`](uni_common::core::schema::is_reserved_property_name))
+    /// from an entity, and `ext_id` from a map-encoded one, so that `SET m = n`
+    /// copies what `properties(n)` shows. A plain map comes back as it is: a
+    /// reserved name in one is the caller's, and the write refuses it.
     ///
     /// Returns `None` when `val` is not a map, node, or edge.
     pub(crate) fn extract_user_properties_from_value(
         val: &Value,
     ) -> Option<HashMap<String, Value>> {
+        fn of_user(props: &HashMap<String, Value>) -> HashMap<String, Value> {
+            props
+                .iter()
+                .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
         match val {
             Value::Map(map) => {
                 // Distinguish entity-encoded maps from plain map literals.
@@ -325,7 +495,7 @@ impl Executor {
                     if user_props.is_empty()
                         && let Some(Value::Map(all_props)) = map.get("_all_props")
                     {
-                        return Some(all_props.clone());
+                        return Some(of_user(all_props));
                     }
                     Some(user_props)
                 } else {
@@ -333,21 +503,20 @@ impl Executor {
                     Some(map.clone())
                 }
             }
-            Value::Node(node) => Some(node.properties.clone()),
-            Value::Edge(edge) => Some(edge.properties.clone()),
+            Value::Node(node) => Some(of_user(&node.properties)),
+            Value::Edge(edge) => Some(of_user(&edge.properties)),
             _ => None,
         }
     }
 
-    /// Merge, enrich, validate and persist a vertex's properties for the
+    /// Merge, validate and persist a vertex's properties for the
     /// whole-entity `SET n = map` / `SET n += map` forms.
     ///
-    /// Returns the enriched property map so the caller can refresh its
-    /// in-memory row binding (which differs between the typed `Value::Node`
-    /// and the map-encoded node shapes).
+    /// Returns the row as written (a CRDT merged, an embedding filled in),
+    /// without the columns only the engine reads, so the caller can refresh
+    /// its in-memory row binding.
     #[expect(clippy::too_many_arguments)]
     async fn write_vertex_props(
-        &self,
         vid: Vid,
         labels: &[String],
         new_props: HashMap<String, Value>,
@@ -355,32 +524,26 @@ impl Executor {
         schema: &uni_common::core::schema::Schema,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
     ) -> Result<HashMap<String, Value>> {
         let current = read_vertex_props_with_prefetch(vid, prefetched, prop_manager, ctx).await?;
         let before = current.clone();
+        let mut touched: HashSet<String> = new_props.keys().cloned().collect();
         let write_props = Self::merge_props(current, new_props, replace);
-        let mut enriched = write_props.clone();
-        for label_name in labels {
-            self.enrich_properties_with_generated_columns(
-                label_name,
-                &mut enriched,
-                prop_manager,
-                params,
-                ctx,
-            )
+        let mut write_props =
+            Self::coerce_and_validate_props(write_props, schema, &schema.typing_labels(labels))?;
+        let effects = row_property_effects(&before, &write_props);
+        // As a SET of single properties does: a map that names an auto-embed
+        // source must not leave the embedding of the text before.
+        writer.refresh_embed_targets(&mut write_props, &mut touched, labels);
+        let mut written = writer
+            .update_vertex_with_labels(vid, write_props, labels, tx_l0)
             .await?;
-        }
-        let enriched = Self::coerce_and_validate_props(enriched, schema, labels)?;
-        let effects = row_property_effects(&before, &enriched);
-        let _ = writer
-            .update_vertex_with_labels(vid, enriched.clone(), labels, tx_l0)
-            .await?;
+        uni_common::core::schema::drop_engine_columns(&mut written);
         writer.record_property_effects(StatEntity::Vertex(vid), &effects, tx_l0);
-        Ok(enriched)
+        Ok(written)
     }
 
     /// Applies a property map to a vertex or edge entity bound to `variable` in `row`.
@@ -408,7 +571,6 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -423,70 +585,37 @@ impl Executor {
         match target {
             Some(Value::Node(ref node)) => {
                 let vid = node.vid;
+                self.reject_unstored_node(vid, &node.labels, "SET")?;
                 // Current labels, not the binding's: the write stores them
                 // with the row, and stale ones would restore a label an
                 // earlier write removed.
                 let labels =
                     self.current_vertex_labels(vid, row.get(variable).unwrap_or(&Value::Null), ctx);
-                let enriched = self
-                    .write_vertex_props(
-                        vid,
-                        &labels,
-                        new_props,
-                        replace,
-                        &schema,
-                        writer,
-                        prop_manager,
-                        params,
-                        ctx,
-                        tx_l0,
-                        prefetched,
-                    )
-                    .await?;
+                let written = Self::write_vertex_props(
+                    vid,
+                    &labels,
+                    new_props,
+                    replace,
+                    &schema,
+                    writer,
+                    prop_manager,
+                    ctx,
+                    tx_l0,
+                    prefetched,
+                )
+                .await?;
                 // Update the in-memory row binding
                 if let Some(Value::Node(n)) = row.get_mut(variable) {
-                    n.properties = enriched.into_iter().filter(|(_, v)| !v.is_null()).collect();
-                }
-            }
-            Some(ref node_val) if Self::vid_from_value(node_val).is_ok() => {
-                let vid = Self::vid_from_value(node_val)?;
-                let labels = self.current_vertex_labels(vid, node_val, ctx);
-                let enriched = self
-                    .write_vertex_props(
-                        vid,
-                        &labels,
-                        new_props,
-                        replace,
-                        &schema,
-                        writer,
-                        prop_manager,
-                        params,
-                        ctx,
-                        tx_l0,
-                        prefetched,
-                    )
-                    .await?;
-                // Update the in-memory map-encoded node binding
-                if let Some(Value::Map(node_map)) = row.get_mut(variable) {
-                    // Remove old user property keys, keep internal fields
-                    node_map.retain(|k, _| {
-                        uni_common::core::schema::is_reserved_property_name(k) || k == "ext_id"
-                    });
-                    // Build effective (non-null) properties
-                    let effective: HashMap<String, Value> =
-                        enriched.into_iter().filter(|(_, v)| !v.is_null()).collect();
-                    for (k, v) in &effective {
-                        node_map.insert(k.clone(), v.clone());
-                    }
-                    // Replace _all_props to reflect the complete property set
-                    node_map.insert("_all_props".to_string(), Value::Map(effective));
+                    n.properties = written.into_iter().filter(|(_, v)| !v.is_null()).collect();
                 }
             }
             Some(Value::Edge(ref edge)) => {
                 let eid = edge.eid;
+                reject_if_ephemeral_eid(eid)?;
                 let src = edge.src;
                 let dst = edge.dst;
                 let etype = self.resolve_edge_type_id(&Value::String(edge.edge_type.clone()))?;
+                self.reject_catalog_edge(etype, "SET")?;
                 let current =
                     read_edge_props_with_prefetch(eid, prefetched, prop_manager, ctx).await?;
                 let before = current.clone();
@@ -517,61 +646,9 @@ impl Executor {
                         .collect();
                 }
             }
-            Some(Value::Map(ref map))
-                if map.contains_key("_eid")
-                    && map.contains_key("_src")
-                    && map.contains_key("_dst") =>
-            {
-                let ei = self.extract_edge_identity(map)?;
-                let current =
-                    read_edge_props_with_prefetch(ei.eid, prefetched, prop_manager, ctx).await?;
-                let before = current.clone();
-                let write_props = Self::merge_props(current, new_props, replace);
-                let edge_type_name = Value::Map(map.clone())
-                    .edge_type_ref()
-                    .and_then(|t| t.name().map(str::to_string))
-                    .or_else(|| {
-                        self.storage
-                            .schema_manager()
-                            .edge_type_name_by_id_unified(ei.edge_type_id)
-                    });
-                let write_props = match &edge_type_name {
-                    Some(name) => Self::coerce_and_validate_props(
-                        write_props,
-                        &schema,
-                        std::slice::from_ref(name),
-                    )?,
-                    None => write_props,
-                };
-                let effects = row_property_effects(&before, &write_props);
-                writer
-                    .update_edge(
-                        ei.src,
-                        ei.dst,
-                        ei.edge_type_id,
-                        ei.eid,
-                        write_props.clone(),
-                        edge_type_name,
-                        tx_l0,
-                    )
-                    .await?;
-                writer.record_property_effects(StatEntity::Edge(ei.eid), &effects, tx_l0);
-                // Update the in-memory map-encoded edge binding
-                if let Some(Value::Map(edge_map)) = row.get_mut(variable) {
-                    edge_map.retain(|k, _| uni_common::core::schema::is_reserved_property_name(k));
-                    let effective: HashMap<String, Value> = write_props
-                        .into_iter()
-                        .filter(|(_, v)| !v.is_null())
-                        .collect();
-                    for (k, v) in &effective {
-                        edge_map.insert(k.clone(), v.clone());
-                    }
-                    // Replace _all_props to reflect the complete property set
-                    edge_map.insert("_all_props".to_string(), Value::Map(effective));
-                }
-            }
-            _ => {
-                // No matching entity — nothing to do (caller already guarded against Null)
+            None | Some(Value::Null) => {}
+            Some(ref other) => {
+                return Err(not_an_entity(variable, "a node or relationship", other));
             }
         }
         Ok(())
@@ -615,41 +692,16 @@ impl Executor {
         }
     }
 
-    /// Extract edge identity fields (`_eid`, `_src`, `_dst`, `_type`) from a map.
-    fn extract_edge_identity(&self, map: &HashMap<String, Value>) -> Result<EdgeIdentity> {
-        // `_eid` read as an integer rejected the serde string forms `"Eid(7)"`
-        // and `"7"`, which a map that round-tripped through JSON carries — the
-        // edge then failed identity extraction outright (#234).
-        //
-        // Precondition, relied on by every caller and worth keeping that way:
-        // callers reach here only after proving `_eid` is present and non-null.
-        // The accessor would otherwise also accept an `_id` on an edge-shaped
-        // map, and this is a mutation path where that widening is not wanted.
-        let Some(uni_common::value::EntityRef::Edge(eid)) =
-            uni_common::value::entity_ref_from_map(map)
-        else {
-            return Err(anyhow!("Invalid _eid"));
-        };
-        let src = Vid::from(
-            map.get("_src")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("Invalid _src"))?,
-        );
-        let dst = Vid::from(
-            map.get("_dst")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("Invalid _dst"))?,
-        );
-        let edge_type_id = self.resolve_edge_type_id(
-            map.get("_type")
-                .or_else(|| map.get("_type_name"))
-                .ok_or_else(|| anyhow!("Missing _type/_type_name on edge map"))?,
-        )?;
-        Ok(EdgeIdentity {
-            eid,
-            src,
-            dst,
-            edge_type_id,
+    /// The id of the edge type `name`, which `strict_schema` requires to be
+    /// declared.
+    fn strict_edge_type_id(&self, name: &str) -> Result<u32> {
+        let schema = self.storage.schema_manager().schema();
+        schema.edge_type_id_by_name(name).ok_or_else(|| {
+            anyhow!(
+                "Edge type '{name}' is not defined in the schema (strict_schema is enabled). \
+                 Declare it with db.schema().edge_type(...).apply() first{}",
+                schema.edge_type_hint(name)
+            )
         })
     }
 
@@ -664,23 +716,10 @@ impl Executor {
             Value::Int(i) => Ok(*i as u32),
             Value::String(name) => {
                 if self.config.strict_schema {
-                    let schema = self.storage.schema_manager().schema();
-                    schema
-                        .edge_type_id_by_name_case_insensitive(name)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Edge type '{}' is not defined in the schema \
-                                 (strict_schema is enabled). \
-                                 Declare it with db.schema().edge_type(...).apply() first.",
-                                name
-                            )
-                        })
+                    self.strict_edge_type_id(name)
                 } else {
                     // Schemaless: assign new ID if not found in schema or registry.
-                    Ok(self
-                        .storage
-                        .schema_manager()
-                        .get_or_assign_edge_type_id(name))
+                    self.storage.schema_manager().edge_type_id_for_write(name)
                 }
             }
             _ => Err(anyhow!(
@@ -714,11 +753,14 @@ impl Executor {
                 };
 
                 // Get edge_type_id
-                if let Some(edge_type_id) =
-                    schema.edge_type_id_unified_case_insensitive(&info.edge_type)
-                {
-                    // Re-warm from storage (clears old CSR, loads new L2 + L1 delta)
-                    let _ = am.warm(&self.storage, edge_type_id, direction, None).await;
+                if let Some(edge_type_id) = schema.edge_type_id_unified(&info.edge_type) {
+                    // Re-warm from storage (clears old CSR, loads new L2 + L1
+                    // delta). Nothing reads it here, so the lease is dropped
+                    // at once and the cache may evict it like any other.
+                    let _ = am
+                        .warm(&self.storage, edge_type_id, direction, None)
+                        .await
+                        .map(drop);
                 }
             }
         }
@@ -734,6 +776,7 @@ impl Executor {
     }
 
     fn parse_data_type(type_str: &str) -> Result<DataType> {
+        uni_common::core::schema::check_type_nesting(type_str)?;
         use uni_common::core::schema::{CrdtType, PointType};
         let type_str = type_str.to_lowercase();
         let type_str = type_str.trim();
@@ -906,25 +949,33 @@ impl Executor {
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
         let value = self
-            .evaluate_expr(expr, &HashMap::new(), &prop_manager, &HashMap::new(), None)
+            .evaluate_expr(
+                expr,
+                &HashMap::new(),
+                &prop_manager,
+                &uni_common::Params::new(),
+                None,
+            )
             .await
             .map_err(|e| {
-                anyhow!(
-                    "DEFAULT for property '{}.{}' could not be evaluated: {}",
-                    entity,
-                    prop_name,
-                    e
+                crate::typed_error::anyhow_with(
+                    format!(
+                        "DEFAULT for property '{}.{}' could not be evaluated: {}",
+                        entity, prop_name, e
+                    ),
+                    e,
                 )
             })?;
         if value.is_null() {
             return Ok(None);
         }
         let value = Self::coerce_to_declared_type(prop_name, dt, value).map_err(|e| {
-            anyhow!(
-                "DEFAULT for property '{}.{}' does not fit its type: {}",
-                entity,
-                prop_name,
-                e
+            crate::typed_error::anyhow_with(
+                format!(
+                    "DEFAULT for property '{}.{}' does not fit its type: {}",
+                    entity, prop_name, e
+                ),
+                e,
             )
         })?;
         Ok(Some(value))
@@ -932,14 +983,14 @@ impl Executor {
 
     pub(crate) async fn execute_create_label(&self, clause: CreateLabel) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().labels.contains_key(&clause.name) {
+        if clause.if_not_exists && sm.schema().resolve_label(&clause.name).is_some() {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
         let defaults = self
             .evaluate_property_defaults(&clause.name, &clause.properties, &types)
             .await?;
-        let is_new = !sm.schema().labels.contains_key(&clause.name);
+        let is_new = sm.schema().resolve_label(&clause.name).is_none();
         // Existing schemaless values must fit the declared types, or the
         // backfill would store them as NULL; refused before anything changes.
         // See `StorageManager::check_declared_values`.
@@ -949,22 +1000,16 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let declaration_lock = if is_new {
+        let mut declaration_lock = if is_new {
             self.prepare_declaration(&clause.name, DeclaredEntity::Label, &declared)
                 .await?
         } else {
             None
         };
-        // The label may already hold vertices created schemaless; see
-        // `backfill_declared_label`. The marker precedes the live catalog.
-        if is_new {
-            self.storage
-                .mark_label_backfill_pending(&clause.name)
-                .await?;
-        }
         // Rows that already carry the label cannot satisfy a NOT NULL
-        // property, so it is recorded nullable (as `SchemaBuilder::apply`
-        // does). Decided before the label enters the catalog.
+        // property, so it is stored nullable and enforced on later writes
+        // (as `SchemaBuilder::apply` does). Decided before the label enters
+        // the catalog.
         let l0 = self
             .writer
             .as_ref()
@@ -978,36 +1023,75 @@ impl Executor {
                     .await?,
             );
         }
-        sm.add_label_with_desc(&clause.name, clause.description)?;
-        for (((prop, dt), nullable), default) in clause
-            .properties
-            .into_iter()
-            .zip(types)
-            .zip(nullability)
-            .zip(defaults)
-        {
-            sm.add_property_with_desc(&clause.name, &prop.name, dt, nullable, prop.description)?;
-            if default.is_some() {
-                sm.set_property_default(&clause.name, &prop.name, default)?;
+        // Built on a draft and published whole (saved, then live): a refusal
+        // part-way, or a failed save, leaves no label behind for a later
+        // commit's `save_if_dirty` to persist.
+        // Collected, not a lazy iterator: an iterator adapter's closure moved
+        // into the `transact` future makes its type depend on a closure over
+        // borrowed lifetimes, which fails the higher-ranked `Send` check where
+        // the future is spawned ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = declared
+            .iter()
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()))
+            .collect();
+        let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+            draft.add_label_with_desc(&clause.name, clause.description.clone())?;
+            for (((prop, dt), nullable), default) in clause
+                .properties
+                .iter()
+                .zip(&types)
+                .zip(&nullability)
+                .zip(&defaults)
+            {
+                draft.add_property_with_desc(
+                    &clause.name,
+                    &prop.name,
+                    dt.clone(),
+                    *nullable,
+                    prop.description.clone(),
+                )?;
+                // Declared NOT NULL over existing rows: stored nullable,
+                // enforced on every later write.
+                draft.set_required_for_writes(
+                    &clause.name,
+                    &prop.name,
+                    !prop.nullable && *nullable,
+                )?;
+                if default.is_some() {
+                    draft.set_property_default(&clause.name, &prop.name, default.clone())?;
+                }
+                if prop.unique {
+                    add_unique_property_constraint(
+                        draft,
+                        ConstraintTarget::Label(clause.name.clone()),
+                        &prop.name,
+                    )?;
+                }
             }
-            if prop.unique {
-                let constraint = Constraint {
-                    name: format!("{}_{}_unique", clause.name, prop.name),
-                    constraint_type: ConstraintType::Unique {
-                        properties: vec![prop.name],
-                    },
-                    target: ConstraintTarget::Label(clause.name.clone()),
-                    enabled: true,
-                };
-                sm.add_constraint(constraint)?;
-            }
+            Ok(())
+        };
+        // A `UNIQUE` property is checked against the rows the label already
+        // holds (created schemaless) before anything is recorded.
+        let base = sm.schema();
+        let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+        self.prepare_constraint_declaration(&mut declaration_lock, &added)
+            .await?;
+        // The label may already hold vertices created schemaless; see
+        // `backfill_declared_label`. The marker precedes the live catalog.
+        if is_new {
+            self.storage
+                .mark_label_backfill_pending(&clause.name)
+                .await?;
         }
+        sm.transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
+        .await?;
         // Commits from here re-validate against the declaration.
         drop(declaration_lock);
         if is_new {
             self.backfill_declared_label(&clause.name).await?;
         }
-        sm.save().await?;
         if is_new {
             self.storage
                 .clear_label_backfill_marker(&clause.name)
@@ -1027,7 +1111,8 @@ impl Executor {
         kind: DeclaredEntity,
         declared: &[(String, DataType)],
     ) -> Result<Option<uni_store::runtime::DeclarationLock>> {
-        if declared.is_empty() {
+        // A label may also get properties from an edge type of its name.
+        if declared.is_empty() && self.storage.inherited_by_new_label(entity).is_empty() {
             return Ok(None);
         }
         let held = match self.writer.as_ref() {
@@ -1057,67 +1142,101 @@ impl Executor {
         }
     }
 
-    pub(crate) async fn enrich_properties_with_generated_columns(
+    /// Puts the generated column of each expression in `config` in its place.
+    ///
+    /// The catalog says which column holds an expression: the name was made
+    /// from another text by earlier versions, and two expressions could make
+    /// one. A name is therefore made only for an expression no column holds,
+    /// and never the name of another property.
+    ///
+    /// # Errors
+    ///
+    /// The index is refused, or its columns cannot be added.
+    pub(crate) async fn declare_generated_columns(
         &self,
-        label_name: &str,
-        properties: &mut HashMap<String, Value>,
-        prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
-        ctx: Option<&QueryContext>,
+        config: &mut ScalarIndexConfig,
     ) -> Result<()> {
-        let schema = self.storage.schema_manager().schema();
-
-        if let Some(props_meta) = schema.properties.get(label_name) {
-            let mut generators = Vec::new();
-            for (prop_name, meta) in props_meta {
-                if let Some(expr_str) = &meta.generation_expression {
-                    generators.push((prop_name.clone(), expr_str.clone()));
-                }
-            }
-
-            for (prop_name, expr_str) in generators {
-                let cache_key = (label_name.to_string(), prop_name.clone());
-                let expr = {
-                    let cache = self.gen_expr_cache.read().await;
-                    cache.get(&cache_key).cloned()
-                };
-
-                let expr = match expr {
-                    Some(e) => e,
-                    None => {
-                        let parsed = uni_cypher::parse_expression(&expr_str)
-                            .map_err(|e| anyhow!("Failed to parse generation expression: {}", e))?;
-                        let mut cache = self.gen_expr_cache.write().await;
-                        cache.insert(cache_key, parsed.clone());
-                        parsed
-                    }
-                };
-
-                let mut scope = HashMap::new();
-
-                // If expression has an explicit variable, use it as an object
-                if let Some(var) = expr.extract_variable() {
-                    scope.insert(var, Value::Map(properties.clone()));
-                } else {
-                    // No explicit variable - add properties directly to scope for bare references
-                    // e.g., "lower(email)" can reference "email" directly
-                    for (k, v) in properties.iter() {
-                        scope.insert(k.clone(), v.clone());
-                    }
-                }
-
-                let val = self
-                    .evaluate_expr(&expr, &scope, prop_manager, params, ctx)
-                    .await?;
-                properties.insert(prop_name, val);
-            }
+        let sm = self.storage.schema_manager_arc();
+        let schema = sm.schema();
+        // Refused by the build, before it reads a column.
+        if schema.resolve_label(&config.label).is_none() {
+            return Ok(());
         }
-        Ok(())
+        let label = config.label.clone();
+        let held = schema.properties.get(&label);
+        let mut added: Vec<(String, String)> = Vec::new();
+        for property in &mut config.properties {
+            // An expression is stored with a call or parentheses.
+            if !(property.contains('(') && property.contains(')')) {
+                continue;
+            }
+            let wanted = uni_cypher::parse_expression(property)?;
+            let holds = |expression: &str| {
+                uni_cypher::parse_expression(expression).is_ok_and(|held| held.is_same(&wanted))
+            };
+            let recorded = held
+                .into_iter()
+                .flatten()
+                .filter(|(_, meta)| meta.generation_expression.as_deref().is_some_and(holds))
+                .map(|(name, _)| name)
+                .min();
+            let new = || {
+                added
+                    .iter()
+                    .find(|(_, text)| holds(text))
+                    .map(|(name, _)| name)
+            };
+            if let Some(name) = recorded.or_else(new) {
+                *property = name.clone();
+                continue;
+            }
+            let base = SchemaManager::generated_column_name(property);
+            let mut name = base.clone();
+            let mut at = 1;
+            while held.is_some_and(|held| held.contains_key(&name))
+                || added.iter().any(|(other, _)| *other == name)
+            {
+                at += 1;
+                name = format!("{base}_{at}");
+            }
+            added.push((name.clone(), std::mem::replace(property, name)));
+        }
+        // Before a column is added for an index that is then refused.
+        if let Some(clash) = schema.scalar_index_name_clash(config) {
+            return Err(anyhow!("Cannot create index '{}': {clash}", config.name));
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let (storage, label) = (&self.storage, label.as_str());
+        sm.transact(
+            |draft| {
+                for (name, expression) in &added {
+                    // The type every expression index has.
+                    draft.add_generated_property(
+                        label,
+                        name,
+                        DataType::String,
+                        expression.clone(),
+                    )?;
+                }
+                Ok(())
+            },
+            |changes| async move {
+                let columns: Vec<(String, DataType)> = changes
+                    .added_properties
+                    .into_iter()
+                    .map(|(_, name, data_type)| (name, data_type))
+                    .collect();
+                storage.widen_for_declared_properties(label, &columns).await
+            },
+        )
+        .await
     }
 
     pub(crate) async fn execute_create_edge_type(&self, clause: CreateEdgeType) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().edge_types.contains_key(&clause.name) {
+        if clause.if_not_exists && sm.schema().resolve_edge_type(&clause.name).is_some() {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
@@ -1132,125 +1251,249 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let declaration_lock = if sm.schema().edge_types.contains_key(&clause.name) {
+        let mut declaration_lock = if sm.schema().resolve_edge_type(&clause.name).is_some() {
             None
         } else {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
                 .await?
         };
-        sm.add_edge_type_with_desc(
-            &clause.name,
-            clause.src_labels,
-            clause.dst_labels,
-            clause.description,
-        )?;
-        for ((prop, dt), default) in clause.properties.into_iter().zip(types).zip(defaults) {
-            sm.add_property_with_desc(
-                &clause.name,
-                &prop.name,
-                dt,
-                prop.nullable,
-                prop.description,
-            )?;
-            if default.is_some() {
-                sm.set_property_default(&clause.name, &prop.name, default)?;
-            }
+        // Relationships already written under the type cannot satisfy a NOT
+        // NULL property, so it is stored nullable and enforced on later
+        // writes, as for a label.
+        let l0 = self
+            .writer
+            .as_ref()
+            .map(|w| w.committed_l0_context())
+            .unwrap_or_default();
+        let mut nullability = Vec::with_capacity(clause.properties.len());
+        for prop in &clause.properties {
+            nullability.push(
+                self.storage
+                    .new_property_nullability(&clause.name, &prop.name, prop.nullable, &l0)
+                    .await?,
+            );
         }
+        // Collected, not a lazy iterator: an iterator adapter's closure moved
+        // into the `transact` future makes its type depend on a closure over
+        // borrowed lifetimes, which fails the higher-ranked `Send` check where
+        // the future is spawned ("FnOnce is not general enough").
+        let widened: Vec<(&str, &str)> = declared
+            .iter()
+            .map(|(name, _)| (clause.name.as_str(), name.as_str()))
+            .collect();
+        let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+            draft.add_edge_type_with_desc(
+                &clause.name,
+                clause.src_labels.clone(),
+                clause.dst_labels.clone(),
+                clause.description.clone(),
+            )?;
+            for (((prop, dt), default_value), relaxed) in clause
+                .properties
+                .iter()
+                .zip(&types)
+                .zip(&defaults)
+                .zip(&nullability)
+            {
+                // Every field is named (`consumed-inputs` rule); `data_type`
+                // and `default` were consumed above into `types` / `defaults`.
+                let uni_cypher::ast::PropertyDefinition {
+                    name: prop_name,
+                    data_type: _,
+                    nullable,
+                    unique,
+                    default: _,
+                    description,
+                } = prop;
+                // Nullable as declared, or stored nullable over existing
+                // relationships and enforced on every later write.
+                draft.add_property_with_desc(
+                    &clause.name,
+                    prop_name,
+                    dt.clone(),
+                    *nullable || *relaxed,
+                    description.clone(),
+                )?;
+                draft.set_required_for_writes(&clause.name, prop_name, !*nullable && *relaxed)?;
+                if default_value.is_some() {
+                    draft.set_property_default(&clause.name, prop_name, default_value.clone())?;
+                }
+                if *unique {
+                    add_unique_property_constraint(
+                        draft,
+                        ConstraintTarget::EdgeType(clause.name.clone()),
+                        prop_name,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        // A `UNIQUE` property is checked against the relationships the type
+        // already holds (written schemaless) before anything is recorded.
+        let base = sm.schema();
+        let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+        self.prepare_constraint_declaration(&mut declaration_lock, &added)
+            .await?;
+        sm.transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
+        .await?;
         drop(declaration_lock);
-        sm.save().await?;
         Ok(())
     }
 
     /// Executes an ALTER action on a schema entity.
     ///
     /// This is a shared helper for both `execute_alter_label` and
-    /// `execute_alter_edge_type` since they have identical logic.
+    /// `execute_alter_edge_type` since they have identical logic. `kind` says
+    /// which: properties belong to the name, which a label and an edge type
+    /// may share, but a description and a constraint belong to one of them.
     pub(crate) async fn execute_alter_entity(
-        storage: &uni_store::storage::manager::StorageManager,
+        &self,
+        held: &mut Option<uni_store::runtime::DeclarationLock>,
         l0: &uni_store::runtime::l0_visibility::L0Context,
+        kind: DeclaredEntity,
         entity_name: &str,
         action: AlterAction,
         default: Option<Value>,
     ) -> Result<()> {
+        let storage = &*self.storage;
         let sm = storage.schema_manager_arc();
         let sm = &sm;
+        // The other kind where the name is declared only as that.
+        let kind = {
+            let schema = sm.schema();
+            let is_label = schema.resolve_label(entity_name).is_some();
+            let is_type = schema.resolve_edge_type(entity_name).is_some();
+            match (is_label, is_type) {
+                (true, false) => DeclaredEntity::Label,
+                (false, true) => DeclaredEntity::EdgeType,
+                _ => kind,
+            }
+        };
         match action {
             AlterAction::AddProperty(prop) => {
                 let dt = Self::parse_data_type(&prop.data_type)?;
                 // A NOT NULL property cannot be satisfied by rows that already
-                // exist -- they have no value for it. Record it as nullable and
-                // say so, rather than asserting a constraint the stored data
-                // violates. NOT NULL is enforced forward, at write time, either
-                // way. Mirrors `SchemaBuilder::apply`.
-                let rows = storage.existing_row_count(entity_name, l0).await?;
-                let effective_nullable = if prop.nullable || rows == 0 {
-                    prop.nullable
-                } else {
-                    tracing::warn!(
-                        entity = %entity_name,
-                        property = %prop.name,
-                        rows,
-                        "ALTER ... ADD PROPERTY declares NOT NULL on a populated entity; \
-                         recording it as nullable because existing rows have no value"
-                    );
-                    true
-                };
+                // exist -- they have no value for it. Stored nullable and
+                // enforced on every later write, by the rule every
+                // declaration surface shares.
+                let effective_nullable = storage
+                    .new_property_nullability(entity_name, &prop.name, prop.nullable, l0)
+                    .await?;
                 // Storage before catalog -- before the live catalog, not just
-                // before `sm.save()` below: a Lance column the catalog does not
-                // know about is invisible, while a catalog column Lance lacks is
-                // a hard read failure -- including through a fork branch, which
+                // before its save: a Lance column the catalog does not know
+                // about is invisible, while a catalog column Lance lacks is a
+                // hard read failure -- including through a fork branch, which
                 // carries its own schema copy and is widened here too (issue
-                // #249). Any commit saves a dirty catalog, so declaring first
-                // let one persist the property ahead of its column. A property
-                // already declared is refused by `add_property_with_desc`, and
-                // is not widened to a type it does not have.
-                let declared = sm
-                    .schema()
-                    .properties
-                    .get(entity_name)
-                    .is_some_and(|props| props.contains_key(&prop.name));
-                if !declared {
+                // #249). `transact` widens from the draft's additions before
+                // anything is published. A property already declared is
+                // refused by `add_property_with_desc` on the draft, so it is
+                // not widened to a type it does not have.
+                let target = match kind {
+                    DeclaredEntity::Label => ConstraintTarget::Label(entity_name.to_string()),
+                    DeclaredEntity::EdgeType => ConstraintTarget::EdgeType(entity_name.to_string()),
+                };
+                let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+                    draft.add_property_with_desc(
+                        entity_name,
+                        &prop.name,
+                        dt.clone(),
+                        effective_nullable,
+                        prop.description.clone(),
+                    )?;
+                    draft.set_required_for_writes(
+                        entity_name,
+                        &prop.name,
+                        !prop.nullable && effective_nullable,
+                    )?;
+                    // New writes only: rows already stored are not backfilled.
+                    if default.is_some() {
+                        draft.set_property_default(entity_name, &prop.name, default.clone())?;
+                    }
+                    if prop.unique {
+                        add_unique_property_constraint(draft, target.clone(), &prop.name)?;
+                    }
+                    Ok(())
+                };
+                // The values the entity already holds for the property (written
+                // schemaless) must satisfy a `UNIQUE` before it is recorded.
+                let base = sm.schema();
+                let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+                self.prepare_constraint_declaration(held, &added).await?;
+                sm.transact(&mut build, |changes| async move {
+                    let added: Vec<(String, DataType)> = changes
+                        .added_properties
+                        .into_iter()
+                        .filter(|(entity, _, _)| entity == entity_name)
+                        .map(|(_, name, dt)| (name, dt))
+                        .collect();
                     storage
-                        .widen_for_declared_properties(
-                            entity_name,
-                            &[(prop.name.clone(), dt.clone())],
-                        )
-                        .await?;
-                }
-                sm.add_property_with_desc(
-                    entity_name,
-                    &prop.name,
-                    dt,
-                    effective_nullable,
-                    prop.description,
-                )?;
-                // New writes only: rows already stored are not backfilled.
-                if default.is_some() {
-                    sm.set_property_default(entity_name, &prop.name, default)?;
-                }
+                        .widen_for_declared_properties(entity_name, &added)
+                        .await
+                })
+                .await?;
             }
-            AlterAction::DropProperty(prop_name) => {
-                sm.drop_property(entity_name, &prop_name)?;
+            AlterAction::DropProperty(property) => {
+                self.change_property(entity_name, property, None).await?;
             }
             AlterAction::RenameProperty { old_name, new_name } => {
-                sm.rename_property(entity_name, &old_name, &new_name)?;
+                self.change_property(entity_name, old_name, Some(new_name))
+                    .await?;
             }
             AlterAction::SetDescription(desc) => {
-                if sm.schema().labels.contains_key(entity_name) {
-                    sm.set_label_description(entity_name, desc)?;
-                } else {
-                    sm.set_edge_type_description(entity_name, desc)?;
-                }
+                sm.transact(
+                    |draft| match kind {
+                        DeclaredEntity::Label => {
+                            draft.set_label_description(entity_name, desc.clone())
+                        }
+                        DeclaredEntity::EdgeType => {
+                            draft.set_edge_type_description(entity_name, desc.clone())
+                        }
+                    },
+                    no_widening,
+                )
+                .await?;
             }
             AlterAction::SetPropertyDescription {
                 property,
                 description,
             } => {
-                sm.set_property_description(entity_name, &property, description)?;
+                sm.transact(
+                    |draft| {
+                        draft.set_property_description(entity_name, &property, description.clone())
+                    },
+                    no_widening,
+                )
+                .await?;
             }
         }
-        sm.save().await?;
         Ok(())
+    }
+
+    /// Renames or drops a declared property, in the stored rows as in the
+    /// catalog; see [`uni_store::Writer::change_property`].
+    async fn change_property(
+        &self,
+        entity: &str,
+        property: String,
+        renamed_to: Option<String>,
+    ) -> Result<()> {
+        let change = PropertyChange {
+            entity: entity.to_string(),
+            property,
+            renamed_to,
+        };
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
+        let running = uni_store::runtime::RunningStatement {
+            seen: self.state_seen.clone(),
+            transaction: self.transaction_l0_override.clone(),
+            view: self.read_snapshot.clone(),
+        };
+        writer.change_property(change, running).await
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush
@@ -1291,42 +1534,54 @@ impl Executor {
     }
 
     pub(crate) async fn execute_alter_label(&self, clause: AlterLabel) -> Result<()> {
-        let _held = self
+        let mut held = self
             .lock_for_add_property(&clause.name, &clause.action)
             .await?;
         let default = self
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        Self::execute_alter_entity(&self.storage, &l0, &clause.name, clause.action, default).await
+        let kind = DeclaredEntity::Label;
+        self.execute_alter_entity(&mut held, &l0, kind, &clause.name, clause.action, default)
+            .await
     }
 
     pub(crate) async fn execute_alter_edge_type(&self, clause: AlterEdgeType) -> Result<()> {
-        let _held = self
+        let mut held = self
             .lock_for_add_property(&clause.name, &clause.action)
             .await?;
         let default = self
             .alter_property_default(&clause.name, &clause.action)
             .await?;
         let l0 = self.visible_l0().await;
-        Self::execute_alter_entity(&self.storage, &l0, &clause.name, clause.action, default).await
+        let kind = DeclaredEntity::EdgeType;
+        self.execute_alter_entity(&mut held, &l0, kind, &clause.name, clause.action, default)
+            .await
     }
 
     pub(crate) async fn execute_drop_label(&self, clause: DropLabel) -> Result<()> {
         self.refuse_drop_while_populated(&clause.name, DeclaredEntity::Label)
             .await?;
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_label(&clause.name, clause.if_exists)?;
-        sm.save().await?;
+        self.storage
+            .schema_manager()
+            .transact(
+                |draft| draft.drop_label(&clause.name, clause.if_exists),
+                no_widening,
+            )
+            .await?;
         Ok(())
     }
 
     pub(crate) async fn execute_drop_edge_type(&self, clause: DropEdgeType) -> Result<()> {
         self.refuse_drop_while_populated(&clause.name, DeclaredEntity::EdgeType)
             .await?;
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_edge_type(&clause.name, clause.if_exists)?;
-        sm.save().await?;
+        self.storage
+            .schema_manager()
+            .transact(
+                |draft| draft.drop_edge_type(&clause.name, clause.if_exists),
+                no_widening,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1345,13 +1600,13 @@ impl Executor {
     ) -> Result<()> {
         let schema = self.storage.schema_manager().schema();
         let declared = match kind {
-            DeclaredEntity::Label => schema.labels.get(name).is_some_and(|m| {
+            DeclaredEntity::Label => schema.resolve_label(name).is_some_and(|m| {
                 matches!(
                     m.state,
                     uni_common::core::schema::SchemaElementState::Active
                 )
             }),
-            DeclaredEntity::EdgeType => schema.edge_types.get(name).is_some_and(|m| {
+            DeclaredEntity::EdgeType => schema.resolve_edge_type(name).is_some_and(|m| {
                 matches!(
                     m.state,
                     uni_common::core::schema::SchemaElementState::Active
@@ -1366,12 +1621,12 @@ impl Executor {
             DeclaredEntity::Label => format!("MATCH (n:{quoted}) RETURN count(n) AS c"),
             DeclaredEntity::EdgeType => format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS c"),
         };
-        let planner = crate::query::planner::QueryPlanner::new(schema);
+        let planner = self.planner_env.with_schema(schema).planner();
         let plan = planner.plan(uni_cypher::parse(&cypher)?)?;
         let prop_manager =
             PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
         let batches = self
-            .execute_datafusion(plan, &prop_manager, &HashMap::new())
+            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
             .await?;
         let count = self
             .record_batches_to_rows(batches)?
@@ -1405,58 +1660,326 @@ impl Executor {
     }
 
     pub(crate) async fn execute_create_constraint(&self, clause: CreateConstraint) -> Result<()> {
+        // Every field is named, so a new clause field fails to compile until
+        // it is consumed here (`consumed-inputs` rule).
+        let CreateConstraint {
+            name,
+            constraint_type,
+            label,
+            properties,
+            expression,
+            on_relationship,
+            if_not_exists,
+        } = clause;
         let sm = self.storage.schema_manager_arc();
         // A relationship pattern (`ON ()-[r:TYPE]-()`) targets an edge type; a
         // node pattern targets a label.
-        let target = if clause.on_relationship {
-            ConstraintTarget::EdgeType(clause.label)
+        let target = if on_relationship {
+            ConstraintTarget::EdgeType(label)
         } else {
-            ConstraintTarget::Label(clause.label)
+            ConstraintTarget::Label(label)
         };
-        let c_type = match clause.constraint_type {
-            AstConstraintType::Unique => ConstraintType::Unique {
-                properties: clause.properties,
-            },
+        let c_type = match constraint_type {
+            AstConstraintType::Unique => ConstraintType::Unique { properties },
             // NodeKey keeps its own variant so the write path can enforce the
             // NOT-NULL half of node-key semantics, not just uniqueness.
-            AstConstraintType::NodeKey => ConstraintType::NodeKey {
-                properties: clause.properties,
-            },
+            AstConstraintType::NodeKey => ConstraintType::NodeKey { properties },
             AstConstraintType::Exists => {
-                let property = clause
-                    .properties
+                let property = properties
                     .into_iter()
                     .next()
                     .ok_or_else(|| anyhow!("EXISTS constraint requires a property"))?;
                 ConstraintType::Exists { property }
             }
             AstConstraintType::Check => {
-                let expression = clause
-                    .expression
-                    .ok_or_else(|| anyhow!("CHECK constraint requires an expression"))?;
+                let expression =
+                    expression.ok_or_else(|| anyhow!("CHECK constraint requires an expression"))?;
+                // The constraint is kept as the text its evaluator reads. That
+                // text tells no name from a literal, so a second name, which
+                // the evaluator refuses, is quoted: `` n.a = `5` `` is not 5.
+                let names = expression.free_variables().names;
                 ConstraintType::Check {
-                    expression: expression.to_string_repr(),
+                    expression: if names.len() > 1 {
+                        expression.identity()
+                    } else {
+                        expression.to_string_repr()
+                    },
                 }
             }
         };
-
-        let constraint = Constraint {
-            name: clause.name.unwrap_or_else(|| "auto_constraint".to_string()),
-            constraint_type: c_type,
-            target,
-            enabled: true,
+        self.refuse_constraint_ddl_on_fork()?;
+        // First: a plugin's label is not declared either, and the advice to
+        // declare it would be refused when followed.
+        self.refuse_claimed_target([&target])?;
+        let decision =
+            sm.schema()
+                .name_new_constraint(name.as_deref(), target, c_type, if_not_exists)?;
+        let ConstraintDeclaration::Add(constraint) = decision else {
+            return Ok(());
         };
-
-        sm.add_constraint(constraint)?;
-        sm.save().await?;
+        let mut held = None;
+        self.prepare_constraint_declaration(&mut held, std::slice::from_ref(&constraint))
+            .await?;
+        sm.transact(
+            |draft| draft.add_constraint(constraint.clone()),
+            no_widening,
+        )
+        .await?;
+        // Commits from here are held to the constraint.
+        drop(held);
         Ok(())
     }
 
     pub(crate) async fn execute_drop_constraint(&self, clause: DropConstraint) -> Result<()> {
-        let sm = self.storage.schema_manager_arc();
-        sm.drop_constraint(&clause.name, false)?;
-        sm.save().await?;
+        // Every field is named (`consumed-inputs` rule).
+        let DropConstraint { name, if_exists } = clause;
+        self.refuse_constraint_ddl_on_fork()?;
+        self.storage
+            .schema_manager()
+            .transact(|draft| draft.drop_constraint(&name, if_exists), no_widening)
+            .await?;
         Ok(())
+    }
+
+    /// Refuses constraint DDL on a forked session.
+    ///
+    /// A forked session's catalog is a merged view of primary's that is never
+    /// saved (`SchemaManager::transact` refuses it); refusing here names the
+    /// alternative before any lock is taken or any data is flushed.
+    ///
+    /// # Errors
+    /// On a forked session.
+    pub(crate) fn refuse_constraint_ddl_on_fork(&self) -> Result<()> {
+        if self.storage.fork_scope().is_some() {
+            return Err(UniError::Schema {
+                message: "constraint DDL is not supported on a forked session; declare the \
+                          constraint on primary: a fork opened after that is held to it, and \
+                          promoting a fork's rows to primary enforces it"
+                    .to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The storage half of declaring `constraints`, before the catalog change:
+    /// take the writer's declaration lock into `held` (unless the caller holds
+    /// it already), flush the committed rows of every target, and refuse when
+    /// an existing row violates a constraint.
+    ///
+    /// The lock keeps commits out from the check to the catalog change; a
+    /// transaction already open when the constraint lands is held to it at its
+    /// commit (`Writer::revalidate_constraints`). The flush puts every
+    /// committed row where the uniqueness probe that enforces the constraint
+    /// from then on reads it: rows buffered before the declaration carry no
+    /// key for it in the in-memory index. Every surface that declares a
+    /// constraint goes through here (Cypher DDL, `uni.schema.*`, the schema
+    /// builder, `Uni::load_schema`), so none records a constraint its data
+    /// already breaks.
+    ///
+    /// # Errors
+    /// `UniError::Constraint` naming the constraint and a violating row;
+    /// lock, flush and scan failures.
+    pub async fn prepare_constraint_declaration(
+        &self,
+        held: &mut Option<uni_store::runtime::DeclarationLock>,
+        constraints: &[Constraint],
+    ) -> Result<()> {
+        if constraints.is_empty() {
+            return Ok(());
+        }
+        self.refuse_constraint_ddl_on_fork()?;
+        // Before the rows are read: a plugin's would be, not the graph's.
+        self.refuse_claimed_target(constraints.iter().map(|c| &c.target))?;
+        if let Some(writer) = self.writer.as_ref() {
+            if held.is_none() {
+                *held = Some(writer.declaration_lock().await?);
+            }
+            if let Some(lock) = held.as_ref() {
+                let targets: Vec<&str> = constraints.iter().map(|c| c.target.name()).collect();
+                writer.flush_before_declaration(lock, &targets).await?;
+            }
+        }
+        for constraint in constraints {
+            self.check_constraint_holds(constraint).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a constraint on a label or an edge type that a plugin serves.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`uni_common::core::name_claims::refuse_claimed`].
+    fn refuse_claimed_target<'t>(
+        &self,
+        targets: impl IntoIterator<Item = &'t ConstraintTarget>,
+    ) -> Result<()> {
+        let names = targets.into_iter().filter_map(|target| match target {
+            ConstraintTarget::Label(name) => Some((NameKind::Label, name.as_str())),
+            ConstraintTarget::EdgeType(name) => Some((NameKind::EdgeType, name.as_str())),
+            // Refused later as a kind this version cannot check.
+            _ => None,
+        });
+        self.storage
+            .schema_manager()
+            .refuse_claimed(names, "declare")?;
+        Ok(())
+    }
+
+    /// Refuses `constraint` when a row of its target already violates it.
+    ///
+    /// Reads what this statement can see (flushed rows and the unflushed
+    /// buffers) through Cypher, and judges each row with the write path's own
+    /// functions (`uni_store::runtime::constraints`): what may be written beside
+    /// a row and what may be declared over it never differ.
+    ///
+    /// # Errors
+    /// `UniError::Constraint` naming the constraint, a violating row and what
+    /// to do.
+    async fn check_constraint_holds(&self, constraint: &Constraint) -> Result<()> {
+        use uni_store::runtime::constraints::{Owner, check_presence, key_of};
+        let Some(owner) = Owner::of(&constraint.target) else {
+            return Err(anyhow!(
+                "constraint '{}' has a target kind this version cannot check",
+                constraint.name
+            ));
+        };
+        let (kind, target) = (owner.kind(), owner.name());
+        let quoted = super::copy::quote_identifier(target);
+        let (pattern, noun, nouns) = match owner {
+            Owner::Label(_) => (format!("MATCH (n:{quoted})"), "vertex", "vertices"),
+            Owner::EdgeType(_) => (format!("MATCH ()-[n:{quoted}]->()"), "edge", "edges"),
+        };
+        let refuse = |reason: String| -> anyhow::Error {
+            UniError::Constraint {
+                message: format!(
+                    "cannot create constraint '{}' on {kind} '{target}': {reason}",
+                    constraint.name
+                ),
+            }
+            .into()
+        };
+        // A refusal by a row shows its values.
+        let refuse_row = |reason: String| {
+            refuse(match owner.hidden() {
+                Some(_) => "a row that is not shown violates it".to_owned(),
+                None => reason,
+            })
+        };
+        let rule = &constraint.constraint_type;
+        let names: Vec<String> = match rule {
+            ConstraintType::Unique { properties } | ConstraintType::NodeKey { properties } => {
+                properties.clone()
+            }
+            ConstraintType::Exists { property } => vec![property.clone()],
+            ConstraintType::Check { expression } => {
+                vec![
+                    uni_common::core::check_constraint::supported_property(expression)
+                        .map_err(refuse)?,
+                ]
+            }
+            _ => {
+                return Err(refuse(
+                    "its kind cannot be checked by this version".to_string(),
+                ));
+            }
+        };
+        let columns = names
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!(", n.{} AS k{i}", super::copy::quote_identifier(p)))
+            .collect::<String>();
+        let batches = self
+            .scan_batches(&format!("{pattern} RETURN id(n) AS id{columns}"))
+            .await?;
+        // Each batch becomes rows only while it is looked at.
+        let rows_of =
+            |batch: &arrow_array::RecordBatch| -> Result<Vec<(u64, uni_common::Properties)>> {
+                Ok(self
+                    .record_batches_to_rows(vec![batch.clone()])?
+                    .into_iter()
+                    .map(|mut row| {
+                        let id = row.get("id").and_then(Value::as_i64).unwrap_or_default() as u64;
+                        let props = names
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| Some((p.clone(), row.remove(&format!("k{i}"))?)))
+                            .collect();
+                        (id, props)
+                    })
+                    .collect())
+            };
+        let shown = |props: &uni_common::Properties| {
+            names
+                .iter()
+                .map(|p| format!("{p} = {}", props.get(p).unwrap_or(&Value::Null)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let schema = self.storage.schema_manager().schema();
+        let hasher = std::hash::RandomState::new();
+        let hash = |key: &[u8]| std::hash::BuildHasher::hash_one(&hasher, key);
+        // `(hash of the key, id)` of every row that has one.
+        let mut keys: Vec<(u64, u64)> = Vec::new();
+        for batch in &batches {
+            for (id, props) in rows_of(batch)? {
+                if let Err(e) = check_presence(&constraint.name, rule, owner, &props) {
+                    return Err(refuse_row(format!(
+                        "{noun} {id} has {}, which it refuses ({e}); fix or delete that {noun} \
+                         first",
+                        shown(&props)
+                    )));
+                }
+                if rule.unique_properties().is_some()
+                    && let Some(key) = key_of(&schema, owner, &names, &props)
+                {
+                    keys.push((hash(&key), id));
+                }
+            }
+        }
+        // Equal hashes are only suspicion; the keys themselves decide.
+        keys.sort_unstable();
+        let suspects: HashSet<u64> = keys
+            .windows(2)
+            .filter(|w| w[0].0 == w[1].0)
+            .flat_map(|w| [w[0].1, w[1].1])
+            .collect();
+        if suspects.is_empty() {
+            return Ok(());
+        }
+        let mut holders: HashMap<Vec<u8>, u64> = HashMap::new();
+        for batch in &batches {
+            for (id, props) in rows_of(batch)? {
+                if !suspects.contains(&id) {
+                    continue;
+                }
+                let Some(key) = key_of(&schema, owner, &names, &props) else {
+                    continue;
+                };
+                if let Some(other) = holders.insert(key, id)
+                    && other != id
+                {
+                    return Err(refuse_row(format!(
+                        "{nouns} {other} and {id} both have {}; remove the duplicates first",
+                        shown(&props)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a read-only Cypher statement this executor issues on its own
+    /// behalf and returns its batches.
+    async fn scan_batches(&self, cypher: &str) -> Result<Vec<arrow_array::RecordBatch>> {
+        let schema = self.storage.schema_manager().schema();
+        let planner = self.planner_env.with_schema(schema).planner();
+        let plan = planner.plan(uni_cypher::parse(cypher)?)?;
+        let prop_manager =
+            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
+        self.execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
+            .await
     }
 
     /// Detects the single-node, single-label MERGE shape the fast path serves.
@@ -1494,19 +2017,8 @@ impl Executor {
         if entries.is_empty() {
             return None;
         }
-        // Resolve the label to its schema-canonical case so the fast path agrees
-        // with the general MERGE path (which matches labels case-insensitively).
-        // Without this, `MERGE (:person …)` after a `:Person` row was flushed
-        // scans/keys a different label than the canonical one and creates a
-        // duplicate (review #3a). Falls back to the as-written label when the
-        // schema does not know it (schemaless).
-        let canonical = self
-            .storage
-            .schema_manager()
-            .schema()
-            .canonical_label_name(&labels[0])
-            .unwrap_or_else(|| labels[0].clone());
-        Some((n, canonical))
+        let label = labels[0].clone();
+        Some((n, label))
     }
 
     /// RC3: detect the bound-endpoints, anonymous-edge relationship MERGE shape
@@ -1654,11 +2166,12 @@ impl Executor {
             self.storage
                 .schema_manager()
                 .schema()
-                .edge_type_id_by_name_case_insensitive(type_name)?
+                .edge_type_id_by_name(type_name)?
         } else {
             self.storage
                 .schema_manager()
-                .get_or_assign_edge_type_id(type_name)
+                .edge_type_id_for_write(type_name)
+                .ok()?
         };
         // The direction to walk FROM the bound endpoint TOWARDS the keyed one,
         // so both spellings of the same link probe correctly.
@@ -1685,14 +2198,7 @@ impl Executor {
             }
         };
 
-        // Canonical, or the scan reads a different table than the create writes.
-        let keyed_names = keyed.labels.names();
-        let keyed_label = self
-            .storage
-            .schema_manager()
-            .schema()
-            .canonical_label_name(&keyed_names[0])
-            .unwrap_or_else(|| keyed_names[0].clone());
+        let keyed_label = keyed.labels.names()[0].clone();
 
         Some(MergeRelKeyedShape {
             bound_var: plain.variable.clone().unwrap_or_default(),
@@ -1767,11 +2273,12 @@ impl Executor {
             self.storage
                 .schema_manager()
                 .schema()
-                .edge_type_id_by_name_case_insensitive(type_name)?
+                .edge_type_id_by_name(type_name)?
         } else {
             self.storage
                 .schema_manager()
-                .get_or_assign_edge_type_id(type_name)
+                .edge_type_id_for_write(type_name)
+                .ok()?
         };
         let dir = match r.direction {
             uni_cypher::ast::Direction::Outgoing => {
@@ -1793,22 +2300,25 @@ impl Executor {
     /// On a declared label that scan filters the per-label table by the key
     /// columns, and an undeclared key has none: it lives in `overflow_json`,
     /// so the scan failed with `No field named …` once the label had been
-    /// flushed. Such a pattern takes the general path, which reads the
-    /// overflow properties. A schemaless label is always eligible: its lookup
+    /// flushed. A `CypherValue` key's column holds tagged values, which no
+    /// literal compares with: the scan failed with "could not convert to
+    /// literal of type 'LargeBinary'". Either pattern takes the general path,
+    /// which decodes the properties. A schemaless label is always eligible: its lookup
     /// decodes each row's full property map.
     fn merge_keys_are_stored_columns(&self, node: &NodePattern, label: &str) -> bool {
         let schema = self.storage.schema_manager().schema();
-        if schema.get_label_case_insensitive(label).is_none() {
+        if schema.resolve_label(label).is_none() {
             return true;
         }
-        let declared = schema
-            .properties
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(label))
-            .map(|(_, props)| props);
+        let declared = schema.properties.get(label);
         match &node.properties {
             Some(Expr::Map(entries)) => entries.iter().all(|(k, _)| {
-                k == "ext_id" || declared.is_some_and(|props| props.contains_key(k.as_str()))
+                k == "ext_id"
+                    || declared
+                        .and_then(|props| props.get(k.as_str()))
+                        .is_some_and(|meta| {
+                            meta.r#type != uni_common::core::schema::DataType::CypherValue
+                        })
             }),
             _ => true,
         }
@@ -1837,8 +2347,8 @@ impl Executor {
         !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
 
-    /// Build ONE scan filter matching every key tuple in `keys` (all tuples
-    /// sorted by `key_names` order, values canonicalized).
+    /// Build ONE scan filter matching every key tuple in `keys` (each tuple
+    /// in `key_names` order).
     ///
     /// Single-column keys render as one `k IN (…)` list, composite keys as an
     /// OR of per-tuple conjunctions. Both are wrapped with the same
@@ -1855,60 +2365,62 @@ impl Executor {
     /// time, and splitting changes nothing: `(k IN ('a')) OR (k IN (1))` fails
     /// exactly like `k IN ('a', 1)`. Such a batch errors either way, and a
     /// write-time type guard makes it unreachable for a schema'd label.
-    fn merge_batch_filter(key_names: &[String], keys: &[&MergeKey]) -> Option<FilterExpr> {
+    fn merge_batch_filter(key_names: &[String], keys: &[&[Scalar]]) -> Option<FilterExpr> {
         if keys.is_empty() || key_names.iter().any(|k| !Self::is_safe_key_ident(k)) {
             return None;
         }
         let disjunction = if let [key] = key_names {
             let values = keys
                 .iter()
-                .map(|tuple| Scalar::from_value(&tuple.first()?.1))
+                .map(|tuple| tuple.first().cloned())
                 .collect::<Option<Vec<_>>>()?;
             FilterExpr::one_of(key.as_str(), values)
         } else {
-            FilterExpr::any_of(
-                keys.iter()
-                    .map(|tuple| {
-                        Some(FilterExpr::all(
-                            tuple
-                                .iter()
-                                .map(|(k, v)| {
-                                    Some(FilterExpr::equals(k.as_str(), Scalar::from_value(v)?))
-                                })
-                                .collect::<Option<Vec<_>>>()?,
-                        ))
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            )
+            FilterExpr::any_of(keys.iter().map(|tuple| {
+                FilterExpr::all(
+                    key_names
+                        .iter()
+                        .zip(tuple.iter())
+                        .map(|(k, v)| FilterExpr::equals(k.as_str(), v.clone())),
+                )
+            }))
         };
         Some(FilterExpr::all([disjunction, FilterExpr::not_deleted()]))
     }
 
-    /// Canonicalize a numeric MERGE-key value for *matching only*.
+    /// The key of a MERGE pattern's `values`, in the order of its sorted names:
+    /// the bytes two tuples share exactly when `=` holds for every pair, so `1`
+    /// matches a node stored with `1.0`.
     ///
-    /// A finite `Float` with an integral value (e.g. `1.0`) is mapped to the
-    /// equivalent `Int`, so an `Int(1)` key matches a node stored with
-    /// `Float(1.0)` and vice versa — the coercion the general (DataFusion) MERGE
-    /// path already applies (review #3a). Non-numeric and non-integral values are
-    /// returned unchanged. Used only to build match keys / comparisons, never the
-    /// value written to a created node.
-    fn canonical_key_value(v: &Value) -> Value {
-        canonical_numeric_key(v)
+    /// `None` when a value equals nothing (null, NaN). The key only finds a
+    /// node; a created one gets the values as they were given.
+    fn merge_key<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<MergeKey> {
+        let mut key = MergeKey::new();
+        values
+            .into_iter()
+            .all(|value| push_key(value, &mut key))
+            .then_some(key)
     }
 
-    /// Canonical sorted `(name, value)` key tuple for a MERGE row's key map.
+    /// The literals the persisted scan filters a key tuple by; `None` when one
+    /// has no literal.
     ///
-    /// Numeric values are canonicalized ([`Self::canonical_key_value`]) so the
-    /// tuple compares equal regardless of `Int`/`Float` spelling. This tuple is
-    /// used purely as a match key (intra-batch dedup, L0 overlay lookup); the
-    /// created node's properties come from the original, un-canonicalized map.
-    fn merge_key_tuple(key_props: &HashMap<String, Value>) -> MergeKey {
-        let mut tuple: MergeKey = key_props
+    /// An integral float is written as an integer, which storage compares with
+    /// a column of either type. The filter only nominates rows:
+    /// [`Self::merge_key`] of what they hold decides.
+    fn merge_key_scalars(
+        key_names: &[String],
+        key_props: &HashMap<String, Value>,
+    ) -> Option<Vec<Scalar>> {
+        key_names
             .iter()
-            .map(|(k, v)| (k.clone(), Self::canonical_key_value(v)))
-            .collect();
-        tuple.sort_by(|a, b| a.0.cmp(&b.0));
-        tuple
+            .map(|name| match key_props.get(name)? {
+                Value::Float(f) => uni_common::f64_to_exact_i64(*f)
+                    .map(Scalar::Int)
+                    .or_else(|| Scalar::from_value(&Value::Float(*f))),
+                other => Scalar::from_value(other),
+            })
+            .collect()
     }
 
     /// Snapshot all live L0 vertices of `label`, grouped by their MERGE key.
@@ -1918,8 +2430,8 @@ impl Executor {
     /// re-enumerating L0 for every row. Captures committed-not-yet-persisted
     /// rows and rows created earlier in the same transaction; rows created by
     /// later rows of this same statement are folded in incrementally by
-    /// [`Self::execute_merge_row_indexed`]. `key_names` must be sorted to match
-    /// [`Self::merge_key_tuple`].
+    /// [`Self::execute_merge_row_indexed`]. `key_names` must be sorted, as
+    /// [`Self::merge_key`] expects.
     fn merge_l0_existing(
         &self,
         label: &str,
@@ -1941,14 +2453,13 @@ impl Executor {
                 continue;
             }
             // `lookup_vertex_prop` merges across L0 layers (newest wins).
-            let tuple: MergeKey = key_names
+            let values: Vec<Value> = key_names
                 .iter()
-                .map(|k| {
-                    let v = l0_visibility::lookup_vertex_prop(vid, k, ctx).unwrap_or(Value::Null);
-                    (k.clone(), Self::canonical_key_value(&v))
-                })
+                .map(|k| l0_visibility::lookup_vertex_prop(vid, k, ctx).unwrap_or(Value::Null))
                 .collect();
-            map.entry(tuple).or_default().push(vid);
+            if let Some(key) = Self::merge_key(&values) {
+                map.entry(key).or_default().push(vid);
+            }
         }
         map
     }
@@ -1969,12 +2480,10 @@ impl Executor {
     /// picks each candidate's max-`_version` row and requires it to be live
     /// and still keyed as requested (per-label tables are MVCC-append, so a
     /// superseded version's row would otherwise stale-match a rewritten key).
-    /// Matched rows are grouped by their CANONICAL key tuple (stored values
-    /// run through [`Self::canonical_key_value`], so a stored `Float(1.0)`
-    /// lands under a requested `Int(1)` — the coercion Lance's numeric filter
-    /// equality applies). Liveness against L0 overlays (deletes, key rewrites
-    /// by earlier rows of the same statement) is NOT checked here — the
-    /// per-row consumer re-checks at row time, exactly as the old per-row
+    /// Matched rows are grouped by the [`Self::merge_key`] of what they store, so
+    /// a stored `1.0` lands under a requested `1`. Liveness against L0 overlays
+    /// (deletes, key rewrites by earlier rows of the same statement) is NOT
+    /// checked here — the per-row consumer re-checks at row time, exactly as the old per-row
     /// scan did.
     ///
     /// The second returned map carries the FULL property maps the schemaless
@@ -1990,7 +2499,7 @@ impl Executor {
         &self,
         label: &str,
         key_names: &[String],
-        keys: &HashSet<MergeKey>,
+        keys: &HashMap<MergeKey, Vec<Scalar>>,
     ) -> Result<(
         HashMap<MergeKey, Vec<Vid>>,
         HashMap<Vid, uni_common::Properties>,
@@ -2007,7 +2516,7 @@ impl Executor {
             .storage
             .schema_manager()
             .schema()
-            .get_label_case_insensitive(label)
+            .resolve_label(label)
             .is_none()
         {
             return self
@@ -2027,7 +2536,7 @@ impl Executor {
         let mut columns: Vec<&str> = vec!["_vid"];
         columns.extend(key_names.iter().map(String::as_str));
 
-        let key_list: Vec<&MergeKey> = keys.iter().collect();
+        let key_list: Vec<&[Scalar]> = keys.values().map(Vec::as_slice).collect();
         let mut candidates: Vec<Vid> = Vec::new();
         let mut seen: HashSet<Vid> = HashSet::new();
         for chunk in key_list.chunks(Self::MERGE_SCAN_CHUNK) {
@@ -2122,20 +2631,16 @@ impl Executor {
                 if del_col.value(row) {
                     continue;
                 }
-                let tuple: MergeKey = key_names
+                let values = key_cols
                     .iter()
-                    .zip(&key_cols)
-                    .map(|(k, col)| {
-                        let v = uni_store::storage::arrow_convert::arrow_to_value(
-                            col.as_ref(),
-                            row,
-                            None,
-                        )?;
-                        Ok((k.clone(), Self::canonical_key_value(&v)))
+                    .map(|col| {
+                        uni_store::storage::arrow_convert::arrow_to_value(col.as_ref(), row, None)
                     })
-                    .collect::<Result<MergeKey>>()?;
-                if keys.contains(&tuple) {
-                    out.entry(tuple).or_default().push(vid);
+                    .collect::<Result<Vec<Value>, _>>()?;
+                if let Some(key) = Self::merge_key(&values)
+                    && keys.contains_key(&key)
+                {
+                    out.entry(key).or_default().push(vid);
                 }
             }
         }
@@ -2167,7 +2672,7 @@ impl Executor {
         &self,
         label: &str,
         key_names: &[String],
-        keys: &HashSet<MergeKey>,
+        keys: &HashMap<MergeKey, Vec<Scalar>>,
     ) -> Result<(
         HashMap<MergeKey, Vec<Vid>>,
         HashMap<Vid, uni_common::Properties>,
@@ -2220,29 +2725,28 @@ impl Executor {
             if del_col.value(row) {
                 continue;
             }
-            // A row without properties matches only an all-Null key tuple.
+            // A row without properties matches no key.
             let props = match props_col {
                 Some(arr) if !arrow_array::Array::is_null(arr, row) => {
-                    match uni_common::cypher_value_codec::decode(arr.value(row))
-                        .map_err(|e| anyhow!("schemaless MERGE lookup: props decode: {e}"))?
-                    {
+                    match uni_common::cypher_value_codec::decode(arr.value(row)).map_err(|e| {
+                        crate::typed_error::anyhow_with(
+                            format!("schemaless MERGE lookup: props decode: {e}"),
+                            e,
+                        )
+                    })? {
                         Value::Map(m) => m,
                         _ => HashMap::new(),
                     }
                 }
                 _ => HashMap::new(),
             };
-            let tuple: MergeKey = key_names
+            let values = key_names
                 .iter()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        Self::canonical_key_value(props.get(k).unwrap_or(&Value::Null)),
-                    )
-                })
-                .collect();
-            if keys.contains(&tuple) {
-                out.entry(tuple).or_default().push(vid);
+                .map(|k| props.get(k).unwrap_or(&Value::Null));
+            if let Some(key) = Self::merge_key(values)
+                && keys.contains_key(&key)
+            {
+                out.entry(key).or_default().push(vid);
                 props_by_vid.insert(vid, props);
             }
         }
@@ -2258,7 +2762,7 @@ impl Executor {
     /// (normalization is a no-op without schema CRDT entries).
     fn merge_label_prefetch_safe(&self, label: &str) -> bool {
         let schema = self.storage.schema_manager().schema();
-        schema.properties.get(label).is_none_or(|props| {
+        schema.label_properties(label).is_none_or(|props| {
             !props
                 .values()
                 .any(|pm| matches!(pm.r#type, DataType::Crdt(_)))
@@ -2275,7 +2779,7 @@ impl Executor {
         key_props.iter().any(|(k, want)| {
             matches!(
                 l0_visibility::lookup_vertex_prop(vid, k, ctx),
-                Some(got) if Self::canonical_key_value(&got) != Self::canonical_key_value(want)
+                Some(got) if equals(&got, want) != Some(true)
             )
         })
     }
@@ -2309,7 +2813,11 @@ impl Executor {
     }
 
     /// The one node binding: MERGE and CREATE built the same shape twice.
-    fn bind_node(vid: Vid, labels: &[String], props: uni_common::Properties) -> Value {
+    ///
+    /// The columns the engine fills are no properties of the node, so
+    /// `CREATE (n ..) RETURN n` does not show them.
+    fn bind_node(vid: Vid, labels: &[String], mut props: uni_common::Properties) -> Value {
+        uni_common::core::schema::drop_engine_columns(&mut props);
         Value::Node(uni_common::Node {
             vid,
             labels: labels.to_vec(),
@@ -2318,18 +2826,16 @@ impl Executor {
     }
 
     /// True if an L0-only vertex has every key column set to the requested
-    /// value. A missing column matches only a requested `Null`.
+    /// value. A missing column is null, which equals nothing.
     fn l0_vid_matches_key(
         vid: Vid,
         key_props: &HashMap<String, Value>,
         ctx: Option<&QueryContext>,
     ) -> bool {
-        key_props.iter().all(
-            |(k, want)| match l0_visibility::lookup_vertex_prop(vid, k, ctx) {
-                Some(got) => Self::canonical_key_value(&got) == Self::canonical_key_value(want),
-                None => *want == Value::Null,
-            },
-        )
+        key_props.iter().all(|(k, want)| {
+            l0_visibility::lookup_vertex_prop(vid, k, ctx)
+                .is_some_and(|got| equals(&got, want) == Some(true))
+        })
     }
 
     /// Index fast-path execution for one MERGE row of the shape detected by
@@ -2372,7 +2878,7 @@ impl Executor {
         on_match: Option<&SetClause>,
         on_create: Option<&SetClause>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0_override: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         writer: &Writer,
@@ -2453,8 +2959,8 @@ impl Executor {
             // fresh vid has nothing in storage, so ON CREATE SET's lazy read
             // resolves from the L0 row the create just wrote instead of
             // issuing a per-row storage scan that finds nothing.
-            if let Some(val) = row.get(&created_var)
-                && let Ok(vid) = Self::vid_from_value(val)
+            if let Some(Value::Node(uni_common::Node { vid, .. })) = row.get(&created_var)
+                && let vid = *vid
             {
                 existing.entry(key_tuple.clone()).or_default().push(vid);
                 if let Some(p) = prefetched.as_deref_mut() {
@@ -2519,7 +3025,11 @@ impl Executor {
                     // two property reads per matched node where it used to pay
                     // one — pure waste on the commonest MERGE shape, which has
                     // no `ON MATCH SET` at all.
-                    let props = if on_match.is_some() {
+                    // Gated on the action having items, not merely being
+                    // present: a caller holding `Some` with no items (the
+                    // planner emitted that for every MERGE until #367) has
+                    // nothing to consume the read.
+                    let props = if on_match.is_some_and(|set| !set.items.is_empty()) {
                         read_vertex_props_with_prefetch(
                             vid,
                             prefetched.as_deref().unwrap_or(&empty_prefetch),
@@ -2580,7 +3090,7 @@ impl Executor {
         on_match: Option<&SetClause>,
         on_create: Option<&SetClause>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0_override: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<Vec<HashMap<String, Value>>> {
@@ -2614,13 +3124,15 @@ impl Executor {
         // Build the per-batch L0 snapshot once (issue #69 Phase C): the per-row
         // fast path then resolves L0/intra-batch matches with an O(1) lookup
         // instead of re-walking L0 for every row. `key_names` is the sorted
-        // static key set, matching `merge_key_tuple`.
+        // static key set, matching `merge_key`.
         let mut fast_existing: HashMap<MergeKey, Vec<Vid>> = HashMap::new();
         // Per-row pre-evaluated fast-path keys (None = that row falls back to
         // the general path), and the per-statement persisted prefetch over the
         // deduped key tuples — ONE chunked scan instead of one scan per row.
         // Key expressions only see the row's own bindings + params, so
-        // evaluating them ahead of any creates cannot observe earlier rows.
+        // evaluating them ahead of any creates cannot observe earlier rows --
+        // unless an earlier row's SET wrote an entity a key reads, which the
+        // `key_source` gate below sends to the per-row path.
         let mut row_fast: Vec<Option<(HashMap<String, Value>, MergeKey)>> = Vec::new();
         let mut fast_persisted: HashMap<MergeKey, Vec<Vid>> = HashMap::new();
         let mut fast_labels: HashMap<Vid, Vec<String>> = HashMap::new();
@@ -2640,6 +3152,23 @@ impl Executor {
         };
         let key_source =
             key_source.filter(|(node, label)| self.merge_keys_are_stored_columns(node, label));
+        // The fast path evaluates every row's key before any row runs. A key
+        // that reads a bound entity must instead see the ON MATCH / ON CREATE
+        // writes of the rows before it (`MATCH (n) UNWIND [1, 2] AS x MERGE
+        // (q:Q {k: n.p}) ON CREATE SET n.p = n.p + x` looks up k = 0, then
+        // k = 1), so such a MERGE takes the per-row path.
+        let merge_sets = on_match.is_some_and(|s| !s.items.is_empty())
+            || on_create.is_some_and(|s| !s.items.is_empty());
+        let key_source = key_source.filter(|(node, _)| {
+            !merge_sets
+                || node.properties.as_ref().is_none_or(|props| {
+                    let bound: HashSet<String> = rows
+                        .iter()
+                        .flat_map(crate::query::df_graph::mutation_common::entity_variables)
+                        .collect();
+                    !references_any_variable(props, &bound)
+                })
+        });
         if let Some((node, label)) = key_source {
             let mut key_names: Vec<String> = match &node.properties {
                 Some(Expr::Map(entries)) => entries.iter().map(|(k, _)| k.clone()).collect(),
@@ -2649,6 +3178,7 @@ impl Executor {
             fast_existing = self.merge_l0_existing(label, &key_names, ctx);
 
             row_fast.reserve(rows.len());
+            let mut unique_keys: HashMap<MergeKey, Vec<Scalar>> = HashMap::new();
             for row in &rows {
                 let mut key_props: HashMap<String, Value> = HashMap::new();
                 if let Some(props_expr) = &node.properties
@@ -2659,20 +3189,23 @@ impl Executor {
                     key_props = map;
                 }
                 // Only rows whose every key value is a scalar the persisted
-                // scan can express take the fast path (same gate as before,
-                // via the filter builder).
-                if Self::merge_key_is_fast_pathable(&key_props) {
-                    let tuple = Self::merge_key_tuple(&key_props);
-                    row_fast.push(Some((key_props, tuple)));
-                } else {
-                    row_fast.push(None);
-                }
+                // scan can express take the fast path.
+                let fast = Self::merge_key_is_fast_pathable(&key_props)
+                    .then(|| {
+                        let scalars = Self::merge_key_scalars(&key_names, &key_props)?;
+                        let key = Self::merge_key(
+                            key_names
+                                .iter()
+                                .map(|k| key_props.get(k).unwrap_or(&Value::Null)),
+                        )?;
+                        Some((key, scalars))
+                    })
+                    .flatten();
+                row_fast.push(fast.map(|(key, scalars)| {
+                    unique_keys.entry(key.clone()).or_insert(scalars);
+                    (key_props, key)
+                }));
             }
-            let unique_keys: HashSet<MergeKey> = row_fast
-                .iter()
-                .flatten()
-                .map(|(_, tuple)| tuple.clone())
-                .collect();
             let (persisted, schemaless_props) = self
                 .merge_lookup_persisted_batch(label, &key_names, &unique_keys)
                 .await?;
@@ -2726,16 +3259,24 @@ impl Executor {
                         .collect::<HashSet<Vid>>()
                         .into_iter()
                         .collect();
-                    if !vids.is_empty()
-                        && let Ok(batch_props) = prop_manager
+                    if !vids.is_empty() {
+                        // One `_vid IN (…)` scan for every matched row's base.
+                        // On an error the map stays empty and every row reads
+                        // its own base, which reports the failure if it lasts
+                        // (as prefetch_set_targets does).
+                        match prop_manager
                             .get_batch_vertex_props_for_label(&vids, label, ctx)
                             .await
-                    {
-                        // One `_vid IN (…)` scan for every matched row's base.
-                        // On Err the map stays empty — every read falls back to
-                        // the per-row path (fail-open, same posture as
-                        // prefetch_set_targets).
-                        pf.vertex.extend(batch_props);
+                        {
+                            Ok(batch_props) => pf.vertex.extend(batch_props),
+                            Err(e) => tracing::warn!(
+                                label = %label,
+                                vids = vids.len(),
+                                error = %e,
+                                "MERGE: batched property prefetch failed; falling back to \
+                                 per-row reads"
+                            ),
+                        }
                     }
                 }
                 merge_prefetch = Some(pf);
@@ -2761,42 +3302,42 @@ impl Executor {
             None
         };
         let rel_keyed_active = rel_keyed.is_some() && on_match_empty;
-        let rel_graph_ctx = (rel_fast.is_some() || rel_keyed_active).then(|| {
-            let l0_context = match ctx {
-                Some(c) => crate::query::df_graph::L0Context::from_query_context(c),
-                None => crate::query::df_graph::L0Context::empty(),
-            };
-            let pm_arc = self.prop_manager_arc.clone().unwrap_or_else(|| {
-                Arc::new(PropertyManager::new(
-                    self.storage.clone(),
-                    self.storage.schema_manager_arc(),
-                    prop_manager.cache_size(),
-                ))
-            });
-            let mut gctx = crate::query::df_graph::GraphExecutionContext::with_l0_context(
-                self.effective_storage(),
-                l0_context,
-                pm_arc,
-            );
-            // Carry the statement's budget into the fastpath's operators; see #207.
-            if let Some(c) = ctx {
-                if let Some(deadline) = c.deadline {
-                    gctx = gctx.with_deadline(deadline);
-                }
-                if let Some(token) = c.cancellation_token.clone() {
-                    gctx = gctx.with_cancellation_token(token);
-                }
+        let rel_graph_ctx =
+            (rel_fast.is_some() || rel_keyed_active).then(|| self.probe_context(prop_manager, ctx));
+        // Warm the probed types before any probe, as a traversal does: the
+        // probes read the CSR plus the in-memory overlay, and without a warm
+        // they saw only the overlay, so an edge already flushed (and folded out
+        // of it) looked absent and MERGE created a duplicate.
+        if let Some(graph_ctx) = rel_graph_ctx.as_ref() {
+            if let Some((_, _, type_id, dir, _)) = rel_fast.as_ref() {
+                graph_ctx.ensure_adjacency_warmed(&[*type_id], *dir).await?;
             }
-            // And the counters, for the same reason and with the same
-            // omission: `with_l0_context` defaults them to `None`, so this
-            // path's adjacency probes counted into nothing however it was
-            // reached. A lost deadline is loud; a lost counter just reads low.
-            gctx = gctx.with_counters(Some(self.counters.clone()));
-            gctx
-        });
+            if rel_keyed_active && let Some(shape) = rel_keyed.as_ref() {
+                graph_ctx
+                    .ensure_adjacency_warmed(&[shape.type_id], shape.probe_dir)
+                    .await?;
+            }
+        }
 
+        // A row sees the ON MATCH / ON CREATE writes of the rows before it,
+        // as running the MERGE once per row does: an entity the row binds that
+        // an earlier row wrote is read back into it first (see `WriteMark`).
+        let write_mark = WriteMark::take(writer_lock.as_ref(), tx_l0_override);
         let mut results = Vec::new();
         for (idx, mut row) in rows.into_iter().enumerate() {
+            // Before the match: no relationship can be found there either.
+            self.reject_unstored_endpoints(&path_pattern, &row)?;
+            if idx > 0 {
+                write_mark
+                    .refresh_rows(
+                        std::slice::from_mut(&mut row),
+                        1,
+                        writer_lock.as_ref(),
+                        prop_manager,
+                        ctx,
+                    )
+                    .await?;
+            }
             // Rows with a pre-evaluated scalar key take the fast path; rows
             // with a non-scalar key fall through to the general path below.
             if let Some((node, label)) = &fastpath
@@ -2837,9 +3378,7 @@ impl Executor {
             if let (true, Some(shape), Some(graph_ctx)) =
                 (rel_keyed_active, rel_keyed.as_ref(), rel_graph_ctx.as_ref())
                 && let Some(Some((key_props, key_tuple))) = row_fast.get(idx)
-                && let Some(bound_vid) = row
-                    .get(&shape.bound_var)
-                    .and_then(|v| Self::vid_from_value(v).ok())
+                && let Some(bound_vid) = row.get(&shape.bound_var).and_then(node_vid)
             {
                 // Live candidates for this key, re-verified: the persisted map
                 // is a snapshot, and an earlier row of this batch may have
@@ -2962,7 +3501,7 @@ impl Executor {
                             // counts as a match if it is among the candidates.
                             if let Some(new_vid) = row
                                 .get(shape.keyed.variable.as_deref().unwrap_or(""))
-                                .and_then(|v| Self::vid_from_value(v).ok())
+                                .and_then(node_vid)
                             {
                                 fast_existing
                                     .entry(key_tuple.clone())
@@ -2983,8 +3522,8 @@ impl Executor {
             if let (Some((src_var, dst_var, type_id, dir, rel_var)), Some(graph_ctx)) =
                 (rel_fast.as_ref(), rel_graph_ctx.as_ref())
             {
-                let src_vid = row.get(src_var).and_then(|v| Self::vid_from_value(v).ok());
-                let dst_vid = row.get(dst_var).and_then(|v| Self::vid_from_value(v).ok());
+                let src_vid = row.get(src_var).and_then(node_vid);
+                let dst_vid = row.get(dst_var).and_then(node_vid);
                 if let (Some(src_vid), Some(dst_vid)) = (src_vid, dst_vid) {
                     // Every edge of this type between the two endpoints, not
                     // just the first: the eid lets a named relationship be
@@ -3166,7 +3705,7 @@ impl Executor {
         on_create: Option<&SetClause>,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<HashMap<String, HashMap<String, Value>>> {
         let mut seed: HashMap<String, HashMap<String, Value>> = HashMap::new();
@@ -3202,7 +3741,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         // Per-variable properties to gap-fill into newly-created nodes before
@@ -3211,6 +3750,7 @@ impl Executor {
         // validation (RC4). `None` for plain CREATE.
         seed_props: Option<&HashMap<String, HashMap<String, Value>>>,
     ) -> Result<()> {
+        self.reject_unstored_endpoints(pattern, row)?;
         for path in &pattern.paths {
             let mut prev_vid: Option<Vid> = None;
             // (rel_var, type_id, type_name, props_expr, direction)
@@ -3225,9 +3765,13 @@ impl Executor {
                         // Check if node variable already bound in row
                         if let Some(var) = &n.variable
                             && let Some(val) = row.get(var)
-                            && let Ok(existing_vid) = Self::vid_from_value(val)
                         {
-                            vid = Some(existing_vid);
+                            // A null is no free name: the relationship has
+                            // no node to end at.
+                            vid = Some(
+                                Self::bound_node(var, val)?
+                                    .ok_or_else(|| not_an_entity(var, "a node", val))?,
+                            );
                         }
 
                         // If not bound, create it
@@ -3266,14 +3810,7 @@ impl Executor {
                             // Strict schema: reject undeclared labels.
                             if self.config.strict_schema {
                                 for label_name in &n.labels {
-                                    if schema.get_label_case_insensitive(label_name).is_none() {
-                                        return Err(anyhow!(
-                                            "Label '{}' is not defined in the schema \
-                                             (strict_schema is enabled). \
-                                             Declare it with db.schema().label(...).apply() first.",
-                                            label_name
-                                        ));
-                                    }
+                                    strict_label(&schema, label_name)?;
                                 }
                             }
 
@@ -3287,30 +3824,17 @@ impl Executor {
                             };
 
                             // DDL `DEFAULT`s for properties the pattern does not
-                            // name, before generated columns so those can read them.
+                            // name. The writer fills the generated columns.
+                            let typing = schema.typing_labels(&n.labels);
                             schema.apply_property_defaults(
-                                n.labels.iter().map(String::as_str),
+                                typing.iter().map(String::as_str),
                                 &mut props,
                             );
 
-                            // Enrich with generated columns only for known labels
-                            for label_name in &n.labels {
-                                if schema.get_label_case_insensitive(label_name).is_some() {
-                                    self.enrich_properties_with_generated_columns(
-                                        label_name,
-                                        &mut props,
-                                        prop_manager,
-                                        params,
-                                        ctx,
-                                    )
-                                    .await?;
-                                }
-                            }
-
-                            // Validate/coerce against declared types AFTER enrichment, so
+                            // Validate/coerce against declared types, so
                             // a type mismatch is rejected here rather than silently nulled
                             // (and the row dropped) at flush — issue #68.
-                            let props = Self::coerce_and_validate_props(props, &schema, &n.labels)?;
+                            let props = Self::coerce_and_validate_props(props, &schema, &typing)?;
 
                             // Insert vertex and get back final properties (includes auto-generated embeddings)
                             let final_props = writer
@@ -3343,6 +3867,16 @@ impl Executor {
                                         .await?;
                                     if let Value::Map(map) = val {
                                         rel_props.extend(map);
+                                    }
+                                }
+                                // MERGE ON CREATE SET: gap-fill what it supplies,
+                                // as for a node (RC4), so a NOT NULL edge
+                                // property set only there passes validation.
+                                if let Some(var_seed) =
+                                    seed_props.and_then(|seed| seed.get(&rel_var))
+                                {
+                                    for (k, v) in var_seed {
+                                        rel_props.entry(k.clone()).or_insert_with(|| v.clone());
                                     }
                                 }
                                 // Validate/coerce edge properties against the declared
@@ -3417,22 +3951,12 @@ impl Executor {
                         }
                         let type_name = &r.types[0];
                         let type_id = if self.config.strict_schema {
-                            let schema = self.storage.schema_manager().schema();
-                            schema
-                                .edge_type_id_by_name_case_insensitive(type_name)
-                                .ok_or_else(|| {
-                                    anyhow!(
-                                        "Edge type '{}' is not defined in the schema \
-                                         (strict_schema is enabled). \
-                                         Declare it with db.schema().edge_type(...).apply() first.",
-                                        type_name
-                                    )
-                                })?
+                            self.strict_edge_type_id(type_name)?
                         } else {
                             // Schemaless: get or assign edge type ID (bit 31 = 1 for dynamic).
                             self.storage
                                 .schema_manager()
-                                .get_or_assign_edge_type_id(type_name)
+                                .edge_type_id_for_write(type_name)?
                         };
 
                         rel_pending = Some((
@@ -3508,6 +4032,7 @@ impl Executor {
     /// behavior.
     ///
     /// # Errors
+    /// `UniError::InvalidIdentifier` if `prop_name` is reserved, whatever the value.
     /// Returns an error if the value's type is incompatible with the declared column type,
     /// or if a string destined for a temporal column is not a valid temporal literal.
     fn coerce_and_validate_property_value(
@@ -3517,6 +4042,12 @@ impl Executor {
         labels: &[String],
     ) -> Result<Value> {
         use uni_common::core::schema::DataType;
+
+        // Before the type: the engine's own columns are declared, and the type
+        // of one says nothing about why the caller cannot write it.
+        if uni_common::core::schema::is_reserved_property_name(prop_name) {
+            return Err(uni_common::UniError::reserved_property_name(prop_name).into());
+        }
 
         // Resolve the declared type from the first label that declares this property.
         let declared = labels.iter().find_map(|label| {
@@ -3593,6 +4124,14 @@ impl Executor {
             );
         }
 
+        // A CRDT is stored as its validated map, the form a flushed row reads
+        // back as. Cypher writes one as JSON text; stored as the text, an
+        // unflushed node's whole-node read gave a string a flushed one gave as
+        // a map. An invalid payload or another variant is refused here.
+        if let DataType::Crdt(expected) = dt {
+            return uni_store::runtime::writer::crdt_declared_form(prop_name, expected, val);
+        }
+
         // Dense and multi-vector columns: enforce the declared dimensions here so a
         // wrong-length vector is a clean `TypeError` at write time, rather than being
         // silently nulled by the Arrow converters at flush and detonating as an
@@ -3607,38 +4146,55 @@ impl Executor {
             );
         }
 
+        // A date and time outside the range of a timestamp arrives as text,
+        // which the column would store as NULL.
+        if let Err(e) = dt.check_datetime_range(&val) {
+            return Err(e.for_property(prop_name, dt).into());
+        }
+
         // Directly storable: scalars, the intentional `Int`→`Float`/`Int32` and
         // `Temporal`→`Timestamp` widenings, declared composite columns (`Map`/`List`/
         // `Vector`) receiving their matching value, and `Null` (always accepted).
-        if dt.accepts(&val) {
-            return Ok(Self::to_declared_form(dt, val));
+        // Text for a `TIMESTAMP` is converted below: the column builder read only
+        // some of the forms, and stored NULL for the rest.
+        let timestamp_text = matches!(dt, DataType::Timestamp) && matches!(val, Value::String(_));
+        if dt.accepts(&val) && !timestamp_text {
+            return Ok(dt.declared_form(val));
         }
 
         // Known-safe coercion: a string into a temporal column is parsed as if it had
         // been wrapped in the matching Cypher temporal constructor.
         if matches!(val, Value::String(_)) {
             let ctor = match dt {
-                DataType::DateTime => Some("DATETIME"),
+                DataType::DateTime | DataType::Timestamp => Some("DATETIME"),
                 DataType::Date => Some("DATE"),
                 DataType::Time => Some("TIME"),
                 DataType::Duration => Some("DURATION"),
                 _ => None,
             };
             if let Some(name) = ctor {
-                return uni_query_functions::datetime::eval_datetime_function(
+                let coerced = uni_query_functions::datetime::eval_datetime_function(
                     name,
                     std::slice::from_ref(&val),
                 )
                 .map_err(|e| {
-                    anyhow!(
-                        "TypeError: property '{}' is declared {:?} but the string value could \
+                    crate::typed_error::anyhow_with(
+                        format!(
+                            "TypeError: property '{}' is declared {:?} but the string value could \
                          not be parsed as a {} literal: {}",
-                        prop_name,
-                        dt,
-                        name,
-                        e
+                            prop_name, dt, name, e
+                        ),
+                        e,
                     )
-                });
+                })?;
+                // Text the range check above does not read as a date and time
+                // (a week date, say) can name one out of range too.
+                if let Err(e) = dt.check_datetime_range(&coerced) {
+                    return Err(e.for_property(prop_name, dt).into());
+                }
+                if matches!(coerced, Value::Temporal(_)) && dt.accepts(&coerced) {
+                    return Ok(dt.declared_form(coerced));
+                }
             }
         }
 
@@ -3652,53 +4208,6 @@ impl Executor {
             dt,
             value_type_name(&val)
         );
-    }
-
-    /// Rewrites an accepted value into the form a flushed row of the declared
-    /// column reads back as.
-    ///
-    /// [`DataType::accepts`](uni_common::core::schema::DataType::accepts)
-    /// admits lossless widenings: an `Int` into a float column, a numeric
-    /// `List` into a `VECTOR` (or a list of them into a multi-vector column).
-    /// Stored as given, L0 held `Int` / `List[Int]` while the flushed row held
-    /// `Float` / `Vector`, so `RETURN n` and `properties(n)` changed type
-    /// across a flush. Every other accepted value is returned unchanged.
-    fn to_declared_form(dt: &uni_common::core::schema::DataType, val: Value) -> Value {
-        use uni_common::core::schema::DataType;
-        fn as_vector(items: &[Value]) -> Option<Vec<f32>> {
-            items
-                .iter()
-                .map(|v| match v {
-                    Value::Int(i) => Some(*i as f32),
-                    Value::Float(f) => Some(*f as f32),
-                    _ => None,
-                })
-                .collect()
-        }
-        match (dt, val) {
-            (DataType::Float32 | DataType::Float64, Value::Int(i)) => Value::Float(i as f64),
-            (DataType::Vector { .. }, Value::List(items)) => match as_vector(&items) {
-                Some(v) => Value::Vector(v),
-                None => Value::List(items),
-            },
-            (DataType::List(inner), Value::List(tokens))
-                if matches!(inner.as_ref(), DataType::Vector { .. }) =>
-            {
-                Value::List(
-                    tokens
-                        .into_iter()
-                        .map(|t| match t {
-                            Value::List(items) => match as_vector(&items) {
-                                Some(v) => Value::Vector(v),
-                                None => Value::List(items),
-                            },
-                            other => other,
-                        })
-                        .collect(),
-                )
-            }
-            (_, val) => val,
-        }
     }
 
     /// Canonicalizes and validates a value destined for a `SparseVector` column.
@@ -3732,10 +4241,12 @@ impl Executor {
         }
         let pairs: Vec<(u32, f32)> = indices.into_iter().zip(values).collect();
         let sv = uni_sparse_vector::SparseVector::from_pairs(pairs).map_err(|e| {
-            anyhow!(
-                "TypeError: property '{}' has an invalid sparse vector: {}",
-                prop_name,
-                e
+            crate::typed_error::anyhow_with(
+                format!(
+                    "TypeError: property '{}' has an invalid sparse vector: {}",
+                    prop_name, e
+                ),
+                e,
             )
         })?;
         // `dimensions` is the term-space cardinality (max term id + 1); the largest
@@ -3763,12 +4274,14 @@ impl Executor {
     /// than silently nulled — and the row dropped — at flush (issue #68).
     ///
     /// # Errors
+    /// `UniError::InvalidIdentifier` if any name is reserved, before any value is looked at.
     /// Returns an error on the first property whose value is incompatible with its declared type.
     fn coerce_and_validate_props(
         props: HashMap<String, Value>,
         schema: &uni_common::core::schema::Schema,
         labels: &[String],
     ) -> Result<HashMap<String, Value>> {
+        uni_common::core::schema::check_written_property_names(props.keys())?;
         let mut out = HashMap::with_capacity(props.len());
         for (k, v) in props {
             let cv = Self::coerce_and_validate_property_value(&k, v, schema, labels)?;
@@ -3784,7 +4297,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
         prefetched: &Prefetch,
@@ -3810,6 +4323,20 @@ impl Executor {
         // state and ordering semantics are preserved.
         let mut pending_v: HashMap<String, PendingVertexSet> = HashMap::new();
         let mut pending_e: HashMap<String, PendingEdgeSet> = HashMap::new();
+        // Vertices with the constrained labels they gained; checked last, so
+        // that `SET n:Person, n.name = 'A'` is judged as one change.
+        let mut relabeled: Vec<(Vid, Vec<String>)> = Vec::new();
+        // Which writes an item sees (matches the reference openCypher
+        // behaviour, measured): a plain
+        // `n.p = expr` reads the row as the items before it left the row's
+        // flat `var.prop` columns, which a plain item does not update -- so
+        // the plain items of one run all read the same state. A map item
+        // (`n += map`, `n = map`) is seen by every item after it, and itself
+        // sees every item before it: `SET n += {x: 100}, n.y = n.x + 1`
+        // gives `y = 101` while `SET n.x = 100, n.y = n.x + 1` gives 11.
+        // `written` lists the variables written so far, whose bindings carry
+        // the writes their flat columns do not yet show.
+        let mut written: Vec<String> = Vec::new();
 
         for item in items {
             match item {
@@ -3818,8 +4345,9 @@ impl Executor {
                         && let Expr::Variable(var_name) = &**var_expr
                         && let Some(node_val) = row.get(var_name)
                     {
-                        if let Ok(vid) = Self::vid_from_value(node_val) {
-                            reject_if_ephemeral_vid(vid)?;
+                        if let Value::Node(node) = node_val {
+                            let vid = node.vid;
+                            self.reject_unstored_node(vid, &node.labels, "SET")?;
                             let labels = self.current_vertex_labels(vid, node_val, ctx);
                             let schema = self.storage.schema_manager().schema().clone();
 
@@ -3851,7 +4379,10 @@ impl Executor {
                                 .evaluate_expr(value, row, prop_manager, params, ctx)
                                 .await?;
                             let val = Self::coerce_and_validate_property_value(
-                                prop_name, val, &schema, &labels,
+                                prop_name,
+                                val,
+                                &schema,
+                                &schema.typing_labels(&labels),
                             )?;
 
                             let pv = pending_v
@@ -3875,73 +4406,6 @@ impl Executor {
                             if let Some(binding) = row.get_mut(var_name) {
                                 binding.set_entity_property(prop_name, val);
                             }
-                        } else if let Value::Map(map) = node_val
-                            && map.get("_eid").is_some_and(|v| !v.is_null())
-                            && map.get("_src").is_some_and(|v| !v.is_null())
-                            && map.get("_dst").is_some_and(|v| !v.is_null())
-                            && (map.get("_type").is_some_and(|v| !v.is_null())
-                                || map.get("_type_name").is_some_and(|v| !v.is_null()))
-                        {
-                            let ei = self.extract_edge_identity(map)?;
-                            reject_if_ephemeral_eid(ei.eid)?;
-                            let schema = self.storage.schema_manager().schema().clone();
-                            // Handle _type as either String or Int (Int from CREATE, String
-                            // from queries). UNWIND on VLP edge lists emits `_type_name`
-                            // instead of `_type`; accept either.
-                            let type_val = map.get("_type").or_else(|| map.get("_type_name"));
-                            let edge_type_name = match type_val {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(Value::Int(id)) => schema
-                                    .edge_type_name_by_id_unified(*id as u32)
-                                    .unwrap_or_else(|| format!("EdgeType{}", id)),
-                                _ => String::new(),
-                            };
-
-                            if !pending_e.contains_key(var_name) {
-                                let initial = read_edge_props_with_prefetch(
-                                    ei.eid,
-                                    prefetched,
-                                    prop_manager,
-                                    ctx,
-                                )
-                                .await?;
-                                pending_e.insert(
-                                    var_name.clone(),
-                                    PendingEdgeSet {
-                                        src: ei.src,
-                                        dst: ei.dst,
-                                        edge_type_id: ei.edge_type_id,
-                                        eid: ei.eid,
-                                        edge_type_name: edge_type_name.clone(),
-                                        props: initial,
-                                        before: HashMap::new(),
-                                    },
-                                );
-                            }
-
-                            let val = self
-                                .evaluate_expr(value, row, prop_manager, params, ctx)
-                                .await?;
-                            let val = Self::coerce_and_validate_property_value(
-                                prop_name,
-                                val,
-                                &schema,
-                                std::slice::from_ref(&edge_type_name),
-                            )?;
-
-                            let pe = pending_e
-                                .get_mut(var_name)
-                                .expect("inserted above when absent");
-                            if !pe.before.contains_key(prop_name) {
-                                let old = pe.props.get(prop_name).cloned();
-                                pe.before.insert(prop_name.clone(), old);
-                            }
-                            pe.props.insert(prop_name.clone(), val.clone());
-
-                            // Update the row object so subsequent RHS sees the new value.
-                            if let Some(binding) = row.get_mut(var_name) {
-                                binding.set_entity_property(prop_name, val);
-                            }
                         } else if let Value::Edge(edge) = node_val {
                             // Handle Value::Edge directly (when traverse returns Edge objects).
                             reject_if_ephemeral_eid(edge.eid)?;
@@ -3951,6 +4415,7 @@ impl Executor {
                             let edge_type_name = edge.edge_type.clone();
                             let etype =
                                 self.resolve_edge_type_id(&Value::String(edge_type_name.clone()))?;
+                            self.reject_catalog_edge(etype, "SET")?;
                             let schema = self.storage.schema_manager().schema().clone();
 
                             if !pending_e.contains_key(var_name) {
@@ -3998,6 +4463,12 @@ impl Executor {
                             if let Some(binding) = row.get_mut(var_name) {
                                 binding.set_entity_property(prop_name, val);
                             }
+                        } else if !node_val.is_null() {
+                            return Err(not_an_entity(
+                                var_name,
+                                "a node or relationship",
+                                node_val,
+                            ));
                         }
                     }
                 }
@@ -4005,28 +4476,20 @@ impl Executor {
                     // Flush any pending writes for this var so the Labels op
                     // sees latest L0 state. Other variables' pending writes
                     // can keep waiting (they're independent).
-                    self.flush_pending_var(
+                    Self::flush_pending_var(
                         variable,
                         &mut pending_v,
                         &mut pending_e,
                         writer,
-                        prop_manager,
-                        params,
-                        ctx,
                         tx_l0,
-                        prefetched,
                     )
                     .await?;
 
                     if let Some(node_val) = row.get(variable)
-                        && let Ok(vid) = Self::vid_from_value(node_val)
+                        && let Some(vid) = Self::bound_node(variable, node_val)?
                     {
-                        reject_if_ephemeral_vid(vid)?;
-                        let registry = self
-                            .procedure_registry
-                            .as_ref()
-                            .and_then(|pr| pr.plugin_registry());
-                        reject_virtual_label_write(registry.as_ref(), labels, "SET")?;
+                        let carried = node_val.entity_labels().unwrap_or_default();
+                        self.reject_unstored_node(vid, &carried, "SET")?;
 
                         // The vertex's labels now, not the binding's: the
                         // write below replaces the whole set.
@@ -4044,16 +4507,17 @@ impl Executor {
                             // TRANSACTION buffer (so the change is transactional
                             // and OCC-conflictable), falling back to the context
                             // (main) L0 for non-transactional callers. Replace
-                            // semantics via `set_vertex_labels`.
+                            // semantics; the vertex is held to the constraints
+                            // of the labels it gains once the clause is done.
                             let added = labels_to_add.len();
                             let mut new_labels = current_labels.clone();
                             new_labels.extend(labels_to_add);
-                            if let Some(ctx) = ctx {
-                                let l0 = ctx.transaction_l0.as_ref().unwrap_or(&ctx.l0);
-                                let mut guard = l0.write();
-                                guard.relabel_vertex(vid, &current_labels, &new_labels);
-                                guard.record_labels_added(vid, added);
-                            }
+                            let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+                            let gained = writer
+                                .relabel_vertex(vid, &current_labels, &new_labels, target)
+                                .await;
+                            relabeled.push((vid, gained));
+                            writer.track_labels_added(vid, added, target);
 
                             // Update every binding of the vertex in the row. This
                             // reached into a `Value::Map` only, so a natively
@@ -4069,16 +4533,12 @@ impl Executor {
                 | SetItem::VariablePlus { variable, value } => {
                     // Flush this var's pending writes first so the
                     // replace/merge op sees them as latest L0 state.
-                    self.flush_pending_var(
+                    Self::flush_pending_var(
                         variable,
                         &mut pending_v,
                         &mut pending_e,
                         writer,
-                        prop_manager,
-                        params,
-                        ctx,
                         tx_l0,
-                        prefetched,
                     )
                     .await?;
 
@@ -4088,6 +4548,9 @@ impl Executor {
                     // SET n = expr / SET n += expr — null target from OPTIONAL MATCH is a silent no-op
                     if matches!(row.get(variable.as_str()), None | Some(Value::Null)) {
                         continue;
+                    }
+                    for var in &written {
+                        sync_flat_properties(row, var);
                     }
                     let rhs = self
                         .evaluate_expr(value, row, prop_manager, params, ctx)
@@ -4108,54 +4571,48 @@ impl Executor {
                         row,
                         writer,
                         prop_manager,
-                        params,
                         ctx,
                         tx_l0,
                         prefetched,
                     )
                     .await?;
+                    sync_flat_properties(row, variable);
                 }
+            }
+            if let Some(var) = set_item_variable(item)
+                && !written.iter().any(|w| w == var)
+            {
+                written.push(var.to_string());
             }
         }
 
         // Flush all remaining coalesced writes — one writer call per target,
         // each a full-row update.
         for (_var_name, pv) in pending_v {
-            self.write_pending_vertex(pv, writer, prop_manager, params, ctx, tx_l0)
-                .await?;
+            Self::write_pending_vertex(pv, writer, tx_l0).await?;
         }
         for (_var_name, pe) in pending_e {
             Self::write_pending_edge(pe, writer, tx_l0).await?;
+        }
+        let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+        for (vid, gained) in relabeled {
+            writer.hold_to_labels(vid, &gained, target).await?;
         }
 
         Ok(())
     }
 
-    /// Write one coalesced vertex SET: refresh auto-embed targets, regenerate
-    /// generated columns, store the full row, and record the property side
-    /// effects of the keys the SET assigned.
+    /// Write one coalesced vertex SET: refresh auto-embed targets, store the
+    /// full row, and record the property side effects of the keys the SET
+    /// assigned.
     async fn write_pending_vertex(
-        &self,
         mut pv: PendingVertexSet,
         writer: &Writer,
-        prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
-        ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         // A SET that touches an auto-embed source column must refresh the
         // target embedding, or the write re-stores the stale vector.
         writer.refresh_embed_targets(&mut pv.props, &mut pv.touched, &pv.labels);
-        for label_name in &pv.labels {
-            self.enrich_properties_with_generated_columns(
-                label_name,
-                &mut pv.props,
-                prop_manager,
-                params,
-                ctx,
-            )
-            .await?;
-        }
         let effects: Vec<(Option<Value>, Option<Value>)> = pv
             .before
             .iter()
@@ -4200,22 +4657,15 @@ impl Executor {
     /// Called from the SET loop when about to process a Labels /
     /// Variable / VariablePlus item on `var`, so the subsequent op
     /// sees latest L0 state and ordering is preserved.
-    #[expect(clippy::too_many_arguments)]
     async fn flush_pending_var(
-        &self,
         var: &str,
         pending_v: &mut HashMap<String, PendingVertexSet>,
         pending_e: &mut HashMap<String, PendingEdgeSet>,
         writer: &Writer,
-        prop_manager: &PropertyManager,
-        _params: &HashMap<String, Value>,
-        ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-        _prefetched: &Prefetch,
     ) -> Result<()> {
         if let Some(pv) = pending_v.remove(var) {
-            self.write_pending_vertex(pv, writer, prop_manager, _params, ctx, tx_l0)
-                .await?;
+            Self::write_pending_vertex(pv, writer, tx_l0).await?;
         }
         if let Some(pe) = pending_e.remove(var) {
             Self::write_pending_edge(pe, writer, tx_l0).await?;
@@ -4259,8 +4709,16 @@ impl Executor {
                     }
                 }
                 RemoveItem::Labels { variable, labels } => {
-                    self.execute_remove_labels(variable, labels, row, prop_manager, ctx)
-                        .await?;
+                    self.execute_remove_labels(
+                        variable,
+                        labels,
+                        row,
+                        writer,
+                        prop_manager,
+                        ctx,
+                        tx_l0,
+                    )
+                    .await?;
                 }
             }
         }
@@ -4271,7 +4729,9 @@ impl Executor {
                 continue;
             };
 
-            if let Ok(vid) = Self::vid_from_value(node_val) {
+            if let Value::Node(node) = node_val {
+                let vid = node.vid;
+                self.reject_unstored_node(vid, &node.labels, "REMOVE")?;
                 // Vertex property removal
                 let mut props =
                     read_vertex_props_with_prefetch(vid, prefetched, prop_manager, ctx).await?;
@@ -4284,19 +4744,19 @@ impl Executor {
                     for prop_name in prop_names {
                         props.insert(prop_name.clone(), Value::Null);
                     }
-                }
-                // Compute effective properties (post-removal) for _all_props
-                let effective: HashMap<String, Value> = props
-                    .iter()
-                    .filter(|(_, v)| !v.is_null())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                if any_exist {
                     let labels = self.current_vertex_labels(vid, node_val, ctx);
-                    let _ = writer
+                    // `SET n.text = null` by another name: what was derived
+                    // from the property goes with it.
+                    let mut touched: HashSet<String> = prop_names.iter().cloned().collect();
+                    writer.refresh_embed_targets(&mut props, &mut touched, &labels);
+                    props = writer
                         .update_vertex_with_labels(vid, props, &labels, tx_l0)
                         .await?;
+                    uni_common::core::schema::drop_engine_columns(&mut props);
                 }
+                // Compute effective properties (post-removal) for _all_props
+                let effective: HashMap<String, Value> =
+                    props.into_iter().filter(|(_, v)| !v.is_null()).collect();
 
                 // Update the row's binding so the rest of the statement sees the
                 // post-REMOVE value. This reached into a `Value::Map` only, so a
@@ -4305,69 +4765,14 @@ impl Executor {
                 if let Some(binding) = row.get_mut(var_name) {
                     binding.set_entity_properties(effective, prop_names);
                 }
-            } else if let Value::Map(map) = node_val {
-                // Edge property removal (map-encoded)
-                // Check for non-null _eid to skip OPTIONAL MATCH null edges
-                let mut edge_effective: Option<HashMap<String, Value>> = None;
-                if map.get("_eid").is_some_and(|v| !v.is_null()) {
-                    let ei = self.extract_edge_identity(map)?;
-                    let mut props =
-                        read_edge_props_with_prefetch(ei.eid, prefetched, prop_manager, ctx)
-                            .await?;
-
-                    let effects = removal_effects(&props, prop_names);
-                    let any_exist = !effects.is_empty();
-                    if any_exist {
-                        writer.record_property_effects(StatEntity::Edge(ei.eid), &effects, tx_l0);
-                        for prop_name in prop_names {
-                            props.insert(prop_name.to_string(), Value::Null);
-                        }
-                    }
-                    // Compute effective properties (post-removal) for _all_props
-                    edge_effective = Some(
-                        props
-                            .iter()
-                            .filter(|(_, v)| !v.is_null())
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                    );
-                    if any_exist {
-                        let edge_type_name = Value::Map(map.clone())
-                            .edge_type_ref()
-                            .and_then(|t| t.name().map(str::to_string))
-                            .or_else(|| {
-                                self.storage
-                                    .schema_manager()
-                                    .edge_type_name_by_id_unified(ei.edge_type_id)
-                            });
-                        writer
-                            .update_edge(
-                                ei.src,
-                                ei.dst,
-                                ei.edge_type_id,
-                                ei.eid,
-                                props,
-                                edge_type_name,
-                                tx_l0,
-                            )
-                            .await?;
-                    }
-                }
-
-                if let Some(Value::Map(edge_map)) = row.get_mut(var_name) {
-                    for prop_name in prop_names {
-                        edge_map.insert(prop_name.clone(), Value::Null);
-                    }
-                    if let Some(effective) = edge_effective {
-                        edge_map.insert("_all_props".to_string(), Value::Map(effective));
-                    }
-                }
             } else if let Value::Edge(edge) = node_val {
                 // Edge property removal (Value::Edge)
                 let eid = edge.eid;
+                reject_if_ephemeral_eid(eid)?;
                 let src = edge.src;
                 let dst = edge.dst;
                 let etype = self.resolve_edge_type_id(&Value::String(edge.edge_type.clone()))?;
+                self.reject_catalog_edge(etype, "REMOVE")?;
 
                 let mut props =
                     read_edge_props_with_prefetch(eid, prefetched, prop_manager, ctx).await?;
@@ -4396,6 +4801,8 @@ impl Executor {
                         edge.properties.insert(prop_name.to_string(), Value::Null);
                     }
                 }
+            } else if !node_val.is_null() {
+                return Err(not_an_entity(var_name, "a node or relationship", node_val));
             }
         }
 
@@ -4407,18 +4814,25 @@ impl Executor {
     /// Refused with `EdgeEndpointViolation` when the removal would leave one
     /// of the node's existing edges outside its edge type's declared endpoint
     /// labels.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the write path's threaded state"
+    )]
     pub(crate) async fn execute_remove_labels(
         &self,
         variable: &str,
         labels: &[String],
         row: &mut HashMap<String, Value>,
+        writer: &Writer,
         prop_manager: &PropertyManager,
         ctx: Option<&QueryContext>,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         if let Some(node_val) = row.get(variable)
-            && let Ok(vid) = Self::vid_from_value(node_val)
+            && let Some(vid) = Self::bound_node(variable, node_val)?
         {
-            reject_if_ephemeral_vid(vid)?;
+            let carried = node_val.entity_labels().unwrap_or_default();
+            self.reject_unstored_node(vid, &carried, "REMOVE")?;
             let registry = self
                 .procedure_registry
                 .as_ref()
@@ -4449,14 +4863,15 @@ impl Executor {
                     &remaining_labels,
                     prop_manager,
                     ctx,
-                )?;
+                )
+                .await?;
                 let removed = labels_to_remove.len();
-                if let Some(ctx) = ctx {
-                    let l0 = ctx.transaction_l0.as_ref().unwrap_or(&ctx.l0);
-                    let mut guard = l0.write();
-                    guard.relabel_vertex(vid, &current_labels, &remaining_labels);
-                    guard.record_labels_removed(vid, removed);
-                }
+                let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+                // It gains no label, so there is nothing to hold it to.
+                writer
+                    .relabel_vertex(vid, &current_labels, &remaining_labels, target)
+                    .await;
+                writer.track_labels_removed(vid, removed, target);
 
                 // Update every binding of the vertex in the row. Map-only
                 // before, so `REMOVE n:Label` left a natively encoded vertex
@@ -4473,11 +4888,13 @@ impl Executor {
     /// For every declared edge type whose source (target) labels the node
     /// would no longer carry, the node must have no outgoing (incoming) edge
     /// of that type. Edges are read through the same CSR + L0 overlay a
-    /// traversal uses, so edges written earlier in this transaction count.
+    /// traversal uses, warmed first as a traversal warms them, so flushed
+    /// edges count as well as edges written earlier in this transaction.
     ///
     /// # Errors
-    /// `EdgeEndpointViolation` naming the first such edge type.
-    fn check_label_removal_keeps_edges_declared(
+    /// `EdgeEndpointViolation` naming the first such edge type, by name, that
+    /// the caller may read; `Constraint` naming none where it may read none.
+    async fn check_label_removal_keeps_edges_declared(
         &self,
         vid: Vid,
         remaining: &[String],
@@ -4511,32 +4928,25 @@ impl Executor {
         if probes.is_empty() {
             return Ok(());
         }
-        let l0_context = match ctx {
-            Some(c) => crate::query::df_graph::L0Context::from_query_context(c),
-            None => crate::query::df_graph::L0Context::empty(),
-        };
-        let pm_arc = self.prop_manager_arc.clone().unwrap_or_else(|| {
-            Arc::new(PropertyManager::new(
-                self.storage.clone(),
-                self.storage.schema_manager_arc(),
-                prop_manager.cache_size(),
-            ))
-        });
-        let graph_ctx = crate::query::df_graph::GraphExecutionContext::with_l0_context(
-            self.effective_storage(),
-            l0_context,
-            pm_arc,
-        );
+        let shown = |name: &str| names::may_show(NameKind::EdgeType, name);
+        probes.sort_by_cached_key(|(name, _, _, endpoint, _)| (!shown(name), *name, *endpoint));
+        let graph_ctx = self.probe_context(prop_manager, ctx);
         for (name, type_id, dir, endpoint, allowed) in probes {
+            // Without the warm this read only the in-memory overlay, so an
+            // edge already flushed (and folded out of the overlay) was missed
+            // and the violating removal went through.
+            graph_ctx.ensure_adjacency_warmed(&[type_id], dir).await?;
             if !graph_ctx.get_neighbors(vid, type_id, dir).is_empty() {
-                return Err(anyhow::Error::new(
-                    uni_common::UniError::EdgeEndpointViolation {
-                        edge_type: name.clone(),
-                        endpoint: endpoint.to_string(),
-                        labels: remaining.to_vec(),
-                        allowed: allowed.clone(),
-                    },
-                ));
+                if !shown(name) {
+                    return Err(anyhow::Error::new(uni_common::UniError::Constraint {
+                        message:
+                            "a label cannot be removed: a relationship of the node requires it"
+                                .to_owned(),
+                    }));
+                }
+                return Err(anyhow::Error::new(uni_common::UniError::edge_endpoint(
+                    name, endpoint, remaining, allowed,
+                )));
             }
         }
         Ok(())
@@ -4576,7 +4986,9 @@ impl Executor {
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
         for edge in &path.edges {
+            reject_if_ephemeral_eid(edge.eid)?;
             let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
+            self.reject_catalog_edge(etype, "DELETE")?;
             writer
                 .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
                 .await?;
@@ -4604,31 +5016,25 @@ impl Executor {
                 self.execute_delete_path(path, detach, writer, tx_l0)
                     .await?;
             }
-            _ => {
-                // Try Path reconstruction from Map first (Arrow loses Path type)
-                if let Ok(path) = Path::try_from(val) {
-                    self.execute_delete_path(&path, detach, writer, tx_l0)
-                        .await?;
-                } else if let Ok(vid) = Self::vid_from_value(val) {
-                    let labels = Self::extract_labels_from_node(val);
-                    self.execute_delete_vertex(vid, detach, labels, writer, tx_l0)
-                        .await?;
-                } else if let Value::Map(map) = val {
-                    self.execute_delete_edge_from_map(map, writer, tx_l0)
-                        .await?;
-                } else if let Value::Edge(edge) = val {
-                    reject_if_ephemeral_eid(edge.eid)?;
-                    let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
-                    let registry = self
-                        .procedure_registry
-                        .as_ref()
-                        .and_then(|pr| pr.plugin_registry());
-                    reject_virtual_edge_type_write(registry.as_ref(), etype, "DELETE")?;
-                    writer
-                        .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
-                        .await?;
-                }
+            Value::Node(node) => {
+                self.execute_delete_vertex(
+                    node.vid,
+                    detach,
+                    Some(node.labels.clone()),
+                    writer,
+                    tx_l0,
+                )
+                .await?;
             }
+            Value::Edge(edge) => {
+                reject_if_ephemeral_eid(edge.eid)?;
+                let etype = self.resolve_edge_type_id_for_edge(edge, writer, tx_l0)?;
+                self.reject_catalog_edge(etype, "DELETE")?;
+                writer
+                    .delete_edge(edge.eid, edge.src, edge.dst, etype, tx_l0)
+                    .await?;
+            }
+            other => return Err(not_deletable(other)),
         }
         Ok(())
     }
@@ -4642,7 +5048,7 @@ impl Executor {
         writer: &Writer,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
-        reject_if_ephemeral_vid(vid)?;
+        self.reject_unstored_node(vid, labels.as_deref().unwrap_or_default(), "DELETE")?;
         if let Some(ls) = labels.as_deref() {
             let registry = self
                 .procedure_registry
@@ -4674,29 +5080,6 @@ impl Executor {
         // what counts as "still has relationships" cannot reach only one.
         self.batch_check_vertices_have_no_edges(&[vid], writer, tx_l0)
             .await
-    }
-
-    /// Execute edge deletion from a map representation.
-    pub(crate) async fn execute_delete_edge_from_map(
-        &self,
-        map: &HashMap<String, Value>,
-        writer: &Writer,
-        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-    ) -> Result<()> {
-        // Check for non-null _eid to skip OPTIONAL MATCH null edges
-        if map.get("_eid").is_some_and(|v| !v.is_null()) {
-            let ei = self.extract_edge_identity(map)?;
-            reject_if_ephemeral_eid(ei.eid)?;
-            let registry = self
-                .procedure_registry
-                .as_ref()
-                .and_then(|pr| pr.plugin_registry());
-            reject_virtual_edge_type_write(registry.as_ref(), ei.edge_type_id, "DELETE")?;
-            writer
-                .delete_edge(ei.eid, ei.src, ei.dst, ei.edge_type_id, tx_l0)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Build a scan plan node.
@@ -4759,7 +5142,7 @@ impl Executor {
         properties: &Option<Expr>,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Option<Expr>> {
         let entries = match properties {
@@ -4781,6 +5164,11 @@ impl Executor {
     }
 
     /// Convert a runtime Value back to an AST literal expression.
+    ///
+    /// A value with no literal syntax (a temporal, bytes, a vector) becomes a
+    /// tagged literal, which evaluates to that value. It used to become the
+    /// literal NULL, so a MERGE on a date never matched and created a
+    /// duplicate every time.
     fn value_to_literal_expr(value: &Value) -> Expr {
         match value {
             Value::Int(i) => Expr::Literal(CypherLiteral::Integer(*i)),
@@ -4797,7 +5185,7 @@ impl Executor {
                     .map(|(k, v)| (k.clone(), Self::value_to_literal_expr(v)))
                     .collect(),
             ),
-            _ => Expr::Literal(CypherLiteral::Null),
+            other => Expr::Literal(CypherLiteral::tagged(other)),
         }
     }
 
@@ -4839,12 +5227,11 @@ impl Executor {
         pattern: &Pattern,
         row: &HashMap<String, Value>,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
     ) -> Result<Vec<HashMap<String, Value>>> {
         // Construct a LogicalPlan for the MATCH part of MERGE
-        let planner =
-            crate::query::planner::QueryPlanner::new(self.storage.schema_manager().schema());
+        let planner = self.subquery_planner();
 
         // We need to construct a CypherQuery to use the planner's plan() method,
         // or we can manually construct the LogicalPlan.
@@ -4883,13 +5270,14 @@ impl Executor {
             })
             .collect();
         let no_where = HashMap::new();
+        let mut unnamed = Vec::new();
 
         // Reconstruct Match logic from Planner (simplified for MERGE pattern)
         for original_path in &pattern.paths {
             let reversed = planner
                 .reversed_for_bound_anchor(original_path, &anchor_scope, &no_where)
                 .filter(|rev| Self::merge_reversal_is_legal(rev, row));
-            let path = reversed.as_ref().unwrap_or(original_path);
+            let path = Self::name_nodes(reversed.as_ref().unwrap_or(original_path), &mut unnamed);
             let elements = &path.elements;
             let mut i = 0;
             while i < elements.len() {
@@ -4899,13 +5287,14 @@ impl Executor {
                         let variable = n.variable.clone().unwrap_or_default();
 
                         // If variable is already bound in the input row, we filter
-                        let is_bound = !variable.is_empty() && row.contains_key(&variable);
+                        let is_bound = row.contains_key(&variable);
 
                         if is_bound {
                             // If bound, we must Scan this specific VID to start the chain
                             // Extract VID from row
                             let val = row.get(&variable).unwrap();
-                            let vid = Self::vid_from_value(val)?;
+                            let vid = Self::bound_node(&variable, val)?
+                                .ok_or_else(|| not_an_entity(&variable, "a node", &Value::Null))?;
 
                             // In the new storage model, VIDs don't embed label info.
                             // We get label from the node value if available, otherwise use 0 to scan all.
@@ -4975,23 +5364,10 @@ impl Executor {
                                 let label_name = &n.labels[0];
                                 let schema = self.storage.schema_manager().schema();
                                 if self.config.strict_schema {
-                                    schema
-                                        .get_label_case_insensitive(label_name)
-                                        .map(|m| m.id)
-                                        .ok_or_else(|| {
-                                            anyhow!(
-                                                "Label '{}' is not defined in the schema \
-                                                 (strict_schema is enabled). \
-                                                 Declare it with db.schema().label(...).apply() first.",
-                                                label_name
-                                            )
-                                        })?
+                                    strict_label(&schema, label_name)?.id
                                 } else {
                                     // Fall back to label_id 0 (any/schemaless) when not in schema.
-                                    schema
-                                        .get_label_case_insensitive(label_name)
-                                        .map(|m| m.id)
-                                        .unwrap_or(0)
+                                    schema.resolve_label(label_name).map(|m| m.id).unwrap_or(0)
                                 }
                             };
 
@@ -5021,7 +5397,6 @@ impl Executor {
                             //    nodes, so we must filter to only those with the
                             //    specified label(s).
                             if !n.labels.is_empty()
-                                && !variable.is_empty()
                                 && (label_id == 0 || n.labels.len() > 1)
                                 && let Some(label_filter) =
                                     planner.node_filter_expr(&variable, &n.labels, &None)
@@ -5033,7 +5408,7 @@ impl Executor {
                                 };
                             }
 
-                            if !variable.is_empty() {
+                            if !unnamed.contains(&variable) {
                                 vars_in_scope.push(variable.clone());
                             }
                         }
@@ -5056,20 +5431,12 @@ impl Executor {
                                     } else {
                                         let type_name = &r.types[0];
                                         let type_id = if self.config.strict_schema {
-                                            let s = self.storage.schema_manager().schema();
-                                            s.edge_type_id_by_name_case_insensitive(type_name)
-                                                .ok_or_else(|| {
-                                                    anyhow!(
-                                                        "Edge type '{}' is not defined in the schema \
-                                                         (strict_schema is enabled).",
-                                                        type_name
-                                                    )
-                                                })?
+                                            self.strict_edge_type_id(type_name)?
                                         } else {
                                             // Schemaless: assign new ID if not found.
                                             self.storage
                                                 .schema_manager()
-                                                .get_or_assign_edge_type_id(type_name)
+                                                .edge_type_id_for_write(type_name)?
                                         };
                                         edge_type_ids.push(type_id);
                                     }
@@ -5079,34 +5446,17 @@ impl Executor {
                                     let target_label_id: u16 = if let Some(lbl) =
                                         n_target.labels.first()
                                     {
-                                        schema
-                                            .get_label_case_insensitive(lbl)
-                                            .map(|m| m.id)
-                                            .unwrap_or(0)
+                                        schema.resolve_label(lbl).map(|m| m.id).unwrap_or(0)
                                     } else if let Some(var) = &n_target.variable {
                                         if let Some(val) = row.get(var) {
-                                            // In the new storage model, get labels from node value
-                                            if let Some(labels) =
-                                                Self::extract_labels_from_node(val)
-                                            {
-                                                if let Some(first_label) = labels.first() {
-                                                    schema
-                                                        .get_label_case_insensitive(first_label)
-                                                        .map(|m| m.id)
-                                                        .unwrap_or(0)
-                                                } else {
-                                                    // Bound node with no labels — schemaless, any
-                                                    0
-                                                }
-                                            } else if Self::vid_from_value(val).is_ok() {
-                                                // VID without label info — schemaless, any
-                                                0
-                                            } else {
-                                                return Err(anyhow!(
-                                                    "Variable {} is not a node",
-                                                    var
-                                                ));
-                                            }
+                                            let Value::Node(node) = val else {
+                                                return Err(not_an_entity(var, "a node", val));
+                                            };
+                                            // No label, or one no schema declares: any.
+                                            node.labels
+                                                .first()
+                                                .and_then(|label| schema.resolve_label(label))
+                                                .map_or(0, |meta| meta.id)
                                         } else {
                                             return Err(anyhow!(
                                                 "MERGE pattern node must have a label or be a bound variable"
@@ -5249,28 +5599,35 @@ impl Executor {
                                         }
                                     }
 
-                                    // Apply property filters for target node if it was new
-                                    if !target_variable.is_empty() {
-                                        let resolved_target_props = self
-                                            .resolve_merge_properties(
-                                                &n_target.properties,
-                                                row,
-                                                prop_manager,
-                                                params,
-                                                ctx,
-                                            )
-                                            .await?;
-                                        if let Some(prop_filter) = planner.properties_to_expr(
-                                            &target_variable,
-                                            &resolved_target_props,
-                                        ) {
-                                            plan = LogicalPlan::Filter {
-                                                input: Box::new(plan),
-                                                predicate: prop_filter,
-                                                optional_variables: std::collections::HashSet::new(
-                                                ),
-                                            };
-                                        }
+                                    // The target's labels and properties. The
+                                    // traversal checks one declared label.
+                                    let target_labels =
+                                        if target_label_id == 0 || n_target.labels.len() > 1 {
+                                            &n_target.labels
+                                        } else {
+                                            &uni_cypher::ast::LabelExpr::Empty
+                                        };
+                                    let resolved_target_props = self
+                                        .resolve_merge_properties(
+                                            &n_target.properties,
+                                            row,
+                                            prop_manager,
+                                            params,
+                                            ctx,
+                                        )
+                                        .await?;
+                                    if let Some(predicate) = planner.node_filter_expr(
+                                        &target_variable,
+                                        target_labels,
+                                        &resolved_target_props,
+                                    ) {
+                                        plan = LogicalPlan::Filter {
+                                            input: Box::new(plan),
+                                            predicate,
+                                            optional_variables: std::collections::HashSet::new(),
+                                        };
+                                    }
+                                    if !unnamed.contains(&target_variable) {
                                         vars_in_scope.push(target_variable.clone());
                                     }
 
@@ -5325,7 +5682,10 @@ impl Executor {
                     // silently did not run. If the base variable is the same
                     // entity on both sides, its projections cannot disagree
                     // about identity (#234).
-                    if let Some((base, _)) = key.split_once('.')
+                    let base = split_column(key, |base| {
+                        row.contains_key(base) && db_match.contains_key(base)
+                    });
+                    if let Some((base, _)) = base
                         && let (Some(row_base), Some(db_base)) = (row.get(base), db_match.get(base))
                         && let (Some(a), Some(b)) = (row_base.entity_ref(), db_base.entity_ref())
                         && a == b
@@ -5333,20 +5693,40 @@ impl Executor {
                         return true;
                     }
                     // Values differ -- treat as consistent if they represent the same VID
-                    matches!(
-                        (Self::vid_from_value(val), Self::vid_from_value(db_val)),
-                        (Ok(v1), Ok(v2)) if v1 == v2
-                    )
+                    node_vid(val).is_some() && node_vid(val) == node_vid(db_val)
                 })
             })
             .map(|db_match| {
                 let mut merged = row.clone();
-                merged.extend(db_match);
+                merged.extend(db_match.into_iter().filter(|(key, _)| {
+                    let element = key.split_once('.').map_or(key.as_str(), |(base, _)| base);
+                    !unnamed.iter().any(|name| name == element)
+                }));
                 merged
             })
             .collect();
 
         Ok(final_matches)
+    }
+
+    /// `path` with a name for each node that has none, so that a filter can
+    /// speak of its labels and properties. Adds the names to `added`.
+    fn name_nodes(
+        path: &uni_cypher::ast::PathPattern,
+        added: &mut Vec<String>,
+    ) -> uni_cypher::ast::PathPattern {
+        let mut path = path.clone();
+        for element in &mut path.elements {
+            if let PatternElement::Node(n) = element
+                && n.variable.as_ref().is_none_or(String::is_empty)
+            {
+                // Not `_anon_*`, which the row may hold from an earlier clause.
+                let name = format!("__merge_n{}", added.len());
+                n.variable = Some(name.clone());
+                added.push(name);
+            }
+        }
+        path
     }
 
     /// Prepare a CREATE or MERGE pattern for path variable binding.
@@ -5447,7 +5827,7 @@ impl Executor {
                             .variable
                             .as_ref()
                             .and_then(|var| row.get(var))
-                            .and_then(|val| Self::value_to_edge_for_path(val, &r.types))
+                            .and_then(Self::value_to_edge_for_path)
                             .ok_or_else(|| {
                                 anyhow!(
                                     "cannot bind path '{path_var}': relationship {:?} is not \
@@ -5491,7 +5871,7 @@ impl Executor {
         row: &mut HashMap<String, Value>,
         writer: &Writer,
         prop_manager: &PropertyManager,
-        params: &HashMap<String, Value>,
+        params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
@@ -5509,70 +5889,18 @@ impl Executor {
         Self::bind_path_variables(prepared, row, temp_vars)
     }
 
-    /// Convert a Value (Map or Node) to a Node for path construction.
+    /// The node a path element is bound to.
     fn value_to_node_for_path(val: &Value) -> Option<uni_common::value::Node> {
         match val {
             Value::Node(n) => Some(n.clone()),
-            Value::Map(map) => {
-                // A node map keyed `_id`, or carrying `"Vid(7)"`, resolved to
-                // `None` here — and `None` drops the node from the constructed
-                // path silently, so `RETURN p` came back short rather than
-                // erroring (#234).
-                let uni_common::value::EntityRef::Vertex(vid) =
-                    uni_common::value::entity_ref_from_map(map)?
-                else {
-                    return None;
-                };
-                let labels = val.entity_labels().unwrap_or_default();
-                let properties: HashMap<String, Value> = map
-                    .iter()
-                    .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                Some(uni_common::value::Node {
-                    vid,
-                    labels,
-                    properties,
-                })
-            }
             _ => None,
         }
     }
 
-    /// Convert a Value (Map or Edge) to an Edge for path construction.
-    fn value_to_edge_for_path(
-        val: &Value,
-        type_names: &[String],
-    ) -> Option<uni_common::value::Edge> {
+    /// The relationship a path element is bound to.
+    fn value_to_edge_for_path(val: &Value) -> Option<uni_common::value::Edge> {
         match val {
             Value::Edge(e) => Some(e.clone()),
-            Value::Map(map) => {
-                // Twin of the node case above: a silent drop from the path.
-                let uni_common::value::EntityRef::Edge(eid) =
-                    uni_common::value::entity_ref_from_map(map)?
-                else {
-                    return None;
-                };
-                let edge_type = val
-                    .edge_type_ref()
-                    .and_then(|t| t.name().map(str::to_string))
-                    .or_else(|| type_names.first().cloned())
-                    .unwrap_or_default();
-                let (src, dst) = val.edge_endpoints()?;
-                let (src, dst) = (src?, dst?);
-                let properties: HashMap<String, Value> = map
-                    .iter()
-                    .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                Some(uni_common::value::Edge {
-                    eid,
-                    edge_type,
-                    src,
-                    dst,
-                    properties,
-                })
-            }
             _ => None,
         }
     }
@@ -5590,26 +5918,31 @@ impl Executor {
 /// per-row path; this preserves correctness for newly created VIDs,
 /// schemaless rows, multi-label corner cases, and non-Mutation callers
 /// that pass `&Prefetch::default()`.
+///
+/// The columns the engine fills are left out: the row is read to be written
+/// again, and the writer computes them from what is written.
 pub(crate) async fn read_vertex_props_with_prefetch(
     vid: Vid,
     prefetched: &Prefetch,
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
 ) -> Result<uni_common::Properties> {
-    match prefetched.vertex.get(&vid).cloned() {
+    let mut row = match prefetched.vertex.get(&vid).cloned() {
         Some(mut base) => {
             if let Some(l0) = uni_store::runtime::l0_visibility::accumulate_vertex_props(vid, ctx) {
                 for (k, v) in l0 {
                     base.insert(k, v);
                 }
             }
-            Ok(base)
+            base
         }
-        None => Ok(prop_manager
+        None => prop_manager
             .get_all_vertex_props_with_ctx(vid, ctx)
             .await?
-            .unwrap_or_default()),
-    }
+            .unwrap_or_default(),
+    };
+    uni_common::core::schema::drop_engine_columns(&mut row);
+    Ok(row)
 }
 
 /// Edge equivalent of [`read_vertex_props_with_prefetch`]. On a hit, layer
@@ -5622,20 +5955,22 @@ pub(crate) async fn read_edge_props_with_prefetch(
     prop_manager: &PropertyManager,
     ctx: Option<&QueryContext>,
 ) -> Result<uni_common::Properties> {
-    match prefetched.edge.get(&eid).cloned() {
+    let mut row = match prefetched.edge.get(&eid).cloned() {
         Some(mut base) => {
             if let Some(l0) = uni_store::runtime::l0_visibility::accumulate_edge_props(eid, ctx) {
                 for (k, v) in l0 {
                     base.insert(k, v);
                 }
             }
-            Ok(base)
+            base
         }
-        None => Ok(prop_manager
+        None => prop_manager
             .get_all_edge_props_with_ctx(eid, ctx)
             .await?
-            .unwrap_or_default()),
-    }
+            .unwrap_or_default(),
+    };
+    uni_common::core::schema::drop_engine_columns(&mut row);
+    Ok(row)
 }
 
 /// The write path's rule for a value of a declared property: `val` in the
@@ -5676,7 +6011,8 @@ fn is_constant_default(expr: &Expr) -> bool {
             !args.is_empty()
                 && !*distinct
                 && window_spec.is_none()
-                && !expr.is_aggregate()
+                && !expr
+                    .is_aggregate(&|n| crate::query::df_udfs_plugin::is_plugin_aggregate(None, n))
                 && !matches!(
                     lower.as_str(),
                     "rand" | "randomuuid" | "timestamp" | "id" | "elementid" | "labels" | "type"

@@ -4,7 +4,7 @@
 //! A variable-length pattern with no written upper bound is planned with a
 //! default of 100 hops, and truncating at that bound must say so.
 //!
-//! The two safety caps inside the search (`MAX_FRONTIER_SIZE`,
+//! The two safety caps inside the search (`UniConfig::max_frontier_size`,
 //! `MAX_PRED_POOL_SIZE`) already push a `QueryWarning` when they abandon a
 //! traversal, precisely because results that look complete and are not are the
 //! worst kind of answer. The planner-supplied hop ceiling has the same

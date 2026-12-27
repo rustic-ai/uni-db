@@ -9,7 +9,7 @@
 //! is `+properties 1`, overwriting one with a different value is
 //! `+properties 1` and `-properties 1`, assigning the value it already has
 //! is no side effect. A label is counted per node it is added to or removed
-//! from (the Neo4j `labelsAdded` / `labelsRemoved` reading), and only when
+//! from (the `labelsAdded` / `labelsRemoved` reading), and only when
 //! the node's label set actually changes.
 //!
 //! Until wave P1 nothing guarded these counters, and every update reported
@@ -235,7 +235,7 @@ fn cases() -> Vec<(&'static str, Fx)> {
                 ..fx
             },
         ),
-        // A deleted entity's properties are not counted (Neo4j has no such
+        // A deleted entity's properties are not counted (there is no such
         // counter); see `deleting_counts_entities_not_their_properties`.
         (
             "MATCH ()-[r:R]->() DELETE r",
@@ -326,9 +326,8 @@ async fn counters_are_per_statement_inside_one_transaction() -> Result<()> {
 }
 
 /// `DELETE` counts the entities it removes, never their properties:
-/// `properties_removed` is for an explicit `REMOVE` or `SET ... = null`, as in
-/// Neo4j's `QueryStatistics`, which has no counter for properties a delete
-/// takes away. (The openCypher TCK's `-properties` on `Delete2` [3], `Delete6`
+/// `properties_removed` is for an explicit `REMOVE` or `SET ... = null`; the
+/// query statistics have no counter for properties a delete takes away. (The openCypher TCK's `-properties` on `Delete2` [3], `Delete6`
 /// or `Merge1` [14] is the harness diffing the graph before and after —
 /// `uni-tck`'s `capture_before` / `capture_after` — not an execution
 /// counter, so it does not bind `ExecuteResult`.) An entity named twice in one

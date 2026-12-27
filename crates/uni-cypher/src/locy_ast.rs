@@ -49,9 +49,9 @@ pub enum LocyStatement {
     DeriveCommand(DeriveCommand),
     /// `ASSUME { mutations } THEN body`
     AssumeBlock(AssumeBlock),
-    /// `ABDUCE [NOT] ruleName WHERE expr RETURN ...`
+    /// `ABDUCE [NOT] ruleName WHERE expr`
     AbduceQuery(AbduceQuery),
-    /// `EXPLAIN RULE ruleName WHERE expr RETURN ...`
+    /// `EXPLAIN RULE ruleName WHERE expr`
     ExplainRule(ExplainRule),
     /// `CREATE MODEL name AS INPUT (...) FEATURES ... OUTPUT type name USING xervo('...')`
     /// Phase B neural-predicate preview. The grammar always parses this;
@@ -395,25 +395,29 @@ pub struct AssumeBlock {
 // ABDUCE QUERY
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// `ABDUCE [NOT] ruleName [WHERE expr] [RETURN ...]`
+/// `ABDUCE [NOT] ruleName [WHERE expr]`
+///
+/// ABDUCE takes no `RETURN`: its result is the list of candidate
+/// modifications, not rows. The parser refuses a trailing `RETURN ...`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AbduceQuery {
     pub negated: bool,
     pub rule_name: QualifiedName,
     pub where_expr: Option<Expr>,
-    pub return_clause: Option<ReturnClause>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // EXPLAIN RULE
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// `EXPLAIN RULE ruleName [WHERE expr] [RETURN ...]`
+/// `EXPLAIN RULE ruleName [WHERE expr]`
+///
+/// EXPLAIN RULE takes no `RETURN`: its result is a derivation tree, not
+/// rows. The parser refuses a trailing `RETURN ...`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExplainRule {
     pub rule_name: QualifiedName,
     pub where_expr: Option<Expr>,
-    pub return_clause: Option<ReturnClause>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -499,6 +503,21 @@ pub enum CalibrationMethod {
     /// through `MulticlassCalibratorFitter` rather than the binary
     /// `CalibratorFitter` trait. Method-of-moments fit by default.
     Dirichlet,
+}
+
+impl std::fmt::Display for CalibrationMethod {
+    /// The method as written in `CALIBRATION <method>` / `METHOD <method>`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlattScaling => f.write_str("platt_scaling"),
+            Self::IsotonicRegression => f.write_str("isotonic_regression"),
+            Self::TemperatureScaling => f.write_str("temperature_scaling"),
+            Self::BetaCalibration => f.write_str("beta_calibration"),
+            Self::None => f.write_str("none"),
+            Self::Conformal { alpha } => write!(f, "conformal({alpha})"),
+            Self::Dirichlet => f.write_str("dirichlet"),
+        }
+    }
 }
 
 /// Statement-level annotations. Currently only `@independent`, which

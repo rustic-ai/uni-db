@@ -67,7 +67,9 @@ impl TriggerPlugin for EdgeRecorder {
         let mut g = self.rows.lock().expect("rows mutex");
         for i in 0..batch.num_rows() {
             let old = (!olds.is_null(i)).then(|| {
-                serde_json::from_slice(olds.value(i)).expect("old_value is JSON properties")
+                uni_common::cypher_value_codec::decode(olds.value(i))
+                    .expect("old_value is an encoded map")
+                    .into()
             });
             g.push((kinds.value(i), labels.value(i).to_owned(), old));
         }

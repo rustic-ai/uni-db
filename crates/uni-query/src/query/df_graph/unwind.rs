@@ -8,8 +8,8 @@
 //!
 //! # Supported Expressions
 //!
-//! The operator evaluates columns, parameters and constant literals itself.
-//! The planner (`plan_unwind`) computes every other expression — a function
+//! The operator evaluates columns, parameters and constant literals itself,
+//! through [`uni_query_functions::row_eval`]. The planner (`plan_unwind`) computes every other expression — a function
 //! call, a property access, a CASE, a comprehension — into a hidden column
 //! with the expression compiler first, so UNWIND agrees with `WITH` and
 //! `RETURN` on what an expression means. An expression reaching the
@@ -26,26 +26,34 @@
 //! ```
 
 use crate::query::df_graph::QueryBudget;
-use crate::query::df_graph::common::{arrow_err, batch_bytes, compute_plan_properties, exec_err};
-use arrow::compute::take;
-use arrow_array::builder::{
-    BooleanBuilder, Float64Builder, Int64Builder, LargeBinaryBuilder, StringBuilder,
+use crate::query::df_graph::common::{
+    CHUNK_BYTES, arrow_err, batch_bytes, compute_plan_properties, exec_err, slice_bytes,
 };
+use arrow::compute::take;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, StreamExt};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use uni_common::Value;
+use uni_common::arrow_value::encode_column;
 use uni_cypher::ast::{CypherLiteral, Expr};
+use uni_plugin::metered::OperatorMeter;
+use uni_query_functions::expr_eval::range_span;
+use uni_query_functions::row_eval::{self, RowEnv};
+use uni_store::storage::arrow_convert::{CRDT, column_value};
+
+use crate::query::planner::UnreadColumns;
 
 /// Result of UNWIND element type inference.
 struct ElementTypeInfo {
@@ -72,7 +80,7 @@ pub struct GraphUnwindExec {
     variable: String,
 
     /// Query parameters for expression evaluation.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema.
     schema: SchemaRef,
@@ -92,6 +100,11 @@ pub struct GraphUnwindExec {
     /// DataFusion rebuilds plans for its own reasons, so this was reachable
     /// without anyone inserting anything.
     drop_source: Option<String>,
+
+    /// The columns a `DropColumns` above this operator removes, merged into
+    /// `kept` so they are not copied per element first. Kept for the reason
+    /// `drop_source` is.
+    unread: Option<UnreadColumns>,
 
     /// The query's deadline and cancellation token, checked as the list is
     /// expanded. `None` leaves the operator unbounded.
@@ -131,7 +144,7 @@ impl GraphUnwindExec {
         input: Arc<dyn ExecutionPlan>,
         expr: Expr,
         variable: impl Into<String>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
     ) -> Self {
         Self::new_dropping_source(input, expr, variable, params, None)
     }
@@ -162,10 +175,39 @@ impl GraphUnwindExec {
         input: Arc<dyn ExecutionPlan>,
         expr: Expr,
         variable: impl Into<String>,
-        params: HashMap<String, Value>,
+        params: uni_common::Params,
         drop_source: Option<&str>,
     ) -> Self {
-        let variable = variable.into();
+        Self::narrowed(input, expr, variable.into(), params, drop_source, None)
+    }
+
+    /// This operator without the columns `unread` covers in its output.
+    ///
+    /// `None` when that leaves no column to count the rows by.
+    pub(crate) fn without_columns(&self, unread: &UnreadColumns) -> Option<Self> {
+        if unread.covers(&self.variable) {
+            return None;
+        }
+        let mut narrowed = Self::narrowed(
+            Arc::clone(&self.input),
+            self.expr.clone(),
+            self.variable.clone(),
+            self.params.clone(),
+            self.drop_source.as_deref(),
+            Some(unread.clone()),
+        );
+        narrowed.budget = self.budget.clone();
+        Some(narrowed)
+    }
+
+    fn narrowed(
+        input: Arc<dyn ExecutionPlan>,
+        expr: Expr,
+        variable: String,
+        params: uni_common::Params,
+        drop_source: Option<&str>,
+        unread: Option<UnreadColumns>,
+    ) -> Self {
         let input_schema = input.schema();
 
         // Input column indices that survive into the output. The bare column
@@ -175,6 +217,7 @@ impl GraphUnwindExec {
             .filter(|&i| {
                 let name = input_schema.field(i).name();
                 drop_source.is_none_or(|src| name != src && !name.starts_with(&format!("{src}.")))
+                    && !unread.as_ref().is_some_and(|unread| unread.covers(name))
             })
             .collect();
 
@@ -189,6 +232,7 @@ impl GraphUnwindExec {
             schema,
             kept,
             drop_source: drop_source.map(str::to_string),
+            unread,
             budget: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -199,15 +243,15 @@ impl GraphUnwindExec {
     ///
     /// For literal lists with homogeneous element types (ignoring nulls), returns
     /// the native type. For heterogeneous or non-inferrable expressions, falls back
-    /// to JSON-encoded Utf8.
+    /// to encoded values.
     fn infer_element_type(expr: &Expr) -> ElementTypeInfo {
-        let json_fallback = || ElementTypeInfo {
+        let encoded_fallback = || ElementTypeInfo {
             data_type: DataType::LargeBinary,
             is_cv_encoded: true,
         };
 
         let Expr::List(items) = expr else {
-            return json_fallback();
+            return encoded_fallback();
         };
 
         // Infer type from first non-null literal
@@ -221,7 +265,7 @@ impl GraphUnwindExec {
         });
 
         let Some(expected) = first_type else {
-            return json_fallback(); // All nulls or empty
+            return encoded_fallback(); // All nulls or empty
         };
 
         // Verify all remaining non-null items match the expected type
@@ -240,14 +284,14 @@ impl GraphUnwindExec {
                 is_cv_encoded: false,
             }
         } else {
-            json_fallback()
+            encoded_fallback()
         }
     }
 
     /// Build output schema by adding the unwind variable column.
     ///
     /// Uses type inference on the UNWIND expression to emit natively-typed
-    /// columns when possible. Falls back to JSON-encoded `Utf8` for
+    /// columns when possible. Falls back to encoded values for
     /// heterogeneous or non-inferrable expressions.
     fn build_schema(
         input_schema: &SchemaRef,
@@ -310,16 +354,17 @@ impl ExecutionPlan for GraphUnwindExec {
             ));
         }
 
-        // Through `new_dropping_source`, not `new`: the plain constructor keeps
+        // Through `narrowed`, not `new`: the plain constructor keeps
         // every input column, so rebuilding through it would discard this
         // operator's pruning and change its output schema. Recomputed against
         // the new child rather than copied, so a reshaped child is handled.
-        let mut rebuilt = Self::new_dropping_source(
+        let mut rebuilt = Self::narrowed(
             Arc::clone(&children[0]),
             self.expr.clone(),
             self.variable.clone(),
             self.params.clone(),
             self.drop_source.as_deref(),
+            self.unread.clone(),
         );
         rebuilt.budget = self.budget.clone();
         Ok(Arc::new(rebuilt))
@@ -330,15 +375,15 @@ impl ExecutionPlan for GraphUnwindExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let meter = OperatorMeter::new(&self.metrics, partition);
         // Read the configured batch size before the context is handed to the
         // input: it is what bounds the output chunks below.
         let chunk_size = context.session_config().batch_size().max(1);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
-        let input_stream = self.input.execute(partition, context)?;
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let input_stream = meter.input(self.input.execute(partition, context)?);
 
-        Ok(Box::pin(GraphUnwindStream {
+        Ok(meter.output(Box::pin(GraphUnwindStream {
             input: input_stream,
             expr: self.expr.clone(),
             params: self.params.clone(),
@@ -347,7 +392,6 @@ impl ExecutionPlan for GraphUnwindExec {
             chunk_size,
             pending: None,
             budget: self.budget.clone(),
-            metrics,
             // #261. Unlike the other operators on that list this one is already
             // bounded -- #241 chunked the output to `chunk_size x columns` -- so
             // there is no producer left to bound and accounting is the whole of
@@ -356,7 +400,7 @@ impl ExecutionPlan for GraphUnwindExec {
             reservation: MemoryConsumer::new(format!("GraphUnwindExec[{partition}]"))
                 .register(&pool),
             held: 0,
-        }))
+        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -373,7 +417,7 @@ struct GraphUnwindStream {
     expr: Expr,
 
     /// Query parameters.
-    params: HashMap<String, Value>,
+    params: uni_common::Params,
 
     /// Output schema.
     schema: SchemaRef,
@@ -391,9 +435,6 @@ struct GraphUnwindStream {
 
     /// Checked before each chunk; see `GraphUnwindExec::budget`.
     budget: Option<QueryBudget>,
-
-    /// Metrics.
-    metrics: BaselineMetrics,
 
     /// Pool reservation for the input batch being expanded and the one list
     /// currently mid-expansion (#261).
@@ -434,18 +475,27 @@ enum ListRest {
     /// column, so the list is already resident in the batch, which is charged.
     /// Decoding it whole as well would hold it twice — `range(0, 24999)` is
     /// 200 KB as Arrow and over a megabyte as `Value`s.
-    Arrow { values: ArrayRef, next: usize },
+    Arrow {
+        values: ArrayRef,
+        /// The list's child field, which tells raw bytes from encoded values.
+        child: arrow_schema::FieldRef,
+        next: usize,
+    },
 }
 
 impl ListRest {
     fn next_value(&mut self) -> DFResult<Option<Value>> {
         match self {
             Self::Decoded(items) => Ok(items.next()),
-            Self::Arrow { values, next } => {
+            Self::Arrow {
+                values,
+                child,
+                next,
+            } => {
                 if *next >= values.len() {
                     return Ok(None);
                 }
-                let value = arrow_to_json_value(values.as_ref(), *next)?;
+                let value = field_cell_value(child, values.as_ref(), *next)?;
                 *next += 1;
                 Ok(Some(value))
             }
@@ -458,6 +508,73 @@ impl ListRest {
             Self::Decoded(items) => items.len() * std::mem::size_of::<Value>(),
             Self::Arrow { .. } => 0,
         }
+    }
+}
+
+/// The row a list is evaluated for.
+struct UnwindRow<'a> {
+    stream: &'a GraphUnwindStream,
+    batch: &'a RecordBatch,
+    row_idx: usize,
+}
+
+impl UnwindRow<'_> {
+    fn cell(&self, column: usize) -> anyhow::Result<Cow<'_, Value>> {
+        batch_cell_value(self.batch, column, self.row_idx)
+            .map(Cow::Owned)
+            .map_err(anyhow::Error::new)
+    }
+
+    /// `range()` as a list, asked of this operator's own account before it
+    /// exists. The first chunk leaves with this poll, so it is the rest that
+    /// `charge` will hold.
+    fn range(&self, args: &[&Value]) -> anyhow::Result<Value> {
+        let Some(span) = range_span(args)? else {
+            return Ok(Value::Null);
+        };
+        let rest = span
+            .len()
+            .saturating_sub(self.stream.chunk_size)
+            .saturating_mul(std::mem::size_of::<Value>());
+        if rest > isize::MAX as usize {
+            // Refused with no limit set too, and too big for a pool to add up.
+            uni_common::statement_limits::reserve(rest)?;
+        }
+        self.stream.reservation.try_grow(rest)?;
+        self.stream.reservation.shrink(rest);
+        Ok(span.to_value())
+    }
+}
+
+impl RowEnv for UnwindRow<'_> {
+    fn variable(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        let column = self
+            .batch
+            .schema_ref()
+            .index_of(name)
+            .map_err(|_| anyhow::anyhow!("Column '{name}' not found for UNWIND"))?;
+        self.cell(column)
+    }
+
+    fn parameter(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        self.stream
+            .params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
+    }
+
+    fn column(&self, variable: &str, property: &str) -> anyhow::Result<Option<Cow<'_, Value>>> {
+        self.batch
+            .schema_ref()
+            .index_of(&format!("{variable}.{property}"))
+            .ok()
+            .map(|column| self.cell(column))
+            .transpose()
+    }
+
+    fn own_function(&self, name: &str, args: &[&Value]) -> Option<anyhow::Result<Value>> {
+        name.eq_ignore_ascii_case("range").then(|| self.range(args))
     }
 }
 
@@ -485,13 +602,16 @@ impl GraphUnwindStream {
     /// return with `true` means the batch produced no rows at all.
     fn fill_chunk(&self, pending: &mut Pending) -> DFResult<(Vec<(usize, Value)>, bool)> {
         let mut expansions: Vec<(usize, Value)> = Vec::new(); // (input_row_idx, list_element)
+        let mut repeated_bytes = 0;
 
         loop {
             if let Some((row_idx, items)) = pending.rest.as_mut() {
                 let row_idx = *row_idx;
+                let row_bytes = self.kept_row_bytes(&pending.batch, row_idx);
                 while let Some(item) = items.next_value()? {
                     expansions.push((row_idx, item));
-                    if expansions.len() >= self.chunk_size {
+                    repeated_bytes += row_bytes;
+                    if expansions.len() >= self.chunk_size || repeated_bytes >= CHUNK_BYTES {
                         return Ok((expansions, false));
                     }
                 }
@@ -504,8 +624,13 @@ impl GraphUnwindStream {
 
             let row_idx = pending.row;
             pending.row += 1;
-            if let Some(values) = self.arrow_list_row(&pending.batch, row_idx) {
-                pending.rest = Some((row_idx, ListRest::Arrow { values, next: 0 }));
+            if let Some((values, child)) = self.arrow_list_row(&pending.batch, row_idx) {
+                let rest = ListRest::Arrow {
+                    values,
+                    child,
+                    next: 0,
+                };
+                pending.rest = Some((row_idx, rest));
                 continue;
             }
             match self.evaluate_expr_for_row(&pending.batch, row_idx)? {
@@ -528,7 +653,11 @@ impl GraphUnwindStream {
 
     /// The elements of `row`, when the expression is a column of Arrow
     /// `List`s and the row is not null.
-    fn arrow_list_row(&self, batch: &RecordBatch, row: usize) -> Option<ArrayRef> {
+    fn arrow_list_row(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Option<(ArrayRef, arrow_schema::FieldRef)> {
         let Expr::Variable(name) = &self.expr else {
             return None;
         };
@@ -536,242 +665,34 @@ impl GraphUnwindStream {
             .column_by_name(name)?
             .as_any()
             .downcast_ref::<arrow_array::ListArray>()?;
-        (!list.is_null(row)).then(|| list.value(row))
+        let DataType::List(child) = list.data_type() else {
+            return None;
+        };
+        (!list.is_null(row)).then(|| (list.value(row), Arc::clone(child)))
     }
 
     /// Evaluate the expression for a specific row.
     fn evaluate_expr_for_row(&self, batch: &RecordBatch, row_idx: usize) -> DFResult<Value> {
-        self.evaluate_expr_impl(&self.expr, batch, row_idx)
+        let row = UnwindRow {
+            stream: self,
+            batch,
+            row_idx,
+        };
+        row_eval::eval(&self.expr, &row)
+            .map(Cow::into_owned)
+            .map_err(|e| {
+                // The pool's own refusal, or a cell that does not decode.
+                e.downcast::<DataFusionError>()
+                    .unwrap_or_else(crate::typed_error::df_error)
+            })
     }
 
-    /// Evaluate an expression recursively.
-    fn evaluate_expr_impl(
-        &self,
-        expr: &Expr,
-        batch: &RecordBatch,
-        row_idx: usize,
-    ) -> DFResult<Value> {
-        match expr {
-            // Literal list: [1, 2, 3]
-            Expr::List(items) => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    values.push(self.evaluate_expr_impl(item, batch, row_idx)?);
-                }
-                Ok(Value::List(values))
-            }
-
-            // Literal value
-            Expr::Literal(lit) => Ok(lit.to_value()),
-
-            // Parameter reference: $param
-            Expr::Parameter(name) => self.params.get(name).cloned().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Parameter '{}' not found",
-                    name
-                ))
-            }),
-
-            // Variable reference: look up column
-            Expr::Variable(var_name) => self.get_column_value(batch, var_name, row_idx),
-
-            // Property access: n.prop
-            Expr::Property(base_expr, prop_name) => {
-                // Try looking up as column name first: var.prop
-                if let Expr::Variable(var_name) = base_expr.as_ref() {
-                    let col_name = format!("{}.{}", var_name, prop_name);
-                    if batch.schema().column_with_name(&col_name).is_some() {
-                        return self.get_column_value(batch, &col_name, row_idx);
-                    }
-                }
-
-                // Fall back to evaluating base as a map
-                let base_value = self.evaluate_expr_impl(base_expr, batch, row_idx)?;
-                if let Value::Map(map) = base_value {
-                    Ok(map.get(prop_name).cloned().unwrap_or(Value::Null))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-
-            // Function call: range(1, 10)
-            Expr::FunctionCall { name, args, .. } => {
-                let name_lower = name.to_lowercase();
-                match name_lower.as_str() {
-                    "range" => {
-                        if args.len() >= 2 {
-                            let start = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            let end = self.evaluate_expr_impl(&args[1], batch, row_idx)?;
-                            let step = if args.len() >= 3 {
-                                self.evaluate_expr_impl(&args[2], batch, row_idx)?
-                            } else {
-                                Value::Int(1)
-                            };
-
-                            // Cypher null-propagation: any null bound yields null.
-                            if start.is_null() || end.is_null() || step.is_null() {
-                                return Ok(Value::Null);
-                            }
-
-                            // range() requires integer arguments. `as_i64` returns
-                            // None for floats, so a non-integer numeric (or any
-                            // non-numeric) is a type error — NOT a silent empty list
-                            // (openCypher requires an error). (review H5)
-                            let (s, e, st) = match (start.as_i64(), end.as_i64(), step.as_i64()) {
-                                (Some(s), Some(e), Some(st)) => (s, e, st),
-                                _ => {
-                                    return Err(datafusion::error::DataFusionError::Execution(
-                                        format!(
-                                            "ArgumentError: InvalidArgumentType - range() requires integer arguments, got start={start:?}, end={end:?}, step={step:?}"
-                                        ),
-                                    ));
-                                }
-                            };
-                            if st == 0 {
-                                return Err(datafusion::error::DataFusionError::Execution(
-                                    "ArgumentError: NumberOutOfRange - range() step cannot be zero"
-                                        .to_string(),
-                                ));
-                            }
-                            let mut result = Vec::new();
-                            let mut i = s;
-                            while (st > 0 && i <= e) || (st < 0 && i >= e) {
-                                result.push(Value::Int(i));
-                                // Checked step: stop at the i64 boundary instead of
-                                // panicking (debug) or wrapping into an infinite loop
-                                // (release). (review H5)
-                                match i.checked_add(st) {
-                                    Some(next) => i = next,
-                                    None => break,
-                                }
-                            }
-                            return Ok(Value::List(result));
-                        }
-                        Ok(Value::List(vec![]))
-                    }
-                    "keys" => {
-                        if args.len() == 1 {
-                            let val = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            // This is the second `keys()` implementation — the
-                            // UDF is the other — and it knew only the map
-                            // encoding, so `UNWIND keys(n)` over a natively
-                            // encoded entity produced no rows at all. Both now
-                            // ask `Value::property_names` (#234).
-                            if let Some(names) = val.property_names() {
-                                let keys: Vec<Value> =
-                                    names.into_iter().map(Value::String).collect();
-                                return Ok(Value::List(keys));
-                            }
-                            if val.is_null() {
-                                return Ok(Value::Null);
-                            }
-                        }
-                        Ok(Value::List(vec![]))
-                    }
-                    "size" | "length" => {
-                        if args.len() == 1 {
-                            let val = self.evaluate_expr_impl(&args[0], batch, row_idx)?;
-                            let sz = match &val {
-                                Value::List(arr) => arr.len() as i64,
-                                // Unicode character count, not byte length:
-                                // openCypher size('héllo') == 5, not 6. (review H6)
-                                Value::String(s) => s.chars().count() as i64,
-                                Value::Map(m) => m.len() as i64,
-                                _ => 0,
-                            };
-                            return Ok(Value::Int(sz));
-                        }
-                        Ok(Value::Null)
-                    }
-                    // Temporal constructors: date(), time(), localtime(), datetime(), localdatetime(), duration()
-                    "date" | "time" | "localtime" | "datetime" | "localdatetime" | "duration" => {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for arg in args {
-                            eval_args.push(self.evaluate_expr_impl(arg, batch, row_idx)?);
-                        }
-                        crate::query::datetime::eval_datetime_function(
-                            &name.to_uppercase(),
-                            &eval_args,
-                        )
-                        .map_err(exec_err)
-                    }
-                    "split" => {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for arg in args {
-                            eval_args.push(self.evaluate_expr_impl(arg, batch, row_idx)?);
-                        }
-                        crate::query::expr_eval::eval_split(&eval_args).map_err(exec_err)
-                    }
-                    // Answering `[]` here made `UNWIND labels(n)` produce no
-                    // rows. The planner computes every such expression with
-                    // the expression compiler before this operator sees it;
-                    // reaching this arm is a planner bug, so say so.
-                    _ => Err(exec_err(format!(
-                        "UNWIND cannot evaluate function '{name}' itself; it must be pre-computed"
-                    ))),
-                }
-            }
-
-            // Binary operations: e.g. size(types) - 1
-            Expr::BinaryOp { left, op, right } => {
-                let l = self.evaluate_expr_impl(left, batch, row_idx)?;
-                let r = self.evaluate_expr_impl(right, batch, row_idx)?;
-                crate::query::expr_eval::eval_binary_op(&l, op, &r).map_err(exec_err)
-            }
-
-            // Map literal: {a: 1, b: 'x'}
-            Expr::Map(entries) => {
-                let mut map = HashMap::new();
-                for (key, val_expr) in entries {
-                    let val = self.evaluate_expr_impl(val_expr, batch, row_idx)?;
-                    map.insert(key.clone(), val);
-                }
-                Ok(Value::Map(map))
-            }
-
-            // Array index: qrows[p]
-            Expr::ArrayIndex { array, index } => {
-                let arr_val = self.evaluate_expr_impl(array, batch, row_idx)?;
-                let idx_val = self.evaluate_expr_impl(index, batch, row_idx)?;
-                match (&arr_val, idx_val.as_i64()) {
-                    (Value::List(list), Some(i)) => {
-                        // Cypher uses 0-based indexing; negative indices count from end
-                        let len = list.len() as i64;
-                        let resolved = if i < 0 { len + i } else { i };
-                        if resolved >= 0 && (resolved as usize) < list.len() {
-                            Ok(list[resolved as usize].clone())
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-
-            // Was `NULL`, i.e. zero rows, for a CASE, a list comprehension, a
-            // slice, ... — see the function arm above.
-            other => Err(exec_err(format!(
-                "UNWIND cannot evaluate '{}' itself; it must be pre-computed",
-                other.to_string_repr()
-            ))),
-        }
-    }
-
-    /// Get a column value as JSON for a specific row.
-    fn get_column_value(
-        &self,
-        batch: &RecordBatch,
-        col_name: &str,
-        row_idx: usize,
-    ) -> DFResult<Value> {
-        let col = batch.column_by_name(col_name).ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Column '{}' not found for UNWIND",
-                col_name
-            ))
-        })?;
-
-        arrow_to_json_value(col.as_ref(), row_idx)
+    /// Bytes of the columns one output row copies from input row `row`.
+    fn kept_row_bytes(&self, batch: &RecordBatch, row: usize) -> usize {
+        self.kept
+            .iter()
+            .map(|&column| slice_bytes(&batch.column(column).slice(row, 1)))
+            .sum()
     }
 
     /// Build output batch from expansions.
@@ -783,8 +704,6 @@ impl GraphUnwindStream {
         if expansions.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
         }
-
-        let num_rows = expansions.len();
 
         // Build index array for take operation
         let indices: Vec<u64> = expansions.iter().map(|(idx, _)| *idx as u64).collect();
@@ -800,98 +719,11 @@ impl GraphUnwindStream {
             columns.push(expanded);
         }
 
-        // Add the unwind variable column using the appropriate typed builder
         let unwind_field = self.schema.field(self.schema.fields().len() - 1);
-        let is_cv_encoded = unwind_field
-            .metadata()
-            .get("cv_encoded")
-            .is_some_and(|v| v == "true");
-
-        let unwind_col: ArrayRef = match (unwind_field.data_type(), is_cv_encoded) {
-            (DataType::Boolean, false) => {
-                let mut builder = BooleanBuilder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Bool(b) = value {
-                        builder.append_value(*b);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Int64, false) => {
-                let mut builder = Int64Builder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Int(i) = value {
-                        builder.append_value(*i);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Float64, false) => {
-                let mut builder = Float64Builder::with_capacity(num_rows);
-                for (_, value) in expansions {
-                    if let Value::Float(f) = value {
-                        builder.append_value(*f);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::Utf8, false) => {
-                let mut builder = StringBuilder::new();
-                for (_, value) in expansions {
-                    if let Value::String(s) = value {
-                        builder.append_value(s);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            (DataType::LargeBinary, _) => {
-                // CypherValue-encoded: preserves exact types through UNWIND
-                let mut builder = LargeBinaryBuilder::with_capacity(num_rows, num_rows * 16);
-                for (_, value) in expansions {
-                    if value.is_null() {
-                        builder.append_null();
-                    } else {
-                        // A list can hold the same entity under both encodings —
-                        // `collect()` over a scan projection yields the `_vid`
-                        // map, a pattern comprehension yields a native `Node` —
-                        // and encoding them as they arrive puts two different
-                        // byte strings in this column for one vertex. Every
-                        // operator above compares the bytes, so `DISTINCT` and
-                        // `count(DISTINCT)` reported two (#234, #235).
-                        let canonical = value.clone().canonical_entity();
-                        let encoded = uni_common::cypher_value_codec::encode(&canonical);
-                        builder.append_value(&encoded);
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            _ => {
-                // Fallback: JSON-encoded Utf8 (heterogeneous or non-inferrable types)
-                let mut builder = StringBuilder::new();
-                for (_, value) in expansions {
-                    if value.is_null() {
-                        builder.append_null();
-                    } else {
-                        let json_val: serde_json::Value = value.clone().into();
-                        let json_str =
-                            serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string());
-                        builder.append_value(&json_str);
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-        };
+        let values: Vec<Option<&Value>> = expansions.iter().map(|(_, value)| Some(value)).collect();
+        let unwind_col =
+            encode_column(&values, unwind_field, CRDT).map_err(crate::typed_error::df_error)?;
         columns.push(unwind_col);
-
-        self.metrics.record_output(num_rows);
 
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_err)
     }
@@ -909,8 +741,6 @@ impl Stream for GraphUnwindStream {
                 return Poll::Ready(Some(Err(exec_err(e))));
             }
             if let Some(mut pending) = self.pending.take() {
-                let metrics = self.metrics.clone();
-                let _timer = metrics.elapsed_compute().timer();
                 let (expansions, exhausted) = match self.fill_chunk(&mut pending) {
                     Ok(v) => v,
                     Err(e) => return Poll::Ready(Some(Err(e))),
@@ -987,124 +817,29 @@ impl RecordBatchStream for GraphUnwindStream {
     }
 }
 
-/// Convert an Arrow array value at a specific row to `uni_common::Value`.
+/// The value of column `col_idx` of `batch` at `row`.
+///
+/// Reads the column's field as well as its array: a declared `Bytes` column
+/// holds raw bytes, and only its field's marker tells them from a tagged value.
 ///
 /// # Errors
 ///
-/// Returns an error when the column's type has no decoder, or a typed payload
-/// (a CRDT blob, a BTIC interval) fails to decode. Answering `NULL` instead
-/// would be a wrong answer with no diagnostic: `NULL` is a legal value, so an
-/// unreadable cell became indistinguishable from an absent one, and every
-/// caller — `UNWIND`, correlated-subquery parameters, `COLLECT { }`, recursive
-/// CTEs — passed it on as data.
-pub(crate) fn arrow_to_json_value(array: &dyn Array, row: usize) -> DFResult<Value> {
-    use arrow_array::{
-        BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        LargeStringArray, ListArray, StringArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array,
-    };
+/// As [`cell_to_value`](uni_common::arrow_value::cell_to_value).
+pub(crate) fn batch_cell_value(batch: &RecordBatch, col_idx: usize, row: usize) -> DFResult<Value> {
+    field_cell_value(
+        batch.schema().field(col_idx),
+        batch.column(col_idx).as_ref(),
+        row,
+    )
+}
 
-    if array.is_null(row) {
-        return Ok(Value::Null);
-    }
-
-    let any = array.as_any();
-
-    // String types
-    if let Some(arr) = any.downcast_ref::<StringArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-    if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-    // `Utf8View`. Without this arm the fall-through below reads the column as
-    // `Value::Null` with no diagnostic -- silently, unlike `arrow_to_value`.
-    if let Some(arr) = any.downcast_ref::<arrow_array::StringViewArray>() {
-        return Ok(Value::String(arr.value(row).to_string()));
-    }
-
-    // Integer types - use a macro to reduce repetition
-    macro_rules! try_int {
-        ($arr_type:ty) => {
-            if let Some(arr) = any.downcast_ref::<$arr_type>() {
-                return Ok(Value::Int(arr.value(row) as i64));
-            }
-        };
-    }
-    try_int!(Int64Array);
-    try_int!(Int32Array);
-    try_int!(Int16Array);
-    try_int!(Int8Array);
-    try_int!(UInt64Array);
-    try_int!(UInt32Array);
-    try_int!(UInt16Array);
-    try_int!(UInt8Array);
-
-    // Float types
-    if let Some(arr) = any.downcast_ref::<Float64Array>() {
-        return Ok(Value::Float(arr.value(row)));
-    }
-    if let Some(arr) = any.downcast_ref::<Float32Array>() {
-        return Ok(Value::Float(arr.value(row) as f64));
-    }
-
-    // Boolean
-    if let Some(arr) = any.downcast_ref::<BooleanArray>() {
-        return Ok(Value::Bool(arr.value(row)));
-    }
-
-    // List (recursive)
-    if let Some(arr) = any.downcast_ref::<ListArray>() {
-        let values = arr.value(row);
-        let result = (0..values.len())
-            .map(|i| arrow_to_json_value(values.as_ref(), i))
-            .collect::<DFResult<Vec<Value>>>()?;
-        return Ok(Value::List(result));
-    }
-
-    // LargeBinary (CypherValue) — decode to Value
-    if let Some(arr) = any.downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let bytes = arr.value(row);
-        if bytes.is_empty() {
-            return Ok(Value::Null);
-        }
-        if let Ok(uni_val) = uni_common::cypher_value_codec::decode(bytes) {
-            return Ok(uni_val);
-        }
-        // Fallback: try plain JSON text
-        if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(bytes) {
-            return Ok(Value::from(parsed));
-        }
-        // Neither encoding: without a field marker nothing says this column
-        // holds a CypherValue rather than opaque bytes, so the payload is
-        // returned as bytes — the canonical decoder's documented contract
-        // (`arrow_to_value`) — not as `NULL`, which lost it.
-        return Ok(Value::Bytes(bytes.to_vec()));
-    }
-
-    // Struct — convert fields to a Map so keys()/properties() UDFs work
-    if let Some(s) = any.downcast_ref::<arrow_array::StructArray>() {
-        let mut map = HashMap::new();
-        for (field, child) in s.fields().iter().zip(s.columns()) {
-            map.insert(
-                field.name().clone(),
-                arrow_to_json_value(child.as_ref(), row)?,
-            );
-        }
-        return Ok(Value::Map(map).canonical_entity());
-    }
-
-    // Every other type — a fixed-size list (a stored dense vector), a large
-    // list, a temporal or binary column — goes through the storage layer's
-    // canonical decoder. Answering NULL here erased a vector property handed
-    // to an `EXISTS { }` body as an outer value, so `vector_similarity(a.emb,
-    // q)` on an outer `a` was always NULL there.
-    uni_store::storage::arrow_convert::arrow_to_value(array, row, None).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "cannot decode a {} value at row {row}: {e}",
-            array.data_type()
-        ))
-    })
+/// The value at `row` of `array`, a column, list or struct child of `field`.
+///
+/// # Errors
+///
+/// As [`cell_to_value`](uni_common::arrow_value::cell_to_value).
+pub(crate) fn field_cell_value(field: &Field, array: &dyn Array, row: usize) -> DFResult<Value> {
+    column_value(array, row, field).map_err(crate::typed_error::df_error)
 }
 
 #[cfg(test)]
@@ -1113,6 +848,15 @@ mod tests {
     use arrow_array::{LargeBinaryArray, UInt64Array};
     use uni_cypher::ast::CypherLiteral;
 
+    /// The value at `row` of a column without metadata.
+    fn plain_cell_value(array: &dyn Array, row: usize) -> DFResult<Value> {
+        field_cell_value(
+            &Field::new("v", array.data_type().clone(), true),
+            array,
+            row,
+        )
+    }
+
     #[test]
     fn test_build_schema() {
         let input_schema = Arc::new(Schema::new(vec![
@@ -1120,7 +864,7 @@ mod tests {
             Field::new("n.name", DataType::Utf8, true),
         ]));
 
-        // Variable reference -> falls back to JSON-encoded Utf8
+        // Variable reference -> falls back to encoded values
         let expr = Expr::Variable("some_list".to_string());
         let output_schema = GraphUnwindExec::build_schema(
             &input_schema,
@@ -1312,7 +1056,7 @@ mod tests {
                 Expr::Literal(CypherLiteral::Integer(2)),
                 Expr::Literal(CypherLiteral::Integer(3)),
             ]),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1322,7 +1066,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1379,7 +1122,7 @@ mod tests {
                     Expr::Literal(CypherLiteral::String("hello".to_string())),
                 ),
             ]),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1389,7 +1132,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1448,7 +1190,7 @@ mod tests {
         let stream = GraphUnwindStream {
             input: Box::pin(empty_stream),
             expr: prop_expr.clone(),
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // These fixtures feed a one-column input and keep it.
             kept: vec![0],
             schema: Arc::new(Schema::new(vec![
@@ -1458,7 +1200,6 @@ mod tests {
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1468,54 +1209,50 @@ mod tests {
             held: 0,
         };
 
-        let result = stream.evaluate_expr_impl(&prop_expr, &batch, 0).unwrap();
+        let result = stream.evaluate_expr_for_row(&batch, 0).unwrap();
         assert_eq!(result, Value::Int(1));
     }
 
     #[test]
-    fn test_arrow_to_json_value_uint64_is_coerced_to_int() {
+    fn test_field_cell_value_uint64_is_coerced_to_int() {
         let arr = UInt64Array::from(vec![Some(42u64)]);
-        let value = arrow_to_json_value(&arr, 0).unwrap();
+        let value = plain_cell_value(&arr, 0).unwrap();
         assert_eq!(value, Value::Int(42));
     }
 
     #[test]
-    fn test_arrow_to_json_value_largebinary_decodes_cypher_map() {
+    fn test_field_cell_value_largebinary_decodes_cypher_map() {
         let encoded = uni_common::cypher_value_codec::encode(&Value::Map(HashMap::new()));
         let arr = LargeBinaryArray::from(vec![Some(encoded.as_slice())]);
-        let value = arrow_to_json_value(&arr, 0).unwrap();
+        let value = plain_cell_value(&arr, 0).unwrap();
         assert_eq!(value, Value::Map(HashMap::new()));
     }
 
     /// A column with no decoder is an error, not `NULL`: `NULL` is a legal
     /// value, so answering it made an unreadable cell look absent.
     #[test]
-    fn test_arrow_to_json_value_undecodable_type_is_an_error() {
+    fn test_field_cell_value_undecodable_type_is_an_error() {
         let arr = arrow_array::Decimal128Array::from(vec![Some(12_345_i128)])
             .with_precision_and_scale(10, 2)
             .unwrap();
-        let err = arrow_to_json_value(&arr, 0).expect_err("Decimal128 has no decoder");
+        let err = plain_cell_value(&arr, 0).expect_err("Decimal128 has no decoder");
         assert!(err.to_string().contains("Decimal128"), "{err}");
         // Nested: a struct field with no decoder fails the whole value.
         let fields = vec![Arc::new(Field::new("d", arr.data_type().clone(), true))];
         let s = arrow_array::StructArray::new(fields.into(), vec![Arc::new(arr)], None);
-        assert!(arrow_to_json_value(&s, 0).is_err());
+        assert!(plain_cell_value(&s, 0).is_err());
         // A null cell of such a column is still just null.
         let nulls = arrow_array::Decimal128Array::from(vec![None::<i128>]);
-        assert_eq!(arrow_to_json_value(&nulls, 0).unwrap(), Value::Null);
+        assert_eq!(plain_cell_value(&nulls, 0).unwrap(), Value::Null);
     }
 
-    /// Bytes that are neither a CypherValue nor JSON are returned as bytes,
-    /// the canonical decoder's contract, not dropped to `NULL`.
+    /// Bytes that are no encoded value are an error: read as `Bytes`, whether a
+    /// value was one hung on how its bytes happened to decode.
     #[test]
-    fn test_arrow_to_json_value_opaque_largebinary_is_bytes() {
-        let raw: &[u8] = &[0xC1, 0xFF, 0x00, 0x7F];
-        let arr = LargeBinaryArray::from(vec![Some(raw), Some(&[][..])]);
-        assert_eq!(
-            arrow_to_json_value(&arr, 0).unwrap(),
-            Value::Bytes(raw.to_vec())
-        );
-        assert_eq!(arrow_to_json_value(&arr, 1).unwrap(), Value::Null);
+    fn test_field_cell_value_undecodable_largebinary_is_an_error() {
+        let arr = LargeBinaryArray::from(vec![Some(&[0xC1, 0xFF, 0x00, 0x7F][..]), Some(&[][..])]);
+        assert!(plain_cell_value(&arr, 0).is_err());
+        assert_eq!(plain_cell_value(&arr, 1).unwrap(), Value::Null);
     }
 
     /// Evaluate a scalar function-call expression (e.g. `range(...)`, `size(...)`)
@@ -1543,15 +1280,14 @@ mod tests {
         };
         let stream = GraphUnwindStream {
             input: Box::pin(empty_stream),
-            expr: expr.clone(),
-            params: HashMap::new(),
+            expr,
+            params: uni_common::Params::new(),
             // This harness only evaluates an expression; no column is dropped.
             kept: (0..schema.fields().len()).collect(),
             schema,
             chunk_size: 8192,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1560,7 +1296,7 @@ mod tests {
             ),
             held: 0,
         };
-        stream.evaluate_expr_impl(&expr, &batch, 0)
+        stream.evaluate_expr_for_row(&batch, 0)
     }
 
     fn int_lit(v: i64) -> Expr {
@@ -1663,7 +1399,7 @@ mod tests {
         let stream = GraphUnwindStream {
             input: Box::pin(adapter),
             expr,
-            params: HashMap::new(),
+            params: uni_common::Params::new(),
             // Only the vid column is carried; the last output field is the
             // unwound variable, which the operator appends itself.
             kept: vec![0],
@@ -1671,7 +1407,6 @@ mod tests {
             chunk_size,
             pending: None,
             budget: None,
-            metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             // Unit fixtures: an unbounded pool, so the accounting is exercised
             // without any of these asserting a ceiling.
             reservation: MemoryConsumer::new("GraphUnwindExec[test]").register(
@@ -1694,7 +1429,7 @@ mod tests {
             for i in 0..b.num_rows() {
                 rows.push((
                     vids.value(i),
-                    arrow_to_json_value(b.column(1).as_ref(), i).unwrap(),
+                    plain_cell_value(b.column(1).as_ref(), i).unwrap(),
                 ));
             }
         }
@@ -1835,7 +1570,7 @@ mod rebuild_tests {
             input.clone(),
             Expr::Variable("xs".to_string()),
             "n",
-            HashMap::new(),
+            uni_common::Params::new(),
             Some("xs"),
         );
         let before_schema = exec.schema();

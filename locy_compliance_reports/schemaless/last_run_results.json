@@ -1751,8 +1751,50 @@
       },
       {
         "type": "scenario",
-        "name": "MCOUNT via QUERY returns correct value",
+        "name": "MCOUNT(*) counts rows as MCOUNT() does",
         "line": 650,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "MCOUNT(*) counts rows as MCOUNT() does",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "COUNT(*) counts rows as MCOUNT() does",
+        "line": 671,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "COUNT(*) counts rows as MCOUNT() does",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "a row count beside another fold survives EXPLAIN",
+        "line": 692,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "a row count beside another fold survives EXPLAIN",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "MCOUNT via QUERY returns correct value",
+        "line": 714,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1766,7 +1808,7 @@
       {
         "type": "scenario",
         "name": "MCOUNT via ASSUME reflects hypothetical member addition",
-        "line": 683,
+        "line": 747,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1780,7 +1822,7 @@
       {
         "type": "scenario",
         "name": "MSUM groups independently across two departments",
-        "line": 715,
+        "line": 779,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1794,7 +1836,7 @@
       {
         "type": "scenario",
         "name": "MMAX groups independently across two sensors",
-        "line": 749,
+        "line": 813,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1808,7 +1850,7 @@
       {
         "type": "scenario",
         "name": "MMIN groups independently across two servers",
-        "line": 783,
+        "line": 847,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1822,7 +1864,7 @@
       {
         "type": "scenario",
         "name": "MCOUNT groups independently across two teams",
-        "line": 817,
+        "line": 881,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1836,7 +1878,7 @@
       {
         "type": "scenario",
         "name": "MNOR and MPROD coexist as separate rules",
-        "line": 856,
+        "line": 920,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1850,7 +1892,7 @@
       {
         "type": "scenario",
         "name": "MSUM and MCOUNT on same graph with different rules",
-        "line": 899,
+        "line": 963,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1864,7 +1906,7 @@
       {
         "type": "scenario",
         "name": "MMAX and MMIN on same graph yield complementary extremes",
-        "line": 937,
+        "line": 1001,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1878,7 +1920,7 @@
       {
         "type": "scenario",
         "name": "MCOUNT via ABDUCE finds modification candidate",
-        "line": 979,
+        "line": 1043,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -1892,7 +1934,7 @@
       {
         "type": "scenario",
         "name": "Two independent FOLD rules produce correct values in same program",
-        "line": 1006,
+        "line": 1070,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -3240,6 +3282,48 @@
             }
           }
         ]
+      },
+      {
+        "type": "scenario",
+        "name": "a recursive REQUIRE lower bound over MAX is admitted",
+        "line": 179,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "a recursive REQUIRE lower bound over MAX is admitted",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "a recursive REQUIRE upper bound over MIN is admitted",
+        "line": 209,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "a recursive REQUIRE upper bound over MIN is admitted",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "a recursive REQUIRE lower bound over MIN is refused",
+        "line": 239,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "a recursive REQUIRE lower bound over MIN is refused",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
       }
     ]
   },
@@ -3485,8 +3569,22 @@
       },
       {
         "type": "scenario",
-        "name": "DERIVE idempotency \u2014 re-derive does not duplicate",
+        "name": "DERIVE NEW stores the new node's properties",
         "line": 88,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "DERIVE NEW stores the new node's properties",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "DERIVE idempotency \u2014 re-derive does not duplicate",
+        "line": 108,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4808,7 +4906,7 @@
       {
         "type": "scenario",
         "name": "MODULE declaration parses",
-        "line": 12,
+        "line": 13,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4822,7 +4920,7 @@
       {
         "type": "scenario",
         "name": "USE import parses",
-        "line": 20,
+        "line": 21,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4836,7 +4934,7 @@
       {
         "type": "scenario",
         "name": "MODULE with multiple USE imports parses",
-        "line": 28,
+        "line": 29,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4850,7 +4948,7 @@
       {
         "type": "scenario",
         "name": "Selective imports with multiple identifiers",
-        "line": 38,
+        "line": 39,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4864,7 +4962,7 @@
       {
         "type": "scenario",
         "name": "Single selective import",
-        "line": 46,
+        "line": 47,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4878,7 +4976,7 @@
       {
         "type": "scenario",
         "name": "Backtick-quoted reserved keyword in import list",
-        "line": 54,
+        "line": 55,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4892,7 +4990,7 @@
       {
         "type": "scenario",
         "name": "Empty selective import list fails to parse",
-        "line": 62,
+        "line": 63,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -4906,11 +5004,81 @@
       {
         "type": "scenario",
         "name": "Glob import backward compatibility",
-        "line": 70,
+        "line": 71,
         "steps": [
           {
             "keyword": "Scenario ",
             "name": "Glob import backward compatibility",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "Glob USE resolves a registered module",
+        "line": 81,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "Glob USE resolves a registered module",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "Selective USE resolves the listed rule",
+        "line": 101,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "Selective USE resolves the listed rule",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "Selective USE does not import unlisted rules",
+        "line": 121,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "Selective USE does not import unlisted rules",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "USE of an unknown rule is an error",
+        "line": 136,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "USE of an unknown rule is an error",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "USE of an unknown module is an error",
+        "line": 150,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "USE of an unknown module is an error",
             "result": {
               "status": "passed"
             }
@@ -6794,6 +6962,62 @@
             }
           }
         ]
+      },
+      {
+        "type": "scenario",
+        "name": "CALIBRATE passes each FEATURES value under its INPUT name",
+        "line": 191,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "CALIBRATE passes each FEATURES value under its INPUT name",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "CALIBRATE refuses a model whose FEATURES and INPUTs differ in number",
+        "line": 216,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "CALIBRATE refuses a model whose FEATURES and INPUTs differ in number",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "CALIBRATE refuses a feature that is null on every row",
+        "line": 233,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "CALIBRATE refuses a feature that is null on every row",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
+      },
+      {
+        "type": "scenario",
+        "name": "CALIBRATE passes a list-of-numbers feature as a vector",
+        "line": 255,
+        "steps": [
+          {
+            "keyword": "Scenario ",
+            "name": "CALIBRATE passes a list-of-numbers feature as a vector",
+            "result": {
+              "status": "passed"
+            }
+          }
+        ]
       }
     ]
   },
@@ -6804,7 +7028,7 @@
       {
         "type": "scenario",
         "name": "Candle classifier returns sigmoid for high-score input",
-        "line": 17,
+        "line": 16,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -6818,7 +7042,7 @@
       {
         "type": "scenario",
         "name": "Candle classifier returns sigmoid for low-score input",
-        "line": 40,
+        "line": 39,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -6832,7 +7056,7 @@
       {
         "type": "scenario",
         "name": "Candle classifier with missing feature uses bias-only sigmoid",
-        "line": 62,
+        "line": 61,
         "steps": [
           {
             "keyword": "Scenario ",
@@ -6846,7 +7070,7 @@
       {
         "type": "scenario",
         "name": "Candle classifier scales over multiple rows in one batch",
-        "line": 87,
+        "line": 86,
         "steps": [
           {
             "keyword": "Scenario ",

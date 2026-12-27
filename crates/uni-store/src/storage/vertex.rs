@@ -15,7 +15,84 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Properties;
 use uni_common::core::id::{UniId, Vid};
-use uni_common::core::schema::{Schema, is_derived_property_name};
+use uni_common::core::schema::{Schema, is_derived_property_name, is_engine_column_name};
+
+/// The rendering of a property value that content UIDs hash.
+///
+/// `Value`'s `Display`, except that a map's entries come in key order. The
+/// `Display` of a map follows `HashMap` iteration order, which differs between
+/// two equal maps, so a map-valued property (a CRDT, a declared map) hashed
+/// into a different UID each time it was rebuilt: the UID a flush registered
+/// never matched the one fork diff and promote computed from the row read back.
+/// Every value without a map renders exactly as `Display` does, so existing
+/// UIDs of such rows are unchanged.
+pub fn uid_value_rendering(value: &uni_common::Value) -> String {
+    fn render(value: &uni_common::Value, out: &mut String) {
+        use std::fmt::Write as _;
+        match value {
+            uni_common::Value::Map(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_unstable();
+                out.push('{');
+                for (i, key) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(key);
+                    out.push_str(": ");
+                    render(&map[key], out);
+                }
+                out.push('}');
+            }
+            uni_common::Value::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    render(item, out);
+                }
+                out.push(']');
+            }
+            other => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "{other}");
+            }
+        }
+    }
+    let mut out = String::new();
+    render(value, &mut out);
+    out
+}
+
+/// The properties a content UID covers, in key order.
+///
+/// The one rule for every content UID, a vertex's and an edge's. A column the
+/// engine fills (a generated property, a MUVERA encoding, a JSON full-text
+/// index's text, a keyed index's key; see [`is_engine_column_name`]) is not
+/// part of the content, and a null is a property the row does not have. Both
+/// are left out, so a row read back from its columns, or through a query,
+/// hashes as the write that produced it did.
+pub(crate) fn uid_properties(
+    properties: &Properties,
+) -> impl Iterator<Item = (&String, &uni_common::Value)> {
+    sorted_properties(properties, |name, value| {
+        !value.is_null() && !is_engine_column_name(name)
+    })
+}
+
+/// The properties `keep` accepts, in key order.
+fn sorted_properties(
+    properties: &Properties,
+    keep: impl Fn(&str, &uni_common::Value) -> bool,
+) -> impl Iterator<Item = (&String, &uni_common::Value)> {
+    let mut kept: Vec<_> = properties
+        .iter()
+        .filter(|(name, value)| keep(name, value))
+        .collect();
+    kept.sort_unstable_by_key(|(name, _)| *name);
+    kept.into_iter()
+}
 
 /// A per-label vertex dataset handle.
 ///
@@ -45,11 +122,31 @@ impl VertexDataset {
     /// Compute UniId from vertex content.
     /// Canonical form: sorted JSON of (label, ext_id, properties).
     ///
-    /// A derived column (a JSON full-text index's text, a keyed index's key;
-    /// see [`is_derived_property_name`]) is not part of the content: it is
-    /// skipped, so a row rebuilt from its stored columns hashes as the write
-    /// that produced it did.
+    /// Nulls and the columns the engine fills are left out (`uid_properties`),
+    /// as in an edge's UID.
     pub fn compute_vertex_uid(label: &str, ext_id: Option<&str>, properties: &Properties) -> UniId {
+        Self::hash_content(label, ext_id, uid_properties(properties))
+    }
+
+    /// The UID 6.x stored and registered for this content.
+    ///
+    /// It covered nulls and the engine's generated and encoding columns, which
+    /// no query result shows, so promote never found such a row by it. Rows
+    /// keep it, in `_uid` and in the UID index, until they are written again;
+    /// see `StorageManager::uid_index_is_complete`. For tests that make such
+    /// rows.
+    #[doc(hidden)]
+    pub fn legacy_vertex_uid(label: &str, ext_id: Option<&str>, properties: &Properties) -> UniId {
+        let hashed = sorted_properties(properties, |name, _| !is_derived_property_name(name));
+        Self::hash_content(label, ext_id, hashed)
+    }
+
+    /// Hashes a label, an `ext_id` and properties already in key order.
+    fn hash_content<'a>(
+        label: &str,
+        ext_id: Option<&str>,
+        properties: impl Iterator<Item = (&'a String, &'a uni_common::Value)>,
+    ) -> UniId {
         let mut hasher = Sha3_256::new();
 
         // Include label
@@ -62,16 +159,10 @@ impl VertexDataset {
         }
         hasher.update(b"\x00");
 
-        // Include sorted properties for determinism
-        let mut sorted_props: Vec<_> = properties
-            .iter()
-            .filter(|(k, _)| !is_derived_property_name(k))
-            .collect();
-        sorted_props.sort_by_key(|(k, _)| *k);
-        for (key, value) in sorted_props {
+        for (key, value) in properties {
             hasher.update(key.as_bytes());
             hasher.update(b"=");
-            hasher.update(value.to_string().as_bytes());
+            hasher.update(uid_value_rendering(value).as_bytes());
             hasher.update(b"\x00");
         }
 
@@ -233,7 +324,7 @@ impl VertexDataset {
             }
         }
 
-        // Add overflow_json column for non-schema properties (JSONB binary format)
+        // Add overflow_json column for non-schema properties (`uni_common::cypher_value_codec` binary)
         fields.push(Field::new(
             "overflow_json",
             arrow_schema::DataType::LargeBinary,

@@ -113,7 +113,7 @@ impl Guest for GraphPlugin {
             "version": "0.1.0",
             "capabilities": [
                 {"kind": "graph-compute"},
-                {"kind": "host-query", "read_only": true, "scopes": []}
+                {"kind": "host-query", "read_only": true, "scopes": ["**"]}
             ],
             "determinism": "pure",
             "description": "Personalized PageRank via the host-graph interface."
@@ -141,15 +141,6 @@ impl Guest for GraphPlugin {
             }]
         }"#
         .to_owned()
-    }
-
-    /// Stub so the host's scalar bootstrap pass instantiates this component.
-    fn invoke_scalar(_qname: String, _ipc: Vec<u8>) -> Result<Vec<u8>, FnError> {
-        Err(FnError {
-            code: 0x01,
-            message: "this plugin exposes no scalar fns".to_owned(),
-            retryable: false,
-        })
     }
 
     fn invoke_algorithm(qname: String, args_ipc: Vec<u8>) -> Result<Vec<u8>, FnError> {

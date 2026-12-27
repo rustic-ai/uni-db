@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
@@ -21,6 +22,7 @@ use super::lance_directory::{LanceCacheSizes, LanceDirectory};
 use super::traits::{RecordBatchStream, StorageBackend};
 use super::types::*;
 use crate::runtime::counters::{QueryCounters, SearchKind};
+use crate::store_utils::{carrying, explained};
 
 /// Lance implementation of [`StorageBackend`].
 ///
@@ -56,10 +58,11 @@ pub struct LanceDbBackend {
     existence_cache: DashMap<String, bool>,
     /// Schema cache populated lazily by [`Self::get_table_schema`].
     ///
-    /// Lance schemas change only by *widening* — [`StorageBackend::evolve_table_schema`]
-    /// adds a nullable column or relaxes a `NOT NULL`, and purges this entry
-    /// while holding the table's write lock. Nothing else alters columns in
-    /// place. (Before #249 this said schemas were stable for the table's
+    /// Lance schemas change by *widening* — [`StorageBackend::evolve_table_schema`]
+    /// adds a nullable column or relaxes a `NOT NULL` — and by
+    /// [`StorageBackend::change_column`], which renames or drops one. Both
+    /// purge this entry while holding the table's write lock. Nothing else
+    /// alters columns in place. (Before #249 this said schemas were stable for the table's
     /// lifetime; declaring a property on a populated label now widens it.)
     /// Caching avoids the per-query
     /// dataset open + schema conversion for every Cypher query that
@@ -75,6 +78,10 @@ pub struct LanceDbBackend {
     /// recovery would then read "every staged file gone" as "published and
     /// since rewritten" and skip it silently.
     staged_holds: Arc<DashMap<String, usize>>,
+    /// How many [`StorageBackend::hold_cleanup`] guards are alive.
+    cleanup_holds: Arc<AtomicUsize>,
+    /// Shared with every [`lance_branch::LanceBranching`] this backend hands out.
+    ref_locks: lance_branch::RefLocks,
     /// The table versions a snapshot view reads at; `None` for a live
     /// backend. See [`StorageBackend::at_table_versions`].
     read_versions: Option<Arc<HashMap<String, u64>>>,
@@ -122,6 +129,15 @@ impl Drop for StagedHoldGuard {
     }
 }
 
+/// One hold on version cleanup; released on drop.
+struct CleanupHoldGuard(Arc<AtomicUsize>);
+
+impl Drop for CleanupHoldGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Map uni's backend-neutral metric onto Lance's.
 fn distance_metric_of(metric: DistanceMetric) -> lance_linalg::distance::MetricType {
     match metric {
@@ -165,6 +181,8 @@ impl LanceDbBackend {
             existence_cache: DashMap::new(),
             schema_cache: DashMap::new(),
             staged_holds: Arc::new(DashMap::new()),
+            cleanup_holds: Arc::default(),
+            ref_locks: lance_branch::RefLocks::default(),
             read_versions: None,
             read_cut: Arc::new(std::sync::OnceLock::new()),
         })
@@ -227,6 +245,99 @@ impl LanceDbBackend {
             Some(ticket) => ticket.finish(read, version),
             None => Ok(()),
         }
+    }
+
+    /// Waits until no other task lists or deletes tags or branches of `table`;
+    /// see [`lance_branch::RefLocks`].
+    async fn lock_refs(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.ref_locks
+            .lock(&self.directory.dataset_uri(table))
+            .await
+    }
+
+    /// Deletes the versions of `table` older than `version_retention`, with the
+    /// files that only they use.
+    ///
+    /// `dataset` is `table` at its newest version. A version that a tag names
+    /// stays, and with it, whatever its age, the fork point of every fork: its
+    /// pin is a tag (see [`lance_branch`]). Lance looks for branches too, but
+    /// knows one only by the path it was made under.
+    ///
+    /// Nothing is deleted, and the space is left to a later pass, while
+    ///
+    /// - staged files of the table are held: Lance also deletes every
+    ///   unreferenced data file older than 7 days, and a staged file is
+    ///   unreferenced until it is published;
+    /// - a fork is being made ([`StorageBackend::hold_cleanup`]);
+    /// - a branch without a pin reads files of the table that Lance does not see
+    ///   it reads ([`lance_branch::unprotected_branches`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the branches and tags cannot be read, and if Lance
+    /// fails to delete.
+    async fn prune_old_versions(
+        &self,
+        table: &str,
+        dataset: &lance::Dataset,
+        version_retention: std::time::Duration,
+    ) -> Result<lance::dataset::cleanup::RemovalStats> {
+        let nothing = lance::dataset::cleanup::RemovalStats::default();
+        if self.staged_holds.get(table).is_some_and(|count| *count > 0) {
+            tracing::info!(
+                table = %table,
+                "skipping version cleanup: a bulk load holds staged files of this table"
+            );
+            return Ok(nothing);
+        }
+        let policy = lance::dataset::cleanup::CleanupPolicy {
+            before_timestamp: Some(
+                chrono::Utc::now()
+                    - chrono::Duration::from_std(version_retention)
+                        .unwrap_or_else(|_| chrono::Duration::days(7)),
+            ),
+            // A tagged version is kept on purpose: a restorable snapshot
+            // pins every table's version with a tag. Lance's default turns
+            // an old tagged version into an error, which would fail every
+            // compaction of a table once its snapshot outlived the
+            // retention window. Tagged versions are kept either way.
+            error_if_tagged_old_versions: false,
+            // Never the version readers read, nor any after it: until a
+            // manifest names this pass's result, readers read the version
+            // before it.
+            before_version: self
+                .read_cut
+                .get()
+                .and_then(|cut| cut.published())
+                .and_then(|published| published.tables.get(table).copied()),
+            ..Default::default()
+        };
+        // After the published version was read: whoever takes a hold from here
+        // on reads that version of the table or a later one.
+        if self.cleanup_holds.load(Ordering::SeqCst) > 0 {
+            tracing::info!(
+                table = %table,
+                "skipping version cleanup: a fork is being created"
+            );
+            return Ok(nothing);
+        }
+        let _refs = self.lock_refs(table).await;
+        let unprotected = lance_branch::unprotected_branches(dataset)
+            .await
+            .map_err(|e| anyhow!("Failed to look for forks of '{table}' before cleanup: {e:#}"))?;
+        if !unprotected.is_empty() {
+            tracing::warn!(
+                table = %table,
+                branches = ?unprotected,
+                "skipping version cleanup: these branches of forks were made under another path \
+                 and could not be pinned, so it might delete files they read; old versions of \
+                 the table stay on disk until the forks are dropped"
+            );
+            return Ok(nothing);
+        }
+        lance::dataset::cleanup::cleanup_old_versions(dataset, policy)
+            .await
+            .map_err(|e| anyhow!("Failed to prune old versions of '{table}': {e}"))
     }
 
     /// Get or insert the per-table write mutex used to serialize
@@ -324,7 +435,7 @@ impl LanceDbBackend {
 
         if let Some(limit) = request.limit {
             scanner
-                .limit(Some(limit as i64), None)
+                .limit(Some(super::lance_fts::row_limit(limit)), None)
                 .map_err(|e| anyhow!("Limit on scan of '{}': {}", request.table_name, e))?;
         }
 
@@ -333,10 +444,10 @@ impl LanceDbBackend {
         let stream = scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Scan stream on '{}': {}", request.table_name, e))?;
+            .map_err(|e| carrying(format!("Scan stream on '{}': {e}", request.table_name), e))?;
 
         let mapped: Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>> =
-            Box::pin(stream.map(|r| r.map_err(|e| anyhow!("{}", e))));
+            Box::pin(stream.map(|r| r.map_err(anyhow::Error::new)));
         Ok(mapped)
     }
 
@@ -385,7 +496,7 @@ impl LanceDbBackend {
 
         if let Some(limit) = request.limit {
             scanner
-                .limit(Some(limit as i64), None)
+                .limit(Some(super::lance_fts::row_limit(limit)), None)
                 .map_err(|e| anyhow!("Limit on branched scan failed: {}", e))?;
         }
 
@@ -396,16 +507,17 @@ impl LanceDbBackend {
         attach_scan_stats(&mut scanner, request);
 
         let stream = scanner.try_into_stream().await.map_err(|e| {
-            anyhow!(
-                "Branched scan stream on '{}@{}': {}",
-                request.table_name,
-                branch,
-                e
+            carrying(
+                format!(
+                    "Branched scan stream on '{}@{branch}': {e}",
+                    request.table_name
+                ),
+                e,
             )
         })?;
 
         let mapped: Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>> =
-            Box::pin(stream.map(|r| r.map_err(|e| anyhow!("{}", e))));
+            Box::pin(stream.map(|r| r.map_err(anyhow::Error::new)));
         Ok(mapped)
     }
 
@@ -501,30 +613,39 @@ impl LanceDbBackend {
 /// references a data file in `paths`: the current manifest, or the Append
 /// transaction that first committed them (which survives a later rewrite of
 /// those fragments for as long as its version is retained).
+///
+/// # Errors
+///
+/// A retained version whose transaction cannot be read: "not committed" would
+/// then be a guess, and publishing on it could append the rows twice.
 pub(crate) async fn staged_append_committed(
     dataset: &lance::Dataset,
     paths: &HashSet<&str>,
     published_after: Option<u64>,
-) -> bool {
+) -> Result<bool> {
     let shown = dataset.fragments().iter().any(|f| {
         f.files
             .iter()
             .any(|file| paths.contains(file.path.as_str()))
     });
-    shown
+    Ok(shown
         || staged_append_version(dataset, paths, published_after)
-            .await
-            .is_some()
+            .await?
+            .is_some())
 }
 
 /// The version that committed the staged files `paths`, when some retained
 /// version did (see [`staged_append_committed`]): the Append transaction's
 /// version, or the current one when only the current manifest shows them.
+///
+/// # Errors
+///
+/// As for [`staged_append_committed`].
 pub(crate) async fn staged_append_version(
     dataset: &lance::Dataset,
     paths: &HashSet<&str>,
     published_after: Option<u64>,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     use lance::dataset::transaction::Operation;
 
     let references = |fragments: &[lance::table::format::Fragment]| {
@@ -538,15 +659,28 @@ pub(crate) async fn staged_append_version(
     let first = published_after.map_or(1, |v| v.saturating_add(1));
     for version in first..=current {
         // A pruned version (or one without a transaction file) cannot answer;
-        // the caller's file check covers what pruning can hide.
-        if let Ok(Some(transaction)) = dataset.read_transaction_by_version(version).await
+        // the caller's file check covers what pruning can hide. Any other
+        // failure leaves the question open.
+        let transaction = match dataset.read_transaction_by_version(version).await {
+            Ok(transaction) => transaction,
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                if crate::store_utils::is_dataset_not_found(&e) {
+                    continue;
+                }
+                return Err(e.context(format!(
+                    "could not read the transaction of version {version}"
+                )));
+            }
+        };
+        if let Some(transaction) = transaction
             && let Operation::Append { fragments } = &transaction.operation
             && references(fragments)
         {
-            return Some(version);
+            return Ok(Some(version));
         }
     }
-    references(dataset.fragments()).then_some(current)
+    Ok(references(dataset.fragments()).then_some(current))
 }
 
 #[async_trait]
@@ -601,9 +735,6 @@ impl StorageBackend for LanceDbBackend {
 
     async fn create_table(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()> {
         self.ensure_writable(name)?;
-        // L6: reject names unsafe for the dataset path / Lance branch names
-        // (a schemaless bad label/edge-type would otherwise panic Lance).
-        crate::backend::table_names::validate_table_name(name)?;
         if batches.is_empty() {
             return Err(anyhow!(
                 "Cannot create table '{}' with empty data. Use create_empty_table instead.",
@@ -638,8 +769,6 @@ impl StorageBackend for LanceDbBackend {
 
     async fn create_empty_table(&self, name: &str, schema: Arc<ArrowSchema>) -> Result<()> {
         self.ensure_writable(name)?;
-        // L6: reject unsafe names before they reach Lance.
-        crate::backend::table_names::validate_table_name(name)?;
         self.write_batches(name, Vec::new(), schema, lance::dataset::WriteMode::Create)
             .await
             .map_err(|e| anyhow!("Failed to create empty table '{name}': {e}"))?;
@@ -734,7 +863,7 @@ impl StorageBackend for LanceDbBackend {
         stream
             .try_collect()
             .await
-            .map_err(|e| anyhow!("Failed to collect scan results: {}", e))
+            .map_err(|e| explained("Failed to collect scan results", e))
     }
 
     async fn scan_stream(&self, request: ScanRequest) -> Result<RecordBatchStream> {
@@ -745,6 +874,14 @@ impl StorageBackend for LanceDbBackend {
         if let Some(entry) = self.schema_cache.get(name) {
             return Ok(Some(entry.clone()));
         }
+        if self
+            .read_versions
+            .as_ref()
+            .is_some_and(|versions| !versions.contains_key(name))
+        {
+            // The table did not exist at this view's snapshot.
+            return Ok(None);
+        }
         match self.open_read(name).await {
             Ok(dataset) => {
                 // `Dataset::schema()` is Lance's own schema type; the trait
@@ -754,9 +891,19 @@ impl StorageBackend for LanceDbBackend {
                 self.schema_cache.insert(name.to_string(), schema.clone());
                 Ok(Some(schema))
             }
-            // Pre-existing behavior, preserved deliberately: any open failure
-            // reads as "table absent", which also hides real I/O errors.
-            Err(_) => Ok(None),
+            // A view names the versions it reads; one that is gone is lost,
+            // not absent.
+            Err(e) if self.read_versions.is_some() => Err(e),
+            Err(e) if crate::store_utils::is_dataset_not_found(&e) => Ok(None),
+            // A create cut off before its first commit leaves a directory
+            // with no version (see `LanceDirectory::is_committed`): no table.
+            Err(e) => {
+                if self.directory.is_committed(name).await? {
+                    Err(e)
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -766,7 +913,7 @@ impl StorageBackend for LanceDbBackend {
         dataset
             .count_rows(predicate)
             .await
-            .map_err(|e| anyhow!("Failed to count rows in '{}': {}", table_name, e))
+            .map_err(|e| carrying(format!("Failed to count rows in '{table_name}': {e}"), e))
     }
 
     // ========================
@@ -856,6 +1003,19 @@ impl StorageBackend for LanceDbBackend {
 
     async fn delete_rows(&self, table_name: &str, filter: &FilterExpr) -> Result<()> {
         self.ensure_writable(table_name)?;
+        // Asked here and not by taking a commit ticket: one dropped without a
+        // commit leaves the table's newest version in doubt.
+        if let Some(cut) = self.read_cut.get() {
+            cut.check_fence()?;
+        }
+        // As on a branch: a filter that came out empty would empty the table.
+        if filter.is_trivially_true() {
+            return Err(anyhow!(
+                "delete_rows on '{table_name}' requires an explicit predicate; a \
+                 trivially-true filter would delete every row. Use \
+                 replace_table_atomic with no batches to clear a table deliberately."
+            ));
+        }
         let (mut dataset, ticket) = self.open_for_commit(table_name).await?;
         let read = dataset.version().version;
         dataset
@@ -1071,6 +1231,54 @@ impl StorageBackend for LanceDbBackend {
         .await
     }
 
+    async fn change_column(
+        &self,
+        table_name: &str,
+        column: &str,
+        renamed_to: Option<&str>,
+    ) -> Result<()> {
+        use lance::dataset::ColumnAlteration;
+
+        self.ensure_writable(table_name)?;
+        if !self.table_exists(table_name).await? {
+            return Ok(());
+        }
+        crate::storage::manager::retry_on_lance_conflict(|| async {
+            // The same mutex, ticket and reopen as in `evolve_table_schema`.
+            let _guard = self.lock_table_for_write(table_name).await;
+            let ticket = self.begin_commit(table_name)?;
+            let mut dataset = self.directory.open(table_name).await?;
+            if let Some(ticket) = &ticket {
+                ticket.check_read(dataset.version().version)?;
+            }
+            let holds = |name: &str| dataset.schema().fields.iter().any(|f| f.name == name);
+            if holds(column) {
+                // Both commits write a manifest only: Lance keeps the data
+                // files and knows a column in them by its id, not its name.
+                let in_the_way = renamed_to.filter(|name| holds(name));
+                let dropped = if renamed_to.is_none() {
+                    Some(column)
+                } else {
+                    in_the_way
+                };
+                if let Some(name) = dropped {
+                    dataset.drop_columns(&[name]).await.map_err(|e| {
+                        anyhow!("Failed to drop column '{name}' of '{table_name}': {e}")
+                    })?;
+                }
+                if let Some(new) = renamed_to {
+                    let rename = ColumnAlteration::new(column.to_string()).rename(new.to_string());
+                    dataset.alter_columns(&[rename]).await.map_err(|e| {
+                        anyhow!("Failed to rename column '{column}' of '{table_name}': {e}")
+                    })?;
+                }
+                self.schema_cache.remove(table_name);
+            }
+            Self::finish_commit(ticket, None, dataset.version().version)
+        })
+        .await
+    }
+
     async fn lock_table_for_write(&self, name: &str) -> crate::backend::traits::TableWriteGuard {
         // Same per-table mutex `write` / `merge_insert` / `create_table` take, exposed as
         // an owned guard so a multi-step read-modify-write (the MUVERA FDE backfill's
@@ -1085,6 +1293,7 @@ impl StorageBackend for LanceDbBackend {
     }
 
     fn attach_read_cut(&self, cut: Arc<crate::storage::read_cut::ReadCut>) {
+        cut.set_stored_names(Arc::clone(self.directory.stored_names()));
         let _ = self.read_cut.set(cut);
     }
 
@@ -1155,6 +1364,13 @@ impl StorageBackend for LanceDbBackend {
         }))
     }
 
+    fn hold_cleanup(&self) -> crate::backend::traits::CleanupHold {
+        self.cleanup_holds.fetch_add(1, Ordering::SeqCst);
+        crate::backend::traits::CleanupHold::new(Box::new(CleanupHoldGuard(Arc::clone(
+            &self.cleanup_holds,
+        ))))
+    }
+
     fn staged_record(
         &self,
         table_name: &str,
@@ -1208,7 +1424,7 @@ impl StorageBackend for LanceDbBackend {
         let ticket = self.begin_commit(table_name)?;
         let dataset = Arc::new(self.directory.open(table_name).await?);
 
-        if let Some(landed) = staged_append_version(&dataset, &paths, published_after).await {
+        if let Some(landed) = staged_append_version(&dataset, &paths, published_after).await? {
             // Published before a crash. The store holds the table at the
             // version that published it -- not at its newest, which may
             // carry commits no manifest names (a compaction pass that ran
@@ -1358,7 +1574,7 @@ impl StorageBackend for LanceDbBackend {
 
     async fn tag_table_version(&self, table_name: &str, tag: &str, version: u64) -> Result<()> {
         self.ensure_writable(table_name)?;
-        let dataset = self.directory.open(table_name).await?;
+        let dataset = self.directory.open_for_refs(table_name).await?;
         dataset.tags().create(tag, version).await.map_err(|e| {
             anyhow!(
                 "Failed to tag '{}' v{} as '{}': {}",
@@ -1374,6 +1590,7 @@ impl StorageBackend for LanceDbBackend {
         if !self.table_exists(table_name).await? {
             return Ok(());
         }
+        let _refs = self.lock_refs(table_name).await;
         let dataset = self.directory.open(table_name).await?;
         match dataset.tags().delete(tag).await {
             Ok(()) => Ok(()),
@@ -1427,65 +1644,25 @@ impl StorageBackend for LanceDbBackend {
         // so this boundary is the finest granularity uni controls.
         fail::fail_point!("compaction::after-compact-files-before-cleanup");
 
-        // Prune versions older than the configured retention window (7 days by
-        // default, matching lancedb's hardcoded value). This is safe for forks
-        // despite the "retention must not drop
-        // below the longest live fork chain" invariant: Lance's cleanup is
-        // branch-aware — it calls `find_referenced_branches()` and then
-        // `retain_branch_lineage_files()`, and `clean_referenced_branches`
-        // defaults to false, so versions a live fork branch still needs are
-        // retained regardless of age (`lance/src/dataset/cleanup.rs:146,181,930`).
-        //
-        // Skipped while staged files of this table are held: the pass would
-        // also delete every unreferenced data file older than Lance's 7-day
-        // grace period, and a held staged file is unreferenced until it is
-        // published. Skipping only defers reclaiming space to a later pass.
-        let held = self
-            .staged_holds
-            .get(table_name)
-            .is_some_and(|count| *count > 0);
-        let removal = if held {
-            tracing::info!(
-                table = %table_name,
-                "skipping version cleanup: a bulk load holds staged files of this table"
-            );
-            lance::dataset::cleanup::RemovalStats::default()
-        } else {
-            let policy = lance::dataset::cleanup::CleanupPolicy {
-                before_timestamp: Some(
-                    chrono::Utc::now()
-                        - chrono::Duration::from_std(version_retention)
-                            .unwrap_or_else(|_| chrono::Duration::days(7)),
-                ),
-                // A tagged version is kept on purpose: a restorable snapshot
-                // pins every table's version with a tag. Lance's default turns
-                // an old tagged version into an error, which would fail every
-                // compaction of a table once its snapshot outlived the
-                // retention window. Tagged versions are kept either way.
-                error_if_tagged_old_versions: false,
-                // Never the version readers read, nor any after it: until a
-                // manifest names this pass's result, readers read the version
-                // before it.
-                before_version: self
-                    .read_cut
-                    .get()
-                    .and_then(|cut| cut.published())
-                    .and_then(|published| published.tables.get(table_name).copied()),
-                ..Default::default()
-            };
-            lance::dataset::cleanup::cleanup_old_versions(&dataset, policy)
-                .await
-                .map_err(|e| anyhow!("Failed to prune old versions of '{}': {}", table_name, e))?
-        };
+        // Its failure is reported below, once the compaction is on record.
+        let removal = self
+            .prune_old_versions(table_name, &dataset, version_retention)
+            .await;
 
-        // `optimize_indices` reports nothing, so there is nothing to harvest here.
-        lance::index::DatasetIndexExt::optimize_indices(
-            &mut dataset,
-            &lance_index::optimize::OptimizeOptions::default(),
-        )
-        .await
-        .map_err(|e| anyhow!("Failed to optimize indices on '{}': {}", table_name, e))?;
+        let optimized = optimize_each_index(&mut dataset, table_name).await;
+        // The rewrite above, and every index brought up to date, are commits of
+        // this handle whatever became of the rest: unrecorded, readers would
+        // stay on the version before them.
         Self::finish_commit(ticket, None, dataset.version().version)?;
+        let complete = optimized.as_ref().is_ok_and(|failed| failed.is_empty());
+        if !complete {
+            // The commit of an index that failed may have landed all the same.
+            // A ticket dropped unfinished says so, and the next commit takes the
+            // version it finds as this handle's.
+            drop(self.begin_commit(table_name)?);
+        }
+        let removal = removal?;
+        let failed_indexes = optimized?;
 
         Ok(OptimizeReport {
             fragments_removed: metrics.fragments_removed,
@@ -1498,6 +1675,7 @@ impl StorageBackend for LanceDbBackend {
             // than it, which is every test fixture.
             bytes_reclaimed: removal.bytes_removed,
             old_versions_removed: removal.old_versions,
+            failed_indexes,
         })
     }
 
@@ -1584,6 +1762,8 @@ impl StorageBackend for LanceDbBackend {
             // Per view: a table's schema at an older version can be narrower.
             schema_cache: DashMap::new(),
             staged_holds: Arc::clone(&self.staged_holds),
+            cleanup_holds: Arc::clone(&self.cleanup_holds),
+            ref_locks: self.ref_locks.clone(),
             read_versions: Some(Arc::new(
                 versions.iter().map(|(t, v)| (t.clone(), *v)).collect(),
             )),
@@ -1594,6 +1774,7 @@ impl StorageBackend for LanceDbBackend {
     fn branching(&self) -> Option<Arc<dyn crate::backend::branching::ForkBranching>> {
         Some(Arc::new(super::lance_branch::LanceBranching::over(
             self.directory.clone(),
+            self.ref_locks.clone(),
         )))
     }
 
@@ -1633,6 +1814,9 @@ impl StorageBackend for LanceDbBackend {
     ) -> Result<Vec<RecordBatch>> {
         let dataset = self.open_read(table).await?;
         let key = arrow_array::Float32Array::from(query.to_vec());
+        let (k, opts) = opts
+            .bounded(k, async { Ok(dataset.count_rows(None).await?) })
+            .await?;
         let mut scanner = dataset.scan();
         scanner
             .nearest(column, &key, k)
@@ -1669,14 +1853,18 @@ impl StorageBackend for LanceDbBackend {
         scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Vector search execution failed on '{}': {}", table, e))?
+            .map_err(|e| {
+                carrying(
+                    format!("Vector search execution failed on '{table}': {e}"),
+                    e,
+                )
+            })?
             .try_collect()
             .await
             .map_err(|e| {
-                anyhow!(
-                    "Failed to collect vector search results from '{}': {}",
-                    table,
-                    e
+                carrying(
+                    format!("Failed to collect vector search results from '{table}': {e}"),
+                    e,
                 )
             })
     }
@@ -1713,6 +1901,9 @@ impl StorageBackend for LanceDbBackend {
         }
         let key = builder.finish();
 
+        let (k, opts) = opts
+            .bounded(k, async { Ok(dataset.count_rows(None).await?) })
+            .await?;
         let mut scanner = dataset.scan();
         scanner
             .nearest(column, &key, k)
@@ -1742,14 +1933,18 @@ impl StorageBackend for LanceDbBackend {
         scanner
             .try_into_stream()
             .await
-            .map_err(|e| anyhow!("Multivector search execution failed on '{}': {}", table, e))?
+            .map_err(|e| {
+                carrying(
+                    format!("Multivector search execution failed on '{table}': {e}"),
+                    e,
+                )
+            })?
             .try_collect()
             .await
             .map_err(|e| {
-                anyhow!(
-                    "Failed to collect multivector search results from '{}': {}",
-                    table,
-                    e
+                carrying(
+                    format!("Failed to collect multivector search results from '{table}': {e}"),
+                    e,
                 )
             })
     }
@@ -1837,10 +2032,15 @@ impl StorageBackend for LanceDbBackend {
             scanner
                 .try_into_stream()
                 .await
-                .map_err(|e| anyhow!("FTS search execution failed on '{}': {}", table, e))?
+                .map_err(|e| carrying(format!("FTS search execution failed on '{table}': {e}"), e))?
                 .try_collect()
                 .await
-                .map_err(|e| anyhow!("Failed to collect FTS results from '{}': {}", table, e))
+                .map_err(|e| {
+                    carrying(
+                        format!("Failed to collect FTS results from '{table}': {e}"),
+                        e,
+                    )
+                })
         })
         .await?
     }
@@ -1853,6 +2053,11 @@ impl StorageBackend for LanceDbBackend {
         params: VectorIndexParams,
     ) -> Result<()> {
         self.ensure_writable(table)?;
+        // Test-only seam (no-op without `failpoints`): the build is refused.
+        fail::fail_point!("lance::create-vector-index", |_| Err(anyhow!(
+            "vector index build refused (failpoint)"
+        )));
+        check_vector_column(&params.kind, column)?;
         use lance::index::vector::VectorIndexParams as LanceVectorParams;
         use lance_index::vector::hnsw::builder::HnswBuildParams;
         use lance_index::vector::ivf::IvfBuildParams;
@@ -1870,9 +2075,21 @@ impl StorageBackend for LanceDbBackend {
         // because the shorthands demand values lancedb never asked us for
         // (e.g. `max_iterations`). Going through `..Default::default()` keeps
         // whatever lancedb's builders were defaulting to.
+        // Both size a heap or a list for each vector inserted, before there are
+        // that many to put in it.
+        const MIN_NEIGHBORS: usize = 1024;
+        let most = match params.kind {
+            VectorIndexKind::HnswFlat { .. }
+            | VectorIndexKind::HnswSq { .. }
+            | VectorIndexKind::HnswPq { .. } => {
+                let rows = self.open_read(table).await?.count_rows(None).await?;
+                rows.max(MIN_NEIGHBORS)
+            }
+            _ => MIN_NEIGHBORS,
+        };
         let hnsw = |m: u32, ef_construction: u32| HnswBuildParams {
-            m: m as usize,
-            ef_construction: ef_construction as usize,
+            m: (m as usize).min(most),
+            ef_construction: (ef_construction as usize).min(most),
             ..Default::default()
         };
 
@@ -1952,27 +2169,11 @@ impl StorageBackend for LanceDbBackend {
         };
 
         let (mut dataset, ticket) = self.open_for_commit(table).await?;
-        let built = lance::index::DatasetIndexExt::create_index(
-            &mut dataset,
-            &[column],
-            lance_index::IndexType::Vector,
-            Some(name.to_string()),
-            &lance_params,
-            true,
-        )
-        .await
-        // `create_index` hands back the new IndexMetadata; the trait returns unit.
-        .map(|_| ())
-        .map_err(|e| {
-            anyhow!(
-                "Failed to create vector index '{}' on '{}.{}': {}",
-                name,
-                table,
-                column,
-                e
-            )
-        });
-        built?;
+        build_vector_index(&mut dataset, column, name, &lance_params)
+            .await
+            .map_err(|e| {
+                anyhow!("Failed to create vector index '{name}' on '{table}.{column}': {e}")
+            })?;
         Self::finish_commit(ticket, None, dataset.version().version)
     }
 
@@ -2029,8 +2230,8 @@ impl StorageBackend for LanceDbBackend {
     ) -> Result<()> {
         self.ensure_writable(table)?;
         // Translate the requested analyzer pipeline into Lance params. A
-        // config error (bad ngram bounds, unsupported stop-word language) is
-        // surfaced here before we touch the table.
+        // config error (bad ngram bounds) is surfaced here before we touch the
+        // table.
         //
         // `to_inverted_params` already returns `InvertedIndexParams`, which is
         // a `lance_index` type — lancedb only wrapped it in `Index::FTS`, so
@@ -2132,9 +2333,176 @@ impl StorageBackend for LanceDbBackend {
                 // production callers of `list_indexes`, which filter on
                 // `columns` alone. Populate it properly if that ever changes.
                 index_type: String::from("unknown"),
+                // An unrecorded bitmap says nothing about what is covered.
+                covers_rows: idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|fragments| !fragments.is_empty()),
             })
             .collect())
     }
+}
+
+/// Refuses to index a column that has the name of one Lance adds itself.
+///
+/// Lance takes a batch with a column of the quantizer's name for one it has
+/// encoded already, and one with a partition column for one it has assigned.
+/// Building a flat index on a property called `flat` ended in a panic.
+///
+/// # Errors
+///
+/// `column` has such a name for an index of `kind`.
+pub(crate) fn check_vector_column(kind: &VectorIndexKind, column: &str) -> Result<()> {
+    use lance_index::vector::bq::storage::RABIT_CODE_COLUMN;
+    use lance_index::vector::flat::storage::FLAT_COLUMN;
+    use lance_index::vector::{
+        CENTROID_DIST_COLUMN, PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN,
+    };
+
+    let codes = match kind {
+        VectorIndexKind::Flat
+        | VectorIndexKind::IvfFlat { .. }
+        | VectorIndexKind::HnswFlat { .. } => FLAT_COLUMN,
+        VectorIndexKind::IvfPq { .. } | VectorIndexKind::HnswPq { .. } => PQ_CODE_COLUMN,
+        VectorIndexKind::IvfSq { .. } | VectorIndexKind::HnswSq { .. } => SQ_CODE_COLUMN,
+        VectorIndexKind::IvfRq { .. } => RABIT_CODE_COLUMN,
+    };
+    if [codes, PART_ID_COLUMN, CENTROID_DIST_COLUMN].contains(&column) {
+        return Err(anyhow!(
+            "a property named '{column}' cannot have a vector index of this type, which uses \
+             the name itself; rename the property or use another type, for example ivf_sq"
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the vector index `name` over `column`, replacing one of the name.
+///
+/// Over a column that holds no vector it records the definition alone, which
+/// covers no rows. Lance does so by itself only for an index with a PQ
+/// quantizer; for any other type it fails to train on nothing.
+///
+/// # Errors
+///
+/// The column could not be read, or Lance refuses the build.
+pub(super) async fn build_vector_index(
+    dataset: &mut lance::Dataset,
+    column: &str,
+    name: &str,
+    params: &lance::index::vector::VectorIndexParams,
+) -> Result<()> {
+    use lance::index::DatasetIndexExt;
+
+    let train = has_vectors(dataset, column).await?;
+    dataset
+        .create_index_builder(&[column], lance_index::IndexType::Vector, params)
+        .name(name.to_string())
+        .replace(true)
+        .train(train)
+        .await?;
+    Ok(())
+}
+
+/// Whether any row of `column`, of vectors or of lists of vectors, holds one.
+///
+/// Reads until the first.
+async fn has_vectors(dataset: &lance::Dataset, column: &str) -> Result<bool> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+
+    /// Rows read at a time.
+    const BATCH: usize = 1024;
+
+    let mut scanner = dataset.scan();
+    scanner.project(&[column])?.batch_size(BATCH);
+    let mut batches = scanner.try_into_stream().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let values = batch.column(0);
+        let found = match values.as_list_opt::<i32>() {
+            Some(lists) => lists.iter().flatten().any(|list| !list.is_empty()),
+            None => values.null_count() < values.len(),
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `index` is a vector index that covers no rows, over a column that
+/// holds no vector to train it on.
+async fn has_nothing_to_train_on(
+    dataset: &lance::Dataset,
+    index: &lance::table::format::IndexMetadata,
+) -> Result<bool> {
+    use arrow_schema::DataType;
+
+    let covers_none = index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|fragments| fragments.is_empty());
+    let Some(field) = index
+        .fields
+        .first()
+        .and_then(|id| dataset.schema().field_by_id(*id))
+    else {
+        return Ok(false);
+    };
+    let of_vectors = match field.data_type() {
+        DataType::FixedSizeList(..) => true,
+        DataType::List(item) => matches!(item.data_type(), DataType::FixedSizeList(..)),
+        _ => false,
+    };
+    Ok(covers_none && of_vectors && !has_vectors(dataset, &field.name).await?)
+}
+
+/// Brings each index of `dataset` up to date with its rows, one at a time.
+/// Returns the names of those that could not be.
+///
+/// A vector index over a column without vectors is up to date as it is
+/// ([`build_vector_index`]); Lance would fail to train it.
+///
+/// One at a time, because Lance commits nothing of a call in which any index
+/// fails: one index that can never be brought up to date kept every other one of
+/// the table from being so.
+///
+/// # Errors
+/// The table's indexes could not be listed, or a column not be read.
+async fn optimize_each_index(
+    dataset: &mut lance::Dataset,
+    table_name: &str,
+) -> Result<Vec<String>> {
+    let indices = lance::index::DatasetIndexExt::load_indices(&*dataset)
+        .await
+        .map_err(|e| anyhow!("Failed to list indexes on '{}': {}", table_name, e))?;
+    // An index has one entry for each of its segments. Lance keeps its own
+    // indexes up to date, and refuses a covering one that is named.
+    let mut names = std::collections::BTreeSet::new();
+    for idx in indices.iter() {
+        if !lance_index::is_system_index(idx)
+            && idx.covering_fields.is_empty()
+            && !has_nothing_to_train_on(dataset, idx).await?
+        {
+            names.insert(idx.name.clone());
+        }
+    }
+    drop(indices);
+
+    let mut failed = Vec::new();
+    for name in names {
+        let mut options = lance_index::optimize::OptimizeOptions::default();
+        options.index_names = Some(vec![name.clone()]);
+        if let Err(e) = lance::index::DatasetIndexExt::optimize_indices(dataset, &options).await {
+            tracing::warn!(
+                table = %table_name,
+                index = %name,
+                error = %e,
+                "could not bring the index up to date; searches scan the rows it lacks"
+            );
+            failed.push(name);
+        }
+    }
+    Ok(failed)
 }
 
 /// Attaches Lance's execution-stats callback so a scan reports what its plan
@@ -2758,6 +3126,86 @@ mod tests {
             "released: cleanup must delete an aged unreferenced file"
         );
         drop((staged, staged_u));
+    }
+
+    /// One index that can never be brought up to date keeps none of the table's
+    /// others from being so, whichever is taken first, and is named in the
+    /// report. Lance commits nothing of a call in which any index fails.
+    #[tokio::test]
+    async fn optimize_goes_on_past_an_index_that_fails() {
+        fn rows(ids: std::ops::Range<u64>) -> RecordBatch {
+            let values: Vec<f32> = ids
+                .clone()
+                .flat_map(|id| (0..4).map(move |part| ((id * 7 + part) % 31) as f32))
+                .collect();
+            let item = Arc::new(Field::new("item", DataType::Float32, true));
+            let vectors = arrow_array::FixedSizeListArray::new(
+                item.clone(),
+                4,
+                Arc::new(arrow_array::Float32Array::from(values)),
+                None,
+            );
+            let schema = Arc::new(arrow_schema::Schema::new(vec![
+                Field::new("id", DataType::UInt64, false),
+                Field::new("v", DataType::FixedSizeList(item, 4), false),
+            ]));
+            let ids = Arc::new(UInt64Array::from_iter_values(ids));
+            RecordBatch::try_new(schema, vec![ids, Arc::new(vectors)]).unwrap()
+        }
+
+        let (_dir, backend) = create_test_backend().await;
+        backend.create_table("t", vec![rows(0..100)]).await.unwrap();
+        for name in ["aaa", "zzz"] {
+            backend
+                .create_scalar_index("t", &["id"], ScalarIndexType::BTree, Some(name))
+                .await
+                .unwrap();
+        }
+        // Accepted over too few rows to train on, and refused by every later
+        // training: no vector has 0 parts.
+        let params = VectorIndexParams {
+            metric: DistanceMetric::Cosine,
+            kind: VectorIndexKind::IvfPq {
+                num_partitions: 1,
+                num_sub_vectors: 0,
+                num_bits: 8,
+            },
+        };
+        backend
+            .create_vector_index("t", "v", "bad", params)
+            .await
+            .unwrap();
+        backend
+            .write("t", vec![rows(100..500)], WriteMode::Append)
+            .await
+            .unwrap();
+
+        let report = backend
+            .optimize_table("t", std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(report.failed_indexes, ["bad"]);
+
+        let dataset = backend.directory.open("t").await.unwrap();
+        let indexes = lance::index::DatasetIndexExt::load_indices(&dataset)
+            .await
+            .unwrap();
+        for name in ["aaa", "zzz"] {
+            let covered: std::collections::BTreeSet<u32> = indexes
+                .iter()
+                .filter(|index| index.name == name)
+                .filter_map(|index| index.fragment_bitmap.as_ref())
+                .flat_map(|fragments| fragments.iter())
+                .collect();
+            for fragment in dataset.get_fragments() {
+                let id = u32::try_from(fragment.id()).unwrap();
+                assert!(covered.contains(&id), "{name} lacks fragment {id}");
+            }
+        }
+        let listed = backend.list_indexes("t").await.unwrap();
+        for index in listed {
+            assert_eq!(index.covers_rows, index.name != "bad", "{}", index.name);
+        }
     }
 
     /// **Phase 4B probe — does any per-query I/O count move across a compaction?**

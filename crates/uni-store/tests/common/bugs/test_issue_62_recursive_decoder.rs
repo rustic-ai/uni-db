@@ -14,7 +14,7 @@ use arrow_array::Array;
 use arrow_array::builder::{Int64Builder, ListBuilder};
 use std::sync::Arc;
 use uni_common::DataType;
-use uni_store::storage::value_codec::{CrdtDecodeMode, value_from_column};
+use uni_store::storage::value_codec::{CrdtDecodeMode, decode_column_value};
 
 #[test]
 #[allow(clippy::assertions_on_constants)] // Verify constant exists and has correct range
@@ -69,7 +69,7 @@ fn test_normal_nested_list_decodes() {
     )))));
 
     // Should decode successfully
-    let result = value_from_column(array.as_ref(), &data_type, 0, CrdtDecodeMode::Strict);
+    let result = decode_column_value(array.as_ref(), &data_type, 0, CrdtDecodeMode::Strict);
     assert!(
         result.is_ok(),
         "Normal nested list should decode: {:?}",
@@ -78,7 +78,7 @@ fn test_normal_nested_list_decodes() {
 
     // Verify structure
     let value = result.unwrap();
-    assert!(value.is_array(), "Top level should be array");
+    assert!(value.as_array().is_some(), "Top level should be array");
     let arr = value.as_array().unwrap();
     assert_eq!(arr.len(), 2, "Should have 2 outer elements");
 }

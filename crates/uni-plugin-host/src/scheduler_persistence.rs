@@ -11,19 +11,22 @@
 //!    — atomic write-then-rename, source-of-truth at startup
 //!    (`load_all`). The sidecar lives next to
 //!    `declared_plugins.json` under the same `_system/` reservation.
-//! 2. **`_BackgroundJob` graph label** (best-effort) — issued via the
-//!    shared [`crate::persistence::LazyCypherSink`] once
-//!    `Uni::build` finishes wiring it. Gives operators
+//! 2. **`_BackgroundJob` graph label** (best-effort) — an internal record
+//!    ([`SystemRecord`]) written through the shared
+//!    [`crate::persistence::LazyCypherSink`] once `Uni::build` has wired it. Gives operators
 //!    `MATCH (j:_BackgroundJob) RETURN j` visibility without needing
 //!    a separate introspection procedure.
 
 // Rust guideline compliant
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use uni_common::Value;
+use uni_plugin::host::SystemRecord;
 use uni_plugin::qname::QName;
 use uni_plugin::scheduler::{
     SchedulerJobRecord, SchedulerJobStatus, SchedulerPersistence, SchedulerPersistenceError,
@@ -55,6 +58,20 @@ struct PersistedJob {
 
 fn default_schedule() -> Schedule {
     Schedule::Manual
+}
+
+/// The status a row names; `Pending` for one this version does not know, so
+/// that its job runs rather than being lost.
+fn status_from_str(status: &str) -> SchedulerJobStatus {
+    [
+        SchedulerJobStatus::Running,
+        SchedulerJobStatus::Idle,
+        SchedulerJobStatus::FailedRetrying,
+        SchedulerJobStatus::Cancelled,
+    ]
+    .into_iter()
+    .find(|known| format!("{known:?}") == status)
+    .unwrap_or(SchedulerJobStatus::Pending)
 }
 
 /// Durable [`SchedulerPersistence`] backed by a JSON sidecar.
@@ -111,17 +128,13 @@ impl SystemLabelSchedulerPersistence {
         self.write_all(&rows)
     }
 
-    /// Best-effort Cypher mirror: issue `cypher` against the lazy sink,
-    /// logging (but not propagating) a skip at debug. `context` labels the
-    /// log line (e.g. `"cypher mirror skipped"`).
-    fn mirror_cypher(&self, qname: &str, cypher: &str, context: &str) {
-        if let Err(e) = self.cypher_sink.try_write_cypher(cypher) {
-            tracing::debug!(
-                qname = %qname,
-                error = %e,
-                "SystemLabelSchedulerPersistence: {context}",
-            );
-        }
+    /// Writes the job's graph record: its status, or `None` once it is gone.
+    fn publish(&self, qname: String, status: Option<String>) {
+        self.cypher_sink.write_record(&SystemRecord {
+            label: "_BackgroundJob",
+            key: qname,
+            properties: status.map(|s| HashMap::from([("status".to_owned(), Value::String(s))])),
+        });
     }
 
     fn upsert(
@@ -143,12 +156,7 @@ impl SystemLabelSchedulerPersistence {
                 }),
             },
         )?;
-        let cypher = format!(
-            "MERGE (j:_BackgroundJob {{qname: '{q}'}}) SET j.status = '{s}'",
-            q = qname_str.replace('\'', "''"),
-            s = status_str.replace('\'', "''"),
-        );
-        self.mirror_cypher(&qname_str, &cypher, "cypher mirror skipped");
+        self.publish(qname_str, Some(status_str));
         Ok(())
     }
 }
@@ -164,6 +172,8 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
         self.mutate_rows(
             |rows| match rows.iter_mut().find(|r| r.qname == qname_str) {
                 Some(existing) => {
+                    // Scheduled anew: an earlier run does not count for it.
+                    existing.status = format!("{:?}", SchedulerJobStatus::Pending);
                     existing.schedule = schedule.clone();
                     existing.next_fire_at = next_fire_at;
                 }
@@ -203,11 +213,7 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
     fn cancel(&self, id: &QName) -> Result<(), SchedulerPersistenceError> {
         let qname_str = id.to_string();
         self.mutate_rows(|rows| rows.retain(|r| r.qname != qname_str))?;
-        let cypher = format!(
-            "MATCH (j:_BackgroundJob {{qname: '{q}'}}) DETACH DELETE j",
-            q = qname_str.replace('\'', "''"),
-        );
-        self.mirror_cypher(&qname_str, &cypher, "cypher cancel mirror skipped");
+        self.publish(qname_str, None);
         Ok(())
     }
 
@@ -228,11 +234,8 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
                 let qname = QName::new(ns, local);
                 Some(SchedulerJobRecord {
                     id: qname,
-                    // Restored jobs always re-enter as `Pending`: on restart the
-                    // scheduler re-evaluates each schedule from scratch, so the
-                    // persisted run-state (`Running`/`Idle`/...) is intentionally
-                    // not resurrected — it would be stale across the restart.
-                    status: SchedulerJobStatus::Pending,
+                    // `Scheduler::restore_job` decides what is left to run.
+                    status: status_from_str(&r.status),
                     next_fire_at: r.next_fire_at,
                     last_started_at: None,
                     last_finished_at: None,
@@ -402,6 +405,23 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(matches!(loaded[0].schedule, Schedule::Manual));
         assert!(loaded[0].next_fire_at.is_none());
+    }
+
+    #[test]
+    fn a_finished_run_is_loaded_and_a_new_schedule_clears_it() {
+        let tmp = TempDir::new().unwrap();
+        let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
+        let id = QName::new("myorg", "once");
+        let now = std::time::SystemTime::now();
+        let status = || p.load_all().expect("load_all")[0].status;
+        p.record_scheduled(&id, &Schedule::Once(now)).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Pending);
+        p.record_started(&id, now).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Running);
+        p.record_finished(&id, now, true).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Idle);
+        p.record_scheduled(&id, &Schedule::Once(now)).unwrap();
+        assert_eq!(status(), SchedulerJobStatus::Pending);
     }
 
     #[test]

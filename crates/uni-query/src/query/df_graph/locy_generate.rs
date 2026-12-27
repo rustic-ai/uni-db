@@ -26,12 +26,15 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use futures::StreamExt;
+use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::locy::LocyGenerator;
+use uni_plugin::traits::scalar::ArgType;
 
 use crate::query::df_graph::common::operator_reservation;
 
@@ -43,6 +46,7 @@ pub struct LocyGenerateExec {
     args: Vec<Arc<dyn PhysicalExpr>>,
     schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl std::fmt::Debug for LocyGenerateExec {
@@ -57,8 +61,10 @@ impl std::fmt::Debug for LocyGenerateExec {
 impl LocyGenerateExec {
     /// Builds the operator.
     ///
-    /// `outputs` names the bound output columns, typed as the generator's
-    /// signature declares; they are appended to the input's columns.
+    /// `outputs` names the bound output columns, typed as the engine
+    /// carries what the generator's signature declares
+    /// ([`uni_plugin::convert::engine_type`]); they are appended to the
+    /// input's columns.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         name: String,
@@ -82,6 +88,7 @@ impl LocyGenerateExec {
             args,
             schema,
             plan_properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 }
@@ -104,13 +111,23 @@ fn generate_batch(
     args: &[Arc<dyn PhysicalExpr>],
     schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
+    let callee = uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Generator, name);
     let values = args
         .iter()
         .map(|arg| arg.evaluate(batch))
         .collect::<DFResult<Vec<_>>>()?;
+    // Arguments and outputs cross the plugin boundary under
+    // `uni_plugin::convert`: exact conversion or a `TypeError`, never a
+    // truncating cast.
+    let values = uni_plugin::convert::convert_args(
+        values,
+        &generator.signature().args,
+        batch.num_rows(),
+        &callee,
+    )?;
     let output = generator
         .generate(&values, batch.num_rows())
-        .map_err(|e| DataFusionError::Execution(format!("generator '{name}': {e}")))?;
+        .map_err(|e| crate::typed_error::df_error_with(format!("generator '{name}': {e}"), e))?;
     let input_columns = batch.num_columns();
     let declared = schema.fields().len() - input_columns;
     if output.columns.len() != declared {
@@ -135,10 +152,11 @@ fn generate_batch(
         .iter()
         .map(|c| arrow::compute::take(c.as_ref(), &indices, None))
         .collect::<Result<_, _>>()?;
-    for (column, field) in output
+    for ((column, field), declared) in output
         .columns
         .into_iter()
         .zip(schema.fields().iter().skip(input_columns))
+        .zip(&generator.signature().outputs)
     {
         if column.len() != indices.len() {
             return Err(DataFusionError::Execution(format!(
@@ -148,12 +166,18 @@ fn generate_batch(
                 indices.len()
             )));
         }
-        let column = if column.data_type() == field.data_type() {
-            column
-        } else {
-            arrow::compute::cast(&column, field.data_type())?
+        // The planner refuses an output of any other declaration.
+        let declared = match declared {
+            ArgType::Primitive(declared) => declared,
+            _ => field.data_type(),
         };
-        columns.push(column);
+        let column =
+            uni_plugin::convert::convert_output_array(&column, declared, field.name(), &callee)?;
+        columns.push(uni_plugin::convert::engine_column(
+            &column,
+            &callee,
+            uni_plugin::convert::Slot::Output(field.name()),
+        )?);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
@@ -210,7 +234,8 @@ impl ExecutionPlan for LocyGenerateExec {
     ) -> DFResult<SendableRecordBatchStream> {
         // #261: one output batch in flight; a generator can multiply its input.
         let reservation = operator_reservation("LocyGenerateExec", partition, &context);
-        let input = self.input.execute(partition, context)?;
+        let meter = OperatorMeter::new(&self.metrics, partition);
+        let input = meter.input(self.input.execute(partition, context)?);
         let name = self.name.clone();
         let generator = Arc::clone(&self.generator);
         let args = self.args.clone();
@@ -221,9 +246,13 @@ impl ExecutionPlan for LocyGenerateExec {
             reservation.try_resize(out.get_array_memory_size())?;
             Ok(out)
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
             stream_schema,
             stream,
-        )))
+        ))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }

@@ -101,7 +101,7 @@ ORDER BY product.price DESC
     ever does exceed 100 levels the query warns that its results are incomplete,
     so write an explicit bound rather than relying on the default.
 
-    These queries return *endpoints* (`part`, `affected`) rather than path
+    These queries return *endpoints* (`product`, `defective`, and `part` in the cost rollup below) rather than path
     variables, which keeps them cheap: Uni only expands full paths when a query
     actually asks for one. See
     [Variable-Length Paths](../guides/cypher-querying.md#variable-length-paths).

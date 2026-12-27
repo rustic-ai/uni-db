@@ -4,7 +4,7 @@
 //! Dijkstra's Shortest Path Algorithm.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use uni_common::core::id::Vid;
@@ -14,7 +14,9 @@ pub struct Dijkstra;
 #[derive(Debug, Clone)]
 pub struct DijkstraConfig {
     pub source: Vid,
+    /// Search only for the path to this vertex.
     pub target: Option<Vid>,
+    /// Leave out every vertex farther than this.
     pub max_distance: Option<f64>,
 }
 
@@ -29,7 +31,10 @@ impl Default for DijkstraConfig {
 }
 
 pub struct DijkstraResult {
+    /// Every vertex reached, or with a target the target alone. Empty when the
+    /// target cannot be reached within `max_distance`.
     pub distances: Vec<(Vid, f64)>,
+    /// The path to the target; `None` without one, or when it was not reached.
     pub path: Option<Vec<Vid>>,
 }
 
@@ -57,13 +62,23 @@ impl std::fmt::Display for DijkstraError {
                 weight,
             } => write!(
                 f,
-                "Dijkstra rejects negative edge {source:?} -> {target:?} (weight {weight})"
+                "the edge from node {source} to node {target} has the negative value {weight}"
             ),
         }
     }
 }
 
 impl std::error::Error for DijkstraError {}
+
+impl From<NegativeWeightError> for DijkstraError {
+    fn from(e: NegativeWeightError) -> Self {
+        Self::NegativeEdge {
+            source: e.source_vid(),
+            target: e.target_vid(),
+            weight: e.weight(),
+        }
+    }
+}
 
 impl Algorithm for Dijkstra {
     type Config = DijkstraConfig;
@@ -74,24 +89,9 @@ impl Algorithm for Dijkstra {
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
-        // Reject negative weights up front: Dijkstra's correctness relies on
-        // non-negative edges, so any negative weight is a hard error rather
-        // than a silently wrong answer.
-        if graph.has_weights() {
-            let n = graph.vertex_count();
-            for u in 0..n as u32 {
-                for (i, &v) in graph.out_neighbors(u).iter().enumerate() {
-                    let weight = graph.out_weight(u, i);
-                    if weight < 0.0 {
-                        return Err(DijkstraError::NegativeEdge {
-                            source: graph.to_vid(u),
-                            target: graph.to_vid(v),
-                            weight,
-                        });
-                    }
-                }
-            }
-        }
+        // Dijkstra settles a vertex at its first visit, which is right only
+        // over non-negative weights.
+        require_non_negative_weights(graph)?;
 
         let source_slot = match graph.to_slot(config.source) {
             Some(slot) => slot,
@@ -111,7 +111,19 @@ impl Algorithm for Dijkstra {
         dist[source_slot as usize] = 0.0;
         heap.push(Reverse((0.0f64.to_bits(), source_slot)));
 
-        let target_slot = config.target.and_then(|t| graph.to_slot(t));
+        let target_slot = match config.target {
+            Some(target) => match graph.to_slot(target) {
+                Some(slot) => Some(slot),
+                None => {
+                    return Ok(DijkstraResult {
+                        distances: Vec::new(),
+                        path: None,
+                    });
+                }
+            },
+            None => None,
+        };
+        let in_budget = |d: f64| config.max_distance.is_none_or(|max_d| d <= max_d);
 
         while let Some(Reverse((d_bits, u))) = heap.pop() {
             let d = f64::from_bits(d_bits);
@@ -124,13 +136,6 @@ impl Algorithm for Dijkstra {
                 break;
             }
 
-            // Max distance cutoff
-            if let Some(max_d) = config.max_distance
-                && d > max_d
-            {
-                continue;
-            }
-
             for (i, &v) in graph.out_neighbors(u).iter().enumerate() {
                 let weight = if graph.has_weights() {
                     graph.out_weight(u, i)
@@ -139,7 +144,7 @@ impl Algorithm for Dijkstra {
                 };
                 let new_dist = d + weight;
 
-                if new_dist < dist[v as usize] {
+                if new_dist < dist[v as usize] && in_budget(new_dist) {
                     dist[v as usize] = new_dist;
                     prev[v as usize] = Some(u);
                     heap.push(Reverse((new_dist.to_bits(), v)));
@@ -147,11 +152,16 @@ impl Algorithm for Dijkstra {
             }
         }
 
-        // Reconstruct path if target specified
-        let mut path = None;
-        if let Some(t_slot) = target_slot
-            && dist[t_slot as usize] < f64::INFINITY
-        {
+        // With a target the search stops early, so the other distances are
+        // only upper bounds: report the target alone, if it was reached.
+        if let Some(t_slot) = target_slot {
+            let distance = dist[t_slot as usize];
+            if distance.is_infinite() || !in_budget(distance) {
+                return Ok(DijkstraResult {
+                    distances: Vec::new(),
+                    path: None,
+                });
+            }
             let mut p = Vec::new();
             let mut curr = Some(t_slot);
             while let Some(slot) = curr {
@@ -162,24 +172,23 @@ impl Algorithm for Dijkstra {
                 curr = prev[slot as usize];
             }
             p.reverse();
-            path = Some(p);
+            return Ok(DijkstraResult {
+                distances: vec![(graph.to_vid(t_slot), distance)],
+                path: Some(p),
+            });
         }
 
-        // Exclude over-budget nodes from the output. The `max_distance` cutoff
-        // above only stops EXPANSION of over-budget nodes; their already-relaxed
-        // distances still sit in `dist`, so without this filter a node beyond
-        // `max_distance` would be reported in the SSSP rows.
+        // The source itself is at 0, which a negative `max_distance` excludes.
         let results = dist
             .into_iter()
             .enumerate()
-            .filter(|(_, d)| *d < f64::INFINITY)
-            .filter(|(_, d)| config.max_distance.is_none_or(|max_d| *d <= max_d))
+            .filter(|&(_, d)| d.is_finite() && in_budget(d))
             .map(|(slot, d)| (graph.to_vid(slot as u32), d))
             .collect();
 
         Ok(DijkstraResult {
             distances: results,
-            path,
+            path: None,
         })
     }
 }

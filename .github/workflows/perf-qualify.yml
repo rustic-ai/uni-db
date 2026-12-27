@@ -41,6 +41,15 @@ env:
 permissions:
   contents: read
 
+# Every `run:` step gets `bash -eo pipefail`. Without `shell:`, GitHub runs
+# steps under plain `bash -e`, where a pipeline's status is its LAST command's:
+# `iai_gate.py ... | tee` and `cargo miri test ... | tee` exited 0 whatever the
+# gate or the tests said. The perf gate printed FAIL (hnsw_top10_search +2.1%)
+# on three consecutive main runs from 2026-11-23 and the job stayed green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   measure:
     if: github.repository == 'rustic-ai/uni-db'

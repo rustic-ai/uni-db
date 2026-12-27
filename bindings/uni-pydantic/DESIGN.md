@@ -21,11 +21,14 @@ uni_db bindings) and focuses on additive schema sync.
 
 - `SchemaGenerator` registers node/edge models, builds a `DatabaseSchema`, and
   applies it to `uni_db.Uni`.
-- Schema sync is additive-only: labels and properties are created if missing.
-- Index creation is supported for:
-  - Scalar indexes (`btree`, `hash`) via `create_scalar_index`.
-  - Vector indexes via `create_vector_index` (metric honored if provided).
-- Edge type creation is supported; edge property creation is not yet applied.
+- Schema sync is additive-only and atomic: one `db.schema()` builder declares
+  every registered label and edge type, new or existing, with every property,
+  index (`btree`, `hash`, `bitmap`, `inverted`, `fulltext` with its tokenizer,
+  `vector` with its metric, `sparse`) and `unique=True` constraint, and
+  `apply()` runs once. An unchanged re-sync is a no-op in the engine. Any
+  failure raises `SchemaError` with the uni-db error as `__cause__`.
+- Edge-property indexes are not supported (refused at class definition);
+  edge `unique=True` is.
 
 ### Session & CRUD
 
@@ -42,13 +45,21 @@ uni_db bindings) and focuses on additive schema sync.
   - `vector_search` using `CALL uni.vector.query`.
 - Queries are compiled to Cypher and executed via `uni_db.Uni.query` or
   `uni_db.Uni.execute`.
+- Every builder setting reaches the Cypher or is refused: `count()` /
+  `exists()` / `delete()` / `update()` honour distinct, skip, limit and order;
+  writes refuse a search or a traversal; a second search, or a search with a
+  traversal, is refused.
 
 ### Relationships
 
-- Lazy loading uses `MATCH` + relationship pattern and requires an attached
-  session. If `_label` is present in results, mapping to registered models is
-  attempted; otherwise, raw values are returned.
-- Eager loading uses a batch query and caches the raw result on each entity.
+- Lazy and eager loading share one query builder and one hydrator
+  (`query.relationship_query`, `query.hydrate_relationship_rows`): rows are
+  hydrated as the registered target model (or a registered subclass); an
+  unregistered target raises `NotRegisteredError`. With `edge_model=` each
+  result is a `(node, edge)` pair. `eager=True` relationships load with every
+  query / `get` that returns the model, one level deep.
+- Deleting a node always removes its relationships (`DETACH DELETE`);
+  `cascade_delete` is deprecated.
 
 ### Lifecycle Hooks
 
@@ -73,15 +84,11 @@ uni_db bindings) and focuses on additive schema sync.
 
 ## Known Gaps / Not Yet Implemented
 
-- `Field(unique=True)` is recorded but not emitted as a constraint or index.
-- `Field(index="fulltext")` is recorded, but schema sync does not create
-  fulltext indexes yet.
-- `Field(generated=...)` is not applied during schema sync or runtime.
-- Edge property creation in `sync_schema()` is a TODO.
-- Relationship `edge_model` and `cascade_delete` are not enforced.
-- Eager loading caches raw results; typed mapping is best-effort and depends on
-  `_label` being returned by the database.
-- No async API is provided.
+- `Field(generated=...)` is refused: uni-db has no user-declared generated
+  properties.
+- Edge-property indexes are refused: the engine indexes vertex labels only.
+- An existing edge type's endpoints cannot be widened; `sync_schema` refuses a
+  model that adds one.
 
 ## Package Layout
 

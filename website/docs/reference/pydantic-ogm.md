@@ -169,13 +169,14 @@ class Article(UniNode):
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `index` | `"btree" \| "hash" \| "fulltext" \| "vector"` | Index type to create |
-| `unique` | `bool` | Create unique constraint |
-| `tokenizer` | `str` | Tokenizer for fulltext index |
-| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index |
-| `generated` | `str` | Expression for computed property |
+| `index` | `"btree" \| "hash" \| "bitmap" \| "inverted" \| "fulltext" \| "vector" \| "sparse"` | Index to build on the property. Any other value raises `SchemaError` at class definition. Not allowed on `UniEdge` fields |
+| `unique` | `bool` | Declare an enforced UNIQUE constraint (named `{Label}_{field}_unique`), on node and edge fields. A second row with the same value fails its commit with `uni_db.UniConstraintError`. `sync_schema()` refuses it with `SchemaError` when existing rows already share a value |
+| `tokenizer` | `"standard" \| "whitespace" \| "ngram"` | Tokenizer of a fulltext index (default `"standard"`). Requires `index="fulltext"`; any other combination or value raises `SchemaError` |
+| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric of a vector index (default `"l2"` when unset). Requires `index="vector"` or a `Vector[N]` field |
+| `generated` | `str` | Not supported: raises `SchemaError`. uni-db has no user-declared generated properties; compute the value in a `@before_create` / `@before_update` hook |
 
 Plus all standard Pydantic Field options (`default`, `default_factory`, `alias`, `description`, etc.).
+A field with an `alias` is stored under its field name and loaded back by that name.
 
 **Note:** Scalar indexes are currently built as BTree under the hood; `hash` is accepted for forward compatibility.
 
@@ -213,10 +214,14 @@ class Person(UniNode):
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `edge_type` | `str` | Edge type name (e.g., "FOLLOWS") |
-| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction |
-| `edge_model` | `type[UniEdge]` | Optional edge model for properties |
-| `eager` | `bool` | Eager-load by default |
-| `cascade_delete` | `bool` | Delete edges when node deleted |
+| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction. Any other value raises `SchemaError` |
+| `edge_model` | `type[UniEdge]` | Edge model for edge properties. Must be a `UniEdge` subclass (an explicit `__edge_type__` on it must equal `edge_type`), and the field must be annotated `list[tuple[Target, EdgeModel]]` or `tuple[Target, EdgeModel] \| None`. Loading returns `(node, edge)` pairs |
+| `eager` | `bool` | Load the relationship with every `query(...).all()` / `first()` / `one()` and `session.get()` that returns the model. One level: the loaded targets' own `eager` relationships are not followed |
+| `cascade_delete` | `bool` | Deprecated, removed in 8.0.0. Deleting a node always removes its relationships (`DETACH DELETE`), so `True` is redundant and emits a `DeprecationWarning`, and `False` cannot be honoured and raises `SchemaError` |
+
+`Relationship()` fields are allowed on `UniNode` models only; on a `UniEdge` they raise
+`SchemaError`. Loading a relationship whose target model was never passed to
+`session.register()` raises `NotRegisteredError`.
 
 ---
 
@@ -295,6 +300,15 @@ session.register(Person, Company, FriendshipEdge)
 session.sync_schema()
 ```
 
+`sync_schema()` declares every registered label and edge type, new or existing, with all
+of their properties, indexes and UNIQUE constraints, and applies them as one atomic schema
+change. A field, index or constraint added to an existing model is added to the stored
+label; re-syncing an unchanged model changes nothing. It never drops anything. Any failure
+(a field whose type conflicts with the stored one, an index the column cannot hold, a
+UNIQUE constraint that existing rows already break, a read-only database, an edge type
+whose stored endpoints lack one the models add) raises `SchemaError` with the uni-db error
+as `__cause__`, and nothing of that sync is applied.
+
 ### CRUD Operations
 
 ```python
@@ -326,6 +340,14 @@ session.commit()
 session.refresh(alice)
 ```
 
+`commit()` writes every pending insert, update and delete in one database
+transaction: all of them are applied or none is. The `before_*` hooks of every
+pending entity run before anything is written, and the `after_*` hooks only once
+the transaction has committed. If a hook, a write (a UNIQUE violation, say) or the
+commit fails, the transaction is rolled back, the error is raised unchanged, and the
+session keeps its pending changes: new entities stay unsaved, dirty ones stay dirty,
+deletions stay pending, so you can fix the cause and call `commit()` again.
+
 ### Creating Edges
 
 ```python
@@ -335,7 +357,23 @@ session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020})
 # With edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.9)
 session.create_edge(alice, "FRIEND_OF", bob, friendship)
+
+# Update or read the edges between two nodes
+session.update_edge(alice, "FRIEND_OF", bob, {"strength": 1.0})  # -> edges updated
+session.get_edge(alice, "FRIEND_OF", bob, edge_model=FriendshipEdge)
 ```
+
+The OGM writes labels, edge types and property keys into the Cypher text, so
+each must be a plain identifier (letters, digits and underscores, not starting
+with a digit); anything else raises `CypherInjectionError`. A model whose
+`__label__` / `__edge_type__`, or a `Relationship(...)` whose edge type, is not
+one is refused when the class is defined. When an edge model is registered for
+the edge type, the keys of a `properties` dict passed to `create_edge` /
+`update_edge` must be fields of that model. Property values are always bound as
+parameters, so a property may have any name the model allows (`src` and `dst`
+included). The query builder's numeric options (`k`, `threshold`, `alpha`,
+`rrf_k`, `over_fetch`, `weights`) must be numbers (`QueryError` otherwise), and
+a `FilterExpr` validates its property name when it is built.
 
 ### Raw Cypher
 
@@ -388,7 +426,44 @@ count = session.query(Person).filter(Person.age >= 18).count()
 
 # Check existence
 exists = session.query(Person).filter(Person.email == "test@example.com").exists()
+
+# Bulk delete / update, in one transaction; return the number of nodes affected
+session.query(Person).filter(Person.age < 18).delete()
+session.query(Person).order_by(Person.age).limit(1).update(age=0)
 ```
+
+`count()` and `exists()` answer for the rows `all()` would return: they honour `distinct()`,
+`skip()` and `limit()`, and for a search they count the search rows. `delete()` and
+`update()` act on the scoped set: `order_by()`, `skip()` and `limit()` choose which matches
+are written (`.limit(1).delete()` deletes one node), and `timeout()` / `max_memory()` apply
+to the write. They raise `QueryError` when combined with a search or a `traverse()`.
+
+`eager_load()` raises `RelationshipError` for a name that is not a relationship field of the
+model. `traverse()` returns the nodes at the end of the traversal, hydrated as the
+`target_model` argument or else as the relationship's target model.
+
+After a `traverse()`, a condition applies to the node its property belongs to:
+
+```python
+# Books since 2000 of the authors named Ann
+books = (
+    session.query(Author)
+    .filter(Author.name == "Ann")
+    .traverse(Author.books)
+    .filter(Book.year >= 2000)
+    .order_by(Book.year)
+    .all()
+)
+```
+
+When a path visits several nodes of one model, the condition applies to the one reached last at
+that point of the chain. `filter_by()` and a property name given to `order_by()` mean the nodes
+reached last, and `eager_load()` loads relationships of the returned nodes. A property of a model
+that is not on the path raises `QueryError`.
+
+A stored row that does not satisfy its model raises `uni_pydantic.ValidationError` (label and
+vid in the message, the pydantic error as `__cause__`) from `all()`, `get()`, relationship
+loading and `cypher(result_type=...)`; rows are never dropped from a result.
 
 ### Filter Operators
 
@@ -438,6 +513,11 @@ hits = (
 )
 ```
 
+In a search, `order_by()` replaces the score order over the chosen top-`k` rows, `skip()`
+and `limit()` page through them (`limit(0)` returns nothing), and `filter()` trims them. A
+builder runs one search: a second `vector_search` / `sparse_search` / `hybrid_search` call,
+or a search combined with `traverse()`, raises `QueryError`.
+
 #### Pre-filtering
 
 `pre_filter` scopes a vector or sparse search **before** the top-`k` cut: only rows that pass it
@@ -466,7 +546,8 @@ hits = (
         vector=("embedding", query_vec),       # (property, precomputed vec) or bare "embedding" to auto-embed
         fts=("content", "quarterly revenue"),   # (property, full-text query)
         sparse=("splade", sparse_vec),          # (property, sparse query)
-        method="rrf",                           # or "weighted" with weights=[v, f, s] / alpha=
+        method="rrf",                           # default (None) = engine default 'rrf'; or "weighted",
+                                                # "relative_score"/"rsf", "dbsf" with weights=[v, f, s]
         k=10,
     )
     .all()
@@ -565,13 +646,17 @@ class Person(UniNode):
 | Hook | Timing |
 |------|--------|
 | `@before_create` | Before insert |
-| `@after_create` | After insert |
+| `@after_create` | After the insert's transaction commits |
 | `@before_update` | Before update |
-| `@after_update` | After update |
+| `@after_update` | After the update's transaction commits |
 | `@before_delete` | Before delete |
-| `@after_delete` | After delete |
+| `@after_delete` | After the delete's transaction commits |
 | `@before_load` | Before hydration from DB |
 | `@after_load` | After hydration from DB |
+
+`@before_load` receives the raw property dict before an instance exists, so it must be a
+`classmethod` (either decorator order); a plain method raises `SchemaError` at class
+definition. Hooks run for node models only: a hook on a `UniEdge` raises `SchemaError`.
 
 ---
 
@@ -582,19 +667,31 @@ Automatic conversion between Python and Uni types:
 | Python Type | Uni DataType | Notes |
 |-------------|--------------|-------|
 | `str` | `string` | UTF-8 string |
-| `int` | `int` | 64-bit integer |
-| `float` | `float` | 64-bit float |
+| `int` | `int64` | 64-bit integer |
+| `float` | `float64` | 64-bit float |
 | `bool` | `bool` | Boolean |
 | `datetime` | `datetime` | Date and time |
 | `date` | `date` | Date only |
 | `time` | `time` | Time only |
-| `timedelta` | `duration` | Time duration |
+| `timedelta` | `duration` | Time duration without months |
+| `uni_db.CalendarDuration` | `duration` | Any duration, months included |
+| `uni_db.Duration`, `uni_db.DateTime`, `uni_db.Time` | `duration`, `datetime`, `time` | To the nanosecond, in JSON too |
+| `uni_db.WideDate` | `date` | Date of any year |
 | `bytes` | `bytes` | Binary data |
 | `dict` | `json` | JSON object |
+| `uni_pydantic.Btic` | `btic` | Bounded temporal interval |
 | `list[T]` | `list:T` | Typed list |
 | `Vector[N]` | `vector:N` | N-dim vector |
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector, saved as `uni_db.SparseVector` |
 | `T \| None` | `T` + nullable | Optional field (`Vector[N] \| None` is a nullable vector column) |
+
+A value with nanoseconds loads into a `datetime`, `time` or `timedelta` field as the
+[subclass](python-api.md#dates-times-and-durations) that has them, and is saved with
+them. Pydantic writes such a field to JSON to the microsecond; a field declared as
+one of the `uni_db` types writes every digit, and holds that type for every value. A
+duration with months in a `timedelta` field, and a year past 9999 in a `date` field,
+raise `TypeMappingError` when loaded: declare the field as `uni_db.CalendarDuration`
+or `uni_db.WideDate`.
 
 ---
 
@@ -610,8 +707,14 @@ from uni_pydantic import (
     LazyLoadError,       # Relationship loading without session
     TransactionError,    # Transaction state errors
     TypeMappingError,    # Unsupported type conversion
+    ValidationError,     # A stored row does not satisfy its model
+    NotRegisteredError,  # A relationship's target model is not registered
+    RelationshipError,   # Unknown relationship name (eager_load)
 )
 ```
+
+`NotTrackedError` is deprecated (nothing raises it; accessing it warns) and is removed in
+8.0.0.
 
 ---
 

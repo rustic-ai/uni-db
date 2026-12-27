@@ -103,7 +103,10 @@ async fn profile_edge_creation() {
         for stat in &profile.runtime_stats {
             eprintln!(
                 "{:<40} {:>8} {:>10.2}",
-                stat.operator, stat.actual_rows, stat.time_ms
+                stat.operator,
+                stat.actual_rows
+                    .map_or_else(|| "-".to_owned(), |r| r.to_string()),
+                stat.time_ms.unwrap_or(f64::NAN)
             );
         }
     }

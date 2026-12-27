@@ -226,10 +226,10 @@ mod tests {
         let b = CapabilitySet::from_iter_of([Capability::Procedure, Capability::ScalarFn]);
         assert_eq!(caps_signature(&a), caps_signature(&b));
         let net1 = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec!["https://a/**".into()],
+            allow: uni_plugin::AllowList::only(["https://a/**"]).unwrap(),
         }]);
         let net2 = CapabilitySet::from_iter_of([Capability::Network {
-            allow: vec!["https://b/**".into()],
+            allow: uni_plugin::AllowList::only(["https://b/**"]).unwrap(),
         }]);
         assert_ne!(
             caps_signature(&net1),

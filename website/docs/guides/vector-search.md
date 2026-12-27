@@ -37,44 +37,32 @@ Query: "papers about attention mechanisms"
 
 ### Step 1: Define Vector Schema
 
-Add a `Vector` type property to your schema:
+Declare each vector property as `VECTOR(N)`, where `N` is the embedding width. A vector index can only be created on a declared `VECTOR(N)` property; on anything else `CREATE VECTOR INDEX` is refused.
 
-```json
-{
-  "properties": {
-    "Paper": {
-      "title": { "type": "String", "nullable": false },
-      "abstract": { "type": "String", "nullable": true },
-      "embedding": {
-        "type": "Vector",
-        "dimensions": 768
-      }
-    },
-    "Document": {
-      "title": { "type": "String", "nullable": false },
-      "content": { "type": "String", "nullable": true },
-      "embedding": {
-        "type": "Vector",
-        "dimensions": 384
-      }
-    },
-    "Product": {
-      "name": { "type": "String", "nullable": false },
-      "description": { "type": "String", "nullable": true },
-      "desc_embedding": {
-        "type": "Vector",
-        "dimensions": 384
-      },
-      "image_embedding": {
-        "type": "Vector",
-        "dimensions": 512
-      }
-    }
-  }
-}
+```cypher
+CREATE LABEL Paper (
+  title STRING NOT NULL,
+  abstract STRING,
+  embedding VECTOR(768)
+)
+
+CREATE LABEL Document (
+  title STRING NOT NULL,
+  content STRING,
+  embedding VECTOR(384)
+)
+
+CREATE LABEL Product (
+  name STRING NOT NULL,
+  description STRING,
+  desc_embedding VECTOR(384),
+  image_embedding VECTOR(512)
+)
 ```
 
-Declared dimensions are **enforced** (since 2.5.0): writing a vector of the wrong length into a declared `VECTOR(dim)` property fails with a `TypeError` naming the declared and actual lengths — on Cypher `CREATE`/`SET`, the bulk insert APIs, and auto-embed output (a model whose output width differs from the declared dimension errors, naming the embedding alias). Multi-vector `LIST<VECTOR(dim)>` columns enforce the dimension of every token vector. Previously such values were silently accepted and nulled at flush.
+Run each statement separately. The schema builder does the same from code: `.label("Paper").property("title", DataType::String).vector("embedding", 768)` in Rust, or `.label("Paper").property("title", "string").vector("embedding", 768)` in Python.
+
+Declared dimensions are **enforced** (since 2.5.0): writing a vector of the wrong length into a declared `VECTOR(dim)` property fails with a `TypeError` naming the declared and actual lengths — on Cypher `CREATE`/`SET`, the bulk insert APIs (whether or not the bulk writer validates constraints), and auto-embed output (a model whose output width differs from the declared dimension errors, naming the embedding alias). Multi-vector `LIST<VECTOR(dim)>` columns enforce the dimension of every token vector. Previously such values were silently accepted and nulled at flush.
 
 **Dimension Guidelines:**
 
@@ -126,7 +114,7 @@ Your import data should include embedding vectors:
 
 ## Preparing Uni-Xervo for Auto Embedding
 
-Auto-embedding requires a Uni-Xervo catalog with an alias that matches the vector index configuration. Define that alias when you open the database (_e.g._, via `Uni::temporary().xervo_catalog(vec![ModelAliasSpec { alias: "embed/default", task: ModelTask::Embed, ... }])` in Rust or the equivalent JSON catalog in Cypher). Every vector index that sets `embedding.alias` must point to one of these catalog entries; when Uni writes nodes, the writer calls the alias, batches text inputs, and stores the returned embeddings in the indexed property.
+Auto-embedding requires a Uni-Xervo catalog with an alias that matches the vector index configuration. Define that alias when you open the database (_e.g._, via `Uni::temporary().xervo_catalog(vec![ModelAliasSpec { alias: "embed/default", task: ModelTask::Embed, ... }])` in Rust or the equivalent JSON catalog in Cypher). Every vector index that sets `embedding.alias` must point to one of these catalog entries; when Uni writes nodes (Cypher `CREATE`/`SET`, `bulk_insert_vertices`, the bulk writer, the streaming appender and the Python OGM's `bulk_add` alike), the writer calls the alias, batches text inputs (at most 256 per model call), and stores the returned embeddings in the indexed property. Every label of a multi-label node that declares an embedding config is embedded. A value the write supplies for the property is kept. A write that needs an embedding fails when no runtime is configured.
 
 ### Using the Uni-Xervo Runtime Directly
 
@@ -269,15 +257,15 @@ label).
 !!! note "`=~` is regex, `~=` is vector similarity"
     These are unrelated operators that look similar. `n.name =~ '(?i)john.*'` is a regex match (over the whole string). `n.embedding ~= $vec` is a vector similarity scan.
 
-### With Distance Threshold
+### With a Minimum Score Threshold
 
-Filter results by maximum distance:
+Keep only results whose score reaches a minimum:
 
 ```cypher
 CALL uni.vector.query('Paper', 'embedding', $query_vector, 100, NULL, 0.3)
-YIELD node, distance
-RETURN node.title, distance
-ORDER BY distance
+YIELD node, score
+RETURN node.title, score
+ORDER BY score DESC
 LIMIT 10
 ```
 
@@ -302,6 +290,8 @@ ORDER BY distance
 ```
 
 **Pre-filtering** searches only within the filtered subset, unlike post-filtering which searches all nodes then filters.
+
+The filter must be one complete SQL expression over the label's columns, without comments; anything else fails with `UniError::InvalidArgument`. Write `''` for a quote inside a string.
 
 A property the schema does not declare (on a schemaless label, or an undeclared property of a declared label) can still be searched, by `uni.vector.query` and `uni.fts.query` alike. Every row of the label is scored by brute force, before and after a flush. Such a search does not accept a pre-filter, because the filter's columns do not exist for those rows; it returns an error instead. Post-filter in Cypher, or declare the property. Full-text scores on an undeclared property are the fraction of query terms the text contains, not BM25.
 
@@ -329,7 +319,7 @@ Combine both for maximum control:
 ```cypher
 CALL uni.vector.query(
   'Product',
-  'embedding',
+  'desc_embedding',
   $query_vector,
   100,
   'category = ''electronics'' AND price < 1000',  // Pre-filter
@@ -414,7 +404,7 @@ LIMIT 10
 
 `similar_to()` is a unified similarity scoring function that works as an expression — in `WHERE`, `RETURN`, `WITH`, `ORDER BY`, and Locy rule bodies. Unlike `CALL` procedures, it scores one already-bound node against a query (point computation, not top-K scan).
 
-Scoring is **metric-aware**: `similar_to()` automatically uses the distance metric configured on the vector index (Cosine, L2, or Dot Product). You don't need to specify the metric — it's resolved from the schema at compile time. If no index is found, it defaults to cosine similarity.
+Scoring is **metric-aware**: `similar_to()` automatically uses the distance metric configured on the vector index (Cosine, L2, or Dot Product). You don't need to specify the metric — it's that of the vector index on the property, for the label the row's node has. If the property has no index, it's cosine similarity.
 
 ```
 similar_to(sources, queries [, options]) → FLOAT  // range depends on the metric: see Score Conversion
@@ -459,7 +449,19 @@ RETURN d.title, similar_to(d.content, 'graph database optimization') AS relevanc
 ORDER BY relevance DESC
 ```
 
-BM25 scores are normalized to `[0, 1]` using a saturation function: `score / (score + fts_k)` where `fts_k` defaults to `1.0`.
+BM25 scores are normalized to `[0, 1]` using a saturation function: `score / (score + fts_k)` where `fts_k` defaults to `1.0`. A document that shares no term with the query scores `0.0`.
+
+The source must be a property of a node, covered by a full-text index of one of the node's labels. Text with no such index is an error, not a score.
+
+### A Query per Row
+
+The query may differ from row to row. Each row is scored with its own query, and each distinct text is embedded or searched for once per batch of rows:
+
+```cypher
+MATCH (d:Document), (q:Question)
+RETURN q.text, d.title, similar_to(d.content, q.text) AS relevance
+ORDER BY relevance DESC
+```
 
 ### Multi-Source Hybrid
 
@@ -482,17 +484,26 @@ RETURN p.name, similar_to(
 
 ### Options
 
-The optional third argument controls fusion behavior:
+The optional third argument controls fusion behavior. `method` selects the
+fusion, and a key the chosen method does not read is refused
+(`UniError::InvalidArgument`, Python `UniInvalidArgumentError`) with a message
+naming it. Every evaluator of `similar_to` checks the options, including Locy
+rule bodies and constant expressions.
 
-| Key | Values | Description |
-|-----|--------|-------------|
-| `method` | `'rrf'` (default), `'weighted'` | Fusion algorithm for multi-source |
-| `weights` | List of floats | Per-source weights for weighted fusion (must sum to 1.0) |
-| `k` | Integer (default: 60) | RRF constant |
-| `fts_k` | Float (default: 1.0) | BM25 saturation constant |
+| Key | Values | Read when | Description |
+|-----|--------|-----------|-------------|
+| `method` | `'mean'` (default), `'weighted'`, `'rrf'` | always | Fusion of the per-source scores |
+| `weights` | List of floats, one per source, summing to 1.0 | `method: 'weighted'` (required there) | Per-source weights |
+| `fts_k` | Float > 0 (default: 1.0) | a full-text source | BM25 saturation constant |
 
-!!! warning "RRF in point-computation context"
-    `similar_to()` operates on one node at a time (point computation), not over a ranked list. RRF fusion requires rank positions, which are unavailable in this context. When `method: 'rrf'` is used with multiple sources, `similar_to()` falls back to **equal-weight fusion** and emits a `RrfPointContext` warning in the query result. For explicit control, use `method: 'weighted'` with custom weights instead.
+- `'mean'` averages the per-source scores with equal weights.
+- `'rrf'` (Reciprocal Rank Fusion) needs ranked lists, and `similar_to` scores
+  one row at a time, so `'rrf'` with more than one source is refused: use
+  `'mean'`, `'weighted'` with `weights`, or `CALL uni.search` for rank fusion.
+  With one source there is nothing to fuse and `'rrf'` is accepted.
+- `k` is refused: it was documented as an RRF constant, but `similar_to` never
+  ranks, so it was never read.
+- `fts_k` with no full-text source is refused, since no BM25 score is computed.
 
 ```cypher
 // Weighted fusion: favor vector similarity 70/30
@@ -528,7 +539,7 @@ Adding two separate `similar_to` calls produces raw score addition without norma
 |---|---|---|
 | `n.embedding ~= $q` | Top-K index scan (desugars to `uni.vector.query`) | Vector only |
 | `similar_to(n.embedding, $q)` | Per-row scoring on bound nodes | Vector, Auto-Embed, FTS, sparse (dot product), multi-vector (MaxSim) |
-| `similar_to([sources], [queries])` | Multi-source hybrid fusion | Vector + FTS with RRF/weighted |
+| `similar_to([sources], [queries])` | Multi-source hybrid fusion | Vector + FTS, mean or weighted |
 
 Use `~=` to **find** candidates; use `similar_to()` to **score** or **fuse** on bound nodes.
 
@@ -640,7 +651,7 @@ with open("papers.jsonl", "w") as f:
 The `uni.vector.query` procedure returns multiple values:
 
 ```cypher
-CALL uni.vector.query('Product', 'embedding', $vec, 10)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 10)
 YIELD node, vid, distance, score
 RETURN node.name, vid, distance, score
 ```
@@ -656,13 +667,13 @@ RETURN node.name, vid, distance, score
 
 ```cypher
 // Fast: Only loads IDs
-CALL uni.vector.query('Product', 'embedding', $vec, 1000)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 1000)
 YIELD vid, distance
 WHERE distance < 0.5
 RETURN vid
 
 // Slower: Loads all properties for 1000 nodes
-CALL uni.vector.query('Product', 'embedding', $vec, 1000)
+CALL uni.vector.query('Product', 'desc_embedding', $vec, 1000)
 YIELD node, distance
 WHERE distance < 0.5
 RETURN node
@@ -778,10 +789,13 @@ Late-interaction retrieval stores **many vectors per row** (one per token) and s
 
 ```cypher
 CREATE LABEL Document (
-    title  STRING,
-    tokens LIST<VECTOR(96)>
+    title     STRING,
+    embedding VECTOR(384),
+    tokens    LIST<VECTOR(96)>
 )
 ```
+
+`embedding` is the dense vector the re-rank example in step 3 uses for its first stage; `tokens` holds one 96-dimensional vector per token.
 
 **2. (Optional) Add a MUVERA index** for fast first-stage retrieval over the tokens:
 
@@ -792,9 +806,11 @@ OPTIONS { type: 'muvera', k_sim: 4, reps: 20, d_proj: 16 }
 
 **3. Query** — either re-rank a dense candidate set, or query the tokens directly:
 
+Every query token vector must have the declared width (96 here); a token of another width is refused with a dimension mismatch. `$query_tokens` is a list of 96-float lists and `$dense_q` a 384-float list.
+
 ```cypher
 // Direct multi-vector query: score is the exact MaxSim similarity
-CALL uni.vector.query('Document', 'tokens', [[0.1, 0.2], [0.3, 0.4]], 10)
+CALL uni.vector.query('Document', 'tokens', $query_tokens, 10)
 YIELD node, score
 RETURN node.title, score
 ORDER BY score DESC
@@ -802,7 +818,7 @@ ORDER BY score DESC
 // Or: dense first stage, then MaxSim re-rank
 CALL uni.vector.query('Document', 'embedding', $dense_q, 50, null, null,
   { reranker: 'maxsim', reranker_property: 'tokens',
-    maxsim_query: [[0.1, 0.2], [0.3, 0.4]] })
+    maxsim_query: $query_tokens })
 YIELD node, rerank_score
 RETURN node.title, rerank_score
 ORDER BY rerank_score DESC
@@ -906,7 +922,7 @@ RETURN node.title, distance
 ```cypher
 // Find documents similar to a natural language query
 WITH $query_embedding AS query_vec
-CALL uni.vector.query('Document', 'content_embedding', query_vec, 20)
+CALL uni.vector.query('Document', 'embedding', query_vec, 20)
 YIELD node AS doc, distance
 RETURN doc.title, doc.summary, distance
 ORDER BY distance
@@ -917,18 +933,19 @@ LIMIT 10
 
 ```cypher
 // Find products similar to what user viewed
+// (uses Product.desc_embedding VECTOR(384) from Step 1)
 MATCH (u:User {id: $user_id})-[:VIEWED]->(viewed:Product)
-WITH COLLECT(viewed.embedding) AS viewed_embeddings
+WITH u, COLLECT(viewed.desc_embedding) AS viewed_embeddings
 
-// Average the embeddings (simplified)
-WITH reduce(sum = [0.0]*384, e IN viewed_embeddings |
+// Average the embeddings (simplified); `u` is carried through every WITH
+WITH u, reduce(sum = [i IN range(0, 383) | 0.0], e IN viewed_embeddings |
   [i IN range(0, 383) | sum[i] + e[i]]) AS summed,
   size(viewed_embeddings) AS count
-WITH [x IN summed | x / count] AS avg_embedding
+WITH u, [x IN summed | x / count] AS avg_embedding
 
-CALL uni.vector.query('Product', 'embedding', avg_embedding, 20)
+CALL uni.vector.query('Product', 'desc_embedding', avg_embedding, 20)
 YIELD node AS product, distance
-WHERE NOT EXISTS((u)-[:VIEWED]->(product))  // Exclude already viewed
+WHERE NOT EXISTS { (u)-[:VIEWED]->(product) }  // Exclude already viewed
 RETURN product.name, product.price, distance
 LIMIT 10
 ```
@@ -969,14 +986,14 @@ RETURN seed.title AS cluster_center, COLLECT(similar.title) AS cluster_members
 2. Use HNSW (higher recall) instead of IVF_PQ
 3. Check embedding model consistency (same model for indexing and querying)
 4. Verify dimensions match the schema
-5. (Rust) Increase HNSW `m` / `ef_construction` or IVF_PQ `partitions` / `sub_vectors`
+5. Increase HNSW `m` / `ef_construction` or IVF_PQ `partitions` / `sub_vectors` (Cypher `OPTIONS` or the schema builder, see [Index Tuning](#index-tuning)), or raise the query-time `nprobes` / `refine_factor` / `ef_search` options
 
 ### Slow Queries
 
 **Symptoms:** High latency on vector search
 
 **Solutions:**
-1. Reduce `k` or add a distance `threshold`
+1. Reduce `k` or add a minimum-score `threshold`
 2. Use IVF_PQ instead of HNSW for large datasets
 3. Pre-filter with `uni.vector.query(..., filter)` when possible
 4. Ensure a vector index exists (`SHOW INDEXES`)
@@ -987,8 +1004,8 @@ RETURN seed.title AS cluster_center, COLLECT(similar.title) AS cluster_members
 
 **Solutions:**
 1. Switch to IVF_PQ (compressed vectors)
-2. (Rust) Reduce HNSW `m` / `ef_construction`
-3. (Rust) Reduce IVF_PQ `partitions` / `sub_vectors`
+2. Reduce HNSW `m` / `ef_construction`
+3. Reduce IVF_PQ `partitions` / `sub_vectors`
 4. Consider smaller embeddings or fewer indexed labels
 
 ---

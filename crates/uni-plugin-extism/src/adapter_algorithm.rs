@@ -8,7 +8,9 @@
 //!   guest drives the coarse kernels via the imported `uni_graph_call` host fn
 //!   (referencing `session` on every call) and publishes its per-vertex result
 //!   with `emit`. The output bytes are ignored; the host reads the emitted
-//!   columns from the session registry (proposal §4.6).
+//!   columns from the session registry (proposal §4.6). An algorithm whose
+//!   yields are all `string` emits nothing, and its output bytes are its one
+//!   row as JSON: a string, or an object keyed by the yields.
 //!
 //! The host projects the graph (capability-gated on `GraphCompute` + `HostQuery`
 //! via the bridge), opens a session in the shared registry, invokes the guest,
@@ -18,23 +20,24 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use uni_plugin::QName;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::algorithm::{AlgorithmContext, AlgorithmProvider, AlgorithmSignature};
 use uni_plugin_builtin::algorithms::bridge::{
-    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections,
+    AlgorithmHostBridge, ProjectionPlan, await_projections, build_projections, projection_error,
 };
 use uni_plugin_builtin::algorithms::graph_compute::handle::Handle;
+use uni_plugin_builtin::algorithms::graph_compute::output::{self, Returned};
 use uni_plugin_builtin::algorithms::graph_compute::{
     AlgoSession, Arena, DEFAULT_ARENA_MAX_HANDLES, SharedRegistry, WorkBudget, next_session_epoch,
 };
 
-use crate::adapter_common::{acquire, sanitize_qname};
+use crate::adapter_common::{call_export, lease, sanitize_qname};
 use crate::pool::ExtismInstancePool;
 
 /// Plugin-side algorithm-invoke export name from a qname.
@@ -46,6 +49,7 @@ pub(crate) fn algo_invoke_export_name(qname: &QName) -> String {
 /// `AlgorithmProvider` adapter wrapping an Extism plugin pool + session registry.
 pub struct ExtismAlgorithm {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     registry: SharedRegistry,
     qname: QName,
     invoke_export: String,
@@ -71,12 +75,21 @@ impl ExtismAlgorithm {
     ) -> Self {
         let invoke_export = algo_invoke_export_name(&qname);
         Self {
+            limits: GuestLimits::defaults(GuestRuntime::Extism, qname.to_string()),
             pool,
             registry,
             qname,
             invoke_export,
             signature,
         }
+    }
+
+    /// Holds the calls of this adapter to `limits`, instead of the defaults of
+    /// Extism plugins.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Arc<GuestLimits>) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -114,32 +127,34 @@ impl AlgorithmProvider for ExtismAlgorithm {
 
         let out_schema: SchemaRef = Arc::new(Schema::new(self.signature.output_fields.clone()));
         let schema_for_batch = Arc::clone(&out_schema);
+        let output_fields = self.signature.output_fields.clone();
         let registry = Arc::clone(&self.registry);
         let pool = Arc::clone(&self.pool);
+        let limits = Arc::clone(&self.limits);
         let invoke_export = self.invoke_export.clone();
         let qname_str = self.qname.to_string();
-        let expected_cols = uni_plugin_builtin::algorithms::graph_compute::guest_emit_columns(
-            &self.signature.output_fields,
-        );
 
         let stream = futures::stream::once(async move {
             let bound = await_projections(projections)
                 .await
-                .map_err(|e| DataFusionError::Execution(format!("extism algorithm: {e}")))?;
+                .map_err(|e| projection_error("extism algorithm", e))?;
             let graph = Arc::clone(&bound.primary);
+            // After the projection: only the guest is timed.
+            let (guest, mut leased) = lease(&pool, &limits).map_err(external)?;
 
             // An explicit grant is authoritative and may raise the ceiling;
             // otherwise the size-derived default (proposal §9), sized across
             // *every* bound projection — a guest with named scopes can do O(V+E)
             // work on each, so sizing from the primary alone under-budgets it.
             let budget = WorkBudget::resolve(work_cap, bound.total_vertices(), bound.total_edges());
-            let mut session = AlgoSession::new(
+            let mut session = AlgoSession::with_epoch(
                 next_session_epoch()
                     .map_err(|e| DataFusionError::Execution(format!("extism algorithm: {e}")))?,
                 budget,
                 Arena::new(arena_bytes, DEFAULT_ARENA_MAX_HANDLES),
             )
-            .with_expected_columns(expected_cols);
+            .with_deadline(guest.deadline())
+            .with_declared_output(&output_fields);
             // The primary binds FIRST: `bind_graph` treats the first bind as the
             // primary projection, which `emit` keys its `nodeId` column to.
             let g = to_i64(session.bind_graph(Arc::clone(&graph)));
@@ -157,46 +172,46 @@ impl AlgorithmProvider for ExtismAlgorithm {
 
             // Everything that can fail between open and close is wrapped so the
             // session is ALWAYS closed (no leak of the projected graph into the
-            // process-global registry), even if input-build or `acquire` fails.
+            // process-global registry), even if input-build fails.
             let started = std::time::Instant::now();
-            let call_result: Result<(), DataFusionError> = (|| {
+            let call_result: Result<Vec<u8>, DataFusionError> = (|| {
                 // `graphs` is additive: a guest that predates named scopes
                 // ignores the key, so no existing manifest needs a change.
                 let input = serde_json::to_vec(&serde_json::json!({
                     "session": sid, "graph": g, "args": json_args, "graphs": graphs,
                 }))
                 .map_err(|e| DataFusionError::Execution(format!("extism algorithm input: {e}")))?;
-                let mut leased = acquire(&pool)
-                    .map_err(|e| DataFusionError::Execution(format!("extism acquire: {e}")))?;
-                leased
-                    .get_mut()
-                    .call::<&[u8], &[u8]>(&invoke_export, &input)
-                    .map(|_| ())
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!("extism call `{invoke_export}`: {e}"))
-                    })
+                // The guest's failure as the scalar / procedure adapters report
+                // it (plugin code kept, a limit `CODE_RESOURCE_LIMIT`, anything
+                // else `CODE_GUEST_FAILED`), carried as the `FnError` itself.
+                call_export(leased.get_mut(), &guest, &invoke_export, &input).map_err(external)
             })();
 
             // Always close the session (freeing handles) even on guest error.
             let closed = registry.close(sid);
-            if let Err(orig) = call_result {
-                // Classify from the closed session: a drained budget is a typed
-                // Exhausted outcome (§5.2). Extism sets no host wall-clock
-                // deadline, so a Timeout is never inferred. Other faults verbatim.
-                let (spent, budget, crumbs) = closed.as_ref().map_or_else(
-                    || (0, 0, Vec::new()),
-                    |s| {
-                        (
-                            s.work_spent_units(),
-                            s.work_budget_units(),
-                            s.trace_breadcrumbs(),
-                        )
-                    },
-                );
-                return Err(
+            let returned = match call_result {
+                Ok(returned) => returned,
+                Err(orig) => {
+                    // Before anything the guest says: it was told to stop because
+                    // the statement was.
+                    guest.check_statement().map_err(external)?;
+                    // Classify from the closed session: an elapsed deadline is a
+                    // typed Timeout outcome and a drained budget a typed Exhausted
+                    // one (§5.2). Other faults verbatim.
+                    let (spent, budget, crumbs) = closed.as_ref().map_or_else(
+                        || (0, 0, Vec::new()),
+                        |s| {
+                            (
+                                s.work_spent_units(),
+                                s.work_budget_units(),
+                                s.trace_breadcrumbs(),
+                            )
+                        },
+                    );
+                    return Err(
                     uni_plugin_builtin::algorithms::graph_compute::error::incomplete_tag_after_guest(
                         &qname_str,
-                        false,
+                        guest.timed_out(),
                         spent,
                         budget,
                         started.elapsed().as_millis() as u64,
@@ -204,68 +219,35 @@ impl AlgorithmProvider for ExtismAlgorithm {
                     )
                     .map_or(orig, DataFusionError::Execution),
                 );
-            }
+                }
+            };
             let mut closed =
                 closed.ok_or_else(|| DataFusionError::Execution("session vanished".into()))?;
-            let emitted = closed
-                .finish_emitted()
-                .map_err(|e| DataFusionError::Execution(format!("extism algorithm emit: {e}")))?;
-
-            build_batch(&schema_for_batch, &graph, &emitted)
-                .map_err(|e| DataFusionError::Execution(format!("extism algorithm emit: {e}")))
+            let batch = output::finish(&mut closed, &schema_for_batch, &graph, || {
+                Returned::from_json(&returned)
+            })
+            .map_err(output_error)?;
+            // What the guest returned is counted with the call.
+            guest
+                .add_output(output::emitted_bytes(&batch))
+                .map_err(external)?;
+            Ok(batch)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
 }
 
-/// Assembles the output batch from emitted columns + a `nodeId` column.
-fn build_batch(
-    schema: &SchemaRef,
-    graph: &uni_algo::algo::GraphProjection,
-    emitted: &[(String, Vec<f64>)],
-) -> Result<RecordBatch, FnError> {
-    let n = graph.vertex_count();
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        if field.name() == "nodeId" {
-            #[expect(
-                clippy::cast_possible_wrap,
-                reason = "vids fit i64 in practice; Cypher integers are i64"
-            )]
-            let ids: Vec<i64> = (0..n as u32)
-                .map(|slot| graph.to_vid(slot).as_u64() as i64)
-                .collect();
-            columns.push(Arc::new(Int64Array::from(ids)));
-            continue;
-        }
-        let (_, values) = emitted
-            .iter()
-            .find(|(name, _)| name == field.name())
-            .ok_or_else(|| {
-                FnError::new(
-                    0x869,
-                    format!("guest did not emit declared column `{}`", field.name()),
-                )
-            })?;
-        match field.data_type() {
-            DataType::Float64 => columns.push(Arc::new(Float64Array::from(values.clone()))),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "int columns hold whole f64 values"
-            )]
-            DataType::Int64 => {
-                let ints: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-                columns.push(Arc::new(Int64Array::from(ints)));
-            }
-            other => {
-                return Err(FnError::new(
-                    0x862,
-                    format!("unsupported emit column type {other:?}"),
-                ));
-            }
-        }
-    }
-    RecordBatch::try_new(Arc::clone(schema), columns)
-        .map_err(|e| FnError::new(0x15, format!("extism algorithm batch: {e}")))
+/// `e` with its cause, as an error of the stream.
+fn external(e: FnError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+/// A failure to publish what the guest output, as its own [`FnError`].
+///
+/// Its code, retry hint and cause stay: a limit of the session is still that
+/// limit.
+fn output_error(mut e: FnError) -> DataFusionError {
+    e.message = format!("extism algorithm emit: {}", e.message);
+    external(e)
 }

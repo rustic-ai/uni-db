@@ -36,10 +36,7 @@ async fn test_vector_clock_integration() -> anyhow::Result<()> {
     let mut vc1 = VectorClock::new();
     vc1.increment("A");
 
-    let reg1 = VCRegister {
-        value: serde_json::to_value("Initial")?,
-        clock: vc1.clone(),
-    };
+    let reg1 = VCRegister::with_clock(serde_json::to_value("Initial")?, vc1.clone());
 
     let props1 = HashMap::from([
         (
@@ -62,10 +59,7 @@ async fn test_vector_clock_integration() -> anyhow::Result<()> {
     let mut vc2 = vc1.clone();
     vc2.increment("B");
 
-    let reg2 = VCRegister {
-        value: serde_json::to_value("UpdateB")?,
-        clock: vc2.clone(),
-    };
+    let reg2 = VCRegister::with_clock(serde_json::to_value("UpdateB")?, vc2.clone());
 
     let props2 = HashMap::from([
         (
@@ -93,10 +87,10 @@ async fn test_vector_clock_integration() -> anyhow::Result<()> {
     let read_crdt: Crdt = serde_json::from_value(serde_json::Value::from(read_val.clone()))?;
 
     if let Crdt::VCRegister(reg) = read_crdt {
-        println!("DEBUG: reg value: {:?} clock: {:?}", reg.value, reg.clock);
-        assert_eq!(reg.value, serde_json::to_value("UpdateB")?);
-        assert_eq!(reg.clock.get("A"), 1);
-        assert_eq!(reg.clock.get("B"), 1);
+        println!("DEBUG: reg value: {:?} clock: {:?}", reg.get(), reg.clock());
+        assert_eq!(reg.get(), &serde_json::to_value("UpdateB")?);
+        assert_eq!(reg.clock().get("A"), 1);
+        assert_eq!(reg.clock().get("B"), 1);
     } else {
         panic!("Expected VCRegister");
     }
@@ -107,10 +101,7 @@ async fn test_vector_clock_integration() -> anyhow::Result<()> {
     let mut vc3 = vc1.clone();
     vc3.increment("C");
 
-    let reg3 = VCRegister {
-        value: serde_json::to_value("UpdateC")?,
-        clock: vc3.clone(),
-    };
+    let reg3 = VCRegister::with_clock(serde_json::to_value("UpdateC")?, vc3.clone());
 
     let props3 = HashMap::from([(
         "state".to_string(),
@@ -143,14 +134,16 @@ async fn test_vector_clock_integration() -> anyhow::Result<()> {
 
     if let Crdt::VCRegister(reg) = read_crdt_conflict {
         // Clock should be merged
-        assert_eq!(reg.clock.get("A"), 1);
-        assert_eq!(reg.clock.get("B"), 1);
-        assert_eq!(reg.clock.get("C"), 1);
+        assert_eq!(reg.clock().get("A"), 1);
+        assert_eq!(reg.clock().get("B"), 1);
+        assert_eq!(reg.clock().get("C"), 1);
 
-        // UpdateC vs UpdateB are concurrent. VCRegister breaks the tie
-        // deterministically on the larger serialized value (order-independent),
-        // so "UpdateC" > "UpdateB" wins.
-        assert_eq!(reg.value, serde_json::to_value("UpdateC")?);
+        // UpdateC vs UpdateB are concurrent: the multi-value register keeps
+        // both, and `get()` reads the one with the larger canonical JSON
+        // (order-independent), so "UpdateC" is the read.
+        let all: Vec<&serde_json::Value> = reg.values().collect();
+        assert_eq!(all.len(), 2, "both concurrent writes are kept: {all:?}");
+        assert_eq!(reg.get(), &serde_json::to_value("UpdateC")?);
     } else {
         panic!("Expected VCRegister");
     }

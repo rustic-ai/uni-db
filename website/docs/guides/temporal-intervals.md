@@ -14,6 +14,12 @@ BTIC solves this by encoding three things in one value:
 | **Granularity** | Precision of each bound (year, month, day, ..., millisecond) | "this was recorded as a year, not 365 days" |
 | **Certainty** | Epistemic confidence in each bound (definite, approximate, uncertain, unknown) | "the start is approximate" |
 
+BTIC also reaches years a datetime does not. A `DATETIME` or `TIMESTAMP`
+property holds 1677-09-21 to 2262-04-11, and
+[a value outside is refused](cypher-querying.md#datetimes-outside-the-supported-range);
+a `BTIC` property stores `btic('1600')` or `btic('500 BCE')`, and a `DATE`
+property any calendar date.
+
 ---
 
 ## Setting Up

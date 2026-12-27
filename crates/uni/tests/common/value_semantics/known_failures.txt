@@ -1,0 +1,3 @@
+# Cells of the value-semantics tables that do not give openCypher's answer yet:
+# package | design row | table | case | route | carrier
+# Whoever repairs a cell removes its line. `mod.rs` says how the list is checked.

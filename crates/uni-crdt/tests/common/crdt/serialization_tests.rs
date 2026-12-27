@@ -124,9 +124,9 @@ mod msgpack_roundtrip {
     #[test]
     fn test_rga_msgpack_roundtrip() {
         let mut rga: Rga<String> = Rga::new();
-        let id1 = rga.insert(None, "H".to_string(), 1);
-        let id2 = rga.insert(Some(id1), "i".to_string(), 2);
-        rga.insert(Some(id2), "!".to_string(), 3);
+        let id1 = rga.insert(None, "H".to_string(), 1).unwrap();
+        let id2 = rga.insert(Some(id1), "i".to_string(), 2).unwrap();
+        rga.insert(Some(id2), "!".to_string(), 3).unwrap();
 
         let crdt = Crdt::Rga(rga);
         let bytes = crdt.to_msgpack().expect("serialization should succeed");
@@ -279,7 +279,7 @@ mod json_format {
     #[test]
     fn test_rga_json_format() {
         let mut rga = Rga::new();
-        rga.insert(None, "a".to_string(), 1);
+        rga.insert(None, "a".to_string(), 1).unwrap();
 
         let crdt = Crdt::Rga(rga);
         let json = serde_json::to_value(&crdt).expect("JSON serialization should succeed");

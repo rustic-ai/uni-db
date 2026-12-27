@@ -997,6 +997,84 @@ async fn bulk_commit_mid_publish_failure_leaves_no_partial_load_live_resilience(
     Ok(())
 }
 
+/// Live `P` vertices whose stored `_uid` the UID index does not hold.
+///
+/// Fork promote finds a primary vertex through that index, so a vertex
+/// missing from it is promoted again as a duplicate.
+async fn vertices_missing_from_uid_index(db: &Uni) -> Result<Vec<Vid>> {
+    let storage = db.storage();
+    let registered: std::collections::HashSet<Vid> = storage
+        .uid_index("P")?
+        .registered_pairs()
+        .await?
+        .into_iter()
+        .map(|(_, vid)| vid)
+        .collect();
+    let rows = db
+        .session()
+        .query("MATCH (n:P) RETURN id(n) AS id ORDER BY id")
+        .await?;
+    let mut missing = Vec::new();
+    for row in rows.rows() {
+        let vid = Vid::new(row.get::<i64>("id")? as u64);
+        if !registered.contains(&vid) {
+            missing.push(vid);
+        }
+    }
+    Ok(missing)
+}
+
+/// A load's vertices reach the UID index however its publish completes: by
+/// the commit itself, by its in-process retry, or by the next open after a
+/// crash that came before or after the entries were written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_load_is_in_the_uid_index_however_it_completes_resilience() -> Result<()> {
+    const REGISTER_SEAM: &str = "bulk::commit::register-uids";
+    for (seam, action, crashes) in [
+        (REGISTER_SEAM, "off", false),
+        (REGISTER_SEAM, "1*return->off", false),
+        (COMMIT_PUBLISH_SEAM, "1*off->1*return->off", false),
+        (REGISTER_SEAM, "panic", true),
+        (COMMIT_PUBLISH_SEAM, "1*off->1*panic->off", true),
+    ] {
+        let case = format!("{seam}={action}");
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().to_str().unwrap().to_string();
+        let mut db = Uni::open(&path).config(config(false)).build().await?;
+        let seed = seed(&db).await?;
+
+        fail::cfg(seam, action).unwrap();
+        let outcome = std::panic::AssertUnwindSafe(commit_load(&db, LOAD_A, &seed))
+            .catch_unwind()
+            .await;
+        fail::remove(seam);
+        assert_eq!(outcome.is_err(), crashes, "{case}: premise");
+        if let Ok(committed) = outcome {
+            let (_, result) = committed?;
+            result?;
+            LOAD_A.assert_all(&db, &format!("{case}: live")).await?;
+            assert_eq!(
+                vertices_missing_from_uid_index(&db).await?,
+                Vec::<Vid>::new(),
+                "{case}: live"
+            );
+        }
+        // Twice: the first open completes a crashed load, and the second must
+        // still find what the first one registered.
+        for open in ["reopened", "reopened again"] {
+            drop(db);
+            db = Uni::open(&path).config(config(false)).build().await?;
+            LOAD_A.assert_all(&db, &format!("{case}: {open}")).await?;
+            assert_eq!(
+                vertices_missing_from_uid_index(&db).await?,
+                Vec::<Vid>::new(),
+                "{case}: {open}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Data files under every Lance dataset's `data/` directory in the database.
 fn data_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, in_data: bool, out: &mut Vec<std::path::PathBuf>) {

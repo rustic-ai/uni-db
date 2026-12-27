@@ -72,6 +72,8 @@ impl Scalar {
         match value {
             uni_common::Value::String(s) => Some(Scalar::Str(s.clone())),
             uni_common::Value::Int(n) => Some(Scalar::Int(*n)),
+            // A NaN equals nothing in Cypher and itself in storage.
+            uni_common::Value::Float(f) if f.is_nan() => None,
             uni_common::Value::Float(f) => Some(Scalar::Float(*f)),
             uni_common::Value::Bool(b) => Some(Scalar::Bool(*b)),
             _ => None,
@@ -216,8 +218,10 @@ pub enum FilterExpr {
     /// Backend-specific predicate text, passed through verbatim.
     ///
     /// This is **not** transitional. The user-facing `filter` argument on
-    /// `uni.vector.query` and friends is opaque text that nothing in the engine
-    /// parses, so it can only ever arrive as `Raw`.
+    /// `uni.vector.query` and friends is text, so it can only ever arrive as
+    /// `Raw`. Text from a caller goes through [`Self::from_text`], which checks
+    /// that it is one expression; construct `Raw` itself only from SQL that
+    /// [`Self::to_sql`] rendered.
     ///
     /// A backend that cannot evaluate `Raw` MUST fail loudly. Treating it as
     /// "match all" would silently return rows the caller asked to exclude,
@@ -691,6 +695,8 @@ fn scalar_to_sql(v: &Scalar) -> String {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Int(i) => i.to_string(),
         Scalar::UInt(u) => u.to_string(),
+        // `inf` and `NaN` would be read as the names of columns.
+        Scalar::Float(f) if !f.is_finite() => format!("CAST('{f}' AS DOUBLE)"),
         Scalar::Float(f) => f.to_string(),
         // Doubling is the SQL-standard escape. Four hand-rolled copies of this
         // existed across the workspace; one of them was a live bug.
@@ -715,6 +721,46 @@ pub struct VectorQueryOpts {
     /// `1.5 * k`, which is too small for good recall on larger graphs; higher =
     /// better recall, slower.
     pub ef: Option<usize>,
+}
+
+impl VectorQueryOpts {
+    /// Candidates a search may hold whatever the size of its table.
+    ///
+    /// Many vectors may belong to one row, so this is well above the row
+    /// count of a table that has few.
+    pub const MIN_CANDIDATES: usize = 1 << 20;
+
+    /// Bounds `k` and the knobs by the rows there are to find.
+    ///
+    /// An index search allocates its candidate heap from `k`, `ef` and
+    /// `refine_factor * k` before it looks at a vector, and multiplies them by
+    /// `nprobes`. A count above the table's rows finds nothing more. `rows` is asked for only when some
+    /// count is above [`Self::MIN_CANDIDATES`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `rows` fails with.
+    pub async fn bounded<F>(mut self, k: usize, rows: F) -> anyhow::Result<(usize, Self)>
+    where
+        F: Future<Output = anyhow::Result<usize>>,
+    {
+        let refined = k.saturating_mul(self.refine_factor.unwrap_or(1) as usize);
+        let most = refined
+            .max(self.ef.unwrap_or(0))
+            .max(self.nprobes.unwrap_or(0));
+        if most <= Self::MIN_CANDIDATES {
+            return Ok((k, self));
+        }
+        let limit = rows.await?.max(Self::MIN_CANDIDATES);
+        let k = k.min(limit);
+        self.ef = self.ef.map(|ef| ef.min(limit));
+        self.nprobes = self.nprobes.map(|n| n.min(limit));
+        self.refine_factor = self.refine_factor.map(|r| {
+            let most = limit.div_ceil(k.max(1));
+            r.min(u32::try_from(most).unwrap_or(u32::MAX))
+        });
+        Ok((k, self))
+    }
 }
 
 /// Column projection for backend queries.
@@ -975,6 +1021,10 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     /// Index type description (backend-specific, e.g., "IVF_PQ", "BTree").
     pub index_type: String,
+    /// Whether the index covers any of the table's rows. A PQ index declared
+    /// over too few rows to train on is recorded and covers none. `true` where
+    /// the backend does not know.
+    pub covers_rows: bool,
 }
 
 /// What a single [`StorageBackend::optimize_table`] call did.
@@ -995,7 +1045,7 @@ pub struct IndexInfo {
 /// lives one level up, on [`CompactionStats::tables_optimized`].
 ///
 /// [`CompactionStats::tables_optimized`]: crate::compaction::CompactionStats::tables_optimized
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptimizeReport {
     /// Fragments merged away and rewritten.
     pub fragments_removed: usize,
@@ -1018,12 +1068,16 @@ pub struct OptimizeReport {
     pub bytes_reclaimed: u64,
     /// Dataset versions pruned.
     pub old_versions_removed: u64,
+    /// The indexes that could not be brought up to date with the table's rows,
+    /// by the name storage knows them by. The rest of the table was optimized
+    /// all the same.
+    pub failed_indexes: Vec<String>,
 }
 
 impl OptimizeReport {
     /// Did this call find nothing to do?
     ///
-    /// True only for a report that is zero in every field — which the storage
+    /// True only for a report that is zero, or empty, in every field — which the storage
     /// layer produces for an empty compaction plan, and which is therefore a
     /// measurement rather than an absence.
     pub fn is_noop(&self) -> bool {
@@ -1039,6 +1093,7 @@ impl std::ops::AddAssign for OptimizeReport {
         self.files_added += rhs.files_added;
         self.bytes_reclaimed += rhs.bytes_reclaimed;
         self.old_versions_removed += rhs.old_versions_removed;
+        self.failed_indexes.extend(rhs.failed_indexes);
     }
 }
 

@@ -45,7 +45,7 @@ The process of merging multiple data files into fewer, larger files. In Uni, L1 
 A compact representation of sparse matrices (graphs). Stores vertex neighbors in contiguous arrays with offset pointers. Used in the adjacency cache for efficient traversal.
 
 ### Cypher
-A declarative graph query language using ASCII-art patterns. Originally developed for Neo4j, now standardized as OpenCypher. Uni implements a substantial subset. See [Cypher Querying](../guides/cypher-querying.md).
+A declarative graph query language using ASCII-art patterns. Standardized as OpenCypher. Uni implements a substantial subset. See [Cypher Querying](../guides/cypher-querying.md).
 
 ---
 

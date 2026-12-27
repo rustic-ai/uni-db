@@ -528,8 +528,8 @@ mod rga_lifecycle {
 
         // Create initial sequence: "AB"
         let mut rga1 = Rga::new();
-        let id_a = rga1.insert(None, "A".to_string(), 1);
-        rga1.insert(Some(id_a), "B".to_string(), 2);
+        let id_a = rga1.insert(None, "A".to_string(), 1)?;
+        rga1.insert(Some(id_a), "B".to_string(), 2)?;
         let val1 = serde_json::to_value(Crdt::Rga(rga1.clone()))?;
 
         {
@@ -547,7 +547,7 @@ mod rga_lifecycle {
 
         // Add "C" after A (concurrent insert simulation)
         let mut rga2 = rga1.clone();
-        rga2.insert(Some(id_a), "C".to_string(), 3);
+        rga2.insert(Some(id_a), "C".to_string(), 3)?;
         let val2 = serde_json::to_value(Crdt::Rga(rga2))?;
 
         {

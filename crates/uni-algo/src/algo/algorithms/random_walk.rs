@@ -4,7 +4,8 @@
 //! Random Walk Algorithm (uniform + node2vec second-order biased).
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::Algorithm;
+use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
+use crate::algo::interrupt::Produced;
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::*;
@@ -18,6 +19,15 @@ use uni_common::core::id::Vid;
 /// database). Callers pass `RandomWalkConfig::seed` for a different but still
 /// reproducible stream.
 const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Steps between two looks at the statement's limits.
+const STEPS_PER_CHECK: usize = 1024;
+
+/// Memory of one step: its id here and as the JSON number a row returns.
+const STEP_BYTES: usize = size_of::<Vid>() + size_of::<serde_json::Value>();
+
+/// Memory of a walk beside its steps.
+const WALK_BYTES: usize = 2 * size_of::<Vec<Vid>>() + size_of::<serde_json::Value>();
 
 /// Tolerance for treating a p/q parameter as "1.0" (the unbiased case).
 const PARAM_EPS: f64 = 1e-12;
@@ -153,7 +163,8 @@ fn undirected_neighbors(graph: &GraphProjection, node: u32) -> FxHashSet<u32> {
 
 impl Algorithm for RandomWalk {
     type Config = RandomWalkConfig;
-    type Result = RandomWalkResult;
+    /// An error when an edge weight is negative.
+    type Result = Result<RandomWalkResult, NegativeWeightError>;
 
     fn name() -> &'static str {
         "randomWalk"
@@ -168,9 +179,10 @@ impl Algorithm for RandomWalk {
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
+        require_non_negative_weights(graph)?;
         let n = graph.vertex_count();
         if n == 0 {
-            return RandomWalkResult { walks: Vec::new() };
+            return Ok(RandomWalkResult { walks: Vec::new() });
         }
 
         let start_slots: Vec<u32> = if config.start_nodes.is_empty() {
@@ -202,17 +214,19 @@ impl Algorithm for RandomWalk {
         // `flat_map_iter(..).collect()` preserves the input (start-slot) order
         // regardless of how rayon schedules the work, so the result is fully
         // deterministic for a given seed.
+        let produced = Produced::new();
         let walks: Vec<Vec<Vid>> = start_slots
             .par_iter()
             .flat_map_iter(|&start_node| {
-                let mut local_walks = Vec::with_capacity(config.walks_per_node);
+                let mut local_walks = Vec::new();
 
                 for w in 0..config.walks_per_node {
                     // Deterministic per-walk RNG: result is independent of the
                     // order in which rayon schedules start nodes.
                     let mut rng = StdRng::seed_from_u64(walk_seed(base_seed, start_node, w));
 
-                    let mut walk = Vec::with_capacity(config.walk_length + 1);
+                    let mut walk = Vec::new();
+                    let mut counted = 0;
                     let mut curr = start_node;
                     walk.push(graph.to_vid(curr));
                     let mut prev: Option<u32> = None;
@@ -239,14 +253,19 @@ impl Algorithm for RandomWalk {
                         prev = Some(curr);
                         curr = next;
                         walk.push(graph.to_vid(curr));
+                        if walk.len() - counted == STEPS_PER_CHECK {
+                            counted = walk.len();
+                            produced.add(STEPS_PER_CHECK * STEP_BYTES);
+                        }
                     }
+                    produced.add((walk.len() - counted) * STEP_BYTES + WALK_BYTES);
                     local_walks.push(walk);
                 }
                 local_walks.into_iter()
             })
             .collect();
 
-        RandomWalkResult { walks }
+        Ok(RandomWalkResult { walks })
     }
 }
 
@@ -315,8 +334,8 @@ mod tests {
             seed: Some(42),
         };
 
-        let a = RandomWalk::run(&graph, config.clone());
-        let b = RandomWalk::run(&graph, config);
+        let a = RandomWalk::run(&graph, config.clone()).expect("no negative weight");
+        let b = RandomWalk::run(&graph, config).expect("no negative weight");
 
         assert_eq!(
             a.walks, b.walks,
@@ -333,8 +352,8 @@ mod tests {
             seed: None, // => DEFAULT_SEED
             ..Default::default()
         };
-        let a = RandomWalk::run(&graph, config.clone());
-        let b = RandomWalk::run(&graph, config);
+        let a = RandomWalk::run(&graph, config.clone()).expect("no negative weight");
+        let b = RandomWalk::run(&graph, config).expect("no negative weight");
         assert_eq!(a.walks, b.walks, "default seed must be deterministic");
     }
 
@@ -354,7 +373,7 @@ mod tests {
                 in_out_param: 1.0,
                 seed: Some(7),
             };
-            let res = RandomWalk::run(&graph, cfg);
+            let res = RandomWalk::run(&graph, cfg).expect("no negative weight");
             let mut returns = 0usize;
             let mut steps = 0usize;
             for walk in &res.walks {
@@ -390,7 +409,7 @@ mod tests {
             seed: Some(1),
             ..Default::default()
         };
-        let res = RandomWalk::run(&graph, config);
+        let res = RandomWalk::run(&graph, config).expect("no negative weight");
         // Every consecutive pair in a walk must be a real edge.
         for walk in &res.walks {
             for pair in walk.windows(2) {

@@ -3,12 +3,10 @@
 
 //! Integration tests for DataFusion schemaless operations (ScanAll, TraverseMainByType).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use uni_common::core::schema::{DataType, SchemaManager};
 use uni_query::query::executor::Executor;
-use uni_query::query::planner::QueryPlanner;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
@@ -57,7 +55,7 @@ async fn setup_executor(
         schema_manager.clone(),
         100,
     ));
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
 
     (executor, prop_manager, schema_manager, storage)
 }
@@ -67,7 +65,7 @@ async fn test_scan_all_df_execution() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create vertices with different labels
     let create_sql = r#"
@@ -79,7 +77,7 @@ async fn test_scan_all_df_execution() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -89,7 +87,7 @@ async fn test_scan_all_df_execution() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -102,7 +100,7 @@ async fn test_scan_all_with_filter() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create vertices
     let create_sql = r#"
@@ -114,7 +112,7 @@ async fn test_scan_all_with_filter() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -124,7 +122,7 @@ async fn test_scan_all_with_filter() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -137,7 +135,7 @@ async fn test_scan_all_empty_graph() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Execute on empty graph: MATCH (n) RETURN n
     let sql = "MATCH (n) RETURN n";
@@ -145,7 +143,7 @@ async fn test_scan_all_empty_graph() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -162,7 +160,7 @@ async fn test_traverse_main_by_type_df_execution() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create graph with schemaless edge type
     let create_sql = r#"
@@ -174,7 +172,7 @@ async fn test_traverse_main_by_type_df_execution() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -184,7 +182,7 @@ async fn test_traverse_main_by_type_df_execution() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -197,7 +195,7 @@ async fn test_traverse_main_by_type_direction() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create directed graph
     let create_sql = r#"
@@ -211,7 +209,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -220,7 +218,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
     assert_eq!(results.len(), 1, "Alice follows Bob");
@@ -230,7 +228,7 @@ async fn test_traverse_main_by_type_direction() {
     let query = uni_cypher::parse(sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
     assert_eq!(results.len(), 1, "Charlie follows Alice");
@@ -241,7 +239,7 @@ async fn test_optional_traverse_main_by_type() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create vertices without edges
     let create_sql = r#"
@@ -252,7 +250,7 @@ async fn test_optional_traverse_main_by_type() {
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -262,7 +260,7 @@ async fn test_optional_traverse_main_by_type() {
     let plan = planner.plan(query).unwrap();
 
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -281,14 +279,14 @@ async fn test_schemaless_create_unknown_label() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create a vertex with a label NOT registered in the schema
     let create_sql = "CREATE (a:Animal {species: 'Cat'}) RETURN a.species AS species";
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -299,7 +297,7 @@ async fn test_schemaless_create_unknown_label() {
     let query = uni_cypher::parse(match_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -311,14 +309,14 @@ async fn test_schemaless_aggregation() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path();
     let (executor, prop_manager, schema_manager, _) = setup_executor(path).await;
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Create multiple nodes
     let create_sql = "CREATE (:Person {name: 'A'}), (:Person {name: 'B'}), (:Person {name: 'C'})";
     let query = uni_cypher::parse(create_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 
@@ -327,7 +325,7 @@ async fn test_schemaless_aggregation() {
     let query = uni_cypher::parse(match_sql).unwrap();
     let plan = planner.plan(query).unwrap();
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await
         .unwrap();
 

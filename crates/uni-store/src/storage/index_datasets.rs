@@ -44,8 +44,8 @@ impl DatasetCut {
         let key = uri
             .strip_prefix(base_uri.trim_end_matches('/'))
             .unwrap_or(uri)
-            .trim_matches('/')
-            .to_string();
+            .trim_matches('/');
+        let key = crate::location::path_in_uri(base_uri, key).into_owned();
         Self { cut, key, at_cut }
     }
 
@@ -141,13 +141,16 @@ pub fn finish_commit(ticket: Option<CommitTicket>, read: Option<u64>, version: u
 
 /// Every index dataset under `storage`'s table root, as a key.
 #[cfg(feature = "lance-backend")]
-async fn list(storage: &StorageManager) -> Result<Vec<String>> {
+pub(crate) async fn list(storage: &StorageManager) -> Result<Vec<String>> {
     use crate::store_utils::{DEFAULT_TIMEOUT, list_with_timeout};
     use object_store::path::Path as ObjectStorePath;
 
     let store = storage.store();
-    let prefix = ObjectStorePath::from("indexes");
-    let metas = list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?;
+    let mut metas = Vec::new();
+    for root in crate::backend::table_names::INDEX_ROOTS {
+        let prefix = ObjectStorePath::from(root);
+        metas.extend(list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?);
+    }
     let mut out: Vec<String> = metas
         .iter()
         .filter_map(|m| {
@@ -165,7 +168,8 @@ async fn list(storage: &StorageManager) -> Result<Vec<String>> {
 
 #[cfg(feature = "lance-backend")]
 fn uri(storage: &StorageManager, key: &str) -> String {
-    format!("{}/{key}", storage.base_path().trim_end_matches('/'))
+    let base = storage.base_path().trim_end_matches('/');
+    format!("{base}/{}", crate::location::uri_path(base, key))
 }
 
 /// The newest version of every index dataset.
@@ -183,6 +187,36 @@ pub(crate) async fn head_versions(storage: &StorageManager) -> Result<BTreeMap<S
     Ok(out)
 }
 
+/// Deletes the index dataset `key`, as [`list`] names it.
+///
+/// # Errors
+/// Its files could not be listed or deleted.
+#[cfg(feature = "lance-backend")]
+pub(crate) async fn delete(storage: &StorageManager, key: &str) -> Result<()> {
+    use anyhow::Context;
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    use object_store::path::Path as ObjectStorePath;
+
+    let store = storage.store();
+    // As it is: `Path::from` percent-encodes, and finds nothing of a label
+    // `Caf\u{e9}` or `A|b`.
+    let prefix = ObjectStorePath::parse(key).with_context(|| format!("path of '{key}'"))?;
+    let paths: Vec<ObjectStorePath> = store
+        .list(Some(&prefix))
+        .map_ok(|m| m.location)
+        .try_collect()
+        .await
+        .with_context(|| format!("list index dataset {key}"))?;
+    for path in paths {
+        store
+            .delete(&path)
+            .await
+            .with_context(|| format!("delete {path}"))?;
+    }
+    Ok(())
+}
+
 /// Rolls every index dataset back to the version `target` names, and
 /// deletes those it does not name; returns what it undid.
 ///
@@ -194,9 +228,6 @@ pub(crate) async fn reconcile(
     target: &BTreeMap<String, u64>,
 ) -> Result<Vec<String>> {
     use anyhow::Context;
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-    use object_store::path::Path as ObjectStorePath;
 
     let mut undone = Vec::new();
     for key in list(storage).await? {
@@ -223,20 +254,7 @@ pub(crate) async fn reconcile(
                 // Written by a commit no manifest names: it indexes only rows
                 // the open discards, and is rebuilt from the tables on the
                 // next write.
-                let store = storage.store();
-                let prefix = ObjectStorePath::from(format!("{key}/"));
-                let paths: Vec<ObjectStorePath> = store
-                    .list(Some(&prefix))
-                    .map_ok(|m| m.location)
-                    .try_collect()
-                    .await
-                    .with_context(|| format!("list index dataset {key}"))?;
-                for path in paths {
-                    store
-                        .delete(&path)
-                        .await
-                        .with_context(|| format!("delete {path}"))?;
-                }
+                delete(storage, &key).await?;
                 undone.push(format!("{key} (named by no manifest)"));
             }
         }

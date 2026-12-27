@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
-use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{PartitionEvaluator, Signature, TypeSignature, WindowUDFImpl};
 use uni_plugin::registry::WindowEntry;
@@ -27,7 +27,7 @@ use uni_plugin::traits::window::{WindowFrame, WindowPluginFn};
 fn window_return_type(entry: &WindowEntry) -> DataType {
     use uni_plugin::traits::scalar::ArgType;
     match &entry.signature.returns {
-        ArgType::Primitive(t) => t.clone(),
+        ArgType::Primitive(t) => uni_plugin::convert::engine_type(t),
         _ => DataType::LargeBinary,
     }
 }
@@ -38,16 +38,28 @@ pub(crate) struct PluginWindowUdwf {
     window: Arc<dyn WindowPluginFn>,
     signature: Signature,
     return_type: DataType,
+    /// The declared argument and result types: values cross the plugin
+    /// boundary under [`uni_plugin::convert`].
+    declared: uni_plugin::traits::window::WindowSignature,
 }
 
 impl PluginWindowUdwf {
     pub(crate) fn new(name: String, entry: &WindowEntry) -> Self {
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, entry.signature.volatility),
+            // `field` checks the arguments against the declaration.
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                entry.signature.volatility,
+            ),
             name,
             window: Arc::clone(&entry.window),
             return_type: window_return_type(entry),
+            declared: entry.signature.clone(),
         }
+    }
+
+    fn callee(&self) -> uni_plugin::convert::Callee<'_> {
+        uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Window, &self.name)
     }
 }
 
@@ -61,7 +73,7 @@ impl std::fmt::Debug for PluginWindowUdwf {
 
 impl PartialEq for PluginWindowUdwf {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.window, &other.window)
     }
 }
 
@@ -86,9 +98,18 @@ impl WindowUDFImpl for PluginWindowUdwf {
     ) -> DFResult<Box<dyn PartitionEvaluator>> {
         Ok(Box::new(PluginPartitionEvaluator {
             window: Arc::clone(&self.window),
+            name: self.name.clone(),
+            declared: self.declared.clone(),
         }))
     }
     fn field(&self, field_args: WindowUDFFieldArgs) -> DFResult<FieldRef> {
+        // An argument type no value of which converts is refused at planning.
+        let arg_types: Vec<DataType> = field_args
+            .input_fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        uni_plugin::call::check_signature(&self.callee(), &self.declared.args, &arg_types)?;
         Ok(Arc::new(Field::new(
             field_args.name(),
             self.return_type.clone(),
@@ -100,6 +121,8 @@ impl WindowUDFImpl for PluginWindowUdwf {
 /// Per-partition evaluator that hands the whole partition to the plugin.
 struct PluginPartitionEvaluator {
     window: Arc<dyn WindowPluginFn>,
+    name: String,
+    declared: uni_plugin::traits::window::WindowSignature,
 }
 
 impl std::fmt::Debug for PluginPartitionEvaluator {
@@ -110,6 +133,9 @@ impl std::fmt::Debug for PluginPartitionEvaluator {
 
 impl PartitionEvaluator for PluginPartitionEvaluator {
     fn evaluate_all(&mut self, values: &[ArrayRef], num_rows: usize) -> DFResult<ArrayRef> {
+        let callee =
+            uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Window, &self.name);
+        let values = uni_plugin::convert::convert_arg_arrays(values, &self.declared.args, &callee)?;
         // Reassemble the argument columns into a RecordBatch — the plugin's
         // partition view. Field names are positional (`arg0`, `arg1`, …).
         let fields: Vec<Field> = values
@@ -118,8 +144,9 @@ impl PartitionEvaluator for PluginPartitionEvaluator {
             .map(|(i, a)| Field::new(format!("arg{i}"), a.data_type().clone(), true))
             .collect();
         let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), values.to_vec())
-            .map_err(|e| DataFusionError::Execution(format!("window partition batch: {e}")))?;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), values.clone()).map_err(|e| {
+            crate::typed_error::df_error_with(format!("window partition batch: {e}"), e)
+        })?;
 
         // v1: each row's frame is the entire partition.
         let frame = WindowFrame {
@@ -130,8 +157,17 @@ impl PartitionEvaluator for PluginPartitionEvaluator {
             partition_by_indices: Vec::new(),
         };
 
-        self.window
-            .evaluate(&batch, frame)
-            .map_err(|e| DataFusionError::Execution(format!("plugin window fn failed: {e}")))
+        let out = self.window.evaluate(&batch, frame).map_err(|e| {
+            crate::typed_error::df_error_with(format!("plugin window fn failed: {e}"), e)
+        })?;
+        match uni_plugin::convert::convert_result(
+            datafusion::logical_expr::ColumnarValue::Array(out),
+            &self.declared.returns,
+            num_rows,
+            &callee,
+        )? {
+            datafusion::logical_expr::ColumnarValue::Array(a) => Ok(a),
+            datafusion::logical_expr::ColumnarValue::Scalar(s) => s.to_array_of_size(num_rows),
+        }
     }
 }

@@ -1,0 +1,1 @@
+{"snapshot_id":"s1","name":null,"created_at":"2026-12-19T00:00:00Z","parent_snapshot":null,"schema_version":3,"version_high_water_mark":10,"wal_high_water_mark":4,"vertices":{},"edges":{},"next_vid":7,"tables":{"vertices_Person":3}}

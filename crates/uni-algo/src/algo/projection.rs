@@ -13,7 +13,7 @@
 use crate::algo::IdMap;
 use anyhow::{Result, anyhow};
 use arrow_array::Array;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use uni_common::core::id::{Eid, Vid};
 use uni_store::runtime::L0Manager;
 use uni_store::runtime::l0_manager::SnapshotView;
@@ -345,7 +345,8 @@ impl ProjectionBuilder {
         let (label_ids, edge_type_ids) = self.resolve_ids(&schema)?;
 
         // 2. Warm cache for all requested edge types
-        self.warm_caches(&label_ids, &edge_type_ids).await?;
+        // Held until the projection is built: it reads neighbors below.
+        let csr_leases = self.warm_caches(&label_ids, &edge_type_ids).await?;
 
         // 3. Collect VIDs from storage and the pinned L0 view
         let all_vids = self
@@ -363,7 +364,7 @@ impl ProjectionBuilder {
         //    overlay committed-but-unflushed L0 (G12) exactly as the structure
         //    read above already does.
         let (out_edges, in_edges, out_edge_props, weight_resolved) = self
-            .collect_edges(&id_map, &edge_type_ids, l0_snapshot.as_ref())
+            .collect_edges(&id_map, &edge_type_ids, l0_snapshot.as_ref(), &csr_leases)
             .await?;
 
         // 5. Materialize requested per-vertex property columns in slot order.
@@ -476,19 +477,23 @@ impl ProjectionBuilder {
     ) -> Result<(Vec<u16>, Vec<u32>)> {
         let mut label_ids = Vec::new();
         for label_name in &self.config.node_labels {
-            let meta = schema
-                .labels
-                .get(label_name)
-                .ok_or_else(|| anyhow!("Label {} not found", label_name))?;
+            let meta = schema.resolve_label(label_name).ok_or_else(|| {
+                anyhow!(
+                    "Label {label_name} not found{}",
+                    schema.label_hint(label_name)
+                )
+            })?;
             label_ids.push(meta.id);
         }
 
         let mut edge_type_ids = Vec::new();
         for type_name in &self.config.edge_types {
-            let meta = schema
-                .edge_types
-                .get(type_name)
-                .ok_or_else(|| anyhow!("Edge type {} not found", type_name))?;
+            let meta = schema.resolve_edge_type(type_name).ok_or_else(|| {
+                anyhow!(
+                    "Edge type {type_name} not found{}",
+                    schema.edge_type_hint(type_name)
+                )
+            })?;
             edge_type_ids.push(meta.id);
         }
 
@@ -552,19 +557,33 @@ impl ProjectionBuilder {
     }
 
     /// Warm adjacency manager for all requested edge types.
-    async fn warm_caches(&self, _label_ids: &[u16], edge_type_ids: &[u32]) -> Result<()> {
+    ///
+    /// Returns a lease per warmed CSR; the caller holds them while it reads
+    /// neighbors, so the cache budget cannot evict a CSR mid-projection.
+    async fn warm_caches(
+        &self,
+        _label_ids: &[u16],
+        edge_type_ids: &[u32],
+    ) -> Result<uni_store::storage::adjacency_budget::CsrLeaseSet> {
+        let mut leases = uni_store::storage::adjacency_budget::CsrLeaseSet::new();
         for &type_id in edge_type_ids {
-            let edge_ver = self.storage.get_edge_version_by_id(type_id);
-            self.storage
-                .warm_adjacency(type_id, CacheDir::Outgoing, edge_ver)
-                .await?;
-            if self.config.include_reverse {
+            // A pinned view warms its own CSR at the snapshot's row-version
+            // ceiling, as `ensure_adjacency_warmed` does; a live view, unfiltered.
+            let edge_ver = self.storage.snapshot_version_hwm();
+            leases.push(
                 self.storage
-                    .warm_adjacency(type_id, CacheDir::Incoming, edge_ver)
-                    .await?;
+                    .warm_adjacency(type_id, CacheDir::Outgoing, edge_ver)
+                    .await?,
+            );
+            if self.config.include_reverse {
+                leases.push(
+                    self.storage
+                        .warm_adjacency(type_id, CacheDir::Incoming, edge_ver)
+                        .await?,
+                );
             }
         }
-        Ok(())
+        Ok(leases)
     }
 
     /// Collect VIDs from storage and L0 buffers.
@@ -580,7 +599,7 @@ impl ProjectionBuilder {
             let label_name = schema.label_name_by_id(lid).unwrap();
             let scan = self
                 .storage
-                .scan_vertex_table(label_name, &["_vid"], None)
+                .scan_vertex_table(label_name, &["_vid", "_version", "_deleted"], None)
                 .await;
             append_scanned_vids(scan, label_name, &mut all_vids)?;
         }
@@ -594,34 +613,26 @@ impl ProjectionBuilder {
                 .filter_map(|id| schema.label_name_by_id(*id))
                 .collect();
 
-            // Generations that were flushing at pin time (oldest first)
-            for pending_l0_arc in &snapshot.extra {
-                all_vids.extend(pending_l0_arc.read().vids_for_labels(&label_names));
+            // Whether each vertex the buffers know is one of `label_names` now.
+            // The newest buffer that says decides: a later one may have deleted
+            // the vertex, or replaced the labels an older one, or storage, still
+            // lists it under. Labels that were not replaced may be a part of the
+            // vertex's set, so they can only say yes.
+            let mut member: HashMap<Vid, bool> = HashMap::new();
+            for layer in snapshot.chain().newest_first() {
+                let l0 = layer.read();
+                for vid in &l0.vertex_tombstones {
+                    member.entry(*vid).or_insert(false);
+                }
+                for (vid, labels) in &l0.vertex_labels {
+                    let listed = labels.iter().any(|l| label_names.contains(&l.as_str()));
+                    if listed || l0.vertex_label_overwrites.contains(vid) {
+                        member.entry(*vid).or_insert(listed);
+                    }
+                }
             }
-
-            // The pinned main L0 generation
-            all_vids.extend(snapshot.main.read().vids_for_labels(&label_names));
-
-            // The reading transaction's own, uncommitted vertices
-            if let Some(tx) = &snapshot.transaction {
-                all_vids.extend(tx.read().vids_for_labels(&label_names));
-            }
-
-            // A vertex deleted in any visible layer is gone, whichever layer
-            // (or flushed storage) still lists it: a vid is never reused, so a
-            // tombstone cannot be superseded by a later insert.
-            let mut deleted: HashSet<Vid> = HashSet::new();
-            for layer in snapshot
-                .extra
-                .iter()
-                .chain(std::iter::once(&snapshot.main))
-                .chain(snapshot.transaction.iter())
-            {
-                deleted.extend(layer.read().vertex_tombstones.iter().copied());
-            }
-            if !deleted.is_empty() {
-                all_vids.retain(|vid| !deleted.contains(vid));
-            }
+            all_vids.retain(|vid| member.get(vid) != Some(&false));
+            all_vids.extend(member.iter().filter(|(_, is)| **is).map(|(vid, _)| *vid));
         }
 
         // Sort and dedup to ensure IdMap is sorted for compaction
@@ -631,12 +642,14 @@ impl ProjectionBuilder {
         Ok(all_vids)
     }
 
-    /// Collect edges from adjacency manager.
+    /// Collect edges from adjacency manager; `csr_leases` are the leases
+    /// [`Self::warm_caches`] took, shown with each neighbor read.
     async fn collect_edges(
         &self,
         id_map: &IdMap,
         edge_type_ids: &[u32],
         l0_snapshot: Option<&uni_store::runtime::l0_manager::SnapshotView>,
+        csr_leases: &uni_store::storage::adjacency_budget::CsrLeaseSet,
     ) -> Result<(
         WeightedEdgeList,
         WeightedEdgeList,
@@ -656,7 +669,7 @@ impl ProjectionBuilder {
                 .and_then(|snap| snap.transaction.as_ref())
                 .map(|tx| tx.read());
             let neighbors_of = |vid: Vid, type_id: u32, dir: CacheDir| {
-                let mut neighbors = self.storage.neighbors(vid, type_id, dir);
+                let mut neighbors = self.storage.neighbors(vid, type_id, dir, csr_leases);
                 if let Some(tx) = tx_guard.as_deref() {
                     uni_store::runtime::l0_visibility::overlay_l0_neighbors(
                         vid,
@@ -712,7 +725,7 @@ impl ProjectionBuilder {
                 Arc::new(PropertyManager::new(
                     self.storage.clone(),
                     self.storage.schema_manager_arc(),
-                    1000,
+                    uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
                 ))
             })
         });
@@ -877,7 +890,7 @@ impl ProjectionBuilder {
         let raw_vids: Vec<u64> = vids.iter().map(|v| v.as_u64()).collect();
 
         for label in self.scoped_label_names(&schema) {
-            let label_props = schema.properties.get(&label);
+            let label_props = schema.label_properties(&label);
             // Only the requested names this label actually declares; a name it
             // does not have simply leaves NaN in place, as before.
             let wanted: Vec<String> = names
@@ -1153,19 +1166,26 @@ impl GraphProjection {
     }
 }
 
-/// Fold one label's `_vid` scan into the accumulating VID list.
+/// Appends the vertices a label's table holds now.
 ///
-/// A scan failure must NOT be treated as "this label has no vertices": the
-/// previous `if let Ok(Some(batch))` swallowed IO/decode errors and silently
-/// dropped every vertex of that label, so PageRank/WCC scored a subgraph the
-/// caller never asked for. `Ok(None)` (table does not exist) is the one
-/// legitimate empty case and is still skipped.
+/// The table keeps a row per flushed version of a vertex until compaction, and a
+/// tombstone for one that was deleted or lost the label. So the newest row of
+/// each vertex decides, a tombstone winning a tie; listing every row's `_vid`
+/// projected vertices that were gone.
+///
+/// A scan failure is not "this label has no vertices": swallowed, it dropped
+/// every vertex of the label and the algorithm scored a subgraph nobody asked
+/// for. `Ok(None)` (the table does not exist) is the one empty case.
+///
+/// # Errors
+///
+/// The scan's failure, naming the label; a column the table lacks.
 fn append_scanned_vids(
     scan: Result<Option<arrow_array::RecordBatch>>,
     label_name: &str,
     out: &mut Vec<Vid>,
 ) -> Result<()> {
-    use arrow_array::UInt64Array;
+    use arrow_array::{BooleanArray, UInt64Array};
 
     let Some(batch) = scan.map_err(|e| {
         anyhow!("projection: scanning vertices for label `{label_name}` failed: {e}")
@@ -1173,16 +1193,34 @@ fn append_scanned_vids(
     else {
         return Ok(());
     };
-    let vid_col = batch
-        .column_by_name("_vid")
-        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| {
-            anyhow!("projection: vertex table for label `{label_name}` has no UInt64 `_vid` column")
-        })?;
-    out.reserve(batch.num_rows());
+    let missing = |column: &str| {
+        anyhow!("projection: vertex table for label `{label_name}` has no `{column}` column")
+    };
+    let ids = |column: &str| {
+        batch
+            .column_by_name(column)
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| missing(column))
+    };
+    let (vids, versions) = (ids("_vid")?, ids("_version")?);
+    let deleted = batch
+        .column_by_name("_deleted")
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .ok_or_else(|| missing("_deleted"))?;
+    let mut newest: HashMap<u64, (u64, bool)> = HashMap::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        out.push(Vid::from(vid_col.value(i)));
+        let row = (versions.value(i), deleted.value(i));
+        newest
+            .entry(vids.value(i))
+            .and_modify(|best| *best = (*best).max(row))
+            .or_insert(row);
     }
+    out.extend(
+        newest
+            .into_iter()
+            .filter(|(_, (_, dead))| !dead)
+            .map(|(vid, _)| Vid::from(vid)),
+    );
     Ok(())
 }
 
@@ -1365,19 +1403,43 @@ mod tests {
         assert_eq!(&cols[0][s..e], &[10.0, 30.0, 80.0]);
     }
 
-    fn vid_batch(vids: &[u64]) -> arrow_array::RecordBatch {
-        use arrow_array::UInt64Array;
-        use arrow_schema::{DataType, Field, Schema};
-        let schema = std::sync::Arc::new(Schema::new(vec![Field::new(
-            "_vid",
-            DataType::UInt64,
-            false,
-        )]));
-        arrow_array::RecordBatch::try_new(
-            schema,
-            vec![std::sync::Arc::new(UInt64Array::from(vids.to_vec()))],
-        )
+    /// A scanned vertex table of `(vid, version, deleted)` rows.
+    fn vid_batch(rows: &[(u64, u64, bool)]) -> arrow_array::RecordBatch {
+        use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
+        let vids: ArrayRef = std::sync::Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|(vid, _, _)| *vid),
+        ));
+        let versions: ArrayRef = std::sync::Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|(_, version, _)| *version),
+        ));
+        let deleted: ArrayRef = std::sync::Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|(_, _, deleted)| Some(*deleted)),
+        ));
+        arrow_array::RecordBatch::try_from_iter([
+            ("_vid", vids),
+            ("_version", versions),
+            ("_deleted", deleted),
+        ])
         .unwrap()
+    }
+
+    #[test]
+    fn the_newest_row_of_a_vertex_decides_whether_it_is_scanned() {
+        let rows = [
+            (1, 5, false),
+            // Deleted since, in either row order.
+            (2, 5, false),
+            (2, 8, true),
+            (3, 8, true),
+            (3, 5, false),
+            // Updated: one entry.
+            (4, 5, false),
+            (4, 9, false),
+        ];
+        let mut out = Vec::new();
+        append_scanned_vids(Ok(Some(vid_batch(&rows))), "Person", &mut out).unwrap();
+        out.sort_unstable();
+        assert_eq!(out, [1u64, 4].map(Vid::from));
     }
 
     #[test]
@@ -1387,8 +1449,13 @@ mod tests {
         let mut out = Vec::new();
 
         // Happy path still collects — so a typo'd helper can't pass for free.
-        append_scanned_vids(Ok(Some(vid_batch(&[7, 9]))), "Person", &mut out)
-            .expect("a successful scan must contribute its vids");
+        append_scanned_vids(
+            Ok(Some(vid_batch(&[(7, 1, false), (9, 1, false)]))),
+            "Person",
+            &mut out,
+        )
+        .expect("a successful scan must contribute its vids");
+        out.sort_unstable();
         assert_eq!(out, vec![Vid::from(7u64), Vid::from(9u64)]);
 
         // Ok(None) = table does not exist: legitimately empty, not an error.

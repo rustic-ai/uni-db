@@ -40,8 +40,10 @@ host's grants and reports the result as `effective_capabilities` /
 `host-log` (plugin-side tracing) and `host-trace-context` (W3C `traceparent`
 propagation). The capability-gated `host-net` interface (HTTP GET/POST) is added
 to the linker only when `Network` is granted — a plugin importing it without the
-grant fails at link time, and the host additionally enforces the granted URL
-allow-list and byte/timeout ceilings at call time. `host-graph` and `host-arena`
+grant fails at link time, and the host additionally enforces the granted
+[URL patterns](../trust-and-capabilities.md#url-patterns) and byte/timeout
+ceilings at call time. The `manifest` export runs before anything is granted, so
+a request it makes is refused. `host-graph` and `host-arena`
 (the GraphCompute kernels an `algorithm-plugin` drives) are linked only when
 `GraphCompute` is granted. (`host-fs` is not yet exposed on the Component Model;
 [Extism](extism.md) wires HTTP, KMS, secret and GraphCompute host functions, and
@@ -112,6 +114,17 @@ The `aggregate-plugin` world replaces `invoke-scalar` with `agg-new` /
 as `list<u8>` Arrow IPC), and `procedure-plugin` replaces it with
 `invoke-procedure: func(qname, args-ipc) -> result<list<u8>, fn-error>`.
 
+A component exports `manifest`, `register` and the exports of each world
+its `register` declares entries of, and nothing else: a procedure-only
+component has no `invoke-scalar`, an algorithm-only one only
+`invoke-algorithm`. A component that declares an entry without exporting
+its world (an aggregate entry but no `agg-update`, say) is refused at load
+with an error naming the entry and the missing exports.
+
+An aggregate declared with no arguments receives, on every `agg-update`,
+an Arrow batch with no columns whose row count is the number of rows the
+call folds.
+
 ## Authoring
 
 The worked example is `examples/example-wasm-geo`, a `scalar-plugin`
@@ -129,9 +142,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = "0.51"
-arrow = { version = "57", default-features = false, features = ["ipc"] }
-arrow-array = "57"
-arrow-schema = "57"
+arrow = { version = "58.4.1", default-features = false, features = ["ipc"] }
+arrow-array = "58.4.1"
+arrow-schema = "58.4.1"
 ```
 
 ### Generate the bindings and implement the exports
@@ -183,14 +196,22 @@ impl Guest for GeoPlugin {
 
     fn invoke_scalar(qname: String, ipc_bytes: Vec<u8>) -> Result<Vec<u8>, FnError> {
         if qname != "ai.example.geo.haversine" {
-            return Err(FnError { code: 1, message: format!("unknown qname: {qname}"), retryable: false });
+            return Err(FnError { code: 0x100, message: format!("unknown qname: {qname}"), retryable: false });
         }
-        compute_and_encode(&ipc_bytes).map_err(|e| FnError { code: 2, message: e, retryable: false })
+        compute_and_encode(&ipc_bytes).map_err(|e| FnError { code: 0x101, message: e, retryable: false })
     }
 }
 
 export!(GeoPlugin);
 ```
+
+Error codes `0..=0xFF` are reserved for the framework; plugin codes start at
+`0x100`. A returned `fn-error` with a plugin code reaches the caller as an
+`FnError` with that `code`, the guest's `message` and its `retryable` hint. A
+guest that returns a reserved code, or traps, is reported with
+`FnError::CODE_GUEST_FAILED` (`0x06`); a call stopped by a limit with
+`FnError::CODE_RESOURCE_LIMIT` (`0x04`) and `UniError::PluginLimitExceeded` as its
+cause.
 
 The `manifest` declares no capabilities (`"capabilities": []`) because
 haversine is pure compute. The `register` payload's signature shape
@@ -246,10 +267,13 @@ self-describing Component Model binary ready to load.
 ## Loading
 
 Load the component bytes and pass the capability grants. Grants use the
-variant names `ScalarFn` / `AggregateFn` / `Procedure` (surface gates)
-and `Filesystem` / `Network` / `HostQuery` / `Kms` / `Secret` (host-fn
-gates); they drive **both** which surfaces the plugin may register and
-which host functions are linked into it.
+variant names: `ScalarFn` / `AggregateFn` / `Procedure` / `Algorithm` gate
+which surfaces the plugin may register, and `Network` (`host-net`) and
+`GraphCompute` (`host-graph` / `host-arena`) decide which capability-gated
+host interfaces are linked into it. The Component Model links no filesystem,
+host-query, KMS or secret interface, so `Filesystem` / `HostQuery` / `Kms` /
+`Secret` grants link nothing here (a guest algorithm still needs `HostQuery`
+to project the graph).
 
 === "Python"
 
@@ -319,8 +343,16 @@ which host functions are linked into it.
 Internally the loader does a two-pass negotiation: it instantiates once
 to read the `manifest` export, intersects the declared capabilities with
 the host grants, rebuilds the engine with the effective capability set (and
-any per-call fuel / memory / timeout limits from the manifest), then reads
+the [limits](../trust-and-capabilities.md#quotas) of the load; a manifest may lower them with
+`fuel_per_call`, `timeout_ms` and `memory_max_pages`, and is refused when it asks for more), then reads
 the `register` export and installs an adapter for each qname.
+
+A load creates a registry entry under the manifest's plugin id: `Uni::plugins()` /
+`Uni::plugin(id)` list it (Python: `db.plugins()`), and `Uni::remove_plugin` unloads it and
+everything it registered (Python: `db.remove_plugin(plugin_id)`). Loading an id that is already
+installed is refused (`PluginRefused`, reason `AlreadyInstalled`; Python `UniPluginError`). Guest
+plugins export no `init` / `shutdown` hooks. A guest-loaded plugin cannot be reloaded with a
+native object; remove it and load the new artifact.
 
 ## Cross-ABI parity
 

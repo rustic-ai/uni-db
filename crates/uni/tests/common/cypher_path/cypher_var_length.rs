@@ -126,13 +126,13 @@ async fn test_cypher_var_length() -> anyhow::Result<()> {
         .schema()
         .edge_type_id_by_name("KNOWS")
         .unwrap();
-    storage
+    let _csr_lease_1 = storage
         .warm_adjacency(knows_edge_type_id, Direction::Outgoing, None)
         .await?;
 
     let prop_mgr = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let executor = Executor::new(storage.clone());
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let executor = Executor::root(storage.clone());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Test 1: Fixed *2 (A->C)
     println!("--- Test 1: *2 ---");
@@ -140,7 +140,7 @@ async fn test_cypher_var_length() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -153,7 +153,7 @@ async fn test_cypher_var_length() -> anyhow::Result<()> {
     let query = uni_cypher::parse(sql)?;
     let plan = planner.plan(query)?;
     let results = executor
-        .execute(plan, &prop_mgr, &std::collections::HashMap::new())
+        .execute(plan, &prop_mgr, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);

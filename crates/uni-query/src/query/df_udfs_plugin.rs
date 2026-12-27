@@ -48,6 +48,15 @@ tokio::task_local! {
         std::sync::Arc<uni_plugin::PluginRegistry>;
 }
 
+tokio::task_local! {
+    /// Tokio task-local carrying the database's **instance** plugin
+    /// registry beside a session-local one, for the resolvers that read
+    /// only task-locals (Locy predicate dispatch on the in-memory
+    /// evaluation path). Set by [`scoped_with_locy_context`].
+    pub static INSTANCE_PLUGIN_REGISTRY:
+        std::sync::Arc<uni_plugin::PluginRegistry>;
+}
+
 /// Run `fut` inside a scope that exposes `registry` as the current
 /// session-local plugin registry. Returns the future's output.
 ///
@@ -94,6 +103,509 @@ pub async fn scoped_with_session_context<F: std::future::Future>(
     scoped_with_session_plugin_registry(registry, maybe_scope_with_principal(principal, fut)).await
 }
 
+/// Borrow the instance plugin registry installed by
+/// [`scoped_with_locy_context`], if any.
+#[must_use]
+pub fn current_instance_plugin_registry() -> Option<std::sync::Arc<uni_plugin::PluginRegistry>> {
+    INSTANCE_PLUGIN_REGISTRY.try_with(|r| r.clone()).ok()
+}
+
+/// Run a Locy evaluation with both plugin registries of its caller in scope:
+/// `session` as the session-local registry (resolved first, as for a Cypher
+/// statement on that session) and `instance` as the fallback, plus the
+/// principal.
+///
+/// The executor's procedure, UDF and aggregate resolvers fall back to the
+/// instance registry on their own; the in-memory Locy predicate dispatch reads
+/// only task-locals, so it needs `instance` installed here.
+pub async fn scoped_with_locy_context<F: std::future::Future>(
+    session: std::sync::Arc<uni_plugin::PluginRegistry>,
+    instance: std::sync::Arc<uni_plugin::PluginRegistry>,
+    principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    fut: F,
+) -> F::Output {
+    PluginContext::new(session, instance, principal)
+        .scope(fut)
+        .await
+}
+
+/// Look a plugin up in the registries one statement resolves names against:
+/// `session` first, then `instance`.
+///
+/// This is the one lookup order for every plugin surface (procedures,
+/// algorithms, aggregates, window functions, Locy aggregates, predicates and
+/// generators, and the compile-time oracles derived from them): a plugin
+/// registered on a session shadows an instance plugin of the same name for
+/// that session's statements, as a session-registered scalar function does.
+/// `instance` is skipped when it is the same registry as `session`.
+///
+/// Generic over the handle so a caller holding `&PluginRegistry` and one
+/// holding `Arc<PluginRegistry>` (and needing the matched registry back) use
+/// the same order.
+pub fn resolve_plugin<R, T>(
+    session: Option<R>,
+    instance: Option<R>,
+    mut lookup: impl FnMut(&R) -> Option<T>,
+) -> Option<T>
+where
+    R: std::ops::Deref<Target = uni_plugin::PluginRegistry>,
+{
+    if let Some(found) = session.as_ref().and_then(&mut lookup) {
+        return Some(found);
+    }
+    let instance = instance?;
+    if session
+        .as_ref()
+        .is_some_and(|s| std::ptr::eq::<uni_plugin::PluginRegistry>(&**s, &*instance))
+    {
+        return None;
+    }
+    lookup(&instance)
+}
+
+/// [`resolve_plugin`] against the session registry in scope (the
+/// [`SESSION_PLUGIN_REGISTRY`] task-local), then `instance`.
+///
+/// The executor-side lookups use this: the executor holds the instance
+/// registry, and the session's arrives as the task-local its entry point
+/// installed ([`PluginContext::scope`]).
+pub fn resolve_plugin_in_scope<T>(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    lookup: impl FnMut(&std::sync::Arc<uni_plugin::PluginRegistry>) -> Option<T>,
+) -> Option<T> {
+    let instance = instance.cloned().or_else(current_instance_plugin_registry);
+    resolve_plugin(current_session_plugin_registry(), instance, lookup)
+}
+
+/// The aggregate a call to `name` (as a query writes it) names in `registry`.
+///
+/// Every namespace split of the name as written, then of its lowercase form
+/// (Cypher function names are case-insensitive).
+fn aggregate_in(
+    registry: &uni_plugin::PluginRegistry,
+    name: &str,
+) -> Option<(
+    uni_plugin::QName,
+    std::sync::Arc<uni_plugin::registry::AggregateEntry>,
+)> {
+    let lower = name.to_lowercase();
+    uni_plugin::QName::candidate_splits(name)
+        .chain(uni_plugin::QName::candidate_splits(&lower))
+        .find_map(|q| registry.aggregate(&q).map(|e| (q, e)))
+}
+
+/// The plugin aggregate a call to `name` resolves to: the session registry in
+/// scope, then `instance` (else the instance registry in scope), as every
+/// plugin surface resolves ([`resolve_plugin`]).
+///
+/// Returns the aggregate's qualified name, its entry and the registry that
+/// holds it. The planner uses the same lookup to decide whether a call is an
+/// aggregate ([`is_plugin_aggregate`]) and to build it, so a call routes as an
+/// aggregate exactly when it resolves to one.
+#[must_use]
+pub fn find_plugin_aggregate(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> Option<(
+    uni_plugin::QName,
+    std::sync::Arc<uni_plugin::registry::AggregateEntry>,
+    std::sync::Arc<uni_plugin::PluginRegistry>,
+)> {
+    resolve_plugin_in_scope(instance, |r| {
+        aggregate_in(r, name).map(|(q, e)| (q, e, std::sync::Arc::clone(r)))
+    })
+}
+
+/// Whether a call to `name` resolves to a plugin aggregate in the registries
+/// in scope ([`find_plugin_aggregate`]).
+///
+/// This is the answer [`uni_cypher::ast::Expr::is_aggregate`] takes from its
+/// caller. It depends on the statement: a session's aggregate is one for that
+/// session's statements only, and a database's for that database's only.
+#[must_use]
+pub fn is_plugin_aggregate(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> bool {
+    find_plugin_aggregate(instance, name).is_some()
+}
+
+/// Run `f` with `instance` installed as the instance registry in scope when
+/// none is, so the free functions of planning that read the scope
+/// ([`is_plugin_aggregate`] with no explicit registry) see the database's
+/// registry even when the statement's entry point installed only a session
+/// registry or none.
+pub fn with_planning_instance<R>(
+    instance: &std::sync::Arc<uni_plugin::PluginRegistry>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if current_instance_plugin_registry().is_some() {
+        f()
+    } else {
+        INSTANCE_PLUGIN_REGISTRY.sync_scope(std::sync::Arc::clone(instance), f)
+    }
+}
+
+/// The built-in plugin namespaces a `uni.`-prefixed (or bare) procedure name
+/// is also looked up under, after its own namespace splits.
+const BUILTIN_PROCEDURE_NAMESPACES: [&str; 4] = ["uni", "builtin", "apoc-core", "custom"];
+
+/// The procedure a user-written name (`CALL a.b.c(...)`) names in `registry`.
+///
+/// Every (namespace, local) split of the name first
+/// ([`uni_plugin::QName::candidate_splits`], so dotted plugin ids resolve),
+/// then the name without its `uni.` prefix under each built-in plugin
+/// namespace (so `uni.bitwise.and` reaches `apoc-core` + `bitwise.and`).
+/// Dispatch, the planner's checks and the read-only and authorization gates
+/// all use this, under [`resolve_plugin`]'s registry order.
+#[must_use]
+pub fn user_procedure_in(
+    registry: &uni_plugin::PluginRegistry,
+    user_name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::ProcedureEntry>> {
+    let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
+    uni_plugin::QName::candidate_splits(user_name)
+        .find_map(|q| registry.procedure(&q))
+        .or_else(|| {
+            BUILTIN_PROCEDURE_NAMESPACES
+                .iter()
+                .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
+        })
+}
+
+/// Whether a statement can call something `registry` holds, or that is built
+/// in, by `name`: a procedure, an algorithm or a function of any kind.
+///
+/// What `uni.plugin.declare*` asks before it gives a name to a declaration.
+#[must_use]
+pub fn is_callable_name(registry: &uni_plugin::PluginRegistry, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [name, lower.as_str()].iter().any(|n| {
+        user_procedure_in(registry, n).is_some()
+            || user_algorithm_in(registry, n).is_some()
+            || crate::query::executor::procedure::builtin_procedure_mode(n).is_some()
+            || aggregate_in(registry, n).is_some()
+    }) || crate::query::executor::function_names::is_builtin_function(name)
+        || registry
+            .iter_scalars()
+            .iter()
+            .map(|(q, _)| q)
+            .chain(registry.iter_locy_predicates().iter().map(|(q, _)| q))
+            .any(|q| q.to_string().eq_ignore_ascii_case(name))
+}
+
+/// The algorithm a user-written `CALL` name names in `registry`, under the
+/// namespace rules of [`user_procedure_in`].
+#[must_use]
+pub fn user_algorithm_in(
+    registry: &uni_plugin::PluginRegistry,
+    user_name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::AlgorithmEntry>> {
+    let stripped = user_name.strip_prefix("uni.").unwrap_or(user_name);
+    uni_plugin::QName::candidate_splits(user_name)
+        .find_map(|q| registry.algorithm_entry(&q))
+        .or_else(|| {
+            BUILTIN_PROCEDURE_NAMESPACES
+                .iter()
+                .find_map(|ns| registry.algorithm_entry(&uni_plugin::QName::new(*ns, stripped)))
+        })
+}
+
+/// The plugin registries and principal a statement runs with.
+///
+/// Every entry point that runs Cypher or Locy (a session's queries, a
+/// transaction's statements, prepared statements, Locy evaluation, explain and
+/// profile) builds one and runs under [`Self::scope`], and every compile-time
+/// decision that depends on registered plugins reads it, so a plugin
+/// registered on a session is seen the same way by all of them: the session
+/// registry first, then the instance registry ([`resolve_plugin`]).
+#[derive(Clone, Debug, Default)]
+pub struct PluginContext {
+    /// The session-local registry, resolved first. `None` for a statement with
+    /// no session (an internal evaluation).
+    pub session: Option<std::sync::Arc<uni_plugin::PluginRegistry>>,
+    /// The database's instance registry, the fallback.
+    pub instance: Option<std::sync::Arc<uni_plugin::PluginRegistry>>,
+    /// Who the statement runs for; `None` is the anonymous principal.
+    pub principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    /// What the statement's transaction changed outside the graph; `None`
+    /// outside a transaction.
+    pub effects: Option<std::sync::Arc<uni_plugin::host::TransactionEffects>>,
+}
+
+impl PluginContext {
+    /// The context of a statement on a session: its registry, the instance
+    /// registry and its principal.
+    #[must_use]
+    pub fn new(
+        session: std::sync::Arc<uni_plugin::PluginRegistry>,
+        instance: std::sync::Arc<uni_plugin::PluginRegistry>,
+        principal: Option<std::sync::Arc<uni_plugin::traits::connector::Principal>>,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            instance: Some(instance),
+            principal,
+            effects: None,
+        }
+    }
+
+    /// This context for the statements of the transaction `effects` belong to.
+    #[must_use]
+    pub fn with_effects(
+        mut self,
+        effects: std::sync::Arc<uni_plugin::host::TransactionEffects>,
+    ) -> Self {
+        self.effects = Some(effects);
+        self
+    }
+
+    /// The context in scope now: the task-locals [`Self::scope`] installed.
+    ///
+    /// A stream polled after its entry point returned captures this while
+    /// the scope is still installed and re-installs it around every poll.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            session: current_session_plugin_registry(),
+            instance: current_instance_plugin_registry(),
+            principal: current_principal(),
+            effects: uni_plugin::host::current_effects(),
+        }
+    }
+
+    /// The declared mode of the registered procedure `name`, for a statement
+    /// under this context: the session registry's, unless that is `Read` (or
+    /// absent) and the instance registry holds a more privileged one; `None`
+    /// when neither holds it.
+    ///
+    /// Resolved as dispatch resolves the name ([`user_procedure_in`]). Every
+    /// decision about what a procedure may do (the read-only check, the
+    /// authorization verbs, the Locy refusals, the bound on a declared body)
+    /// reads modes through this.
+    #[must_use]
+    pub fn procedure_mode(
+        &self,
+        name: &str,
+    ) -> Option<uni_plugin::traits::procedure::ProcedureMode> {
+        use uni_plugin::traits::procedure::ProcedureMode;
+        let mode = |r: &std::sync::Arc<uni_plugin::PluginRegistry>| {
+            user_procedure_in(r, name).map(|e| e.signature.mode)
+        };
+        match (
+            self.session.as_ref().and_then(mode),
+            self.instance.as_ref().and_then(mode),
+        ) {
+            (Some(ProcedureMode::Read), Some(other)) => Some(other),
+            (Some(mode), _) => Some(mode),
+            (None, other) => other,
+        }
+    }
+
+    /// The context in scope ([`Self::current`]), falling back to `instance`
+    /// for the database's registry when none is installed.
+    #[must_use]
+    pub fn current_or(instance: Option<std::sync::Arc<uni_plugin::PluginRegistry>>) -> Self {
+        let mut current = Self::current();
+        if current.instance.is_none() {
+            current.instance = instance;
+        }
+        current
+    }
+
+    /// This context without its principal (an internal re-entry of an
+    /// evaluation already authorized).
+    #[must_use]
+    pub fn without_principal(&self) -> Self {
+        Self {
+            principal: None,
+            ..self.clone()
+        }
+    }
+
+    /// Run `fut` with this context's registries and principal installed as
+    /// the task-locals every resolver reads.
+    ///
+    /// The hints of errors and warnings are kept to names the policies let
+    /// the principal read ([`crate::authz::Judge::may_show`]).
+    pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let fut = uni_common::core::names::scope(self.may_show(), fut);
+        let fut = maybe_scope_with_principal(self.principal.clone(), fut);
+        let effects = self.effects.clone();
+        let fut = async move {
+            match effects {
+                Some(effects) => uni_plugin::host::CURRENT_EFFECTS.scope(effects, fut).await,
+                None => fut.await,
+            }
+        };
+        match (self.session.clone(), self.instance.clone()) {
+            (Some(session), Some(instance)) => {
+                INSTANCE_PLUGIN_REGISTRY
+                    .scope(instance, SESSION_PLUGIN_REGISTRY.scope(session, fut))
+                    .await
+            }
+            (Some(session), None) => SESSION_PLUGIN_REGISTRY.scope(session, fut).await,
+            (None, Some(instance)) => INSTANCE_PLUGIN_REGISTRY.scope(instance, fut).await,
+            (None, None) => fut.await,
+        }
+    }
+
+    /// Which names of the catalog a hint may show this context's principal.
+    fn may_show(&self) -> uni_common::core::names::MayShow {
+        crate::authz::Judge::new(self.clone(), None).may_show()
+    }
+
+    /// [`Self::scope`] for synchronous work (planning a statement prepared
+    /// for later execution).
+    pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let f = || uni_common::core::names::sync_scope(self.may_show(), f);
+        let with_effects = || match self.effects.clone() {
+            Some(effects) => uni_plugin::host::CURRENT_EFFECTS.sync_scope(effects, f),
+            None => f(),
+        };
+        let with_principal = || match self.principal.clone() {
+            Some(principal) => CURRENT_PRINCIPAL.sync_scope(principal, with_effects),
+            None => with_effects(),
+        };
+        let with_session = || match self.session.clone() {
+            Some(session) => SESSION_PLUGIN_REGISTRY.sync_scope(session, with_principal),
+            None => with_principal(),
+        };
+        match self.instance.clone() {
+            Some(instance) => INSTANCE_PLUGIN_REGISTRY.sync_scope(instance, with_session),
+            None => with_session(),
+        }
+    }
+
+    /// [`resolve_plugin`] over this context's registries.
+    pub fn resolve<T>(
+        &self,
+        lookup: impl FnMut(&std::sync::Arc<uni_plugin::PluginRegistry>) -> Option<T>,
+    ) -> Option<T> {
+        resolve_plugin(self.session.clone(), self.instance.clone(), lookup)
+    }
+
+    /// Whether a call to `name` is a plugin aggregate in this context, for
+    /// compile-time checks that classify Cypher expressions
+    /// ([`uni_cypher::ast::Expr::is_aggregate`]).
+    #[must_use]
+    pub fn is_plugin_aggregate(&self, name: &str) -> bool {
+        self.resolve(|r| aggregate_in(r, name)).is_some()
+    }
+
+    /// Whether the Locy aggregate `name` is monotone, for the compiler's
+    /// recursive-`FOLD` check: the registered aggregate's verdict in this
+    /// context, else the built-in `M*` contract.
+    #[must_use]
+    pub fn locy_monotonicity(&self, name: &str) -> Option<bool> {
+        crate::query::df_graph::locy_fold::locy_monotonicity_verdict_in(
+            self.session.as_deref(),
+            self.instance.as_deref(),
+            name,
+        )
+    }
+
+    /// The direction a recursive `REQUIRE` bound over `name` is checked
+    /// against, resolved as [`Self::locy_monotonicity`] is.
+    #[must_use]
+    pub fn locy_direction(&self, name: &str) -> uni_common::locy::FoldDirection {
+        crate::query::df_graph::locy_fold::locy_direction_verdict_in(
+            self.session.as_deref(),
+            self.instance.as_deref(),
+            name,
+        )
+    }
+}
+
+/// The scalar plugin function `name` (as a query writes it) resolves to:
+/// the session registry in scope, then `instance` ([`resolve_plugin`]).
+///
+/// Matches the names the DataFusion path registers a scalar under: its
+/// qualified name and its local name, case-insensitively. The local name of a
+/// declared function counts only when no other function has it.
+#[must_use]
+pub fn find_plugin_scalar(
+    instance: Option<&std::sync::Arc<uni_plugin::PluginRegistry>>,
+    name: &str,
+) -> Option<std::sync::Arc<uni_plugin::registry::ScalarEntry>> {
+    resolve_plugin_in_scope(instance, |r| {
+        uni_plugin::QName::candidate_splits(name)
+            .find_map(|q| r.scalar_fn(&q))
+            .or_else(|| {
+                let mut named = Vec::new();
+                for (q, entry) in r.iter_scalars() {
+                    if q.to_string().eq_ignore_ascii_case(name) {
+                        return Some(entry);
+                    }
+                    if q.local().eq_ignore_ascii_case(name) {
+                        named.push(entry);
+                    }
+                }
+                let native = named.iter().position(|e| !e.function.is_declared());
+                match native {
+                    Some(i) => Some(named.swap_remove(i)),
+                    None if named.len() == 1 => named.pop(),
+                    None => None,
+                }
+            })
+    })
+}
+
+/// Call the scalar plugin function `entry` on one row of Cypher values.
+///
+/// The row-at-a-time evaluator (property values of `CREATE`, `MERGE` and
+/// `SET`) uses this; it consulted only the legacy custom-function registry,
+/// so a plugin function the same statement could `RETURN` failed there with
+/// "not implemented". Arguments travel as they do on the DataFusion path:
+/// primitives natively, other values as the `CypherValue` codec's
+/// `LargeBinary`, coerced to a declared numeric type.
+///
+/// # Errors
+///
+/// Returns the plugin's failure, or an error if a value cannot cross the
+/// Arrow boundary.
+pub fn invoke_plugin_scalar_row(
+    entry: &uni_plugin::registry::ScalarEntry,
+    name: &str,
+    args: &[&uni_common::Value],
+) -> anyhow::Result<uni_common::Value> {
+    use datafusion::scalar::ScalarValue;
+    use uni_plugin::convert::{Callee, convert_args, convert_result};
+    let callee = Callee::function(name);
+    uni_plugin::call::check_type_count(&callee, &entry.signature.args, args.len())?;
+    let cols = args
+        .iter()
+        .map(|v| {
+            // Primitives travel natively, every other value (bytes included)
+            // as the `CypherValue` transport, as on the DataFusion path.
+            ColumnarValue::Scalar(match v {
+                uni_common::Value::Bytes(_) => {
+                    ScalarValue::LargeBinary(Some(uni_common::cypher_value_codec::encode(v)))
+                }
+                _ => uni_plugin::convert::dynamic_scalar(v),
+            })
+        })
+        .collect();
+    let cols = convert_args(cols, &entry.signature.args, 1, &callee)
+        .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+    let out = uni_plugin::call::invoke_scalar(entry.function.as_ref(), &entry.signature, &cols, 1)
+        .map_err(|e| {
+            crate::typed_error::anyhow_with(
+                format!("plugin `{}` fn `{name}` failed: {e}", entry.plugin),
+                e,
+            )
+        })?;
+    let out = convert_result(out, &entry.signature.returns, 1, &callee)
+        .map_err(|e| crate::typed_error::anyhow_with(e.to_string(), e))?;
+    let scalar = match out {
+        ColumnarValue::Scalar(s) => s,
+        ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0)
+            .map_err(|e| anyhow::anyhow!("plugin fn `{name}` result: {e}"))?,
+    };
+    uni_query_functions::df_udfs::scalar_to_value(&scalar)
+        .map_err(|e| anyhow::anyhow!("plugin fn `{name}` result: {e}"))
+}
+
 /// Two-registry variant of [`register_plugin_scalar_udfs`] — registers
 /// the instance registry's scalars first, then the session registry's
 /// (if present) on top. DataFusion's `register_udf` is last-write-wins
@@ -136,7 +648,11 @@ pub fn register_plugin_scalar_udfs(
     ctx: &SessionContext,
     plugin_registry: &uni_plugin::PluginRegistry,
 ) -> DFResult<()> {
-    for (qname, entry) in plugin_registry.iter_scalars() {
+    let (declared, native): (Vec<_>, Vec<_>) = plugin_registry
+        .iter_scalars()
+        .into_iter()
+        .partition(|(_, entry)| entry.function.is_declared());
+    for (qname, entry) in native {
         let local = qname.local();
         let lower_local = local.to_lowercase();
         let upper_local = local.to_uppercase();
@@ -160,6 +676,34 @@ pub fn register_plugin_scalar_udfs(
             qname.to_string(),
             Arc::clone(&entry),
         )));
+    }
+
+    // A declared function takes no name that something else has: its local
+    // name could be that of a built-in, or of another principal's function,
+    // whose callers would then have run it.
+    let locals: Vec<String> = declared
+        .iter()
+        .map(|(qname, _)| qname.local().to_lowercase())
+        .collect();
+    let taken = |name: &str| ctx.state_ref().read().scalar_functions().contains_key(name);
+    let add = |name: String, entry: &std::sync::Arc<uni_plugin::registry::ScalarEntry>| {
+        ctx.register_udf(ScalarUDF::new_from_impl(PluginScalarUdf::new(
+            name,
+            Arc::clone(entry),
+        )));
+    };
+    for ((qname, entry), lower) in declared.iter().zip(&locals) {
+        let full = qname.to_string();
+        if !taken(&full) {
+            add(full, entry);
+        }
+        let upper = lower.to_uppercase();
+        if locals.iter().filter(|l| *l == lower).count() == 1 && !taken(lower) && !taken(&upper) {
+            add(lower.clone(), entry);
+            if upper != *lower {
+                add(upper, entry);
+            }
+        }
     }
 
     // Locy filter predicates are exposed as boolean-returning scalar UDFs so a
@@ -202,10 +746,16 @@ impl PluginPredicateUdf {
     fn new(name: String, entry: Arc<uni_plugin::registry::LocyPredicateEntry>) -> Self {
         let volatility = entry.signature.volatility;
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, volatility),
+            signature: any_arguments(volatility),
             name,
             entry,
         }
+    }
+}
+
+impl PluginPredicateUdf {
+    fn callee(&self) -> uni_plugin::convert::Callee<'_> {
+        uni_plugin::convert::Callee::new(uni_plugin::convert::CalleeKind::Predicate, &self.name)
     }
 }
 
@@ -219,7 +769,7 @@ impl std::fmt::Debug for PluginPredicateUdf {
 
 impl PartialEq for PluginPredicateUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.entry, &other.entry)
     }
 }
 
@@ -238,21 +788,25 @@ impl ScalarUDFImpl for PluginPredicateUdf {
     fn signature(&self) -> &Signature {
         &self.signature
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        uni_plugin::call::check_signature(&self.callee(), &self.entry.signature.args, arg_types)?;
         Ok(DataType::Boolean)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let rows = args.number_rows;
-        let arr = self
-            .entry
-            .predicate
-            .evaluate(&args.args, rows)
-            .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "plugin predicate `{}` failed: {e}",
-                    self.name
-                ))
-            })?;
+        // Arguments cross the plugin boundary under `uni_plugin::convert`.
+        let cols = uni_plugin::convert::convert_args(
+            args.args,
+            &self.entry.signature.args,
+            rows,
+            &self.callee(),
+        )?;
+        let arr = self.entry.predicate.evaluate(&cols, rows).map_err(|e| {
+            crate::typed_error::df_error_with(
+                format!("plugin predicate `{}` failed: {e}", self.name),
+                e,
+            )
+        })?;
         Ok(ColumnarValue::Array(Arc::new(arr)))
     }
 }
@@ -328,7 +882,9 @@ pub fn register_custom_functions_as_plugin_scalars(
 /// Inspects the plugin's `signature.returns` at construction time to pick
 /// the DataFusion return type:
 ///
-/// - `ArgType::Primitive(T)` → declares `T` directly to DataFusion. The
+/// - `ArgType::Primitive(T)` → declares `T` directly to DataFusion, or
+///   encoded values where the engine reads a `T` as something else
+///   ([`uni_plugin::convert::engine_type`]). The
 ///   plugin's `invoke()` returns Arrow data in `T`'s native type, no
 ///   LargeBinary round-trip. This is the ≥ 20% perf target path for
 ///   primitively-typed UDFs.
@@ -352,7 +908,7 @@ impl PluginScalarUdf {
         let volatility = entry.signature.volatility;
         let return_type = derive_return_type(&entry);
         Self {
-            signature: Signature::new(TypeSignature::VariadicAny, volatility),
+            signature: any_arguments(volatility),
             name,
             entry,
             return_type,
@@ -360,11 +916,24 @@ impl PluginScalarUdf {
     }
 }
 
+/// The signature of a plugin callable: any arguments, none included.
+///
+/// `return_type` checks them against the declaration
+/// ([`uni_plugin::call::check_signature`]), whose error shows it; DataFusion's
+/// own check would list its type classes. `VariadicAny` alone requires an
+/// argument.
+fn any_arguments(volatility: datafusion::logical_expr::Volatility) -> Signature {
+    Signature::one_of(
+        vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+        volatility,
+    )
+}
+
 /// Derive the DataFusion return type from the plugin's declared signature.
 fn derive_return_type(entry: &uni_plugin::registry::ScalarEntry) -> DataType {
     use uni_plugin::traits::scalar::ArgType;
     match &entry.signature.returns {
-        ArgType::Primitive(t) => t.clone(),
+        ArgType::Primitive(t) => uni_plugin::convert::engine_type(t),
         // CypherValue + Vector + Variadic stay on the LargeBinary path
         // (the latter two are uncommon for return types; CypherValue is
         // explicit opt-in to the legacy transport).
@@ -380,139 +949,9 @@ impl std::fmt::Debug for PluginScalarUdf {
     }
 }
 
-/// Resolve the declared [`ArgType`] for positional argument `i`, transparently
-/// unwrapping a trailing `Variadic(..)` so arguments beyond the fixed prefix
-/// inherit the variadic element type.
-fn declared_arg_type(
-    args: &[uni_plugin::traits::scalar::ArgType],
-    i: usize,
-) -> Option<&uni_plugin::traits::scalar::ArgType> {
-    use uni_plugin::traits::scalar::ArgType;
-    let raw = match args.get(i) {
-        Some(a) => Some(a),
-        // Past the fixed args: only a trailing variadic keeps matching.
-        None => match args.last() {
-            Some(v @ ArgType::Variadic(_)) => Some(v),
-            _ => None,
-        },
-    };
-    match raw {
-        Some(ArgType::Variadic(inner)) => Some(inner.as_ref()),
-        other => other,
-    }
-}
-
-/// Coerce one plugin-scalar argument column from the schemaless `LargeBinary`
-/// CypherValue transport into the primitive Arrow type the manifest declares
-/// (`Int64`/`Float64`) for that argument.
-///
-/// A raw integer/float node or edge property reaches expression evaluation as a
-/// `LargeBinary` variant column (schemaless storage). A plugin scalar that
-/// declares `Primitive(Int64)` downcasts its argument to `Int64Array` and fails
-/// on `LargeBinary` — previously forcing callers to wrap the property in
-/// `toInteger(...)`/`toFloat(...)`. This performs that coercion automatically
-/// (REQ-4). A value that genuinely cannot be coerced (e.g. a string where an
-/// integer is declared) yields a precise error naming the argument, the declared
-/// type, and the explicit-coercion hint, instead of an opaque downcast failure.
-///
-/// Columns whose declared type is not a numeric primitive, or that already
-/// arrive as a non-`LargeBinary` (i.e. natively typed) array, pass through
-/// untouched.
-fn coerce_plugin_scalar_arg(
-    col: ColumnarValue,
-    declared: Option<&uni_plugin::traits::scalar::ArgType>,
-    rows: usize,
-    arg_idx: usize,
-    fn_name: &str,
-) -> DFResult<ColumnarValue> {
-    use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, LargeBinaryArray};
-    use uni_common::Value;
-    use uni_plugin::traits::scalar::ArgType;
-
-    let target = match declared {
-        Some(ArgType::Primitive(t @ (DataType::Int64 | DataType::Float64))) => t.clone(),
-        _ => return Ok(col),
-    };
-
-    let array = col.to_array(rows)?;
-    // Already natively typed (or some other non-variant transport): nothing to do.
-    if array.data_type() != &DataType::LargeBinary {
-        return Ok(col);
-    }
-    let lb = array
-        .as_any()
-        .downcast_ref::<LargeBinaryArray>()
-        .expect("data_type checked to be LargeBinary");
-
-    let non_numeric_err = |row: usize, got: &Value| {
-        let hint = if target == DataType::Int64 {
-            "toInteger(...)"
-        } else {
-            "toFloat(...)"
-        };
-        datafusion::error::DataFusionError::Execution(format!(
-            "plugin fn `{fn_name}`: argument {} declares {target} but row {row} carried a \
-             non-numeric value ({got:?}); wrap the property with {hint}",
-            arg_idx + 1,
-        ))
-    };
-
-    // Documented exception (#233 class): this closure feeds several arms of the
-    // `match target` below that build `ArrayRef`s from infallible iterators, so
-    // a `Result` here would restructure each of them. Logged, then degraded.
-    let decoded = |row: usize| match uni_store::storage::arrow_convert::arrow_to_value(
-        array.as_ref(),
-        row,
-        None,
-    ) {
-        Ok(v) => v.canonical_entity(),
-        Err(e) => {
-            tracing::error!(error = %e, "plugin UDF argument failed to decode");
-            uni_common::Value::Null
-        }
-    };
-
-    let out: ArrayRef = match target {
-        DataType::Int64 => {
-            let mut b = Int64Array::builder(array.len());
-            for row in 0..array.len() {
-                if lb.is_null(row) || lb.value(row).is_empty() {
-                    b.append_null();
-                    continue;
-                }
-                match decoded(row) {
-                    Value::Int(i) => b.append_value(i),
-                    Value::Float(f) => b.append_value(f as i64),
-                    Value::Null => b.append_null(),
-                    other => return Err(non_numeric_err(row, &other)),
-                }
-            }
-            Arc::new(b.finish())
-        }
-        DataType::Float64 => {
-            let mut b = Float64Array::builder(array.len());
-            for row in 0..array.len() {
-                if lb.is_null(row) || lb.value(row).is_empty() {
-                    b.append_null();
-                    continue;
-                }
-                match decoded(row) {
-                    Value::Float(f) => b.append_value(f),
-                    Value::Int(i) => b.append_value(i as f64),
-                    Value::Null => b.append_null(),
-                    other => return Err(non_numeric_err(row, &other)),
-                }
-            }
-            Arc::new(b.finish())
-        }
-        _ => unreachable!("target restricted to Int64/Float64 above"),
-    };
-    Ok(ColumnarValue::Array(out))
-}
-
 impl PartialEq for PluginScalarUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.signature == other.signature
+        self.name == other.name && Arc::ptr_eq(&self.entry, &other.entry)
     }
 }
 
@@ -533,31 +972,33 @@ impl ScalarUDFImpl for PluginScalarUdf {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        uni_plugin::call::check_signature(
+            &uni_plugin::convert::Callee::function(&self.name),
+            &self.entry.signature.args,
+            arg_types,
+        )?;
         Ok(self.return_type.clone())
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let entry = Arc::clone(&self.entry);
         let rows = args.number_rows;
-        // Auto-coerce raw schemaless (LargeBinary) numeric property args to the
-        // primitive type the plugin's manifest declares, so a property can be
-        // passed without an explicit toInteger()/toFloat() wrapper (REQ-4).
-        let declared = &entry.signature.args;
-        let cols = args
-            .args
-            .into_iter()
-            .enumerate()
-            .map(|(i, col)| {
-                coerce_plugin_scalar_arg(col, declared_arg_type(declared, i), rows, i, &self.name)
-            })
-            .collect::<DFResult<Vec<_>>>()?;
-        entry.function.invoke(&cols, rows).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "plugin `{}` fn `{}` failed: {e}",
-                entry.plugin, self.name
-            ))
-        })
+        let callee = uni_plugin::convert::Callee::function(&self.name);
+        // Arguments and the result follow the plugin-boundary contract
+        // (`uni_plugin::convert`): exact widening, a lossy value is a
+        // `TypeError`, never truncated.
+        let cols =
+            uni_plugin::convert::convert_args(args.args, &entry.signature.args, rows, &callee)?;
+        let out =
+            uni_plugin::call::invoke_scalar(entry.function.as_ref(), &entry.signature, &cols, rows)
+                .map_err(|e| {
+                    crate::typed_error::df_error_with(
+                        format!("plugin `{}` fn `{}` failed: {e}", entry.plugin, self.name),
+                        e,
+                    )
+                })?;
+        uni_plugin::convert::convert_result(out, &entry.signature.returns, rows, &callee)
     }
 }
 

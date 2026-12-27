@@ -14,7 +14,7 @@
 use crate::api::error::UniError;
 use crate::core::id::{Eid, Vid};
 use crate::core::schema::is_reserved_property_name;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -167,10 +167,9 @@ impl TemporalValue {
 
     /// Extract a NaiveDate from types that have a date component.
     pub fn to_date(&self) -> Option<chrono::NaiveDate> {
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
         match self {
             TemporalValue::Date { days_since_epoch } => {
-                epoch.checked_add_signed(chrono::Duration::days(*days_since_epoch as i64))
+                crate::datetime::date_of_epoch_days(i64::from(*days_since_epoch)).ok()
             }
             TemporalValue::LocalDateTime { nanos_since_epoch } => {
                 let dt = chrono::DateTime::from_timestamp_nanos(*nanos_since_epoch);
@@ -180,12 +179,7 @@ impl TemporalValue {
                 nanos_since_epoch,
                 offset_seconds,
                 ..
-            } => {
-                // Convert UTC nanos to local time by adding offset
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let dt = chrono::DateTime::from_timestamp_nanos(local_nanos);
-                Some(dt.date_naive())
-            }
+            } => Some(local_datetime(*nanos_since_epoch, *offset_seconds).date()),
             _ => None,
         }
     }
@@ -208,14 +202,21 @@ impl TemporalValue {
                 nanos_since_epoch,
                 offset_seconds,
                 ..
-            } => {
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let dt = chrono::DateTime::from_timestamp_nanos(local_nanos);
-                Some(dt.naive_utc().time())
-            }
+            } => Some(local_datetime(*nanos_since_epoch, *offset_seconds).time()),
             _ => None,
         }
     }
+}
+
+/// The wall clock `offset_seconds` from UTC reads at the instant
+/// `nanos_since_epoch`.
+///
+/// Added as a date and time, not in nanoseconds: within a day of either end of
+/// the range the local time lies outside it, and the sum wrapped around.
+#[must_use]
+pub fn local_datetime(nanos_since_epoch: i64, offset_seconds: i32) -> chrono::NaiveDateTime {
+    chrono::DateTime::from_timestamp_nanos(nanos_since_epoch).naive_utc()
+        + chrono::TimeDelta::seconds(i64::from(offset_seconds))
 }
 
 /// Convert nanoseconds since midnight to NaiveTime.
@@ -229,7 +230,7 @@ fn nanos_to_time(nanos: i64) -> Option<chrono::NaiveTime> {
 }
 
 /// Format an offset in seconds as "+HH:MM" or "Z".
-fn format_offset(offset_seconds: i32) -> String {
+pub(crate) fn format_offset(offset_seconds: i32) -> String {
     if offset_seconds == 0 {
         return "Z".to_string();
     }
@@ -271,7 +272,7 @@ fn format_time_component(hour: u32, minute: u32, second: u32, nanos: u32) -> Str
 }
 
 /// Format a NaiveTime as a canonical time string.
-fn format_naive_time(t: &chrono::NaiveTime) -> String {
+pub(crate) fn format_naive_time(t: &chrono::NaiveTime) -> String {
     format_time_component(t.hour(), t.minute(), t.second(), t.nanosecond())
 }
 
@@ -284,13 +285,11 @@ impl fmt::Display for TemporalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TemporalValue::Date { days_since_epoch } => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
                 // Use a checked add (like `to_date`) so an out-of-range
                 // `days_since_epoch` degrades gracefully instead of panicking
                 // inside `Display`. On overflow, saturate to chrono's
                 // representable range so we still render a valid date string.
-                let date = epoch
-                    .checked_add_signed(chrono::Duration::days(*days_since_epoch as i64))
+                let date = crate::datetime::date_of_epoch_days(i64::from(*days_since_epoch))
                     .unwrap_or(if *days_since_epoch >= 0 {
                         chrono::NaiveDate::MAX
                     } else {
@@ -330,9 +329,7 @@ impl fmt::Display for TemporalValue {
                 offset_seconds,
                 timezone_name,
             } => {
-                // Display in local time (UTC nanos + offset)
-                let local_nanos = nanos_since_epoch + (*offset_seconds as i64) * 1_000_000_000;
-                let ndt = chrono::DateTime::from_timestamp_nanos(local_nanos).naive_utc();
+                let ndt = local_datetime(*nanos_since_epoch, *offset_seconds);
                 let tz = format_offset(*offset_seconds);
                 write!(
                     f,
@@ -418,7 +415,7 @@ use chrono::Timelike as _;
 /// equals `NaN` (so `Eq`'s reflexivity holds). `Hash` is consistent with this:
 /// all zeros hash alike and all NaNs hash alike. All other floats compare and
 /// hash by their (canonical) bit representation. This affects only internal
-/// bucketing — Cypher `=`/`IN`/`DISTINCT` route through `cypher_eq`, not here.
+/// bucketing — Cypher `=`/`IN`/`DISTINCT` follow [`crate::semantics`], not this.
 /// The identity of a graph entity, independent of how a [`Value`] encodes it.
 ///
 /// Produced by [`Value::entity_ref`]. `Copy`, `Eq`, `Hash` and `Ord` so that
@@ -467,8 +464,7 @@ impl EdgeTypeRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Value {
     /// JSON/Cypher null.
@@ -528,7 +524,116 @@ pub enum Value {
 // Accessor methods (mirrors serde_json::Value API for migration ease)
 // ---------------------------------------------------------------------------
 
+/// Bytes [`Value::approximate_bytes`] charges for an entry of a map on top of
+/// its key and value: the slot, its hash and the key's own header.
+pub const MAP_ENTRY_OVERHEAD: usize = 64;
+
+/// How many containers a value may hold in each other: lists, maps and entities.
+///
+/// The encoding, comparison, hashing and drop of a value recurse this far on
+/// the native stack. The same bound a statement's text has for nested brackets.
+pub const MAX_VALUE_DEPTH: usize = 200;
+
+/// The refusal of a value nested past [`MAX_VALUE_DEPTH`].
+#[must_use]
+pub fn value_too_deep() -> UniError {
+    UniError::InvalidArgument {
+        arg: "value".to_string(),
+        message: format!(
+            "ValueTooDeep - lists, maps and entities nest more than {MAX_VALUE_DEPTH} levels deep"
+        ),
+    }
+}
+
 impl Value {
+    /// Bytes this value holds, itself and what it owns.
+    ///
+    /// Containers recurse, so a list of long strings is charged for the
+    /// strings. Approximate by construction: it does not chase `Arc` sharing or
+    /// allocator slack.
+    #[must_use]
+    pub fn approximate_bytes(&self) -> usize {
+        fn entries(map: &HashMap<String, Value>) -> usize {
+            map.iter()
+                .map(|(k, v)| k.capacity() + MAP_ENTRY_OVERHEAD + v.approximate_bytes())
+                .sum()
+        }
+        size_of_val(self)
+            + match self {
+                Value::String(s) => s.capacity(),
+                Value::Bytes(b) | Value::BinaryVector(b) => b.capacity(),
+                Value::Vector(f) => f.capacity() * size_of::<f32>(),
+                Value::SparseVector { indices, values } => {
+                    indices.capacity() * size_of::<u32>() + values.capacity() * size_of::<f32>()
+                }
+                Value::List(items) => items.iter().map(Value::approximate_bytes).sum(),
+                Value::Map(map) => entries(map),
+                Value::Node(node) => {
+                    node.labels.iter().map(String::capacity).sum::<usize>()
+                        + entries(&node.properties)
+                }
+                Value::Edge(edge) => edge.edge_type.capacity() + entries(&edge.properties),
+                Value::Path(path) => {
+                    let nodes = path.nodes.iter().map(|n| {
+                        size_of_val(n)
+                            + n.labels.iter().map(String::capacity).sum::<usize>()
+                            + entries(&n.properties)
+                    });
+                    let edges = path
+                        .edges
+                        .iter()
+                        .map(|e| size_of_val(e) + e.edge_type.capacity() + entries(&e.properties));
+                    nodes.sum::<usize>() + edges.sum::<usize>()
+                }
+                _ => 0,
+            }
+    }
+
+    /// Refuses a value that nests past [`MAX_VALUE_DEPTH`].
+    ///
+    /// Everything that takes values from outside calls it (parameters, bulk
+    /// rows, plugin results), and everything that puts a value inside another.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] saying `ValueTooDeep`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::Value;
+    ///
+    /// assert!(Value::List(vec![Value::Int(1)]).check_depth().is_ok());
+    /// let deep = (0..1000).fold(Value::Null, |v, _| Value::List(vec![v]));
+    /// assert!(deep.check_depth().is_err());
+    /// ```
+    pub fn check_depth(&self) -> Result<(), UniError> {
+        if self.fits_depth(MAX_VALUE_DEPTH) {
+            Ok(())
+        } else {
+            Err(value_too_deep())
+        }
+    }
+
+    /// Whether the value holds at most `levels` containers in each other.
+    pub(crate) fn fits_depth(&self, levels: usize) -> bool {
+        fn all(properties: &HashMap<String, Value>, levels: usize) -> bool {
+            levels > 0 && properties.values().all(|v| v.fits_depth(levels - 1))
+        }
+        match self {
+            Self::List(items) => levels > 0 && items.iter().all(|v| v.fits_depth(levels - 1)),
+            Self::Map(map) => all(map, levels),
+            Self::Node(node) => all(&node.properties, levels),
+            Self::Edge(edge) => all(&edge.properties, levels),
+            Self::Path(path) => {
+                levels > 0
+                    && path.nodes.iter().all(|n| all(&n.properties, levels - 1))
+                    && path.edges.iter().all(|e| all(&e.properties, levels - 1))
+            }
+            _ => true,
+        }
+    }
+
     /// The stable discriminator name for this value, as `Value.type_name`
     /// exposes it to Python and as anything else naming a value's kind across a
     /// boundary should use.
@@ -694,7 +799,7 @@ impl Value {
     /// error.
     ///
     /// The map form appears with either key, since the two round-trips spell it
-    /// differently: `_vid` from a path/struct column via `arrow_to_json_value`,
+    /// differently: `_vid` from a path/struct column via `field_cell_value`,
     /// `_id` from a `Value::Node` through serde, which renders the id as the
     /// string `"Vid(7)"`.
     ///
@@ -737,6 +842,84 @@ impl Value {
         }
     }
 
+    /// This value with every node, relationship and path in it, at any depth,
+    /// replaced by the map of its fields.
+    ///
+    /// A map stands for no element of the graph, so a pattern cannot match it
+    /// and a write clause refuses it. Its properties still read as before
+    /// (`$n.name`), beside `_vid` and `_labels`, or `_eid`, `_type`, `_src`
+    /// and `_dst`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use uni_common::{Node, Value, core::id::Vid};
+    ///
+    /// let node = Value::Node(Node {
+    ///     vid: Vid::new(7),
+    ///     labels: vec!["Doc".into()],
+    ///     properties: HashMap::from([("t".into(), Value::from("x"))]),
+    /// });
+    /// let Value::Map(fields) = node.detached() else { panic!() };
+    /// assert_eq!(fields["t"], Value::from("x"));
+    /// assert_eq!(fields["_vid"], Value::Int(7));
+    /// ```
+    #[must_use]
+    pub fn detached(self) -> Value {
+        fn holds_element(value: &Value) -> bool {
+            match value {
+                Value::Node(_) | Value::Edge(_) | Value::Path(_) => true,
+                Value::List(items) => items.iter().any(holds_element),
+                Value::Map(fields) => fields.values().any(holds_element),
+                _ => false,
+            }
+        }
+        // Most values hold none, and rebuilding a large list costs a copy.
+        if !holds_element(&self) {
+            return self;
+        }
+        let id = |bits: u64| Value::Int(bits as i64);
+        match self {
+            Value::Node(node) => {
+                let mut fields = node.properties;
+                fields.insert("_vid".to_owned(), id(node.vid.as_u64()));
+                fields.insert(
+                    "_labels".to_owned(),
+                    Value::List(node.labels.into_iter().map(Value::String).collect()),
+                );
+                Value::Map(fields).detached()
+            }
+            Value::Edge(edge) => {
+                let mut fields = edge.properties;
+                fields.insert("_eid".to_owned(), id(edge.eid.as_u64()));
+                fields.insert("_type".to_owned(), Value::String(edge.edge_type));
+                fields.insert("_src".to_owned(), id(edge.src.as_u64()));
+                fields.insert("_dst".to_owned(), id(edge.dst.as_u64()));
+                Value::Map(fields).detached()
+            }
+            Value::Path(path) => Value::Map(HashMap::from([
+                (
+                    "nodes".to_owned(),
+                    Value::List(path.nodes.into_iter().map(Value::Node).collect()),
+                ),
+                (
+                    "relationships".to_owned(),
+                    Value::List(path.edges.into_iter().map(Value::Edge).collect()),
+                ),
+            ]))
+            .detached(),
+            Value::List(items) => Value::List(items.into_iter().map(Value::detached).collect()),
+            Value::Map(fields) => Value::Map(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key, value.detached()))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
     /// This value with an entity map rewritten into its native form.
     ///
     /// The two encodings of one entity carry the same information but different
@@ -771,15 +954,34 @@ impl Value {
         // there. Dropping nulls here is what makes the two forms agree about
         // which properties an entity has, and it is the same rule
         // `property_names` applies.
+        //
+        // Reserved names go too, from a container as well: `_all_props` of an
+        // unflushed row holds the columns the engine fills (`_gen_*`).
         let keep = |props: &HashMap<String, Value>| -> HashMap<String, Value> {
             props
                 .iter()
-                .filter(|(_, v)| !v.is_null())
+                .filter(|(k, v)| !is_reserved_property_name(k) && !v.is_null())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
         let properties: HashMap<String, Value> = match entity_property_container(map) {
-            Some(props) => keep(props),
+            // The declared properties of an entity may stand beside
+            // `_all_props`, which then holds the others.
+            Some(props) => {
+                let mut kept = keep(props);
+                if map.contains_key("_all_props") {
+                    kept.extend(
+                        map.iter()
+                            .filter(|(k, v)| {
+                                !is_reserved_property_name(k)
+                                    && !v.is_null()
+                                    && !props.contains_key(*k)
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                }
+                kept
+            }
             // Flattened projection: the user properties are the plain keys.
             // No name beyond the reserved ones is excluded: a `properties`
             // here (any value, see `is_serialised_entity_map`) is a user
@@ -1531,11 +1733,7 @@ impl PartialEq for Value {
         // sets on either side came back unequal, and the two encodings of one
         // vertex were never equal at all.
         //
-        // The comment this impl used to carry — that it affects only internal
-        // bucketing because Cypher routes through `cypher_eq` — was not true.
-        // `HashSet<Value>` backs `count(DISTINCT …)` and the recursive-CTE
-        // cycle-detection set, and Locy's `values_equal` falls through to here,
-        // so this equality reaches results.
+        // This is not Cypher's equality, which is [`crate::semantics::equals`].
         match (self.entity_ref(), other.entity_ref()) {
             (Some(a), Some(b)) => return a == b,
             // An entity is never equal to a non-entity.
@@ -2326,25 +2524,6 @@ impl TryFrom<&Value> for Path {
     fn try_from(value: &Value) -> std::result::Result<Self, Self::Error> {
         match value {
             Value::Path(p) => Ok(p.clone()),
-            Value::Map(m) => {
-                let (Some(Value::List(nodes_list)), Some(Value::List(rels_list))) =
-                    (m.get("nodes"), m.get("relationships"))
-                else {
-                    return Err(type_error("Path (Map with nodes/relationships)", value));
-                };
-
-                let nodes = nodes_list
-                    .iter()
-                    .map(Node::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-
-                let edges = rels_list
-                    .iter()
-                    .map(Edge::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-
-                Ok(Path { nodes, edges })
-            }
             _ => Err(type_error("Path", value)),
         }
     }
@@ -2397,7 +2576,7 @@ impl From<Vec<f32>> for Value {
 }
 
 // ---------------------------------------------------------------------------
-// serde_json::Value ↔ Value conversions (JSONB boundary)
+// serde_json::Value ↔ Value conversions (JSON boundary)
 // ---------------------------------------------------------------------------
 
 impl From<serde_json::Value> for Value {
@@ -2425,121 +2604,143 @@ impl From<serde_json::Value> for Value {
     }
 }
 
+/// The JSON of a value, as its `Serialize` writes it.
 impl From<Value> for serde_json::Value {
     fn from(v: Value) -> Self {
-        match v {
-            Value::Null => serde_json::Value::Null,
-            Value::Bool(b) => serde_json::Value::Bool(b),
-            Value::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
-            Value::Float(f) => serde_json::Number::from_f64(f)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null), // NaN/Inf → null
-            Value::String(s) => serde_json::Value::String(s),
+        // Only a map whose keys are no text fails to become JSON.
+        serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// The form a value is shown in, as JSON or another format of serde.
+///
+/// Bytes are base64 text, a time is ISO 8601 text, a vector is a list, and an
+/// element is a map of its `_id`, its labels or type, and its `properties`.
+/// JSON writes a NaN or an infinity as null. This is for showing a value, not
+/// for keeping one: [`cypher_value_codec`](crate::cypher_value_codec) encodes
+/// every value so that it reads back equal.
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        match self {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => serializer.serialize_i64(*i),
+            Value::Float(f) => serializer.serialize_f64(*f),
+            Value::String(s) => serializer.serialize_str(s),
             Value::Bytes(b) => {
                 use base64::Engine;
-                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(b))
+                serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b))
             }
-            Value::List(l) => {
-                serde_json::Value::Array(l.into_iter().map(serde_json::Value::from).collect())
+            Value::List(items) => serializer.collect_seq(items),
+            Value::Map(map) => serializer.collect_map(map),
+            Value::Node(node) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("_id", &node.vid.to_string())?;
+                map.serialize_entry("_labels", &node.labels)?;
+                map.serialize_entry("properties", &node.properties)?;
+                map.end()
             }
-            Value::Map(m) => {
-                let mut map = serde_json::Map::new();
-                for (k, v) in m {
-                    map.insert(k, v.into());
-                }
-                serde_json::Value::Object(map)
+            Value::Edge(edge) => {
+                let mut map = serializer.serialize_map(Some(5))?;
+                map.serialize_entry("_id", &edge.eid.to_string())?;
+                map.serialize_entry("_type", &edge.edge_type)?;
+                map.serialize_entry("_src", &edge.src.to_string())?;
+                map.serialize_entry("_dst", &edge.dst.to_string())?;
+                map.serialize_entry("properties", &edge.properties)?;
+                map.end()
             }
-            Value::Node(n) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "_id".to_string(),
-                    serde_json::Value::String(n.vid.to_string()),
-                );
-                map.insert(
-                    "_labels".to_string(),
-                    serde_json::Value::Array(
-                        n.labels
-                            .into_iter()
-                            .map(serde_json::Value::String)
-                            .collect(),
-                    ),
-                );
-                let props: serde_json::Value = Value::Map(n.properties).into();
-                map.insert("properties".to_string(), props);
-                serde_json::Value::Object(map)
+            Value::Path(path) => {
+                let nodes: Vec<Value> = path.nodes.iter().cloned().map(Value::Node).collect();
+                let edges: Vec<Value> = path.edges.iter().cloned().map(Value::Edge).collect();
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("nodes", &nodes)?;
+                map.serialize_entry("relationships", &edges)?;
+                map.end()
             }
-            Value::Edge(e) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "_id".to_string(),
-                    serde_json::Value::String(e.eid.to_string()),
-                );
-                map.insert("_type".to_string(), serde_json::Value::String(e.edge_type));
-                map.insert(
-                    "_src".to_string(),
-                    serde_json::Value::String(e.src.to_string()),
-                );
-                map.insert(
-                    "_dst".to_string(),
-                    serde_json::Value::String(e.dst.to_string()),
-                );
-                let props: serde_json::Value = Value::Map(e.properties).into();
-                map.insert("properties".to_string(), props);
-                serde_json::Value::Object(map)
-            }
-            Value::Path(p) => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "nodes".to_string(),
-                    Value::List(p.nodes.into_iter().map(Value::Node).collect()).into(),
-                );
-                map.insert(
-                    "relationships".to_string(),
-                    Value::List(p.edges.into_iter().map(Value::Edge).collect()).into(),
-                );
-                serde_json::Value::Object(map)
-            }
-            Value::Vector(v) => serde_json::Value::Array(
-                v.into_iter()
-                    .map(|f| {
-                        serde_json::Number::from_f64(f as f64)
-                            .map(serde_json::Value::Number)
-                            .unwrap_or(serde_json::Value::Null)
-                    })
-                    .collect(),
-            ),
+            Value::Vector(numbers) => serializer.collect_seq(numbers.iter().map(|f| f64::from(*f))),
             Value::SparseVector { indices, values } => {
-                let idx = serde_json::Value::Array(
-                    indices
-                        .into_iter()
-                        .map(|i| serde_json::Value::Number(serde_json::Number::from(i)))
-                        .collect(),
-                );
-                let vals = serde_json::Value::Array(
-                    values
-                        .into_iter()
-                        .map(|f| {
-                            serde_json::Number::from_f64(f as f64)
-                                .map(serde_json::Value::Number)
-                                .unwrap_or(serde_json::Value::Null)
-                        })
-                        .collect(),
-                );
-                let mut map = serde_json::Map::new();
-                map.insert("indices".to_string(), idx);
-                map.insert("values".to_string(), vals);
-                serde_json::Value::Object(map)
+                let values: Vec<f64> = values.iter().map(|f| f64::from(*f)).collect();
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("indices", indices)?;
+                map.serialize_entry("values", &values)?;
+                map.end()
             }
-            // Byte lanes as a JSON array of `0..=255` integers (parallel to the
-            // dense `Vector` arm).
-            Value::BinaryVector(bytes) => serde_json::Value::Array(
-                bytes
-                    .into_iter()
-                    .map(|b| serde_json::Value::Number(serde_json::Number::from(b)))
-                    .collect(),
-            ),
-            Value::Temporal(t) => serde_json::Value::String(t.to_string()),
+            Value::BinaryVector(lanes) => serializer.collect_seq(lanes),
+            Value::Temporal(t) => serializer.collect_str(t),
         }
+    }
+}
+
+/// Reads what the input's own types say, and nothing more: a list is a list,
+/// whatever it holds, and a map a map, whatever its keys.
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a null, boolean, number, string, list or map")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Value, D::Error> {
+                Value::deserialize(deserializer)
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(Value::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(Value::from(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+                Ok(Value::Float(v))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+                Ok(Value::String(v))
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> std::result::Result<Value, E> {
+                Ok(Value::Bytes(v.to_vec()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::List(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut map = HashMap::new();
+                while let Some((key, value)) = entries.next_entry()? {
+                    map.insert(key, value);
+                }
+                Ok(Value::Map(map))
+            }
+        }
+
+        deserializer.deserialize_any(Read)
     }
 }
 
@@ -2673,6 +2874,21 @@ impl From<f32> for Value {
 
 #[cfg(test)]
 mod tests {
+
+    /// A JSON list of small integers is a list, not bytes or a vector.
+    #[test]
+    fn a_json_list_reads_as_a_list() {
+        use super::Value;
+        for (json, want) in [
+            ("[1,2,3]", vec![1, 2, 3]),
+            ("[]", vec![]),
+            ("[1,256]", vec![1, 256]),
+        ] {
+            let got: Value = serde_json::from_str(json).unwrap();
+            let want = Value::List(want.into_iter().map(Value::Int).collect());
+            assert_eq!(got, want, "{json}");
+        }
+    }
 
     /// An unsigned value past `i64::MAX` is the float it is, not `as i64`'s
     /// wrapped negative integer; within range it stays an integer.
@@ -3232,6 +3448,36 @@ mod tests {
             assert_eq!(entity.property_names(), Some(vec!["kept".to_string()]));
         }
 
+        /// A column the engine fills and a null are no properties, wherever
+        /// the map holds them.
+        #[test]
+        fn canonicalising_drops_the_engines_columns() {
+            let props = || {
+                HashMap::from([
+                    ("kept".to_string(), Value::Int(1)),
+                    ("removed".to_string(), Value::Null),
+                    ("_gen_LOWER_a_1".to_string(), Value::Int(2)),
+                    ("__fde_i".to_string(), Value::Int(3)),
+                ])
+            };
+            for held in [
+                props(),
+                HashMap::from([("_all_props".to_string(), Value::Map(props()))]),
+                HashMap::from([("properties".to_string(), Value::Map(props()))]),
+            ] {
+                let mut map = held;
+                map.insert("_vid".to_string(), Value::Int(7));
+                map.insert("_labels".to_string(), Value::List(Vec::new()));
+                let Value::Node(node) = Value::Map(map).canonical_entity() else {
+                    panic!("no node");
+                };
+                assert_eq!(
+                    node.properties,
+                    HashMap::from([("kept".to_string(), Value::Int(1))])
+                );
+            }
+        }
+
         /// A bare integer is not an entity, and a negative id is not one either.
         #[test]
         fn non_entities_stay_non_entities() {
@@ -3290,9 +3536,8 @@ mod tests {
         /// `Value`'s own `==` compares entities by identity, so a site that
         /// never heard of `entity_ref` still gets the right answer.
         ///
-        /// This is the boundary fix: `HashSet<Value>` backs `count(DISTINCT …)`
-        /// and the recursive-CTE cycle-detection set, and Locy's `values_equal`
-        /// falls through to here, so this operator reaches user-visible results.
+        /// Cypher's own equality is `semantics::equals`; this is what a map or a
+        /// set of `Value`s and a Rust caller compare with.
         #[test]
         fn value_equality_compares_entities_by_identity() {
             let mut props = HashMap::new();

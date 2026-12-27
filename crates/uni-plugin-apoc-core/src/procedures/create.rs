@@ -1,7 +1,7 @@
 // Rust guideline compliant
 //! `apoc.create.*` analogue — synthesis helpers.
 //!
-//! Mirrors a subset of Neo4j's `apoc.create.*` namespace. The
+//! Mirrors a subset of APOC's `apoc.create.*` namespace. The
 //! virtual-node procedures (`apoc.create.vNode` / `vRelationship`) need
 //! the ephemeral-entity Value-model extension from proposal §4.13.1
 //! and are deferred to that milestone. This file ships the trivial
@@ -37,12 +37,13 @@ fn uuid_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
-        // Side effect: marks this as nondeterministic so the planner
-        // doesn't cache call results.
-        side_effects: SideEffects::ExternalIo,
-        retry_contract: None,
-        batch_input: None,
+        // Generating a UUID acts on nothing outside the database: it is
+        // nondeterministic, not external I/O. `ExternalIo` would refuse it in
+        // ASSUME bodies and session-level Locy programs.
+        side_effects: SideEffects::ReadOnly,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -51,15 +52,16 @@ fn uuids_sig(docs: &str) -> ProcedureSignature {
     ProcedureSignature {
         args: vec![NamedArgType {
             name: smol_str::SmolStr::new("count"),
+            names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(DataType::Int64),
             default: None,
             doc: "Number of UUIDs to generate.".to_owned(),
         }],
         yields: vec![Field::new("result", DataType::Utf8, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
-        side_effects: SideEffects::ExternalIo,
-        retry_contract: None,
-        batch_input: None,
+        side_effects: SideEffects::ReadOnly,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }

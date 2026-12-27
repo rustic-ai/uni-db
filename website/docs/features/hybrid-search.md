@@ -12,6 +12,8 @@ Uni provides hybrid search that combines vector similarity and full-text search 
 
 ## Example
 
+These examples assume the `Document` label and the two indexes from [Prerequisites](#prerequisites).
+
 === "Cypher"
     ```cypher
     // Hybrid search with auto-embedding
@@ -72,14 +74,16 @@ Uni provides hybrid search that combines vector similarity and full-text search 
 
 ## Procedure Signature
 
-<!-- doctest: skip -->
+<!-- doc-check: skip reason="signature notation, not a query" -->
 ```cypher
 CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, options])
-YIELD vid, score, node [, vector_score] [, fts_score] [, sparse_score] [, distance]
+YIELD vid, score, node [, rerank_score] [, vector_score] [, fts_score] [, sparse_score] [, distance]
 ```
 
 Arguments are positional. `k` is the fifth, so `query_vector` cannot be dropped to reach it —
-pass `null` to auto-embed `query_text` instead.
+pass `null` to auto-embed `query_text` instead. A positional argument of the wrong type (a
+string `k`, a negative `k`, a non-string `query_text`) is refused with
+`UniError::InvalidArgument` (Python `UniInvalidArgumentError`) naming the argument.
 
 **Parameters:**
 
@@ -87,7 +91,7 @@ pass `null` to auto-embed `query_text` instead.
 |-----------|------|----------|-------------|
 | `label` | String | Yes | Node label to search |
 | `properties` | Map | Yes | `{vector: 'prop', fts: 'prop', sparse: 'prop'}` — a bare string means same prop for vector + fts, sparse off |
-| `query_text` | String | Yes | Text for FTS and auto-embedding |
+| `query_text` | String or null | Yes | Text for the fts arm, for auto-embedding a null `query_vector`, and for a cross-encoder reranker without `reranker_query`. Pass `null` when none of these reads it: a text nothing reads is refused, and so is a null (or empty) text one of them needs |
 | `query_vector` | List or null | Yes | Pre-computed dense vector; `null` auto-embeds `query_text` |
 | `k` | Integer | Yes | Number of results. **No default** — omitting it is an error |
 | `filter` | String | No | WHERE clause for pre-filtering |
@@ -95,20 +99,32 @@ pass `null` to auto-embed `query_text` instead.
 
 **Fusion Options:**
 
-| Option | Values | Description |
-|--------|--------|-------------|
-| `method` | `'rrf'` (default), `'weighted'`, `'relative_score'` (alias `'rsf'`), `'dbsf'` | Fusion algorithm; an unrecognised value falls back to RRF |
-| `alpha` | 0.0 - 1.0 | Vector weight for **2-way** weighted fusion (default: 0.5) |
-| `weights` | `[vector, fts, sparse]` | Per-arm weights for **3-way** weighted fusion, `relative_score` and `dbsf` (default: equal thirds) |
-| `rrf_k` | Integer | RRF constant (default: 60) |
-| `over_fetch` | Float | Over-fetch factor (default: 2.0) |
-| `sparse_query` | Map or sparse vector | `{indices, values}` query enabling the sparse arm (see below) |
-| `reranker` | String | `'maxsim'` for in-process late-interaction, or a Xervo alias for a cross-encoder model (see [Reranking](#reranking-cross-encoder-maxsim)) |
-| `reranker_property` | String | Node property: text for a cross-encoder, or the multi-vector property for MaxSim |
-| `reranker_k` | Integer | Candidates for reranking (default: k×3, max: 1000) |
-| `reranker_query` | String | Override query text for a cross-encoder (ignored for MaxSim) |
-| `maxsim_query` | List of vectors | **MaxSim only**: per-token query embeddings, e.g. `[[...], [...]]` (required when `reranker: 'maxsim'`) |
-| `maxsim_metric` | String | **MaxSim only**: `'cosine'` (default), `'dot'`, or `'l2'` |
+`method` selects the fusion, and each other option belongs to particular methods
+or arms. An option the call does not read is refused (`UniError::InvalidArgument`,
+Python `UniInvalidArgumentError`) with a message naming it; nothing is silently
+dropped. The same holds for an unknown `method`, a misspelled key in the
+`properties` map, and a value of the wrong type or range.
+
+| Option | Values | Read when | Description |
+|--------|--------|-----------|-------------|
+| `method` | `'rrf'` (default), `'weighted'`, `'relative_score'` (alias `'rsf'`), `'dbsf'` | always | Fusion algorithm; any other value is refused |
+| `rrf_k` | Integer ≥ 0 | `method: 'rrf'` | RRF constant (default: 60) |
+| `alpha` | 0.0 - 1.0 | `method: 'weighted'`, no sparse arm | Vector weight for **2-way** weighted fusion (default: 0.5) |
+| `weights` | `[vector, fts]` or `[vector, fts, sparse]` | `'weighted'`, `'relative_score'`/`'rsf'`, `'dbsf'` | Per-arm weights, non-negative, not all zero. Three entries when a sparse arm is configured, else two. An entry for an arm the call does not configure must be 0. Two-way `'weighted'` weights `[w_v, w_f]` mean `alpha = w_v / (w_v + w_f)`. Default: equal weights. Giving both `alpha` and `weights` is refused |
+| `over_fetch` | Float ≥ 1.0 | always | Over-fetch factor per arm (default: 2.0) |
+| `nprobes` / `refine_factor` / `ef_search` (alias `ef`) | Integer ≥ 1 | a vector arm | ANN tuning for the vector arm, as in `uni.vector.query`. `ef` and `ef_search` together are refused |
+| `sparse_query` | Map or sparse vector | a sparse arm (required there) | `{indices, values}` query for the sparse arm (see below) |
+| `reranker` | String | always | `'maxsim'` for in-process late-interaction, or a Xervo alias for a cross-encoder model (see [Reranking](#reranking-cross-encoder-maxsim)) |
+| `reranker_property` | String | `reranker` given | Node property: text for a cross-encoder (default: the fts arm's property), or the multi-vector property for MaxSim (required with `'maxsim'`: the fts property is text, never a usable default) |
+| `reranker_k` | Integer, `k` to `max(k, 1000)` | `reranker` given | Candidates for reranking (default: `min(k×3, max(k, 1000))`); a value outside the range is refused |
+| `reranker_query` | String | a cross-encoder `reranker` | Override query text for a cross-encoder; refused with `'maxsim'`, which scores against `maxsim_query` |
+| `maxsim_query` | List of vectors | `reranker: 'maxsim'` (required there) | Per-token query embeddings, e.g. `[[...], [...]]` |
+| `maxsim_metric` | `'cosine'` (default), `'dot'`, `'l2'` (alias `'euclidean'`) | `reranker: 'maxsim'` | MaxSim similarity metric; any other value is refused |
+
+The `properties` map accepts the keys `vector`, `fts` and `sparse` (at least one).
+A `query_vector` needs a `vector` arm, and its elements must all be numbers.
+Which arms are configured, not which ones return hits, decides between two-way and
+three-way fusion.
 
 ## Fusion Methods
 
@@ -208,11 +224,11 @@ ORDER BY score DESC
 
 - `properties` map keys are `{vector, fts, sparse}`. A bare string in place of the map uses that one property for vector + FTS, with the sparse arm off.
 - `options.sparse_query` is a `{indices, values}` map (equal-length lists) or a native sparse vector.
-- `weights` is `[vector, fts, sparse]` for 3-way weighted fusion; for RRF (default) omit `weights` and use `method: 'rrf'`.
+- `weights` is `[vector, fts, sparse]` for 3-way weighted fusion and requires a `method` that reads it; under RRF (the default) `weights` is refused.
 - The `sparse_score` YIELD column exposes the per-arm sparse dot-product score (higher = more similar).
 
-!!! warning "Sparse arm needs both pieces"
-    `sparse: 'emb'` in the `properties` map **and** `options.sparse_query` must both be present. Either alone silently disables the sparse arm. ANN-tuning knobs (`nprobes`/`refine_factor`/`ef_search`) are **not** plumbed through `uni.search`.
+!!! note "Sparse arm needs both pieces"
+    `sparse: 'emb'` in the `properties` map **and** `options.sparse_query` must both be present; either alone is refused. ANN-tuning knobs (`nprobes`/`refine_factor`/`ef_search`) reach the vector arm.
 
 For the headline end-to-end pattern — one BGE-M3 pass filling a dense, sparse, and multi-vector column, then a 3-way search with MaxSim re-rank — see the [BGE-M3 Hybrid Retrieval guide](../guides/bge-m3-hybrid-retrieval.md) and the [Sparse Vector Search guide](../guides/sparse-vectors.md).
 
@@ -235,10 +251,10 @@ WHERE similar_to([d.embedding, d.content], 'deep learning',
 RETURN d.title
 ```
 
-`similar_to` uses the same fusion algorithms (RRF, weighted) as `uni.search`, but operates on one node at a time. Vector scoring is metric-aware — it automatically uses the index's configured distance metric (Cosine, L2, or Dot Product).
+`similar_to` fuses the per-source scores of one node at a time, with an equal-weight mean (default) or explicit weights; rank fusion (RRF) needs ranked lists and belongs to `uni.search`. Vector scoring is metric-aware — it automatically uses the index's configured distance metric (Cosine, L2, or Dot Product).
 
-!!! note "RRF in point-computation context"
-    Because `similar_to()` scores one node at a time (no ranked list), RRF fusion degenerates to equal-weight averaging. A `RrfPointContext` warning is emitted in this case. Use `method: 'weighted'` for explicit control over source weights.
+!!! note "No rank fusion in point computation"
+    Because `similar_to()` scores one node at a time (no ranked list), the default fusion is `method: 'mean'` (equal weights). `method: 'rrf'` with more than one source is refused, as are `weights` without `method: 'weighted'`. See the [Vector Search guide](../guides/vector-search.md#options) for the option table.
 
 ### Correct vs Incorrect Hybrid
 
@@ -264,12 +280,12 @@ See the [Vector Search guide](../guides/vector-search.md#similar_to-expression-f
 
 ## Reranking (Cross-Encoder & MaxSim)
 
-All three search procedures (`uni.search`, `uni.vector.query`, `uni.fts.query`) support an optional reranking stage that re-scores a small over-fetched candidate set for higher-precision final ranking. Two modes are available:
+Every search procedure (`uni.search`, `uni.vector.query` on dense and multi-vector properties, `uni.fts.query`, `uni.sparse.query`) supports an optional reranking stage that re-scores a small over-fetched candidate set for higher-precision final ranking. Two modes are available:
 
 - **Cross-encoder** — a neural model that jointly attends to a (query, document) text pair.
 - **MaxSim** — in-process, model-free late-interaction (ColBERT) scoring over a stored multi-vector property.
 
-Both share the same over-fetch path: retrieval fetches `reranker_k` candidates (default `k×3`, capped at 1000), the reranker re-scores them, and the top `k` are returned. When reranking is active, `score` reflects the reranker score; original retrieval scores remain available via `vector_score` and `fts_score`, and `rerank_score` is `null` when no reranker is configured.
+Both share the same over-fetch path: retrieval fetches `reranker_k` candidates (default `k×3`, at most `max(k, 1000)`), the reranker re-scores them, and the top `k` are returned. When reranking is active, `score` reflects the reranker score; original retrieval scores remain available via `vector_score` and `fts_score`, and `rerank_score` is `null` when no reranker is configured.
 
 ### Cross-Encoder
 
@@ -327,7 +343,7 @@ CALL uni.vector.query(
     {
         reranker: 'maxsim',
         reranker_property: 'tokens',               // the LIST<VECTOR> property to score
-        maxsim_query: [[0.1, 0.2], [0.3, 0.4]],    // per-token query embeddings
+        maxsim_query: $query_tokens,               // per-token query vectors, each as wide as the tokens' VECTOR(dim)
         maxsim_metric: 'cosine'                    // optional; default 'cosine'
     }
 )
@@ -364,7 +380,12 @@ Hybrid search requires both:
 1. A **vector index** with embedding configuration (`alias` names a model in the Uni-Xervo catalog)
 2. A **fulltext index** on the text property
 
+Both indexes need the label declared first, and the vector index needs its property declared as `VECTOR(N)`, with `N` equal to the embedding model's output width (384 here):
+
 ```cypher
+// Declare the label and its properties
+CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
+
 // Vector index with auto-embed
 CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
 OPTIONS {

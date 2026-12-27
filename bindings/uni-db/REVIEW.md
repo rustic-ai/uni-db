@@ -199,8 +199,8 @@ session.query(Person).filter(Person.email.is_not_null())
 
 **Build System**
 - Maturin 1.0-2.0 for Python wheel compilation
-- PyO3 v0.24 with `abi3-py310` for backward compatibility
-- Targets Python 3.10+
+- PyO3 v0.24 with `abi3-py312` for backward compatibility
+- Targets Python 3.12+
 
 #### Issues to Fix ⚠️
 
@@ -302,7 +302,7 @@ for props in l0_guard.vertex_properties.values() { ... }
 - No detailed parameter descriptions
 
 **Migration Guides**
-- No Neo4j → Uni migration guide
+- No server-graph-DB → Uni migration guide
 - No ArangoDB → Uni migration guide
 - No general graph DB migration patterns
 
@@ -755,16 +755,16 @@ From `CLAUDE.md`:
 
 ## Comparison to Other Graph DBs
 
-| Feature | Uni-Python | Neo4j Python | ArangoDB Python |
+| Feature | Uni-Python | Server graph DB Python | ArangoDB Python |
 |---------|------------|--------------|-----------------|
 | **Type Safety** | ✅ Excellent (Pydantic v2) | ⚠️ Partial (neomodel) | ⚠️ Partial |
 | **OGM Layer** | ✅ Modern Pydantic | ✅ neomodel | ✅ python-arango |
-| **Async Support** | ❌ No | ✅ Yes (neo4j-driver) | ✅ Yes |
+| **Async Support** | ❌ No | ✅ Yes (official driver) | ✅ Yes |
 | **Vector Search** | ✅ Built-in | ⚠️ Plugin required | ✅ Built-in |
 | **Embedded Mode** | ✅ Yes | ❌ No (server only) | ❌ No (server only) |
 | **Query Language** | OpenCypher | Cypher | AQL |
 | **License** | Apache 2.0 | GPL (Community) | Apache 2.0 |
-| **Python Version** | 3.10+ | 3.7+ | 3.8+ |
+| **Python Version** | 3.12+ | 3.7+ | 3.8+ |
 | **Build System** | Maturin (Rust) | Pure Python | Pure Python |
 | **Transactions** | ✅ Yes | ✅ Yes | ✅ Yes |
 | **Schema Management** | ✅ Builder API | ✅ Declarative | ✅ Declarative |
@@ -778,7 +778,7 @@ From `CLAUDE.md`:
 3. **Vector Search** - Built-in, no plugins needed
 4. **Object Store Backend** - S3/GCS native support
 5. **Rust Performance** - Native Rust core for speed
-6. **Apache License** - More permissive than Neo4j GPL
+6. **Apache License** - Permissive license
 
 ---
 
@@ -833,7 +833,7 @@ From `CLAUDE.md`:
    - Impact: Memory efficiency
 
 4. **Write migration guides**
-   - Neo4j → Uni
+   - Server graph DB → Uni
    - ArangoDB → Uni
    - Estimated: 1 week
    - Impact: User adoption

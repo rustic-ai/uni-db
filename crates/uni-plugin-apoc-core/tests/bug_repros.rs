@@ -2,7 +2,7 @@
 //! `uni-plugin-apoc-core`. Each test drives the REAL public surface: the
 //! procedure is installed into a `PluginRegistry` exactly as the host does,
 //! looked up by qname, and invoked with the same `ColumnarValue` scalars the
-//! executor's `value_to_columnar` would hand it.
+//! executor would hand it.
 //!
 //! These are additive test-only files; no production source is modified.
 
@@ -226,9 +226,8 @@ async fn invoke_err(local: &str, args: Vec<ColumnarValue>) -> String {
 /// P1 — `apoc.convert.toString` on a list must render `[1, 2, 3]`, not NULL.
 ///
 /// The argument is declared `ArgType::CypherValue`, so a list reaches the
-/// procedure as an opaque `LargeBinary` envelope. Both live encoders are
-/// exercised: the tagged `cypher_value_codec` (scalar-function adapter) and
-/// `serde_json` (the procedure CALL dispatcher's `value_to_columnar`).
+/// procedure as an opaque `LargeBinary` envelope in the `cypher_value_codec`,
+/// from a function and from a `CALL` alike.
 #[tokio::test]
 async fn p1_convert_tostring_renders_list_and_map() {
     let list = Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
@@ -244,22 +243,19 @@ async fn p1_convert_tostring_renders_list_and_map() {
     assert_eq!(
         got.as_deref(),
         Some("[1, 2, 3]"),
-        "codec-encoded list must render like Neo4j, not NULL"
+        "codec-encoded list must render like APOC, not NULL"
     );
 
+    // JSON is not the encoding of a value: it is refused, not read as null.
     let json_bytes = serde_json::to_vec(&list).expect("json encode");
-    let got = invoke_opt_string(
+    let refusal = invoke_err(
         "convert.toString",
         vec![ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(
             json_bytes,
         )))],
     )
     .await;
-    assert_eq!(
-        got.as_deref(),
-        Some("[1, 2, 3]"),
-        "json-encoded list must render like Neo4j, not NULL"
-    );
+    assert!(refusal.contains("CypherValue"), "{refusal}");
 
     // A map renders `{k: v}`.
     let mut m = std::collections::HashMap::new();
@@ -328,7 +324,7 @@ async fn p2_create_uuids_over_cap_errors() {
     assert_eq!(batch.num_rows(), 3, "in-budget request must yield 3 rows");
 }
 
-/// P4 — `apoc.text.indexOf` must return a CHARACTER index, matching Neo4j
+/// P4 — `apoc.text.indexOf` must return a CHARACTER index, matching APOC
 /// and this module's own `text.length`.
 #[tokio::test]
 async fn p4_text_indexof_is_a_character_index() {
@@ -343,7 +339,7 @@ async fn p4_text_indexof_is_a_character_index() {
     assert_eq!(
         got,
         Some(4),
-        "indexOf('cafés','s') is 4 in Neo4j (chars), not 5 (bytes)"
+        "indexOf('cafés','s') is 4 in APOC (chars), not 5 (bytes)"
     );
 
     // The unit now agrees with `text.length`, which counts chars.

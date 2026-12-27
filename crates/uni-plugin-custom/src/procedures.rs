@@ -21,6 +21,7 @@ use uni_plugin::{
 };
 
 use super::{CustomError, DeclaredPlugin, DeclaredPluginStore, DeclaredScalarFn, Persistence};
+use crate::declarations::Declarations;
 use crate::decode::{declared_plugin_id, local_part, map_plugin_error, type_str_to_arrow};
 
 // -------------------------------------------------------------
@@ -38,10 +39,10 @@ pub fn list_declared_signature() -> ProcedureSignature {
             Field::new("declared_by", DataType::Utf8, false),
             Field::new("active", DataType::Boolean, false),
         ],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: "List every declared plugin (apoc.custom analogue) with its kind, declarer, and active state.".to_owned(),
     }
 }
@@ -63,24 +64,21 @@ pub fn drop_declared_signature() -> ProcedureSignature {
 fn named_arg(name: &str, ty: DataType, doc: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: uni_plugin::traits::procedure::ArgNames::Nothing,
         ty: ArgType::Primitive(ty),
         default: None,
         doc: doc.to_owned(),
     }
 }
 
-/// Variant of [`named_arg`] that records a default value for the
-/// arg.
+/// Variant of [`named_arg`] for an argument a call may leave out.
 ///
-/// Note: today's procedure dispatch in
-/// `crates/uni-query/src/query/df_graph/procedure_call.rs` does not
-/// auto-fill defaults from the signature; the declare* procedures
-/// instead read the default through [`extract_string_or`]. The
-/// `default` field stays informative for tooling and the eventual
-/// dispatch-side default expansion.
+/// The host passes the default then. The declare* procedures also read it
+/// through [`extract_string_or`], for a `NULL` argument.
 fn named_arg_default(name: &str, ty: DataType, doc: &str, default: &str) -> NamedArgType {
     NamedArgType {
         name: smol_str::SmolStr::new(name),
+        names: uni_plugin::traits::procedure::ArgNames::Nothing,
         ty: ArgType::Primitive(ty),
         default: Some(ScalarValue::Utf8(Some(default.to_owned()))),
         doc: doc.to_owned(),
@@ -106,10 +104,10 @@ fn write_signature(args: Vec<NamedArgType>, yield_col: &str, docs: &str) -> Proc
     ProcedureSignature {
         args,
         yields: vec![Field::new(yield_col, DataType::Boolean, false)],
+        reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Write,
         side_effects: SideEffects::ReadOnly,
-        retry_contract: None,
-        batch_input: None,
+        null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
         docs: docs.to_owned(),
     }
 }
@@ -145,16 +143,31 @@ pub fn declare_procedure_signature() -> ProcedureSignature {
         vec![
             named_arg("qname", DataType::Utf8, "Qualified name to register."),
             named_arg("body", DataType::Utf8, "Cypher query body."),
-            named_arg("mode", DataType::Utf8, "'READ' or 'WRITE'."),
+            named_arg(
+                "mode",
+                DataType::Utf8,
+                "'READ', 'WRITE', 'SCHEMA' or 'DBMS'; all but 'READ' need the matching capability.",
+            ),
             named_arg(
                 "yield_json",
                 DataType::Utf8,
-                "JSON array describing yielded columns.",
+                "JSON array of yielded columns. Recorded only: every declared procedure yields one \
+                 string column, `row_json`.",
             ),
             deps_arg(),
+            named_arg_default(
+                "arg_names_json",
+                DataType::Utf8,
+                "JSON array of argument names, in positional order; the body reads each as a \
+                 parameter.",
+                "[]",
+            ),
         ],
         "registered",
-        "Declare a new procedure. The body is a full Cypher query; arguments are bound by name.",
+        "Declare a new procedure. The body is a full Cypher query that reads the arguments as \
+         parameters. The procedure yields each row of the body as JSON in one string column, \
+         `row_json`. A call with another number of arguments than `arg_names_json` names is \
+         refused.",
     )
 }
 
@@ -279,13 +292,35 @@ impl ProcedurePlugin for ListDeclaredProcedure {
     }
 }
 
+/// The registry a procedure of this module is registered in.
+///
+/// Weak, because the registry owns the procedure: an `Arc` back to it made a
+/// cycle, and every database opened and shut down left its whole plugin
+/// registry in memory (#371).
+#[derive(Debug, Clone)]
+pub(crate) struct HomeRegistry(std::sync::Weak<PluginRegistry>);
+
+impl HomeRegistry {
+    pub(crate) fn new(registry: &Arc<PluginRegistry>) -> Self {
+        Self(Arc::downgrade(registry))
+    }
+
+    /// For a procedure that only records declarations and never installs one.
+    fn none() -> Self {
+        Self(std::sync::Weak::new())
+    }
+
+    /// The registry, unless its database is gone.
+    pub(crate) fn get(&self) -> Result<Arc<PluginRegistry>, FnError> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| FnError::new(0xB0A, "the plugin registry was dropped with its database"))
+    }
+}
+
 /// Implementation of `uni.plugin.dropDeclared`.
 #[derive(Debug)]
-pub struct DropDeclaredProcedure {
-    store: Arc<DeclaredPluginStore>,
-    persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
-}
+pub struct DropDeclaredProcedure(pub(crate) Declarations);
 
 impl DropDeclaredProcedure {
     /// Construct.
@@ -295,11 +330,11 @@ impl DropDeclaredProcedure {
         persistence: Arc<dyn Persistence>,
         registry: Arc<PluginRegistry>,
     ) -> Self {
-        Self {
+        Self(Declarations::new(
             store,
             persistence,
-            registry,
-        }
+            HomeRegistry::new(&registry),
+        ))
     }
 }
 
@@ -311,32 +346,11 @@ impl ProcedurePlugin for DropDeclaredProcedure {
 
     fn invoke(
         &self,
-        _ctx: ProcedureContext<'_>,
+        ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
         let qname = extract_string(args, 0, "qname")?;
-        let existed = self
-            .store
-            .drop_declared(&qname)
-            .map_err(|e| FnError::new(0xB01, format!("dropDeclared: {e}")))?;
-        if existed {
-            // Remove ONLY this declared surface from the registry, not the
-            // whole namespace plugin id — sibling declarations (e.g.
-            // `mycorp.f2` when dropping `mycorp.f1`) share that id and must
-            // survive. `remove_named_unique` is idempotent and scoped to the
-            // qname. Also clear uni-cypher's plugin-aggregate hint (idempotent
-            // for functions) so a dropped aggregate stops routing through
-            // aggregate translation.
-            let pid = PluginId::new(declared_plugin_id(&qname));
-            if let Ok(qn) = QName::parse(&qname) {
-                self.registry.remove_named_unique(&pid, &qn);
-            }
-            uni_cypher::unregister_plugin_aggregate(&qname);
-            self.persistence
-                .delete(&qname)
-                .map_err(|e| FnError::new(0xB01, format!("dropDeclared persist: {e}")))?;
-        }
-        single_bool("removed", existed)
+        single_bool("removed", self.0.drop_declared(&qname, &ctx)?)
     }
 }
 
@@ -346,11 +360,7 @@ impl ProcedurePlugin for DropDeclaredProcedure {
 
 /// Implementation of `uni.plugin.declareFunction`.
 #[derive(Debug)]
-pub struct DeclareFunctionProcedure {
-    store: Arc<DeclaredPluginStore>,
-    persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
-}
+pub struct DeclareFunctionProcedure(pub(crate) Declarations);
 
 impl DeclareFunctionProcedure {
     /// Construct.
@@ -360,11 +370,11 @@ impl DeclareFunctionProcedure {
         persistence: Arc<dyn Persistence>,
         registry: Arc<PluginRegistry>,
     ) -> Self {
-        Self {
+        Self(Declarations::new(
             store,
             persistence,
-            registry,
-        }
+            HomeRegistry::new(&registry),
+        ))
     }
 }
 
@@ -393,7 +403,7 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
         let declared_by = principal_id(&ctx);
 
         let record = DeclaredPlugin {
-            qname: qname.clone(),
+            qname,
             kind: "function".to_owned(),
             body,
             signature_json: serde_json::to_string(&serde_json::json!({
@@ -406,49 +416,35 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
             active: true,
         };
 
-        // A genuine re-declaration is one where THIS store already owned the
-        // qname (checked before we overwrite the store entry below). Only then
-        // do we drop the prior registry entry before re-installing, so
-        // re-registration is not misread as shadowing a native fn. A FIRST
-        // declaration that collides with a native fn sharing the namespace must
-        // NOT remove it — it correctly surfaces as NativeShadow below.
-        let is_redeclare = self.store.get(&qname).is_some();
-
-        self.store
-            .declare(record.clone())
-            .map_err(custom_to_fn_err)?;
-
-        if is_redeclare {
-            let pid = uni_plugin::PluginId::new(declared_plugin_id(&qname));
-            if let Ok(qn) = QName::parse(&qname) {
-                self.registry.remove_named_unique(&pid, &qn);
-            }
-        }
-
-        match install_function_into_registry(&self.registry, &record) {
-            Ok(()) => {}
-            Err(CustomError::NativeShadow(_)) => {
-                let mut record = record.clone();
-                record.active = false;
-                self.store.replace(record.clone());
-                self.persistence
-                    .save(&record)
-                    .map_err(|e| FnError::new(0xB20, format!("declareFunction persist: {e}")))?;
-                return single_bool("registered", false);
-            }
-            Err(e) => {
-                // Roll back the store entry on registration failure.
-                let _ = self.store.drop_declared(&qname);
-                return Err(custom_to_fn_err(e));
-            }
-        }
-
-        self.persistence
-            .save(&record)
-            .map_err(|e| FnError::new(0xB20, format!("declareFunction persist: {e}")))?;
-
-        single_bool("registered", true)
+        single_bool("registered", self.0.declare(record, &ctx)?)
     }
+}
+
+/// Removes what the declaration `qname` installed from `registry`, whatever
+/// its kind: a function, an aggregate, a procedure or a trigger.
+///
+/// Only that declaration, not the whole plugin id: its siblings
+/// (`mycorp.f2` when dropping `mycorp.f1`) share the id and stay. A dropped
+/// aggregate stops routing through aggregate translation with it: the planner
+/// resolves aggregate-ness in the registry. Procedures and triggers were left
+/// registered, so a dropped one kept running until the database was reopened.
+pub(crate) fn unregister_declared(registry: &PluginRegistry, qname: &str) {
+    let plugin = PluginId::new(declared_plugin_id(qname));
+    if let Ok(q) = QName::parse(qname) {
+        registry.remove_named_unique(&plugin, &q);
+    }
+    // Under the name `install_synthesized_procedure` gives it.
+    registry.remove_procedure(
+        &plugin,
+        &QName::new(
+            declared_plugin_id(qname),
+            local_part(qname).to_ascii_lowercase(),
+        ),
+    );
+    // A declared trigger's name is the first line of its docs.
+    registry.remove_triggers(&plugin, |t| {
+        t.subscription().docs.lines().next() == Some(qname)
+    });
 }
 
 /// Compile a declared-function record into a [`DeclaredScalarFn`]
@@ -494,12 +490,9 @@ pub fn install_function_into_registry(
     let return_dt = type_str_to_arrow(return_type_str).ok_or_else(|| {
         CustomError::BodyParse(format!("unknown return type `{return_type_str}`"))
     })?;
-    let arg_pairs: Vec<(String, DataType)> = arg_names
-        .iter()
-        .map(|n| (n.clone(), DataType::Utf8))
-        .collect();
-    let signature = DeclaredScalarFn::build_signature(return_dt, &arg_pairs);
-    let scalar_fn = DeclaredScalarFn::new(parsed_body, arg_names, signature.clone());
+    let signature = DeclaredScalarFn::untyped_signature(return_dt, arg_names.len());
+    let scalar_fn =
+        DeclaredScalarFn::new(parsed_body, arg_names, signature.clone()).named(&record.qname);
 
     // Cypher canonicalizes function names to lowercase at
     // lookup time; mirror that here so user-declared camelCase
@@ -537,9 +530,12 @@ pub(super) fn install_synthesized_procedure(
     record: &DeclaredPlugin,
     synthesizer: &dyn crate::ProcedureBodySynthesizer,
 ) -> Result<(), CustomError> {
+    // A declaration the synthesizer cannot read (a mode this build does not
+    // know) is a body failure: a restart's replay leaves it inactive instead of
+    // failing the open.
     let plugin = synthesizer
         .synthesize(record)
-        .map_err(CustomError::Registration)?;
+        .map_err(CustomError::BodyParse)?;
     let qname = QName::new(
         declared_plugin_id(&record.qname),
         local_part(&record.qname).to_ascii_lowercase(),
@@ -548,22 +544,9 @@ pub(super) fn install_synthesized_procedure(
     let caps = {
         let mut s = uni_plugin::CapabilitySet::new();
         s.insert(uni_plugin::Capability::Procedure);
-        // Inherit declared write/schema/dbms variant from the
-        // signature so the registrar's capability gate accepts
-        // the registration.
-        match signature.mode {
-            uni_plugin::traits::procedure::ProcedureMode::Write => {
-                s.insert(uni_plugin::Capability::ProcedureWrites);
-            }
-            uni_plugin::traits::procedure::ProcedureMode::Schema => {
-                s.insert(uni_plugin::Capability::ProcedureSchema);
-            }
-            uni_plugin::traits::procedure::ProcedureMode::Dbms => {
-                s.insert(uni_plugin::Capability::ProcedureDbms);
-            }
-            // `Read` and any future modes require no extra
-            // capability beyond the base `Procedure`.
-            _ => {}
+        // The registrar's gate asks for the capability of the mode.
+        if let Some(needed) = signature.mode.required_capability() {
+            s.insert(needed);
         }
         s
     };
@@ -591,9 +574,12 @@ pub(super) fn install_synthesized_trigger(
     record: &DeclaredPlugin,
     synthesizer: &dyn crate::TriggerBodySynthesizer,
 ) -> Result<(), CustomError> {
+    // A declaration the synthesizer cannot read (its event filter does not
+    // parse) is a body failure, which a restart's replay downgrades to
+    // inactive instead of failing the open.
     let plugin = synthesizer
         .synthesize(record)
-        .map_err(CustomError::Registration)?;
+        .map_err(CustomError::BodyParse)?;
     let mut caps = uni_plugin::CapabilitySet::new();
     caps.insert(uni_plugin::Capability::Trigger);
     let plugin_id = uni_plugin::PluginId::new(declared_plugin_id(&record.qname));
@@ -678,11 +664,7 @@ impl Plugin for SyntheticScalarPlugin {
 /// `crate::query::df_udaf_plugin::PluginAggregateUdaf` in
 /// `uni-query`.
 #[derive(Debug)]
-pub struct DeclareAggregateProcedure {
-    store: Arc<DeclaredPluginStore>,
-    persistence: Arc<dyn Persistence>,
-    registry: Arc<PluginRegistry>,
-}
+pub struct DeclareAggregateProcedure(pub(crate) Declarations);
 
 impl DeclareAggregateProcedure {
     /// Construct.
@@ -692,11 +674,11 @@ impl DeclareAggregateProcedure {
         persistence: Arc<dyn Persistence>,
         registry: Arc<PluginRegistry>,
     ) -> Self {
-        Self {
+        Self(Declarations::new(
             store,
             persistence,
-            registry,
-        }
+            HomeRegistry::new(&registry),
+        ))
     }
 }
 
@@ -727,7 +709,7 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
         let declared_by = principal_id(&ctx);
 
         let record = DeclaredPlugin {
-            qname: qname.clone(),
+            qname,
             kind: "aggregate".to_owned(),
             // `body` is informational — the three Cypher source
             // strings travel through `signature_json` (single JSON
@@ -746,32 +728,7 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
             active: true,
         };
 
-        self.store
-            .declare(record.clone())
-            .map_err(custom_to_fn_err)?;
-
-        match crate::aggregate::install_aggregate_into_registry(&self.registry, &record) {
-            Ok(()) => {}
-            Err(CustomError::NativeShadow(_)) => {
-                let mut record = record.clone();
-                record.active = false;
-                self.store.replace(record.clone());
-                self.persistence
-                    .save(&record)
-                    .map_err(|e| FnError::new(0xB21, format!("declareAggregate persist: {e}")))?;
-                return single_bool("registered", false);
-            }
-            Err(e) => {
-                let _ = self.store.drop_declared(&qname);
-                return Err(custom_to_fn_err(e));
-            }
-        }
-
-        self.persistence
-            .save(&record)
-            .map_err(|e| FnError::new(0xB21, format!("declareAggregate persist: {e}")))?;
-
-        single_bool("registered", true)
+        single_bool("registered", self.0.declare(record, &ctx)?)
     }
 }
 
@@ -781,75 +738,22 @@ impl ProcedurePlugin for DeclareAggregateProcedure {
 // write-enabled `ProcedureHost::execute_inner_query`)
 // -------------------------------------------------------------
 
+/// `$deps` is the position of the `deps_json` argument.
 macro_rules! declare_kind_procedure {
-    ($name:ident, $sig_fn:ident, $kind:literal, $field_count:literal) => {
+    ($name:ident, $sig_fn:ident, $kind:literal, $deps:literal) => {
         /// Record-and-persist implementation for a declare* kind.
         ///
-        /// Stores the declaration through [`Persistence`]. When a
-        /// host-supplied procedure-body synthesizer is attached,
-        /// the declaration also installs an executable plugin via
-        /// `crate::procedures::install_synthesized_procedure`
-        /// (M11 A.3).
+        /// Stores the declaration through [`Persistence`]. The one
+        /// [`crate::CustomPlugin`] registers also installs an executable
+        /// plugin, if the host supplied a synthesizer.
         #[derive(Debug)]
-        pub struct $name {
-            store: Arc<DeclaredPluginStore>,
-            persistence: Arc<dyn Persistence>,
-            registry: Arc<uni_plugin::PluginRegistry>,
-            synthesizer: Option<Arc<dyn crate::ProcedureBodySynthesizer>>,
-            /// WS-A trigger synthesizer, used only by the
-            /// `declareTrigger` variant of this macro.
-            trigger_synthesizer: Option<Arc<dyn crate::TriggerBodySynthesizer>>,
-        }
+        pub struct $name(pub(crate) Declarations);
 
         impl $name {
             /// Construct without a synthesizer (record-only).
             #[must_use]
             pub fn new(store: Arc<DeclaredPluginStore>, persistence: Arc<dyn Persistence>) -> Self {
-                Self {
-                    store,
-                    persistence,
-                    registry: Arc::new(uni_plugin::PluginRegistry::new()),
-                    synthesizer: None,
-                    trigger_synthesizer: None,
-                }
-            }
-
-            /// Construct with a host-supplied procedure-body
-            /// synthesizer so declarations install executable
-            /// plugins at declare time (M11 A.3).
-            #[must_use]
-            pub fn new_with_synthesis(
-                store: Arc<DeclaredPluginStore>,
-                persistence: Arc<dyn Persistence>,
-                registry: Arc<uni_plugin::PluginRegistry>,
-                synthesizer: Arc<dyn crate::ProcedureBodySynthesizer>,
-            ) -> Self {
-                Self {
-                    store,
-                    persistence,
-                    registry,
-                    synthesizer: Some(synthesizer),
-                    trigger_synthesizer: None,
-                }
-            }
-
-            /// Construct with a host-supplied trigger-body
-            /// synthesizer so declared triggers install executable
-            /// `TriggerPlugin`s at declare time (WS-A).
-            #[must_use]
-            pub fn new_with_trigger_synthesis(
-                store: Arc<DeclaredPluginStore>,
-                persistence: Arc<dyn Persistence>,
-                registry: Arc<uni_plugin::PluginRegistry>,
-                trigger_synthesizer: Arc<dyn crate::TriggerBodySynthesizer>,
-            ) -> Self {
-                Self {
-                    store,
-                    persistence,
-                    registry,
-                    synthesizer: None,
-                    trigger_synthesizer: Some(trigger_synthesizer),
-                }
+                Self(Declarations::new(store, persistence, HomeRegistry::none()))
             }
         }
 
@@ -871,9 +775,8 @@ macro_rules! declare_kind_procedure {
                 // `arg1`/`arg2` placeholders.
                 let sig_args = $sig_fn().args;
                 let mut sig = serde_json::Map::new();
-                // `$field_count - 1` skips the trailing `deps_json`
-                // arg, which is parsed separately via `parse_deps`.
-                for i in 1..($field_count - 1) {
+                // `deps_json`, and what follows it, is parsed separately.
+                for i in 1..$deps {
                     let key = sig_args
                         .get(i)
                         .map(|a| a.name.to_string())
@@ -881,38 +784,46 @@ macro_rules! declare_kind_procedure {
                     let v = extract_string(args, i, &key)?;
                     sig.insert(key, serde_json::Value::String(v));
                 }
-                // M11 A.1: for procedure-kind declarations, extract
-                // the `mode` arg (position 2 — qname=0, body=1,
-                // mode=2) and (a) gate WRITE-mode declarations on
-                // the principal's `ProcedureWrites` capability,
-                // (b) stash `mode` under a named key so the host's
-                // `SyntheticProcedurePlugin` can read it back
-                // without relying on positional `arg2`.
+                // M11 A.1: a declared procedure runs its body in the
+                // declared `mode` (position 2 — qname=0, body=1), so a
+                // mode that admits writes, DDL or administration needs the
+                // principal to hold the capability naming it. `mode` is
+                // stored normalized, under its name, for the host's
+                // `SyntheticProcedurePlugin` to read back.
                 if $kind == "procedure" {
-                    if let Ok(mode_str) = extract_string(args, 2, "mode") {
-                        let mode_uc = mode_str.to_ascii_uppercase();
-                        if mode_uc == "WRITE" {
-                            let has_writes = ctx
-                                .principal
-                                .map(|p| {
-                                    p.capabilities
-                                        .contains_variant(&uni_plugin::Capability::ProcedureWrites)
-                                })
-                                .unwrap_or(false);
-                            if !has_writes {
-                                return Err(FnError::new(
-                                    0xB09,
-                                    format!(
-                                        "declareProcedure WRITE for `{qname}` denied: \
-                                         principal lacks `Capability::ProcedureWrites`"
-                                    ),
-                                ));
-                            }
+                    let name = extract_string(args, 2, "mode")?.to_ascii_uppercase();
+                    let mode = ProcedureMode::from_name(&name).ok_or_else(|| {
+                        FnError::new(
+                            FnError::CODE_TYPE_COERCION,
+                            format!(
+                                "declareProcedure `{qname}`: unknown mode `{name}`; \
+                                 expected READ, WRITE, SCHEMA or DBMS"
+                            ),
+                        )
+                    })?;
+                    if let Some(needed) = mode.required_capability() {
+                        let held = ctx
+                            .principal
+                            .is_some_and(|p| p.capabilities.contains_variant(&needed));
+                        if !held {
+                            return Err(FnError::new(
+                                0xB09,
+                                format!(
+                                    "declareProcedure {name} for `{qname}` denied: \
+                                     principal lacks `Capability::{}`",
+                                    needed.grant_name()
+                                ),
+                            ));
                         }
-                        sig.insert("mode".to_owned(), serde_json::Value::String(mode_uc));
                     }
+                    let name = name.trim().to_owned();
+                    sig.insert("mode".to_owned(), serde_json::Value::String(name));
                 }
-                let dependencies = parse_deps(args, $field_count - 1)?;
+                if $kind == "procedure" {
+                    let names = parse_arg_names(args, $deps + 1, &qname)?;
+                    sig.insert("arg_names".to_owned(), serde_json::json!(names));
+                }
+                let dependencies = parse_deps(args, $deps)?;
                 let declared_by = principal_id(&ctx);
                 // `body` mirrors the declared signature's `body`
                 // argument by NAME, not by a hardcoded position.
@@ -927,7 +838,7 @@ macro_rules! declare_kind_procedure {
                     .unwrap_or("")
                     .to_owned();
                 let record = DeclaredPlugin {
-                    qname: qname.clone(),
+                    qname,
                     kind: $kind.to_owned(),
                     body,
                     signature_json: serde_json::to_string(&sig).unwrap_or_default(),
@@ -935,115 +846,15 @@ macro_rules! declare_kind_procedure {
                     declared_by,
                     active: true,
                 };
-                self.store
-                    .declare(record.clone())
-                    .map_err(custom_to_fn_err)?;
+                // Judged before anything is recorded.
                 if $kind == "trigger" {
-                    // WS-A: route trigger kinds through the trigger
-                    // synthesizer so they land in `reg.triggers()`
-                    // (fired by the commit-path router) rather than
-                    // as a callable procedure. The synthesizer is
-                    // run BEFORE persisting so an unsupported filter
-                    // (notably `[SYNC]`) never persists a record that
-                    // would fail on restart replay.
-                    match self.trigger_synthesizer.as_ref() {
-                        Some(synth) => {
-                            match crate::procedures::install_synthesized_trigger(
-                                &self.registry,
-                                &record,
-                                synth.as_ref(),
-                            ) {
-                                Ok(()) => {
-                                    self.persistence.save(&record).map_err(|e| {
-                                        FnError::new(0xB30, format!("declare persist: {e}"))
-                                    })?;
-                                }
-                                // Qname already taken by a native
-                                // trigger: downgrade to inactive.
-                                Err(CustomError::NativeShadow(_)) => {
-                                    let mut shadowed = record.clone();
-                                    shadowed.active = false;
-                                    self.store.replace(shadowed.clone());
-                                    // #233 P3: propagated, matching the
-                                    // `declareFunction` shadow path (0xB20)
-                                    // which already does. The caller asked to
-                                    // declare something; if the durable half
-                                    // failed they should be told, not left
-                                    // believing it survives a restart.
-                                    self.persistence.save(&shadowed).map_err(|e| {
-                                        FnError::new(
-                                            0xB22,
-                                            format!("declare persist (native shadow): {e}"),
-                                        )
-                                    })?;
-                                }
-                                // Unsupported filter (e.g. `[SYNC]`)
-                                // or bad body: roll back the
-                                // in-memory declaration and refuse —
-                                // nothing is persisted.
-                                Err(other) => {
-                                    let _ = self.store.drop_declared(&qname);
-                                    return Err(FnError::new(
-                                        0xB31,
-                                        format!("declare trigger synthesize: {other}"),
-                                    ));
-                                }
-                            }
-                        }
-                        None => {
-                            // Record-only (no trigger synthesizer).
-                            self.persistence.save(&record).map_err(|e| {
-                                FnError::new(0xB30, format!("declare persist: {e}"))
-                            })?;
-                        }
+                    if let Some(synth) = self.0.triggers.as_ref() {
+                        synth.admit(&record, &ctx, &self.0.registry.get()?)?;
                     }
-                } else {
-                    self.persistence
-                        .save(&record)
-                        .map_err(|e| FnError::new(0xB30, format!("declare persist: {e}")))?;
-                    // M11 A.3: if the host attached a synthesizer,
-                    // install the executable plugin at declare time
-                    // so subsequent `CALL <qname>(...)` invocations
-                    // dispatch through it.
-                    if let Some(synth) = self.synthesizer.as_ref() {
-                        if let Err(e) = crate::procedures::install_synthesized_procedure(
-                            &self.registry,
-                            &record,
-                            synth.as_ref(),
-                        ) {
-                            // NativeShadow is expected when the qname
-                            // is already taken; downgrade the record
-                            // to inactive but do not fail the
-                            // declaration.
-                            match e {
-                                CustomError::NativeShadow(_) => {
-                                    let mut shadowed = record.clone();
-                                    shadowed.active = false;
-                                    self.store.replace(shadowed.clone());
-                                    // #233 P3: propagated, matching the
-                                    // `declareFunction` shadow path (0xB20)
-                                    // which already does. The caller asked to
-                                    // declare something; if the durable half
-                                    // failed they should be told, not left
-                                    // believing it survives a restart.
-                                    self.persistence.save(&shadowed).map_err(|e| {
-                                        FnError::new(
-                                            0xB22,
-                                            format!("declare persist (native shadow): {e}"),
-                                        )
-                                    })?;
-                                }
-                                other => {
-                                    return Err(FnError::new(
-                                        0xB31,
-                                        format!("declare synthesize: {other}"),
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                } else if let Some(synth) = self.0.procedures.as_ref() {
+                    synth.admit(&record, &ctx, &self.0.registry.get()?)?;
                 }
-                single_bool("registered", true)
+                single_bool("registered", self.0.declare(record, &ctx)?)
             }
         }
     };
@@ -1053,13 +864,13 @@ declare_kind_procedure!(
     DeclareProcedureProcedure,
     declare_procedure_signature,
     "procedure",
-    5
+    4
 );
 declare_kind_procedure!(
     DeclareTriggerProcedure,
     declare_trigger_signature,
     "trigger",
-    4
+    3
 );
 
 // -------------------------------------------------------------
@@ -1084,10 +895,8 @@ fn columnar_utf8(cv: &ColumnarValue) -> Option<String> {
 }
 
 /// Like [`extract_string`] but returns `default` when the argument
-/// is missing, null, or not a Utf8 string. Used for trailing
-/// optional args (`deps_json`, defaulted-on-declare* signatures)
-/// since the current procedure dispatch path does not auto-fill
-/// defaults from the [`ProcedureSignature`].
+/// is missing, null, or not a Utf8 string. Used for the trailing
+/// optional args (`deps_json`, the defaults of `declareAggregate`).
 fn extract_string_or(args: &[ColumnarValue], i: usize, default: &str) -> String {
     args.get(i)
         .and_then(columnar_utf8)
@@ -1104,6 +913,32 @@ fn parse_deps(args: &[ColumnarValue], i: usize) -> Result<Vec<String>, FnError> 
             format!("declare: deps_json parse: {e}"),
         )
     })
+}
+
+/// The argument names in the JSON array at position `i`, none when it is
+/// left out.
+///
+/// # Errors
+///
+/// For text that is no array of strings, and for a name given twice: the body
+/// could read one of the two arguments only.
+fn parse_arg_names(args: &[ColumnarValue], i: usize, qname: &str) -> Result<Vec<String>, FnError> {
+    let refuse = |what: String| {
+        FnError::new(
+            FnError::CODE_TYPE_COERCION,
+            format!("declareProcedure `{qname}`: arg_names_json {what}"),
+        )
+    };
+    let names: Vec<String> = serde_json::from_str(&extract_string_or(args, i, "[]"))
+        .map_err(|e| refuse(format!("parse: {e}")))?;
+    let repeated = names
+        .iter()
+        .enumerate()
+        .find(|(at, name)| names[..*at].contains(name));
+    if let Some((_, name)) = repeated {
+        return Err(refuse(format!("names `{name}` twice")));
+    }
+    Ok(names)
 }
 
 fn extract_string(args: &[ColumnarValue], i: usize, name: &str) -> Result<String, FnError> {
@@ -1131,10 +966,17 @@ fn extract_string(args: &[ColumnarValue], i: usize, name: &str) -> Result<String
 /// Principal id of the declaring caller, or `"anonymous"` when the
 /// invocation carries no principal. Shared by every `declare*`
 /// procedure to stamp [`DeclaredPlugin::declared_by`].
-fn principal_id(ctx: &ProcedureContext<'_>) -> String {
-    ctx.principal
-        .map(|p| p.id.clone())
-        .unwrap_or_else(|| "anonymous".to_owned())
+pub(crate) fn principal_id(ctx: &ProcedureContext<'_>) -> String {
+    use uni_plugin::traits::connector::Principal;
+    match ctx.principal {
+        // Whoever declared the trigger would otherwise replace, through it,
+        // what a session without a principal declared.
+        Some(p) if p.groups.iter().any(|g| g == Principal::UNATTENDED_GROUP) => {
+            format!("{} (unattended)", p.id)
+        }
+        Some(p) => p.id.clone(),
+        None => Principal::anonymous().id,
+    }
 }
 
 fn single_bool(col: &str, v: bool) -> Result<SendableRecordBatchStream, FnError> {
@@ -1145,7 +987,7 @@ fn single_bool(col: &str, v: bool) -> Result<SendableRecordBatchStream, FnError>
     Ok(batch_into_stream(batch))
 }
 
-fn custom_to_fn_err(e: CustomError) -> FnError {
+pub(crate) fn custom_to_fn_err(e: CustomError) -> FnError {
     let code = match &e {
         CustomError::DependencyCycle(_) => 0xB03,
         CustomError::DependencyMissing { .. } => 0xB04,
@@ -1154,6 +996,7 @@ fn custom_to_fn_err(e: CustomError) -> FnError {
         CustomError::Persistence(_) => 0xB07,
         CustomError::Registration(_) => 0xB08,
         CustomError::CapabilityDenied(_) => 0xB09,
+        CustomError::OtherSpelling { .. } => 0xB0C,
     };
     FnError::new(code, e.to_string())
 }

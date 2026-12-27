@@ -4,7 +4,7 @@
 //! All Pairs Shortest Path Algorithm.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::{Algorithm, bfs_levels, dijkstra_distances};
+use crate::algo::algorithms::{Algorithm, Distances, NegativeCycleError, bfs_levels};
 use rayon::prelude::*;
 use uni_common::core::id::Vid;
 
@@ -21,7 +21,8 @@ pub struct AllPairsShortestPathResult {
 
 impl Algorithm for AllPairsShortestPath {
     type Config = AllPairsShortestPathConfig;
-    type Result = AllPairsShortestPathResult;
+    /// An error when a cycle has negative weight.
+    type Result = Result<AllPairsShortestPathResult, NegativeCycleError>;
 
     fn name() -> &'static str {
         "allPairsShortestPath"
@@ -30,21 +31,23 @@ impl Algorithm for AllPairsShortestPath {
     fn run(graph: &GraphProjection, _config: Self::Config) -> Self::Result {
         let n = graph.vertex_count();
         if n == 0 {
-            return AllPairsShortestPathResult {
+            return Ok(AllPairsShortestPathResult {
                 distances: Vec::new(),
-            };
+            });
         }
 
         // One shortest-path tree per source, in parallel. On a WEIGHTED graph,
         // BFS would return hop counts rather than weighted distances — branch on
         // `has_weights()` and run Dijkstra-per-source there. (review H16a)
         let weighted = graph.has_weights();
+        let search = Distances::new(graph)?;
         let distances = (0..n as u32)
             .into_par_iter()
             .flat_map_iter(|s| {
                 let src_vid = graph.to_vid(s);
                 let row: Vec<(Vid, Vid, f64)> = if weighted {
-                    dijkstra_distances(graph, s)
+                    search
+                        .search_from(s)
                         .into_iter()
                         .enumerate()
                         // Skip the source itself (by slot index, NOT by a
@@ -67,7 +70,7 @@ impl Algorithm for AllPairsShortestPath {
             })
             .collect();
 
-        AllPairsShortestPathResult { distances }
+        Ok(AllPairsShortestPathResult { distances })
     }
 }
 
@@ -93,7 +96,8 @@ mod tests {
         // Flattened CSR weights (out-adjacency order): 0->1=10, 0->2=1, 2->1=1.
         graph.out_weights = Some(vec![10.0, 1.0, 1.0]);
 
-        let result = AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig);
+        let result = AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig)
+            .expect("no negative cycle");
         let dist: HashMap<(u64, u64), f64> = result
             .distances
             .iter()
@@ -120,7 +124,8 @@ mod tests {
         ];
         let graph = build_test_graph(vids, edges);
 
-        let result = AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig);
+        let result = AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig)
+            .expect("no negative cycle");
         let dist: HashMap<(u64, u64), f64> = result
             .distances
             .iter()

@@ -44,6 +44,9 @@ class Uni:
     def background_task_count(self) -> int: ...
     def load_python_plugin(self, module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]: ...
     def load_rhai_plugin(self, script: str, grants: list[str] | None=None) -> dict[str, Any]: ...
+    def plugins(self) -> list[tuple[str, int, str]]: ...   # (plugin_id, generation, state), state lowercase e.g. "active"
+    def remove_plugin(self, plugin_id: str) -> None: ...    # unloads a loaded plugin; AsyncUni: awaitable
+    # Loading an id already installed raises UniPluginError (reason "already_installed").
     # Only in a build with the `wasm-plugins` / `extism-plugins` features (not the default wheel):
     def load_wasm_component(self, wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]: ...
     def load_wasm_extism(self, wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]: ...
@@ -105,6 +108,23 @@ Durations accept seconds or `datetime.timedelta`; optional durations accept
 these fields with durations in seconds. Use `.cloud_config(...)` separately
 for S3/GCS/Azure credentials.
 
+`crdt_decode_mode` is `"strict"` (default) or `"lenient"`. It governs how a
+read decodes a CRDT value already in storage that fails validation: strict
+raises a typed error, lenient logs a warning and returns the stored value
+unchanged. Writes always reject an invalid CRDT payload.
+
+`plugin_limits` is a dict of `call_timeout` (seconds), `fuel_per_call`,
+`max_memory_bytes`, `max_output_bytes`, `max_call_depth` and
+`max_concurrent_calls`: the default and the ceiling of every guest plugin load.
+`plugin_runtime_limits` makes exceptions for `rhai`, `wasm`, `extism` or `python`:
+`{"python": {"fuel_per_call": None}}` lifts a limit Python cannot enforce, which
+otherwise refuses every Python plugin.
+Every plugin load method takes `limits=` with the same keys for one plugin, e.g.
+`db.load_rhai_plugin(script, limits={"fuel_per_call": 200_000_000})`. A call over
+a limit raises `UniPluginLimitError` (`.plugin`, `.limit`). A call over
+`max_concurrent_calls` waits up to `call_timeout` instead; one made inside another
+call of the same plugin raises at once.
+
 Locy `.with_config(...)` accepts a `LocyConfig` or dictionary. Dictionary
 `timeout` uses seconds/timedelta; the object constructor uses `timeout_secs`.
 `semiring` accepts `"add_mult_prob"`, `"max_min_prob"`, `"bdd_exact"`, or
@@ -133,16 +153,23 @@ class UniBuilder:
     def parallelism(self, n: int) -> UniBuilder: ...
     def batch_size(self, size: int) -> UniBuilder: ...
     def wal_enabled(self, enabled: bool) -> UniBuilder: ...
-    def schema_file(self, path: str) -> UniBuilder: ...
+    def schema_file(self, path: str) -> UniBuilder: ...  # declared at build; strict JSON; refused when read-only
     def hybrid(self, local_path: str, remote_url: str) -> UniBuilder: ...
     def cloud_config(self, config: dict[str, Any]) -> UniBuilder: ...
-    def storage_options(self, options: dict[str, str]) -> UniBuilder: ...  # raw object-store options, over cloud_config and the environment
+    def storage_options(self, options: dict[str, str]) -> UniBuilder: ...  # raw object-store options, over cloud_config and the environment; an unknown key is refused (`lance.<key>` passes through)
     def xervo_catalog_from_str(self, json: str) -> UniBuilder: ...
     def xervo_catalog_from_file(self, path: str) -> UniBuilder: ...
     def read_only(self) -> UniBuilder: ...
     def set_aside_stale_wal(self) -> UniBuilder: ...  # hybrid: move an earlier writer's WAL aside instead of raising UniStaleWalError
     def write_lease(self, lease: WriteLease) -> UniBuilder: ...
-    def build(self) -> Uni: ...  # AsyncUniBuilder: async def build() -> AsyncUni
+    def xervo_runtime(self, runtime: ModelRuntime) -> UniBuilder: ...  # share one runtime across databases
+    def skip_invalid_locy_rules(self, skip: bool) -> UniBuilder: ...
+    def strict_schema(self, enabled: bool) -> UniBuilder: ...  # reject undeclared labels / edge types
+    def max_forks(self, cap: int | None) -> UniBuilder: ...
+    def fork_default_ttl(self, ttl: timedelta | None) -> UniBuilder: ...
+    def fork_sweeper_interval(self, interval: timedelta) -> UniBuilder: ...
+    def disable_fork_sweeper(self, disabled: bool) -> UniBuilder: ...
+    def build(self) -> Uni: ...  # AsyncUniBuilder: same methods, async def build() -> AsyncUni
 ```
 
 ---
@@ -228,7 +255,7 @@ class Transaction:
     # Context manager: __enter__ / __exit__ (auto-rollback if not committed)
 ```
 
-> **AsyncTransaction:** `query/execute/locy/apply/commit/rollback/prepare*/cancel/appender` are `async`. Builder factories stay sync.
+> **AsyncTransaction:** `query/execute/locy/apply/commit/rollback/prepare*/cancel/appender` are `async`, and so are the accessors `id/started_at_version/is_dirty/is_completed/cancellation_token` (`await tx.id()`). Builder factories (`query_with/execute_with/locy_with/apply_with/bulk_writer/appender_builder`) and `rules()` stay sync.
 
 **Gotcha:** Always call `tx.commit()` explicitly -- the context manager auto-rollbacks on exception, it does NOT auto-commit.
 
@@ -246,7 +273,7 @@ class Transaction:
 | `.max_memory(bytes)` | self | |
 | `.cancellation_token(token)` | self | |
 | `.fetch_all()` | `QueryResult` | yes |
-| `.fetch_one()` | `dict \| None` | yes |
+| `.fetch_one()` | `Row \| None` | yes |
 | `.cursor()` | `QueryCursor` | yes |
 
 ### TxQueryBuilder (`tx.query_with(cypher)`)
@@ -256,7 +283,7 @@ class Transaction:
 | `.param(name, value)` | self | |
 | `.timeout(seconds)` | self | |
 | `.fetch_all()` | `QueryResult` | yes |
-| `.fetch_one()` | `dict \| None` | yes |
+| `.fetch_one()` | `Row \| None` | yes |
 | `.execute()` | `ExecuteResult` | yes |
 | `.cursor()` | `QueryCursor` | yes |
 
@@ -265,6 +292,8 @@ class Transaction:
 `.param(name, value)`, `.params(dict)`, `.timeout(seconds)` -> self. Terminals:
 - `.run()` -> `ExecuteResult` (mutation counters from the tx's private L0).
 - `.profile()` -> `tuple[ExecuteResult, ProfileOutput]` (counters + per-operator timings/memory). The async variant on `AsyncTxExecuteBuilder.profile()` is awaitable.
+
+`ProfileOutput` has `total_time_ms`, `peak_memory_bytes`, `plan_text`, `logical_planning_ms`, `physical_planning_ms` and `operators`: one dict per physical operator (children first) with `operator`, `actual_rows: int | None`, `time_ms: float | None`, `memory_bytes` and, when reported, `index_hits`. `None` means unmeasured, never zero (an operator that ran and produced nothing reports `0`). `time_ms` is the operator's own compute time, excluding children; it is `None` for a full sort and for hash, cross and nested-loop joins, whose engine metric is known to be wrong.
 
 ### TransactionBuilder (`session.tx_with()`)
 
@@ -277,6 +306,9 @@ Use `session.query_with(cypher).explain()` or
 `session.query_with(cypher).cursor()`; Locy compile-only analysis uses
 `session.locy_with(program).explain()`. These are builder terminals, not
 methods directly on Session. Register Python UDFs with `session.scalar_fn(...)`.
+A session-scoped plugin is visible to everything that session runs (queries,
+its transactions, prepared statements, Locy, rule registration), resolved
+before the instance's plugins; other sessions do not see it.
 
 
 ---
@@ -322,12 +354,14 @@ class LabelBuilder:
     def property_nullable(self, name: str, data_type: str | DataType) -> LabelBuilder: ...
     def vector(self, name: str, dimensions: int) -> LabelBuilder: ...
     def index(self, property: str, index_type: str | dict[str, Any]) -> LabelBuilder: ...
+    def unique(self, properties: str | list[str]) -> LabelBuilder: ...  # UNIQUE constraint; apply() raises UniConstraintError over existing duplicates
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 
 class EdgeTypeBuilder:
     def property(self, name: str, data_type: str | DataType) -> EdgeTypeBuilder: ...
     def property_nullable(self, name: str, data_type: str | DataType) -> EdgeTypeBuilder: ...
+    def unique(self, properties: str | list[str]) -> EdgeTypeBuilder: ...
     def done(self) -> SchemaBuilder: ...
     def apply(self) -> None: ...
 ```
@@ -340,10 +374,10 @@ class EdgeTypeBuilder:
 
 | Method | Returns |
 |---|---|
-| `.defer_vector_indexes(bool)` | self |
-| `.defer_scalar_indexes(bool)` | self |
+| `.defer_vector_indexes(bool)` | self (True: vector indexes rebuilt in background after commit; unset follows `async_indexes`) |
+| `.defer_scalar_indexes(bool)` | self (same, every non-vector index) |
 | `.batch_size(int)` | self |
-| `.async_indexes(bool)` | self |
+| `.async_indexes(bool)` | self (default for unset `defer_*`; default False) |
 | `.validate_constraints(bool)` | self |
 | `.max_buffer_size_bytes(int)` | self |
 | `.on_progress(Callable[[BulkProgress], None])` | self |
@@ -360,6 +394,8 @@ class BulkWriter:
     def abort(self) -> None: ...
     # Context manager: __enter__ / __exit__
 ```
+
+`insert_vertices` applies defaults, the declared form and **auto-embedding** like a Cypher `CREATE`: with an `embedding` index config and no Xervo runtime it raises (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(False)`. A call refused before it takes its rows has no effect; one that fails while storing them ends the load (`UniBulkLoadFailedError` from every later call, `commit()` included), as any failed `append` does. `TxAppenderBuilder` has the same `defer_vector_indexes` / `defer_scalar_indexes`.
 
 ### StreamingAppender (`tx.appender_builder(label).build()`)
 
@@ -411,7 +447,7 @@ Dict-like: `row["col"]`, `row[0]`, `"col" in row`, `row.to_dict()`, `row.get("co
 
 ### QueryCursor
 
-`columns: list[str]`, `fetch_one() -> dict|None`, `fetch_many(n) -> list[dict]`, `fetch_all() -> list[dict]`, `close()`. Iterable + context manager.
+`columns: list[str]`, `fetch_one() -> Row|None`, `fetch_many(n) -> list[Row]`, `fetch_all() -> list[Row]`, `close()`. Iterable (yields `Row`) + context manager; the async cursor returns the same types.
 
 ### ExecuteResult
 
@@ -423,7 +459,7 @@ Dict-like: `row["col"]`, `row[0]`, `"col" in row`, `row.to_dict()`, `row.get("co
 
 ### ApplyResult
 
-`facts_applied: int`, `version_gap: int`.
+`facts_applied: int`, `facts_unmatched: int` (changes that matched nothing in the snapshot), `version_gap: int`, `warnings: list[QueryWarning]`.
 
 ### BulkStats
 
@@ -482,8 +518,8 @@ Opaque wrapper from `LocyResult.derived_fact_set`, passed to `tx.apply()`. Prope
 
 ```python
 class LocyConfig:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         max_iterations: int | None = None,
         timeout_secs: float | None = None,
         allow_partial: bool | None = None,
@@ -498,13 +534,12 @@ class LocyConfig:
         exact_probability: bool | None = None,
         max_bdd_variables: int | None = None,
         top_k_proofs: int | None = None,
-        top_k_proofs_training: int | None = None,
         goal_directed: str | None = None,        # "auto" | "off" | "on" | "shadow"
         semiring: str | dict[str, int] | None = None,  # e.g. {"top_k_proofs": 8}
         neural_predicates_preview: bool | None = None,
         classifier_cache_max: int | None = None,
         returned_rules: str | list[str] | None = None,  # "all" | "none" | rule names
-    ) -> None: ...
+    ) -> LocyConfig: ...
     # All params available as read-only properties
 ```
 
@@ -649,18 +684,25 @@ UniError (base)
   +-- UniParseError
   +-- UniQueryError
   |     +-- UniParameterMissingError      (a $param was not supplied)
+  |     +-- UniEphemeralWriteError        (write to a return-only vNode/vRelationship; .kind, .id)
+  +-- UniTriggerRejectedError             (a before-trigger vetoed the commit; .trigger, .reason)
   +-- UniTypeError
   +-- UniRegexBacktrackLimitError
   +-- UniTransactionError
   |     +-- UniUncommittedWritesError     (operation cannot run with uncommitted writes)
+  |     +-- UniTransactionRollbackOnlyError (a statement failed; only rollback() succeeds)
   +-- UniTransactionConflictError / UniTransactionAlreadyCompletedError / UniTransactionExpiredError
   +-- UniCommitTimeoutError
   +-- UniLockTimeoutError                 (FOR UPDATE row lock wait; retriable)
+  +-- UniStoreRestoredError               (a snapshot restored, or a property renamed/dropped, since it began; retriable)
   +-- UniWriteStalledError                (write throttle hard limit with compaction disabled)
   +-- UniMemoryLimitExceededError
   +-- UniTimeoutError
+  +-- UniGraphComputeIncompleteError      (graph algorithm out of time/iterations/work; .reason, ...)
   +-- UniReadOnlyError
   +-- UniPermissionDeniedError
+  |     +-- UniAuthorizationDeniedError   (an authz policy denied it; .reason)
+  +-- UniAuthenticationError              (credentials refused; .reason)
   +-- UniWriteContextAlreadyActiveError
   +-- UniCancelledError
   +-- UniStorageError
@@ -668,7 +710,10 @@ UniError (base)
   +-- UniInternalError
   +-- UniSnapshotNotFoundError
   +-- UniRestoreBlockedByForksError       (restore_snapshot refused while forks exist)
+  +-- UniRestoreBlockedError              (open transaction, publishing load, failed flush; .reason)
+  +-- UniPropertyChangeBlockedError       (RENAME/DROP PROPERTY refused; .entity .property .change .blockers)
   +-- UniInvalidArgumentError
+  |     +-- UniForkNameInvalidError       (empty / too long / control characters; .reason)
   +-- UniStaleDerivedFactsError
   +-- UniRuleConflictError
   +-- UniHookRejectedError
@@ -677,11 +722,26 @@ UniError (base)
   +-- UniLocyIncompleteError              (timeout or iteration/depth limit; .reason, ...)
   +-- UniBulkCommitIncompleteError        (committed, publish finishing in background; do not retry)
   +-- UniBulkCommitOutcomeUnknownError    (reopen, then check bulk_load_applied(load_id))
+  +-- UniBulkLoadFailedError              (an insert/append failed after taking rows; nothing stored, start a new load; .load_id, .reason)
+  +-- UniBulkLoadBlockedByTriggerError    (a sync before-trigger watches the load; .trigger, .target)
+  +-- UniBulkLoadUnsupportedError         (backend cannot stage; .reason)
   +-- UniForkNotFoundError / UniForkAlreadyExistsError / UniForkInUseError
   +-- UniForkInflightTxError / UniForkHasChildrenError / UniForkSubtreeInUseError
   +-- UniForkTaggedError                  (drop refused while the fork has tags; .name, .tags)
+  +-- UniForkDamagedError                 (files of the fork are not there; .name, .state, .tables, .missing)
   +-- UniForkBudgetExceededError / UniForkLifecycleError (.name, .stage) / UniForkCorruptRegistryError
+  +-- UniForkWritesNotYetSupportedError
+  +-- UniPluginError                      (plugin refused; .plugin, .reason = snake_case tag)
+        +-- UniPluginInitError / UniPluginInUseError / UniPluginDependencyError / UniPluginAbiError
+  +-- UniPluginLimitError                 (a guest call stopped at a limit; .plugin, .limit)
 ```
+
+An error raised behind a boundary raises the class of the error itself, not
+`UniQueryError`: a constraint violation inside a `CALL { }` subquery, a
+procedure, a batch of `uni.periodic.iterate` or a Locy program's Cypher
+command raises `UniConstraintError`, an option a nested procedure refuses
+raises `UniInvalidArgumentError`, and so on. `UniQueryError` is for errors
+with no more specific class.
 
 ---
 
@@ -689,24 +749,37 @@ UniError (base)
 
 ### RAG Pipeline
 
-```python
-from uni_db import Uni, DataType
+`db.xervo()` needs a model catalog configured on the builder; a database opened
+without one raises "Uni-Xervo runtime is not configured". This catalog uses the
+OpenAI provider (reads `OPENAI_API_KEY`); see `references/xervo.md` for local
+providers.
 
-db = Uni.open("./rag_db")
+```python
+import json
+from uni_db import UniBuilder, DataType
+
+catalog = json.dumps([
+    {"alias": "embed/default", "task": "embed",
+     "provider_id": "remote/openai", "model_id": "text-embedding-3-small"},
+    {"alias": "llm/default", "task": "generate",
+     "provider_id": "remote/openai", "model_id": "gpt-4o-mini"},
+])
+db = UniBuilder.open("./rag_db").xervo_catalog_from_str(catalog).build()
 xervo = db.xervo()
 
+# text-embedding-3-small returns 1536-dimensional vectors
 db.schema().label("Document") \
-    .property("text", DataType.STRING()).vector("embedding", 384).apply()
+    .property("text", DataType.STRING()).vector("embedding", 1536).apply()
 
 session = db.session()
 with session.tx() as tx:
     docs = ["Uni is a graph database.", "Locy is a Datalog rule language."]
-    embs = xervo.embed("e5-small", docs)
+    embs = xervo.embed("embed/default", docs)
     for text, emb in zip(docs, embs):
         tx.execute("CREATE (:Document {text: $t, embedding: $e})", {"t": text, "e": emb})
     tx.commit()
 
-qe = xervo.embed("e5-small", ["How does Locy work?"])[0]
+qe = xervo.embed("embed/default", ["How does Locy work?"])[0]
 result = session.query(
     """MATCH (d:Document)
        WITH d, vector_similarity(d.embedding, $qe) AS score
@@ -714,7 +787,7 @@ result = session.query(
     {"qe": qe},
 )
 context = "\n".join(row["d.text"] for row in result)
-print(xervo.generate_text("llama3", f"Context:\n{context}\n\nQ: How does Locy work?").text)
+print(xervo.generate_text("llm/default", f"Context:\n{context}\n\nQ: How does Locy work?").text)
 ```
 
 ### Bulk Ingest + Query

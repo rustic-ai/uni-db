@@ -8,6 +8,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::interrupt::checkpoint;
 use uni_common::core::id::Vid;
 
 pub struct EigenvectorCentrality;
@@ -54,6 +55,7 @@ impl Algorithm for EigenvectorCentrality {
         let mut iterations = 0;
 
         for iter in 0..config.max_iterations {
+            checkpoint();
             iterations = iter + 1;
             next_x.fill(0.0);
 

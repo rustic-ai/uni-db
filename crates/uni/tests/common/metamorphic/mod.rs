@@ -8,11 +8,18 @@
 //!   multiset union of its three predicate partitions (TRUE / FALSE / NULL).
 //! - [`norec`] — No-Optimization Reference Comparison: a predicate yields the
 //!   same answer whether or not the optimizer can push it into the scan.
+//! - [`placement`] — the same comparison over multi-clause queries, where the
+//!   predicate's variable was bound by an earlier clause, plus a brute-force
+//!   evaluator for what both forms get wrong.
 //! - [`binding`] — a query's rows do not depend on its conjunct order or on
 //!   the names of its variables and aliases (the Cypher guard for #300).
+//! - [`value_transport`] — a value comes back from every write and read route
+//!   as the value, and of the type, that went in;
+//!   [`value_transport_boundaries`] does the same at COPY, Locy and plugins,
+//!   and [`large_value_transport`] for lists long enough to be interned.
 //!
-//! All consume the [`seed`] fixture and the `diff` row-bag comparator, and
-//! build queries via `querygen`.
+//! The generated ones consume the [`seed`] fixture and the `diff` row-bag
+//! comparator, and build queries via `querygen`.
 //!
 //! # Case budgets
 //!
@@ -33,12 +40,17 @@
 pub mod binding;
 pub mod dense;
 pub mod dqp;
+pub mod large_value_transport;
 pub mod multi;
 pub mod norec;
+pub mod placement;
 pub mod seed;
 pub mod sparse;
 pub mod structural;
 pub mod tlp;
+pub mod value_conversion;
+pub mod value_transport;
+pub mod value_transport_boundaries;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -71,11 +83,28 @@ where
     S: Strategy,
     F: for<'a> Fn(&'a Uni, &'a S::Value) -> CheckFut<'a>,
 {
+    drive_on(seed::build_seed(), cases, strategy, check);
+}
+
+/// [`drive`] over a fixture of the oracle's own: `build` makes it, once.
+///
+/// # Panics
+///
+/// As [`drive`].
+pub fn drive_on<D, S, F>(
+    build: impl Future<Output = anyhow::Result<D>>,
+    cases: u32,
+    strategy: S,
+    check: F,
+) where
+    S: Strategy,
+    F: for<'a> Fn(&'a D, &'a S::Value) -> CheckFut<'a>,
+{
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let db = rt.block_on(seed::build_seed()).expect("build seed db");
+    let db = rt.block_on(build).expect("build seed db");
     let mut runner = TestRunner::new(Config {
         cases,
         ..Config::default()

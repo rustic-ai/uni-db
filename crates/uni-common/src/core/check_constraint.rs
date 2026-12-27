@@ -28,6 +28,13 @@
 //! was simply never updated. This module takes the union of what actually ran:
 //! bulk's numeric coercion plus the writer's warnings.
 //!
+//! # Values
+//!
+//! Operands compare as they do in a query ([`crate::semantics`]): numbers by
+//! exact value, and NaN neither equal to anything nor before or after it. So
+//! `CHECK (x >= 5)` refuses NaN and `CHECK (x <> 5)` accepts it. Values of two kinds
+//! have no order, and an ordering between them is an error.
+//!
 //! # Shape constraints
 //!
 //! [`evaluate`] is a free, **synchronous** function returning
@@ -51,22 +58,26 @@
 //! and no user could have guessed it from the syntax.
 //!
 //! Anything genuinely more complex — a conjunction, a function call, a
-//! right-hand side naming a second property — is still *allowed* with a
-//! warning rather than rejected, so that an expression this evaluator cannot
-//! parse never silently blocks a legitimate write. That behaviour is
-//! deliberate and documented for users in `website/docs/guides/`. A missing
-//! property also passes; absence is `NOT NULL`'s concern, not `CHECK`'s.
+//! right-hand side naming a second property — is refused when the constraint
+//! is declared ([`supported_property`]), so it is never recorded and then
+//! left unenforced. A catalog written before that check may still hold one:
+//! [`evaluate`] lets such a write through with a warning rather than fail
+//! every write on it. A missing property passes; absence is `NOT NULL`'s
+//! concern, not `CHECK`'s.
 
 use std::cmp::Ordering;
 
 use anyhow::{Result, anyhow};
 
+use crate::semantics::{compare, equals};
 use crate::{Properties, Value};
 
 /// Evaluate a `CHECK` constraint expression against a property bag.
 ///
 /// Returns `Ok(true)` when the constraint holds, is inapplicable (missing
-/// property), or is outside the supported grammar.
+/// property), or is outside the supported grammar. A declaration outside the
+/// grammar is refused ([`supported_property`]), so the last case arises only
+/// for a constraint a catalog recorded before declarations were checked.
 ///
 /// # Errors
 ///
@@ -89,38 +100,94 @@ pub fn evaluate(expression: &str, properties: &Properties) -> Result<bool> {
     };
 
     let prop_val = match properties.get(prop_name) {
-        Some(v) => v,
-        // A missing property passes; that is `NOT NULL`'s job.
-        None => return Ok(true),
+        Some(v) if !v.is_null() => v,
+        // A missing property passes; that is `NOT NULL`'s job. A removed one is
+        // written as an explicit null and is just as absent.
+        _ => return Ok(true),
     };
 
     let target_val = parse_target(val_str);
 
+    // The literal is no null, a list or a map, so equality is never unknown.
+    let equal = || equals(prop_val, &target_val) == Some(true);
     match op {
-        // Route numeric equality through `compare_values` so Int/Float coerce,
-        // matching the ordering operators below. `Value`'s `PartialEq` is
-        // type-strict and has no Int/Float arm, so `Float(5.0) == Int(5)` would
-        // otherwise be false. Non-numeric operands keep strict structural
-        // equality.
-        "=" | "==" => Ok(if prop_val.is_number() && target_val.is_number() {
-            compare_values(prop_val, &target_val)?.is_eq()
-        } else {
-            prop_val == &target_val
-        }),
-        "!=" | "<>" => Ok(if prop_val.is_number() && target_val.is_number() {
-            !compare_values(prop_val, &target_val)?.is_eq()
-        } else {
-            prop_val != &target_val
-        }),
-        ">" => Ok(compare_values(prop_val, &target_val)?.is_gt()),
-        "<" => Ok(compare_values(prop_val, &target_val)?.is_lt()),
-        ">=" => Ok(compare_values(prop_val, &target_val)?.is_ge()),
-        "<=" => Ok(compare_values(prop_val, &target_val)?.is_le()),
+        "=" | "==" => Ok(equal()),
+        "!=" | "<>" => Ok(!equal()),
+        ">" => ordered(prop_val, &target_val, Ordering::is_gt),
+        "<" => ordered(prop_val, &target_val, Ordering::is_lt),
+        ">=" => ordered(prop_val, &target_val, Ordering::is_ge),
+        "<=" => ordered(prop_val, &target_val, Ordering::is_le),
         _ => {
             tracing::warn!("Unsupported operator '{}' in CHECK constraint", op);
             Ok(true)
         }
     }
+}
+
+/// Whether an ordering operator `holds` between `a` and `b`; false for NaN.
+///
+/// # Errors
+///
+/// Returns an error when the two values are not of comparable kinds.
+fn ordered(a: &Value, b: &Value, holds: fn(Ordering) -> bool) -> Result<bool> {
+    compare(a, b)
+        .test(holds)
+        .ok_or_else(|| anyhow!("Cannot compare incompatible types: {:?} vs {:?}", a, b))
+}
+
+/// Checks that `expression` is in the grammar [`evaluate`] enforces and
+/// returns the property it constrains.
+///
+/// A declaration calls this before recording a `CHECK` constraint, so an
+/// expression the evaluator would pass unexamined is refused instead of
+/// recorded and never enforced. The grammar is one comparison: a property
+/// (`prop` or `var.prop`), an operator (`=`, `==`, `!=`, `<>`, `<`, `<=`,
+/// `>`, `>=`), and a literal without spaces (an integer, a float, `true`,
+/// `false`, or a quoted string).
+///
+/// # Errors
+///
+/// A description of what the expression contains that the grammar does not,
+/// and what the grammar accepts.
+pub fn supported_property(expression: &str) -> std::result::Result<String, String> {
+    const GRAMMAR: &str = "a CHECK constraint is one comparison of a property with a literal, \
+        such as `n.age >= 18` or `r.kind = 'friend'` (operators = <> != < <= > >=; \
+        a string literal without spaces)";
+    let Some((prop_part, _op, val_str)) = split_comparison(expression) else {
+        return Err(format!(
+            "'{expression}' is not a single comparison of two operands without spaces; {GRAMMAR}"
+        ));
+    };
+    let prop_name = match prop_part.find('.') {
+        Some(idx) => &prop_part[idx + 1..],
+        None => prop_part,
+    };
+    let is_identifier = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let qualifier_ok = prop_part
+        .find('.')
+        .is_none_or(|idx| is_identifier(&prop_part[..idx]));
+    if !qualifier_ok || !is_identifier(prop_name) {
+        return Err(format!(
+            "the left operand '{prop_part}' of '{expression}' is not a property; {GRAMMAR}"
+        ));
+    }
+    let quoted = val_str.len() >= 2
+        && ((val_str.starts_with('\'') && val_str.ends_with('\''))
+            || (val_str.starts_with('"') && val_str.ends_with('"')));
+    let literal = quoted
+        || val_str.parse::<i64>().is_ok()
+        || val_str.parse::<f64>().is_ok()
+        || val_str.parse::<bool>().is_ok();
+    if !literal {
+        return Err(format!(
+            "the right operand '{val_str}' of '{expression}' is not a literal; {GRAMMAR}"
+        ));
+    }
+    Ok(prop_name.to_string())
 }
 
 /// Comparison operators, longest first so `>=` is not read as `>` and `<>`
@@ -145,8 +212,7 @@ fn split_comparison(expression: &str) -> Option<(&str, &str, &str)> {
 
     // First operator occurrence, longest match at each position. A value
     // cannot precede the operator, so no quote tracking is needed.
-    let bytes = expr.as_bytes();
-    let (idx, op) = (0..bytes.len()).find_map(|i| {
+    let (idx, op) = expr.char_indices().find_map(|(i, _)| {
         OPERATORS
             .iter()
             .find(|o| expr[i..].starts_with(**o))
@@ -195,10 +261,11 @@ fn strip_outer_parens(s: &str) -> &str {
 /// so any wrapper syntax of the form `Name(...)` arrives intact. See the
 /// module docs on the dropped `Number(...)` arm.
 fn parse_target(val_str: &str) -> Value {
-    if (val_str.starts_with('\'') && val_str.ends_with('\''))
-        || (val_str.starts_with('"') && val_str.ends_with('"'))
+    if let Some(text) = ['\'', '"']
+        .iter()
+        .find_map(|&q| val_str.strip_prefix(q)?.strip_suffix(q))
     {
-        return Value::String(val_str[1..val_str.len() - 1].to_string());
+        return Value::String(text.to_string());
     }
     if let Ok(n) = val_str.parse::<i64>() {
         return Value::Int(n);
@@ -210,39 +277,6 @@ fn parse_target(val_str: &str) -> Value {
         return Value::Bool(b);
     }
     Value::String(val_str.to_string())
-}
-
-/// Compare two values for ordering.
-///
-/// Incomparable floats (NaN) compare as [`Ordering::Equal`], matching the
-/// branch-based implementations this replaces.
-///
-/// # Errors
-///
-/// Returns an error when the two values are not of comparable kinds.
-fn compare_values(a: &Value, b: &Value) -> Result<Ordering> {
-    match (a, b) {
-        (Value::Int(n1), Value::Int(n2)) => Ok(n1.cmp(n2)),
-        (Value::Float(f1), Value::Float(f2)) => Ok(f1.partial_cmp(f2).unwrap_or(Ordering::Equal)),
-        // Exact i64-vs-f64 order (no lossy `as f64` cast above 2^53); preserve
-        // the NaN-as-Equal behaviour for the degenerate case.
-        (Value::Int(n), Value::Float(f)) => Ok(if f.is_nan() {
-            Ordering::Equal
-        } else {
-            crate::cmp_i64_f64(*n, *f)
-        }),
-        (Value::Float(f), Value::Int(n)) => Ok(if f.is_nan() {
-            Ordering::Equal
-        } else {
-            crate::cmp_i64_f64(*n, *f).reverse()
-        }),
-        (Value::String(s1), Value::String(s2)) => Ok(s1.cmp(s2)),
-        _ => Err(anyhow!(
-            "Cannot compare incompatible types: {:?} vs {:?}",
-            a,
-            b
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -266,6 +300,25 @@ mod tests {
 
         let p = props(&[("score", Value::Int(5))]);
         assert!(evaluate("(n.score = 5.0)", &p).unwrap());
+    }
+
+    /// A property name, or a value, may hold characters of several bytes.
+    #[test]
+    fn non_ascii_operands_are_split_at_characters() {
+        let p = props(&[("gr\u{f6}\u{df}e", Value::Int(5))]);
+        assert!(evaluate("n.gr\u{f6}\u{df}e >= 5", &p).unwrap());
+        assert!(!evaluate("(n.gr\u{f6}\u{df}e > 5)", &p).unwrap());
+        assert_eq!(
+            supported_property("n.gr\u{f6}\u{df}e = '\u{20ac}'").unwrap(),
+            "gr\u{f6}\u{df}e"
+        );
+    }
+
+    /// A lone quote is not a quoted literal.
+    #[test]
+    fn a_lone_quote_is_compared_as_text() {
+        let p = props(&[("q", Value::String("'".to_string()))]);
+        assert!(evaluate("q = '", &p).unwrap());
     }
 
     /// Non-numeric operands keep strict structural equality.
@@ -301,6 +354,29 @@ mod tests {
         assert!(evaluate("(n.v < 6)", &p).unwrap());
         assert!(evaluate("(n.v <= 5)", &p).unwrap());
         assert!(!evaluate("(n.v > 5)", &p).unwrap());
+    }
+
+    /// NaN is in no order with a number and equal to none (TCK Comparison2
+    /// \[5\], Comparison1 \[8\]), so only `<>` holds.
+    #[test]
+    fn nan_satisfies_only_an_inequality() {
+        let p = props(&[("x", Value::Float(f64::NAN))]);
+        for target in ["5", "5.0", "0"] {
+            for op in [">=", "<=", ">", "<", "=", "=="] {
+                assert!(!evaluate(&format!("x {op} {target}"), &p).unwrap(), "{op}");
+            }
+            for op in ["<>", "!="] {
+                assert!(evaluate(&format!("x {op} {target}"), &p).unwrap(), "{op}");
+            }
+        }
+    }
+
+    /// Booleans are ordered (openCypher 9 reference, p. 28).
+    #[test]
+    fn booleans_are_ordered() {
+        let p = props(&[("b", Value::Bool(true))]);
+        assert!(evaluate("b > false", &p).unwrap());
+        assert!(!evaluate("b < true", &p).unwrap());
     }
 
     /// Unsupported shapes allow the write rather than blocking it.
@@ -360,11 +436,13 @@ mod tests {
         assert!(evaluate("t<-1", &neg).unwrap(), "t=-5 is less than -1");
     }
 
-    /// Tokenising by operator must NOT convert the documented permissive path
-    /// into a hard error. `age >= 18 AND age < 100` would otherwise split into
-    /// `age`, `>=`, `18 AND age < 100`, and comparing an Int against that as a
-    /// string returns `Err` — failing every write on a constraint that used to
-    /// be allowed. It has to stay `Ok(true)`.
+    /// Tokenising by operator must NOT convert the permissive path into a hard
+    /// error. `age >= 18 AND age < 100` would otherwise split into `age`,
+    /// `>=`, `18 AND age < 100`, and comparing an Int against that as a string
+    /// returns `Err` — failing every write on a constraint that used to be
+    /// allowed. It has to stay `Ok(true)` for a catalog that recorded such a
+    /// constraint before declarations were checked; a new declaration of it
+    /// is refused by [`supported_property`].
     #[test]
     fn a_compound_expression_still_takes_the_documented_permissive_path() {
         let mut p = Properties::new();
@@ -376,6 +454,10 @@ mod tests {
             "age >= 18 OR age = 0",
             "length(name) > 0",
         ] {
+            assert!(
+                supported_property(expr).is_err(),
+                "`{expr}` must be refused at declaration"
+            );
             let got = evaluate(expr, &p);
             assert!(
                 matches!(got, Ok(true)),

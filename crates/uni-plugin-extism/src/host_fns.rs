@@ -105,8 +105,8 @@ mod tests {
         r.register(HostFnSpec {
             name: "host_fs_read".to_owned(),
             required_capability: Some(uni_plugin::Capability::Filesystem {
-                read: vec![],
-                write: vec![],
+                read: uni_plugin::AllowList::nothing(),
+                write: uni_plugin::AllowList::nothing(),
             }),
             docs: "Read a file from the host filesystem.".to_owned(),
         });
@@ -140,7 +140,9 @@ mod tests {
         });
         r.register(HostFnSpec {
             name: "b".to_owned(),
-            required_capability: Some(uni_plugin::Capability::Network { allow: vec![] }),
+            required_capability: Some(uni_plugin::Capability::Network {
+                allow: uni_plugin::AllowList::nothing(),
+            }),
             docs: String::new(),
         });
         let names: Vec<&str> = r.iter().map(|s| s.name.as_str()).collect();

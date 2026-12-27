@@ -12,60 +12,48 @@ use uni_common::value::TemporalValue;
 
 use crate::types::{PyEdge, PyNode, PyPath};
 
-/// Split a nanos-since-midnight count into `(hour, minute, second, microsecond)`.
-///
-/// Shared by the `LocalTime` and `Time` temporal arms, which differ only in
-/// whether they attach a timezone.
-fn split_time_of_day(nanos_since_midnight: i64) -> (i64, i64, i64, i64) {
-    let total_micros = nanos_since_midnight / 1_000;
-    let hour = total_micros / 3_600_000_000;
-    let minute = (total_micros % 3_600_000_000) / 60_000_000;
-    let second = (total_micros % 60_000_000) / 1_000_000;
-    let microsecond = total_micros % 1_000_000;
-    (hour, minute, second, microsecond)
-}
-
-/// Wall-clock nanoseconds since the Unix epoch for a Python date/datetime.
-///
-/// Treats the object's naive calendar and clock components as if they were UTC,
-/// using exact integer arithmetic. This matches the Uni core's
-/// `LocalDateTime.nanos_since_epoch` semantics (wall-clock-as-if-UTC) and avoids
-/// both the local-timezone shift and the f64 precision loss of `.timestamp()`.
+/// A Python number as the engine's `Int` or `Float`, or `None` for an object
+/// that is not a number.
 ///
 /// # Errors
 ///
-/// Returns an error if any component attribute cannot be read from `dt`.
-fn wall_clock_nanos_since_epoch(dt: &Bound<'_, PyAny>) -> PyResult<i64> {
-    let ordinal: i64 = dt.call_method0("toordinal")?.extract()?;
-    let epoch_ordinal: i64 = 719163; // date(1970, 1, 1).toordinal()
-    let days = ordinal - epoch_ordinal;
-    let hour: i64 = dt.getattr("hour")?.extract()?;
-    let minute: i64 = dt.getattr("minute")?.extract()?;
-    let second: i64 = dt.getattr("second")?.extract()?;
-    let microsecond: i64 = dt.getattr("microsecond")?.extract()?;
-    Ok(days * 86_400_000_000_000
-        + hour * 3_600_000_000_000
-        + minute * 60_000_000_000
-        + second * 1_000_000_000
-        + microsecond * 1_000)
-}
+/// An `OverflowError` for an integer beyond 64 bits, and a `ValueError` for a
+/// number (a `Decimal`, a `Fraction`) with no exact 64-bit float. Both used to
+/// be rounded without a word: `2**63 + 1` was stored as `9.223372036854775808e18`.
+fn number_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
+    use pyo3::exceptions::{PyOverflowError, PyValueError};
 
-/// Build a Python `datetime.timezone` with the given UTC offset in seconds.
-fn fixed_timezone<'py>(
-    py: Python<'py>,
-    datetime_module: &Bound<'py, PyModule>,
-    offset_seconds: i32,
-) -> PyResult<Bound<'py, PyAny>> {
-    let tz_class = datetime_module.getattr("timezone")?;
-    let td_class = datetime_module.getattr("timedelta")?;
-    let td = td_class.call1(pyo3::types::PyTuple::new(
-        py,
-        &[
-            0i32.into_pyobject(py)?.into_any(),
-            offset_seconds.into_pyobject(py)?.into_any(),
-        ],
-    )?)?;
-    tz_class.call1((td,))
+    let py = obj.py();
+    match obj.extract::<i64>() {
+        Ok(i) => return Ok(Some(Value::Int(i))),
+        Err(e) if e.is_instance_of::<PyOverflowError>(py) => {
+            return Err(PyOverflowError::new_err(format!(
+                "integer {obj} is outside the 64-bit range \
+                 (-9223372036854775808 to 9223372036854775807); \
+                 pass a str or a float to store it as one"
+            )));
+        }
+        Err(_) => {}
+    }
+    let float = match obj.extract::<f64>() {
+        Ok(f) => f,
+        Err(e)
+            if e.is_instance_of::<PyOverflowError>(py) || e.is_instance_of::<PyValueError>(py) =>
+        {
+            return Err(e);
+        }
+        Err(_) => return Ok(None),
+    };
+    // A Python float is the value itself. Anything else converted through
+    // `__float__`, which rounds; Python compares both sides exactly.
+    if !obj.is_instance_of::<pyo3::types::PyFloat>() && !float.is_nan() && !obj.eq(float)? {
+        return Err(PyValueError::new_err(format!(
+            "{} {obj} has no exact 64-bit float; pass float(x) to round it, \
+             or str(x) to keep every digit",
+            obj.get_type().name()?
+        )));
+    }
+    Ok(Some(Value::Float(float)))
 }
 
 /// Convert a Rust `Node` to a Python `Node` object.
@@ -141,88 +129,7 @@ pub fn value_to_py(py: Python, value: &Value) -> PyResult<Py<PyAny>> {
                 .collect::<PyResult<_>>()?;
             Ok(Py::new(py, PyPath { nodes, edges })?.into_any())
         }
-        Value::Temporal(tv) => {
-            let datetime_module = py.import("datetime")?;
-            match tv {
-                TemporalValue::Date { days_since_epoch } => {
-                    let date_class = datetime_module.getattr("date")?;
-                    let epoch_ordinal: i64 = 719163; // date(1970,1,1).toordinal()
-                    let result = date_class
-                        .call_method1("fromordinal", (epoch_ordinal + *days_since_epoch as i64,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::LocalTime {
-                    nanos_since_midnight,
-                } => {
-                    let (hour, minute, second, microsecond) =
-                        split_time_of_day(*nanos_since_midnight);
-                    let time_class = datetime_module.getattr("time")?;
-                    let result = time_class.call1((hour, minute, second, microsecond))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Time {
-                    nanos_since_midnight,
-                    offset_seconds,
-                } => {
-                    let (hour, minute, second, microsecond) =
-                        split_time_of_day(*nanos_since_midnight);
-                    let tz = fixed_timezone(py, &datetime_module, *offset_seconds)?;
-                    let time_class = datetime_module.getattr("time")?;
-                    let result = time_class.call1((hour, minute, second, microsecond, tz))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::LocalDateTime { nanos_since_epoch } => {
-                    // Wall-clock-as-UTC: rebuild the naive datetime with exact
-                    // integer arithmetic (`epoch + timedelta(microseconds=..)`),
-                    // never `fromtimestamp`, which applies the host's local
-                    // timezone and loses precision through f64 scaling.
-                    let total_micros = nanos_since_epoch.div_euclid(1_000);
-                    let dt_class = datetime_module.getattr("datetime")?;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let epoch = dt_class.call1((1970, 1, 1))?;
-                    let delta = td_class.call1((0i64, 0i64, total_micros))?;
-                    let result = epoch.call_method1("__add__", (delta,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::DateTime {
-                    nanos_since_epoch,
-                    offset_seconds,
-                    ..
-                } => {
-                    // True UTC instant: build the aware UTC datetime from the
-                    // exact microsecond offset, then convert into the stored
-                    // fixed offset for local rendering. Integer arithmetic only.
-                    let total_micros = nanos_since_epoch.div_euclid(1_000);
-                    let tz = fixed_timezone(py, &datetime_module, *offset_seconds)?;
-                    let dt_class = datetime_module.getattr("datetime")?;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let utc_tz = datetime_module.getattr("timezone")?.getattr("utc")?;
-                    let epoch_utc = dt_class.call1((1970, 1, 1, 0, 0, 0, 0, utc_tz))?;
-                    let delta = td_class.call1((0i64, 0i64, total_micros))?;
-                    let instant_utc = epoch_utc.call_method1("__add__", (delta,))?;
-                    let result = instant_utc.call_method1("astimezone", (tz,))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Duration {
-                    months,
-                    days,
-                    nanos,
-                } => {
-                    let total_days = months * 30 + days;
-                    let total_secs = nanos / 1_000_000_000;
-                    let remaining_micros = (nanos % 1_000_000_000) / 1_000;
-                    let td_class = datetime_module.getattr("timedelta")?;
-                    let result = td_class.call1((total_days, total_secs, remaining_micros))?;
-                    Ok(result.into_py_any(py)?)
-                }
-                TemporalValue::Btic { lo, hi, meta } => {
-                    let btic = uni_common::uni_btic::Btic::new(*lo, *hi, *meta).map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!("invalid BTIC: {e}"))
-                    })?;
-                    Ok(Py::new(py, crate::btic::PyBtic { inner: btic })?.into_any())
-                }
-            }
-        }
+        Value::Temporal(temporal) => crate::temporal::temporal_to_py(py, temporal),
         // Learned-sparse vector → `SparseVector` (without this arm it would fall
         // through to `py.None()`, silently dropping any returned sparse property).
         Value::SparseVector { indices, values } => {
@@ -270,164 +177,98 @@ fn truncated_variant_debug(value: &Value) -> String {
     format!("{}… ({} bytes total)", &rendered[..cut], rendered.len())
 }
 
-/// Convert a Python object to a serde_json::Value.
-pub fn py_object_to_json(py: Python, obj: &Py<PyAny>) -> PyResult<serde_json::Value> {
-    if obj.is_none(py) {
-        return Ok(serde_json::Value::Null);
-    }
-
-    if let Ok(b) = obj.extract::<bool>(py) {
-        return Ok(serde_json::Value::Bool(b));
-    }
-    if let Ok(i) = obj.extract::<i64>(py) {
-        return Ok(serde_json::json!(i));
-    }
-    if let Ok(f) = obj.extract::<f64>(py) {
-        return Ok(serde_json::json!(f));
-    }
-    if let Ok(s) = obj.extract::<String>(py) {
-        return Ok(serde_json::Value::String(s));
-    }
-
-    let bound = obj.bind(py);
-    if let Ok(l) = bound.cast::<PyList>() {
-        let mut vec = Vec::new();
-        for item in l {
-            vec.push(py_object_to_json(py, &item.into())?);
-        }
-        return Ok(serde_json::Value::Array(vec));
-    }
-
-    if let Ok(d) = bound.cast::<PyDict>() {
-        let mut map = serde_json::Map::new();
-        for (k, v) in d {
-            let key = k.extract::<String>()?;
-            let val = py_object_to_json(py, &v.into())?;
-            map.insert(key, val);
-        }
-        return Ok(serde_json::Value::Object(map));
-    }
-
-    // Unrecognized Python types must NOT be silently coerced to JSON `null`
-    // (that would drop the caller's data without warning). Raise `TypeError`.
-    let type_name = bound.get_type().name()?;
-    Err(pyo3::exceptions::PyTypeError::new_err(format!(
-        "cannot convert Python object of type '{type_name}' to JSON"
-    )))
+/// A list or dict being converted, and those it is inside.
+///
+/// Python nests without a limit and a container can hold itself, while the
+/// conversion recurses on the native stack, which cannot be recovered once it
+/// overflows.
+struct Container<'a, 'py> {
+    object: &'a Bound<'py, PyAny>,
+    outer: Option<&'a Container<'a, 'py>>,
+    depth: usize,
 }
 
-/// Convert a serde_json::Value to a Python object.
+impl<'a, 'py> Container<'a, 'py> {
+    /// Enters `object`, an element of `outer`.
+    ///
+    /// # Errors
+    ///
+    /// A `UniInvalidArgumentError` for a container that holds itself, or one
+    /// nested deeper than a value may be.
+    fn enter(
+        object: &'a Bound<'py, PyAny>,
+        outer: Option<&'a Container<'a, 'py>>,
+    ) -> PyResult<Self> {
+        let refused =
+            |message: String| Err(crate::exceptions::UniInvalidArgumentError::new_err(message));
+        let depth = outer.map_or(1, |o| o.depth + 1);
+        if std::iter::successors(outer, |o| o.outer).any(|o| o.object.is(object)) {
+            return refused(format!(
+                "a {} that contains itself is not a value",
+                object.get_type().name()?
+            ));
+        }
+        if depth > uni_common::MAX_VALUE_DEPTH {
+            return refused(uni_common::value_too_deep().to_string());
+        }
+        Ok(Self {
+            object,
+            outer,
+            depth,
+        })
+    }
+}
+
+/// Convert a serde_json::Value, a profile's serialized form, to a Python object.
 pub fn json_value_to_py(py: Python, val: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match val {
-        serde_json::Value::Null => Ok(py.None()),
-        serde_json::Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(i.into_pyobject(py).unwrap().into_any().unbind())
-            } else if let Some(f) = n.as_f64() {
-                Ok(f.into_pyobject(py).unwrap().into_any().unbind())
-            } else {
-                Ok(py.None())
-            }
-        }
-        serde_json::Value::String(s) => Ok(s.into_pyobject(py).unwrap().into_any().unbind()),
-        serde_json::Value::Array(arr) => {
+        // Not through a `Value`, whose map would lose the order of the fields.
+        serde_json::Value::Array(items) => {
             let list = PyList::empty(py);
-            for item in arr {
+            for item in items {
                 list.append(json_value_to_py(py, item)?)?;
             }
             Ok(list.into())
         }
-        serde_json::Value::Object(obj) => {
+        serde_json::Value::Object(fields) => {
             let dict = PyDict::new(py);
-            for (k, v) in obj {
-                dict.set_item(k, json_value_to_py(py, v)?)?;
+            for (key, field) in fields {
+                dict.set_item(key, json_value_to_py(py, field)?)?;
             }
             Ok(dict.into())
         }
+        scalar => value_to_py(py, &Value::from(scalar.clone())),
     }
 }
 
 /// Convert a Python object to a Uni Value.
+///
+/// # Errors
+///
+/// A `TypeError` for a type with no counterpart; an `OverflowError` for an
+/// integer beyond 64 bits or a datetime outside the nanosecond range; a
+/// `ValueError` for a number, a UTC offset or a time zone the engine cannot
+/// hold exactly.
+/// A value is refused, never rounded or wrapped. A `UniInvalidArgumentError`
+/// for one that nests deeper than a value may, or holds itself.
 pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
+    py_object_to_value_inside(py, obj, None)
+}
+
+/// [`py_object_to_value`] for an element of `outer`.
+fn py_object_to_value_inside(
+    py: Python,
+    obj: &Py<PyAny>,
+    outer: Option<&Container<'_, '_>>,
+) -> PyResult<Value> {
     if obj.is_none(py) {
         return Ok(Value::Null);
     }
 
     let bound = obj.bind(py);
 
-    // Check for datetime types FIRST (before int/float extraction)
-    // datetime is a subclass of date, so check datetime first
-    let datetime_module = py.import("datetime")?;
-    let datetime_class = datetime_module.getattr("datetime")?;
-    let date_class = datetime_module.getattr("date")?;
-    let time_class = datetime_module.getattr("time")?;
-
-    if bound.is_instance(&datetime_class)? {
-        // Wall-clock nanoseconds from the calendar/clock components, computed
-        // with exact integer arithmetic (never Python's local-timezone-dependent
-        // `.timestamp()`, which both shifts naive values by the host offset and
-        // loses microsecond precision through f64 scaling at modern epochs).
-        let wall_nanos = wall_clock_nanos_since_epoch(bound)?;
-        let tzinfo = bound.getattr("tzinfo")?;
-        if tzinfo.is_none() {
-            // Naive: the wall-clock reading is stored as-if-UTC, matching the
-            // core's `LocalDateTime.nanos_since_epoch` semantics.
-            return Ok(Value::Temporal(TemporalValue::LocalDateTime {
-                nanos_since_epoch: wall_nanos,
-            }));
-        } else {
-            // Aware: `DateTime.nanos_since_epoch` is the true UTC instant, i.e.
-            // the local wall-clock minus the UTC offset.
-            let utcoffset = bound.call_method0("utcoffset")?;
-            let offset_seconds: i32 =
-                utcoffset.call_method0("total_seconds")?.extract::<f64>()? as i32;
-            let tz_name: Option<String> =
-                bound.call_method0("tzname")?.extract::<Option<String>>()?;
-            let instant_nanos = wall_nanos - (offset_seconds as i64) * 1_000_000_000;
-            return Ok(Value::Temporal(TemporalValue::DateTime {
-                nanos_since_epoch: instant_nanos,
-                offset_seconds,
-                timezone_name: tz_name,
-            }));
-        }
-    }
-
-    if bound.is_instance(&date_class)? {
-        // Convert to days since epoch using Python's own toordinal
-        let ordinal: i64 = bound.call_method0("toordinal")?.extract()?;
-        let epoch_ordinal: i64 = 719163; // date(1970,1,1).toordinal()
-        let days = (ordinal - epoch_ordinal) as i32;
-        return Ok(Value::Temporal(TemporalValue::Date {
-            days_since_epoch: days,
-        }));
-    }
-
-    if bound.is_instance(&time_class)? {
-        let hour: i64 = bound.getattr("hour")?.extract()?;
-        let minute: i64 = bound.getattr("minute")?.extract()?;
-        let second: i64 = bound.getattr("second")?.extract()?;
-        let microsecond: i64 = bound.getattr("microsecond")?.extract()?;
-        let nanos = hour * 3_600_000_000_000
-            + minute * 60_000_000_000
-            + second * 1_000_000_000
-            + microsecond * 1_000;
-        let tzinfo = bound.getattr("tzinfo")?;
-        if tzinfo.is_none() {
-            return Ok(Value::Temporal(TemporalValue::LocalTime {
-                nanos_since_midnight: nanos,
-            }));
-        } else {
-            // `datetime.time.utcoffset()` takes NO arguments (unlike
-            // `datetime.datetime.utcoffset()`); passing one raises `TypeError`.
-            let utcoffset = bound.call_method0("utcoffset")?;
-            let offset_seconds: i32 =
-                utcoffset.call_method0("total_seconds")?.extract::<f64>()? as i32;
-            return Ok(Value::Temporal(TemporalValue::Time {
-                nanos_since_midnight: nanos,
-                offset_seconds,
-            }));
-        }
+    if let Some(temporal) = crate::temporal::temporal_from_py(bound)? {
+        return Ok(Value::Temporal(temporal));
     }
 
     // Check for BTIC temporal interval (PyBtic instance)
@@ -454,11 +295,8 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
     if let Ok(b) = obj.extract::<bool>(py) {
         return Ok(Value::Bool(b));
     }
-    if let Ok(i) = obj.extract::<i64>(py) {
-        return Ok(Value::Int(i));
-    }
-    if let Ok(f) = obj.extract::<f64>(py) {
-        return Ok(Value::Float(f));
+    if let Some(number) = number_from_py(bound)? {
+        return Ok(number);
     }
     if let Ok(s) = obj.extract::<String>(py) {
         return Ok(Value::String(s));
@@ -474,18 +312,20 @@ pub fn py_object_to_value(py: Python, obj: &Py<PyAny>) -> PyResult<Value> {
     }
 
     if let Ok(l) = bound.cast::<PyList>() {
+        let this = Container::enter(bound, outer)?;
         let mut vec = Vec::new();
         for item in l {
-            vec.push(py_object_to_value(py, &item.into())?);
+            vec.push(py_object_to_value_inside(py, &item.into(), Some(&this))?);
         }
         return Ok(Value::List(vec));
     }
 
     if let Ok(d) = bound.cast::<PyDict>() {
+        let this = Container::enter(bound, outer)?;
         let mut map = HashMap::new();
         for (k, v) in d {
             let key = k.extract::<String>()?;
-            let val = py_object_to_value(py, &v.into())?;
+            let val = py_object_to_value_inside(py, &v.into(), Some(&this))?;
             map.insert(key, val);
         }
         return Ok(Value::Map(map));
@@ -560,8 +400,11 @@ pub fn make_progress_callback(
                 current_label: progress.current_label.clone(),
                 elapsed_secs: progress.elapsed.as_secs_f64(),
             };
-            if let Ok(bound) = Py::new(py, py_progress) {
-                let _ = wrapper.py_obj.call1(py, (bound,));
+            // The load goes on when the callback raises, but not silently: the
+            // error goes to `sys.unraisablehook`, like one in a `__del__`.
+            let called = Py::new(py, py_progress).and_then(|p| wrapper.py_obj.call1(py, (p,)));
+            if let Err(e) = called {
+                e.write_unraisable(py, Some(wrapper.py_obj.bind(py)));
             }
         });
     }
@@ -607,31 +450,25 @@ pub fn convert_params_ref(
     Ok(map)
 }
 
-/// Convert a single query result row to a Python `{column: value}` dict.
+/// Convert a single query result row to a Python `Row`, as a query result
+/// holds them.
 ///
-/// Shared by the sync and async cursor `fetch_*` / iteration paths.
-pub fn row_to_dict<'py>(py: Python<'py>, row: &::uni_db::Row) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(py);
-    for (col, val) in row.as_map() {
-        dict.set_item(col, value_to_py(py, val)?)?;
+/// Shared by the sync and async cursor `fetch_*` / iteration paths, so a
+/// cursor yields the same type as `QueryResult` and the builders' `fetch_one`.
+pub fn row_to_py(py: Python, row: &::uni_db::Row) -> PyResult<Py<PyAny>> {
+    let columns: Vec<String> = row.columns().to_vec();
+    let mut values = Vec::with_capacity(columns.len());
+    for col in &columns {
+        let val = row.value(col).unwrap_or(&::uni_db::Value::Null);
+        values.push(value_to_py(py, val)?);
     }
-    Ok(dict)
+    let py_row = crate::types::PyRow { columns, values };
+    Ok(Py::new(py, py_row)?.into_any())
 }
 
 /// Convert query result rows to Python Row objects.
 pub fn rows_to_py(py: Python, rows: Vec<::uni_db::Row>) -> PyResult<Vec<Py<PyAny>>> {
-    let mut result = Vec::new();
-    for row in rows {
-        let columns: Vec<String> = row.columns().to_vec();
-        let mut values = Vec::with_capacity(columns.len());
-        for col in &columns {
-            let val = row.value(col).unwrap_or(&::uni_db::Value::Null);
-            values.push(value_to_py(py, val)?);
-        }
-        let py_row = crate::types::PyRow { columns, values };
-        result.push(Py::new(py, py_row)?.into_any());
-    }
-    Ok(result)
+    rows.iter().map(|row| row_to_py(py, row)).collect()
 }
 
 /// Convert Locy rows (HashMap<String, Value>) to a Python list of dicts.
@@ -681,6 +518,7 @@ fn derivation_node_to_py(py: Python, node: uni_locy::DerivationNode) -> PyResult
     for call in node.neural_calls {
         let call_dict = PyDict::new(py);
         call_dict.set_item("model_name", &call.model_name)?;
+        call_dict.set_item("model_version", &call.model_version)?;
         call_dict.set_item("raw_probability", call.raw_probability)?;
         call_dict.set_item("calibrated_probability", call.calibrated_probability)?;
         if let Some(band) = call.confidence_band {
@@ -863,6 +701,7 @@ fn command_result_to_py(py: Python, cmd: uni_locy::CommandResult) -> PyResult<Py
             d.set_item("model_name", &c.model_name)?;
             d.set_item("method", format!("{:?}", c.method))?;
             d.set_item("n_samples", c.n_samples)?;
+            d.set_item("n_unlabelled", c.n_unlabelled)?;
             d.set_item("holdout_size", c.holdout_size)?;
             d.set_item("raw_brier", c.raw_brier)?;
             d.set_item("raw_ece", c.raw_ece)?;
@@ -890,6 +729,7 @@ fn command_result_to_py(py: Python, cmd: uni_locy::CommandResult) -> PyResult<Py
             d.set_item("rule_name", &v.rule_name)?;
             d.set_item("prob_column", &v.prob_column)?;
             d.set_item("n_samples", v.n_samples)?;
+            d.set_item("n_unlabelled", v.n_unlabelled)?;
             let metrics = PyDict::new(py);
             for (m, val) in &v.metrics {
                 metrics.set_item(format!("{:?}", m), *val)?;
@@ -977,7 +817,6 @@ pub const LOCY_CONFIG_KEYS: &[&str] = &[
     "exact_probability",
     "max_bdd_variables",
     "top_k_proofs",
-    "top_k_proofs_training",
     "goal_directed",
     "returned_rules",
     "params",
@@ -1094,9 +933,6 @@ pub fn extract_locy_config(
     if let Some(v) = config.get("top_k_proofs") {
         locy_config.top_k_proofs = v.extract::<usize>(py)?;
     }
-    if let Some(v) = config.get("top_k_proofs_training") {
-        locy_config.top_k_proofs_training = Some(v.extract::<usize>(py)?);
-    }
     if let Some(v) = config.get("goal_directed") {
         locy_config.goal_directed = parse_goal_directed(v.bind(py))?;
     }
@@ -1121,12 +957,12 @@ pub fn extract_locy_config(
     if let Some(v) = config.get("classifier_cache_max") {
         locy_config.classifier_cache_max = v.extract(py)?;
     }
-    // Always-on NeuralProvenance side-channel store. Without it, EXPLAIN's
-    // neural_calls list comes back empty for Python-registered classifiers
-    // (the fallback re-invocation path in collect_neural_calls_for_row only
-    // populates entries when the planner's pre-rewrite model_invocations
-    // survive into the executed clause; the store side-channel is what
-    // apply_model_invocations actually writes into).
+    // NeuralProvenance side-channel store for this config. Not required for
+    // EXPLAIN's `neural_calls`: the engine installs a store for every
+    // evaluation whose config carries none (`LocyEngine::
+    // evaluate_compiled_capturing_inner`), which is what a `LocyConfig`
+    // object passed to `with_config` relies on. Kept so a dict-built config
+    // run more than once shares one store, as before.
     locy_config.classifier_provenance_store =
         Some(std::sync::Arc::new(::uni_locy::NeuralProvenanceStore::new()));
     Ok(locy_config)
@@ -1296,6 +1132,11 @@ pub fn query_metrics_to_py(py: Python, m: &::uni_db::QueryMetrics) -> PyResult<P
     dict.set_item(
         "shortest_path_adjacency_reads",
         m.shortest_path_adjacency_reads,
+    )?;
+    dict.set_item("rewrites_declined", m.rewrites_declined)?;
+    dict.set_item(
+        "rewrites_declined_by_reason",
+        m.rewrites_declined_by_reason.clone(),
     )?;
     Ok(dict.into())
 }
@@ -1528,6 +1369,7 @@ pub fn profile_output_to_py(
     profile_dict.set_item("logical_planning_ms", profile.logical_planning_ms)?;
     profile_dict.set_item("physical_planning_ms", profile.physical_planning_ms)?;
     profile_dict.set_item("physical_plans", profile.physical_plans)?;
+    profile_dict.set_item("warnings", &profile.explain.warnings)?;
 
     let ops = PyList::empty(py);
     for op in &profile.runtime_stats {
@@ -1584,6 +1426,8 @@ pub fn query_metrics_to_py_class(
         physical_plan_time_ms: m.physical_plan_time.as_secs_f64() * 1000.0,
         shortest_path_searches: m.shortest_path_searches,
         shortest_path_adjacency_reads: m.shortest_path_adjacency_reads,
+        rewrites_declined: m.rewrites_declined,
+        rewrites_declined_by_reason: m.rewrites_declined_by_reason.clone(),
     };
     Py::new(py, metrics)
 }
@@ -1608,14 +1452,30 @@ pub fn query_warning_to_py(w: &::uni_db::QueryWarning) -> crate::types::PyQueryW
                 message: format!("No index on '{}.{}' — full scan required", label, property),
             }
         }
+        // Deprecated and no longer emitted; kept mapped for one release.
+        #[expect(deprecated, reason = "the variant is kept for one release")]
         ::uni_db::QueryWarning::RrfPointContext => crate::types::PyQueryWarning {
             code: "rrf_point_context".to_string(),
             message: "RRF used in point-query context".to_string(),
+        },
+        ::uni_db::QueryWarning::NameInOtherCase { .. } => crate::types::PyQueryWarning {
+            code: "name_in_other_case".to_string(),
+            message: w.to_string(),
         },
         ::uni_db::QueryWarning::Other(msg) => crate::types::PyQueryWarning {
             code: "other".to_string(),
             message: msg.clone(),
         },
+    }
+}
+
+/// Convert the result of applying derived facts.
+pub fn apply_result_to_py(result: ::uni_db::ApplyResult) -> crate::types::PyApplyResult {
+    crate::types::PyApplyResult {
+        facts_applied: result.facts_applied,
+        facts_unmatched: result.facts_unmatched,
+        version_gap: result.version_gap,
+        warnings: result.warnings.iter().map(query_warning_to_py).collect(),
     }
 }
 
@@ -1708,6 +1568,7 @@ pub fn profile_output_to_py_class(
         logical_planning_ms: profile.logical_planning_ms,
         physical_planning_ms: profile.physical_planning_ms,
         physical_plans: profile.physical_plans,
+        warnings: profile.explain.warnings,
     })
 }
 
@@ -1955,6 +1816,9 @@ pub const UNI_CONFIG_KEYS: &[&str] = &[
     "ssi_enabled",
     "ec_flush_interval",
     "ec_flush_threshold",
+    "crdt_decode_mode",
+    "plugin_limits",
+    "plugin_runtime_limits",
 ];
 
 pub const COMPACTION_CONFIG_KEYS: &[&str] = &[
@@ -1984,6 +1848,20 @@ pub const OBJECT_STORE_CONFIG_KEYS: &[&str] = &[
 pub const WRITER_LEASE_CONFIG_KEYS: &[&str] =
     &["ttl", "renew_interval", "acquire_grace", "clock_skew"];
 
+/// The keys of the `plugin_limits` config and of a plugin load's `limits`.
+pub const PLUGIN_LIMITS_CONFIG_KEYS: &[&str] = &[
+    "call_timeout",
+    "fuel_per_call",
+    "max_memory_bytes",
+    "max_output_bytes",
+    "max_call_depth",
+    "max_concurrent_calls",
+];
+
+/// The plugin runtimes the `plugin_runtime_limits` config takes, each with a
+/// dict of [`PLUGIN_LIMITS_CONFIG_KEYS`].
+pub const PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS: &[&str] = &["rhai", "wasm", "extism", "python"];
+
 pub const INDEX_REBUILD_CONFIG_KEYS: &[&str] = &[
     "max_retries",
     "retry_delay",
@@ -1993,7 +1871,16 @@ pub const INDEX_REBUILD_CONFIG_KEYS: &[&str] = &[
     "auto_rebuild_enabled",
 ];
 
-/// A duration given as seconds (a number) or a `datetime.timedelta`.
+/// Converts a number of seconds given by the caller to a `Duration`.
+///
+/// Every timeout, interval and TTL the binding accepts goes through here:
+/// `Duration::from_secs_f64` panics on a negative, non-finite or too large
+/// value, which Python sees as a `PanicException` that `except Exception`
+/// does not catch.
+///
+/// # Errors
+///
+/// Returns `ValueError` for a negative, NaN, infinite or unrepresentable value.
 pub(crate) fn duration_from_seconds(secs: f64) -> PyResult<std::time::Duration> {
     std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!(
@@ -2002,6 +1889,7 @@ pub(crate) fn duration_from_seconds(secs: f64) -> PyResult<std::time::Duration> 
     })
 }
 
+/// A duration given as seconds (a number) or a `datetime.timedelta`.
 pub(crate) fn py_duration(v: &Bound<'_, PyAny>) -> PyResult<std::time::Duration> {
     let secs: f64 = if v.hasattr("total_seconds")? {
         v.call_method0("total_seconds")?.extract()?
@@ -2038,6 +1926,163 @@ fn nested_config<'py>(
         )));
     }
     Ok(map)
+}
+
+/// A limit counted in whole units, or `None` for the default.
+///
+/// A `bool` is an `int` to Python, and `True` would limit a plugin to 1.
+fn py_optional_count(key: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    if v.is_none() {
+        return Ok(None);
+    }
+    if v.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{key} takes an int or None, got a bool"
+        )));
+    }
+    v.extract::<u64>().map(Some)
+}
+
+/// [`py_optional_count`] for a limit held in 32 bits.
+fn py_optional_small_count(key: &str, v: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
+    let count = py_optional_count(key, v)?;
+    count
+        .map(|n| {
+            u32::try_from(n).map_err(|_| {
+                pyo3::exceptions::PyOverflowError::new_err(format!(
+                    "{key} is at most {}, got {n}",
+                    u32::MAX
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Sets the limits that the dict `value`, given as `name`, holds.
+///
+/// Zero is left to the check every limit goes through, Rust callers' included.
+///
+/// # Errors
+///
+/// `ValueError` for an unknown key or a duration that is not one, `TypeError`
+/// for a value of another type and `OverflowError` for one out of range.
+pub(crate) fn apply_plugin_limits(
+    py: Python<'_>,
+    name: &str,
+    value: &Py<PyAny>,
+    limits: &mut uni_common::PluginLimits,
+) -> PyResult<()> {
+    for (key, v) in nested_config(py, name, value, PLUGIN_LIMITS_CONFIG_KEYS)? {
+        match key.as_str() {
+            "call_timeout" => limits.call_timeout = py_optional_duration(&v)?,
+            "fuel_per_call" => limits.fuel_per_call = py_optional_count(&key, &v)?,
+            "max_memory_bytes" => limits.max_memory_bytes = py_optional_count(&key, &v)?,
+            "max_output_bytes" => limits.max_output_bytes = py_optional_count(&key, &v)?,
+            "max_call_depth" => limits.max_call_depth = py_optional_small_count(&key, &v)?,
+            "max_concurrent_calls" => {
+                limits.max_concurrent_calls = py_optional_small_count(&key, &v)?
+            }
+            _ => unreachable!("nested_config admits only PLUGIN_LIMITS_CONFIG_KEYS"),
+        }
+    }
+    Ok(())
+}
+
+/// Sets the exceptions of one runtime that the dict `value`, given as `name`,
+/// holds. A key left out inherits the database-wide limit, and `None` lifts it.
+///
+/// # Errors
+///
+/// As [`apply_plugin_limits`].
+fn apply_runtime_limits(
+    py: Python<'_>,
+    name: &str,
+    value: &Py<PyAny>,
+    limits: &mut uni_common::RuntimeLimits,
+) -> PyResult<()> {
+    use uni_common::LimitOverride;
+    for (key, v) in nested_config(py, name, value, PLUGIN_LIMITS_CONFIG_KEYS)? {
+        let count =
+            |v: &Bound<'_, PyAny>| py_optional_count(&key, v).map(LimitOverride::set_or_lift);
+        let small =
+            |v: &Bound<'_, PyAny>| py_optional_small_count(&key, v).map(LimitOverride::set_or_lift);
+        match key.as_str() {
+            "call_timeout" => {
+                limits.call_timeout = LimitOverride::set_or_lift(py_optional_duration(&v)?)
+            }
+            "fuel_per_call" => limits.fuel_per_call = count(&v)?,
+            "max_memory_bytes" => limits.max_memory_bytes = count(&v)?,
+            "max_output_bytes" => limits.max_output_bytes = count(&v)?,
+            "max_call_depth" => limits.max_call_depth = small(&v)?,
+            "max_concurrent_calls" => limits.max_concurrent_calls = small(&v)?,
+            _ => unreachable!("nested_config admits only PLUGIN_LIMITS_CONFIG_KEYS"),
+        }
+    }
+    Ok(())
+}
+
+/// The dict form of `limits`, as [`apply_runtime_limits`] reads it.
+fn runtime_limits_to_py<'py>(
+    py: Python<'py>,
+    limits: &uni_common::RuntimeLimits,
+) -> PyResult<Bound<'py, PyDict>> {
+    use uni_common::LimitOverride;
+
+    fn put<'py, T>(dict: &Bound<'py, PyDict>, key: &str, limit: LimitOverride<T>) -> PyResult<()>
+    where
+        T: IntoPyObject<'py>,
+    {
+        match limit {
+            LimitOverride::Inherit => Ok(()),
+            LimitOverride::Lift => dict.set_item(key, dict.py().None()),
+            LimitOverride::Set(limit) => dict.set_item(key, limit),
+        }
+    }
+
+    let uni_common::RuntimeLimits {
+        call_timeout,
+        fuel_per_call,
+        max_memory_bytes,
+        max_output_bytes,
+        max_call_depth,
+        max_concurrent_calls,
+    } = *limits;
+    let seconds = match call_timeout {
+        LimitOverride::Inherit => LimitOverride::Inherit,
+        LimitOverride::Lift => LimitOverride::Lift,
+        LimitOverride::Set(time) => LimitOverride::Set(time.as_secs_f64()),
+    };
+    let dict = PyDict::new(py);
+    put(&dict, "call_timeout", seconds)?;
+    put(&dict, "fuel_per_call", fuel_per_call)?;
+    put(&dict, "max_memory_bytes", max_memory_bytes)?;
+    put(&dict, "max_output_bytes", max_output_bytes)?;
+    put(&dict, "max_call_depth", max_call_depth)?;
+    put(&dict, "max_concurrent_calls", max_concurrent_calls)?;
+    Ok(dict)
+}
+
+/// The dict form of `limits`, as [`apply_plugin_limits`] reads it.
+pub(crate) fn plugin_limits_to_py<'py>(
+    py: Python<'py>,
+    limits: &uni_common::PluginLimits,
+) -> PyResult<Bound<'py, PyDict>> {
+    let uni_common::PluginLimits {
+        call_timeout,
+        fuel_per_call,
+        max_memory_bytes,
+        max_output_bytes,
+        max_call_depth,
+        max_concurrent_calls,
+    } = limits;
+    let dict = PyDict::new(py);
+    dict.set_item("call_timeout", call_timeout.map(|d| d.as_secs_f64()))?;
+    dict.set_item("fuel_per_call", *fuel_per_call)?;
+    dict.set_item("max_memory_bytes", *max_memory_bytes)?;
+    dict.set_item("max_output_bytes", *max_output_bytes)?;
+    dict.set_item("max_call_depth", *max_call_depth)?;
+    dict.set_item("max_concurrent_calls", *max_concurrent_calls)?;
+    Ok(dict)
 }
 
 /// Build a fresh [`uni_common::UniConfig`] from a Python dict.
@@ -2126,7 +2171,13 @@ pub fn apply_uni_config(
                 }
                 "max_l1_age" => uni_config.compaction.max_l1_age = py_duration(&v)?,
                 "check_interval" => uni_config.compaction.check_interval = py_duration(&v)?,
-                "worker_threads" => uni_config.compaction.worker_threads = v.extract::<usize>()?,
+                // Deprecated; `Uni` build refuses anything but 1.
+                "worker_threads" => {
+                    #[expect(deprecated, reason = "forwards the value so the build can refuse it")]
+                    {
+                        uni_config.compaction.worker_threads = v.extract::<usize>()?;
+                    }
+                }
                 "frozen_segments_compact_threshold" => {
                     uni_config.compaction.frozen_segments_compact_threshold =
                         v.extract::<usize>()?
@@ -2214,6 +2265,23 @@ pub fn apply_uni_config(
             }
         }
     }
+    if let Some(v) = config.get("plugin_limits") {
+        apply_plugin_limits(py, "plugin_limits", v, &mut uni_config.plugin_limits)?;
+    }
+    if let Some(v) = config.get("plugin_runtime_limits") {
+        const NAME: &str = "plugin_runtime_limits";
+        let runtimes = &mut uni_config.plugin_runtime_limits;
+        for (key, v) in nested_config(py, NAME, v, PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS)? {
+            let limits = match key.as_str() {
+                "rhai" => &mut runtimes.rhai,
+                "wasm" => &mut runtimes.wasm,
+                "extism" => &mut runtimes.extism,
+                "python" => &mut runtimes.python,
+                _ => unreachable!("nested_config admits only PLUGIN_RUNTIME_LIMITS_CONFIG_KEYS"),
+            };
+            apply_runtime_limits(py, &format!("{NAME}.{key}"), &v.unbind(), limits)?;
+        }
+    }
     if let Some(v) = config.get("index_rebuild") {
         for (key, v) in nested_config(py, "index_rebuild", v, INDEX_REBUILD_CONFIG_KEYS)? {
             match key.as_str() {
@@ -2294,6 +2362,18 @@ pub fn apply_uni_config(
     }
     if let Some(v) = config.get("ec_flush_threshold") {
         uni_config.ec_flush_threshold = v.bind(py).extract::<usize>()?;
+    }
+    if let Some(v) = config.get("crdt_decode_mode") {
+        let mode = v.bind(py).extract::<String>()?;
+        uni_config.crdt_decode_mode = match mode.as_str() {
+            "strict" => uni_common::CrdtDecodeMode::Strict,
+            "lenient" => uni_common::CrdtDecodeMode::Lenient,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "crdt_decode_mode must be \"strict\" or \"lenient\", got {other:?}"
+                )));
+            }
+        };
     }
     Ok(())
 }
@@ -2397,7 +2477,12 @@ pub fn index_definition_to_py(
 
 /// Extract a list of (role, content) pairs from Python objects.
 ///
-/// Each element may be a `Message` instance or a dict with `"role"` and `"content"` keys.
+/// Each element may be a `Message` instance or a dict with exactly the
+/// `"role"` and `"content"` keys.
+///
+/// # Errors
+/// `TypeError` for an element of another type or a dict missing a key;
+/// `ValueError` for a dict with any other key.
 pub fn extract_messages(py: Python, messages: Vec<Py<PyAny>>) -> PyResult<Vec<(String, String)>> {
     messages
         .into_iter()
@@ -2408,8 +2493,23 @@ pub fn extract_messages(py: Python, messages: Vec<Py<PyAny>>) -> PyResult<Vec<(S
             if let Ok(msg) = bound.extract::<crate::types::PyMessage>() {
                 return Ok((msg.role, msg.content));
             }
-            // Try as dict
+            // Try as dict: `role` and `content`, and nothing else. A key no
+            // model call reads (`name`, `tool_calls`, a typo) is refused, not
+            // dropped.
             if let Ok(dict) = bound.cast::<pyo3::types::PyDict>() {
+                for key in dict.keys() {
+                    let key: String = key.extract().map_err(|_| {
+                        pyo3::exceptions::PyTypeError::new_err(format!(
+                            "messages[{i}]: dict keys must be strings"
+                        ))
+                    })?;
+                    if key != "role" && key != "content" {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "messages[{i}]: unknown key '{key}'; a message dict takes \
+                             'role' and 'content' only"
+                        )));
+                    }
+                }
                 let role: String = dict
                     .get_item("role")?
                     .ok_or_else(|| {
@@ -2484,6 +2584,14 @@ pub fn database_metrics_to_py(
         total_commits: m.total_commits,
         storage_metadata_cache_bytes: m.storage_metadata_cache_bytes,
         storage_index_cache_bytes: m.storage_index_cache_bytes,
+        adjacency_cache_bytes: m.adjacency_cache_bytes,
+        adjacency_cache_max_bytes: m.adjacency_cache_max_bytes,
+        adjacency_cache_evictions: m.adjacency_cache_evictions,
+        adjacency_cache_warms: m.adjacency_cache_warms,
+        adjacency_cache_oversize_admissions: m.adjacency_cache_oversize_admissions,
+        adjacency_overlay_bytes: m.adjacency_overlay_bytes,
+        adjacency_shadow_bytes: m.adjacency_shadow_bytes,
+        property_cache_bytes: m.property_cache_bytes,
     })
 }
 
@@ -2512,7 +2620,12 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
         "check_interval",
         config.compaction.check_interval.as_secs_f64(),
     )?;
-    nested.set_item("worker_threads", config.compaction.worker_threads)?;
+    #[expect(
+        deprecated,
+        reason = "round-trips the deprecated field until it is removed"
+    )]
+    let worker_threads = config.compaction.worker_threads;
+    nested.set_item("worker_threads", worker_threads)?;
     nested.set_item(
         "frozen_segments_compact_threshold",
         config.compaction.frozen_segments_compact_threshold,
@@ -2663,30 +2776,35 @@ pub fn uni_config_to_py(py: Python, config: &uni_common::UniConfig) -> PyResult<
     dict.set_item("ssi_enabled", config.ssi_enabled)?;
     dict.set_item("ec_flush_interval", config.ec_flush_interval.as_secs_f64())?;
     dict.set_item("ec_flush_threshold", config.ec_flush_threshold)?;
+    dict.set_item(
+        "crdt_decode_mode",
+        match config.crdt_decode_mode {
+            uni_common::CrdtDecodeMode::Strict => "strict",
+            uni_common::CrdtDecodeMode::Lenient => "lenient",
+        },
+    )?;
+    dict.set_item(
+        "plugin_limits",
+        plugin_limits_to_py(py, &config.plugin_limits)?,
+    )?;
+    let uni_common::PluginRuntimeLimits {
+        rhai,
+        wasm,
+        extism,
+        python,
+    } = &config.plugin_runtime_limits;
+    let runtimes = PyDict::new(py);
+    runtimes.set_item("rhai", runtime_limits_to_py(py, rhai)?)?;
+    runtimes.set_item("wasm", runtime_limits_to_py(py, wasm)?)?;
+    runtimes.set_item("extism", runtime_limits_to_py(py, extism)?)?;
+    runtimes.set_item("python", runtime_limits_to_py(py, python)?)?;
+    dict.set_item("plugin_runtime_limits", runtimes)?;
     Ok(dict.into())
 }
 
 // ============================================================================
 // Phase 4b — fork helpers
 // ============================================================================
-
-/// Convert a `chrono::DateTime<Utc>` to a Python `datetime.datetime`
-/// in the UTC timezone. Mirrors the existing `TemporalValue::DateTime`
-/// converter above but takes a `chrono` value directly so non-Value
-/// call sites (like `ForkInfo.created_at`) stay readable.
-pub fn utc_datetime_to_py<'py>(
-    py: Python<'py>,
-    dt: chrono::DateTime<chrono::Utc>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let datetime_module = py.import("datetime")?;
-    let tz_class = datetime_module.getattr("timezone")?;
-    let utc = tz_class.getattr("utc")?;
-    let dt_class = datetime_module.getattr("datetime")?;
-    let secs = dt.timestamp();
-    let micros = dt.timestamp_subsec_micros() as f64 / 1_000_000.0;
-    let result = dt_class.call_method1("fromtimestamp", (secs as f64 + micros, utc))?;
-    Ok(result)
-}
 
 /// Convert a Python `datetime.timedelta` to a `std::time::Duration`.
 /// Used by `ForkBuilder.ttl(...)` and the fork-related `UniConfig` fields.
@@ -2702,7 +2820,7 @@ pub fn py_timedelta_to_duration(obj: &Bound<'_, PyAny>) -> PyResult<std::time::D
             "timedelta must be non-negative",
         ));
     }
-    Ok(std::time::Duration::from_secs_f64(total_secs))
+    duration_from_seconds(total_secs)
 }
 
 /// Build the `(input, options)` values for an NLP extraction call from the

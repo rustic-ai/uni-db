@@ -17,7 +17,7 @@
 //!   next call ran against a poisoned store. With per-invoke instances,
 //!   the trapped store is simply dropped.
 //!
-//! `PoolConfig { max_instances: 1, warm_count: 1 }` forces maximal reuse
+//! `PoolConfig { max_instances: 1 }` forces maximal reuse
 //! so that — if any `Store` pooling survived — the leak would be
 //! observable. After the refactor the cap is a concurrency semaphore and
 //! these properties hold regardless.

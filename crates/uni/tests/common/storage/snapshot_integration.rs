@@ -76,8 +76,7 @@ async fn test_snapshot_creation_on_flush() -> anyhow::Result<()> {
         .get("Person")
         .expect("Person snapshot missing");
     assert!(person_snap.count > 0, "Vertex count should be > 0");
-    // Note: With LanceDB, lance_version is not tracked (set to 0)
-    // as LanceDB tables don't expose internal version numbers.
+    // Per-table Lance versions are in `manifest.tables` (the read cut).
 
     // Check Edges Snapshot
     let knows_snap = manifest.edges.get("knows").expect("Knows snapshot missing");
@@ -113,8 +112,7 @@ async fn test_snapshot_creation_on_flush() -> anyhow::Result<()> {
         person_snap2.count > person_snap.count,
         "Vertex count should increase"
     );
-    // Note: With LanceDB, lance_version is not tracked (set to 0)
-    // as LanceDB tables don't expose internal version numbers.
+    // Per-table Lance versions are in `manifest.tables` (the read cut).
 
     Ok(())
 }

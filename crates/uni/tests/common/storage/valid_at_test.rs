@@ -470,7 +470,7 @@ async fn test_valid_at_index_suggestion_function() -> Result<()> {
     let ast = uni_cypher::parse(query)?;
 
     let schema = db.schema_manager().schema();
-    let planner = QueryPlanner::new(schema.clone());
+    let planner = uni_query::PlannerEnv::detached(schema.clone()).planner();
     let explain = planner.explain_plan(ast)?;
 
     // Should suggest an index on valid_from
@@ -505,7 +505,7 @@ async fn test_valid_at_index_suggestion_macro() -> Result<()> {
     let ast = uni_cypher::parse(query)?;
 
     let schema = db.schema_manager().schema();
-    let planner = QueryPlanner::new(schema.clone());
+    let planner = uni_query::PlannerEnv::detached(schema.clone()).planner();
     let explain = planner.explain_plan(ast)?;
 
     // Should suggest an index on valid_from (default property name)
@@ -543,7 +543,7 @@ async fn test_valid_at_no_suggestion_with_index() -> Result<()> {
     let ast = uni_cypher::parse(query)?;
 
     let schema = db.schema_manager().schema();
-    let planner = QueryPlanner::new(schema.clone());
+    let planner = uni_query::PlannerEnv::detached(schema.clone()).planner();
     let explain = planner.explain_plan(ast)?;
 
     // Should NOT suggest an index since one exists
@@ -578,7 +578,7 @@ async fn test_valid_at_custom_prop_suggestion() -> Result<()> {
     let ast = uni_cypher::parse(query)?;
 
     let schema = db.schema_manager().schema();
-    let planner = QueryPlanner::new(schema.clone());
+    let planner = uni_query::PlannerEnv::detached(schema.clone()).planner();
     let explain = planner.explain_plan(ast)?;
 
     // Should suggest an index on start_date

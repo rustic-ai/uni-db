@@ -1,0 +1,5 @@
+# Negative-control listing for the exhaustive-match rule.
+crates/demo/src/walk.rs keeps_lint -- control: carries the attribute
+crates/demo/src/walk.rs lost_lint -- must be reported: attribute removed
+crates/demo/src/walk.rs renamed_away -- must be reported: no longer defined
+crates/demo/src/gone.rs anything -- must be reported: file missing

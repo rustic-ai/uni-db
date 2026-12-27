@@ -63,16 +63,16 @@ async fn test_pagerank_dangling_nodes() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Run PageRank
     let cypher = "CALL uni.algo.pageRank({nodeLabels: ['Node'], edgeTypes: ['LINK']}, {}) YIELD nodeId, score RETURN nodeId, score";
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 2);
@@ -161,9 +161,9 @@ async fn test_shortest_path_unreachable() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Run Shortest Path A -> C (Unreachable)
     let cypher = format!(
@@ -173,7 +173,7 @@ async fn test_shortest_path_unreachable() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     // Should return no rows
@@ -223,16 +223,16 @@ async fn test_wcc_singletons() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Run WCC
     let cypher = "CALL uni.algo.wcc({nodeLabels: ['Node'], edgeTypes: ['LINK']}, {}) YIELD nodeId, componentId RETURN nodeId, componentId";
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 3);
@@ -329,16 +329,16 @@ async fn test_louvain_disconnected() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Run Louvain
     let cypher = "CALL uni.algo.louvain({nodeLabels: ['Node'], edgeTypes: ['LINK']}, {}) YIELD nodeId, communityId RETURN nodeId, communityId";
     let query_ast = uni_cypher::parse(cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 4);
@@ -467,9 +467,9 @@ async fn test_algo_grid_graph() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     // Test Shortest Path from Top-Left (0,0) to Bottom-Right (9,9)
     // Distance should be (width-1) + (height-1) = 9 + 9 = 18 steps.
@@ -483,7 +483,7 @@ async fn test_algo_grid_graph() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);
@@ -526,9 +526,9 @@ async fn test_shortest_path_self() -> anyhow::Result<()> {
         w.flush_to_l1(None).await?;
     }
 
-    let executor = Executor::new_with_writer(storage.clone(), writer.clone());
+    let executor = Executor::root_with_writer(storage.clone(), writer.clone());
     let prop_manager = PropertyManager::new(storage.clone(), schema_manager.clone(), 100);
-    let planner = QueryPlanner::new(schema_manager.schema());
+    let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();
 
     let cypher = format!(
         "CALL uni.algo.shortestPath('{}', '{}', ['LINK']) YIELD length RETURN length",
@@ -537,7 +537,7 @@ async fn test_shortest_path_self() -> anyhow::Result<()> {
     let query_ast = uni_cypher::parse(&cypher)?;
     let plan = planner.plan(query_ast)?;
     let results = executor
-        .execute(plan, &prop_manager, &HashMap::new())
+        .execute(plan, &prop_manager, &Default::default())
         .await?;
 
     assert_eq!(results.len(), 1);

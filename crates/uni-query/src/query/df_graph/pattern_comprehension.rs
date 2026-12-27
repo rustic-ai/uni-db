@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, filter, filter_record_batch, take};
+use datafusion::arrow::compute::{cast, filter, filter_record_batch};
 use datafusion::common::Result as DFResult;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ColumnarValue;
@@ -36,9 +36,9 @@ use uni_store::storage::direction::Direction;
 
 use super::GraphExecutionContext;
 use crate::query::df_graph::common::{
-    block_on_scoped, build_path_struct_field, column_as_vid_array, exec_err,
+    block_on_scoped, bound_node_vids, build_path_struct_field, exec_err,
 };
-use crate::query::df_graph::scan::build_property_column_static;
+use crate::query::df_graph::scan::{BlobEncoding, build_property_column_static};
 
 /// A single hop derived from the pattern's elements.
 #[derive(Debug, Clone)]
@@ -218,23 +218,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
         let num_rows = batch.num_rows();
 
         // Step 1: Extract anchor VIDs
-        let anchor_col = if let Some(col) = batch.column_by_name(&self.anchor_column) {
-            col
-        } else if let Some(var_name) = self.anchor_column.strip_suffix("._vid") {
-            batch.column_by_name(var_name).ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "Anchor column '{}' not found in batch schema: {:?}",
-                    self.anchor_column,
-                    batch
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().as_str())
-                        .collect::<Vec<_>>()
-                ))
-            })?
-        } else {
-            return Err(DataFusionError::Execution(format!(
+        let anchor_vid_cow = bound_node_vids(batch, &self.anchor_column)?.ok_or_else(|| {
+            DataFusionError::Execution(format!(
                 "Anchor column '{}' not found in batch schema: {:?}",
                 self.anchor_column,
                 batch
@@ -243,9 +228,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                     .iter()
                     .map(|f| f.name().as_str())
                     .collect::<Vec<_>>()
-            )));
-        };
-        let anchor_vid_cow = column_as_vid_array(anchor_col.as_ref())?;
+            ))
+        })?;
         let anchor_vids: &UInt64Array = &anchor_vid_cow;
 
         // Step 2: CSR expansion
@@ -285,12 +269,8 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
 
         // Step 3: Build flat inner batch
         let indices_array = UInt32Array::from(expansion.row_indices.clone());
-        let mut inner_columns: Vec<ArrayRef> = Vec::new();
-
-        // Replicate outer columns
-        for col in batch.columns() {
-            inner_columns.push(take(col, &indices_array, None)?);
-        }
+        let mut inner_columns: Vec<ArrayRef> =
+            super::common::repeat_outer_columns(batch, &indices_array, &self.outer_refs)?;
 
         // Add target VID columns for each step
         for (step_idx, step) in self.traversal_steps.iter().enumerate() {
@@ -349,6 +329,7 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                             &props_map,
                             prop,
                             &DataType::LargeBinary,
+                            BlobEncoding::Tagged,
                         )
                         .map_err(exec_err)?
                     };
@@ -425,6 +406,7 @@ impl PhysicalExpr for PatternComprehensionExecExpr {
                             &props_map,
                             prop,
                             &DataType::LargeBinary,
+                            BlobEncoding::Tagged,
                         )
                         .map_err(exec_err)?
                     };
@@ -1050,9 +1032,9 @@ fn build_step_from_rel_and_node(
 }
 
 /// Resolve an edge type name to its ID, checking both the schema-defined
-/// edge types and the schemaless registry (case-insensitive).
+/// edge types and the schemaless registry.
 fn resolve_edge_type_id_unified(uni_schema: &UniSchema, type_name: &str) -> Option<u32> {
-    uni_schema.edge_type_id_unified_case_insensitive(type_name)
+    uni_schema.edge_type_id_unified(type_name)
 }
 
 /// Convert AST direction to storage direction.

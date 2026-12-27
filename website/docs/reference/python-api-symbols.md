@@ -4,11 +4,33 @@
 
 # Python API — Symbol Reference
 
-Complete symbol surface of the `uni_db` Python bindings, **generated from `bindings/uni-db/uni_db/__init__.pyi`** at version 6.0.0.
+Complete symbol surface of the `uni_db` Python bindings, **generated from `bindings/uni-db/uni_db/__init__.pyi`** at version 7.0.0.
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
-**203 classes.**
+**234 classes, 6 module functions.**
+
+---
+
+## Module `uni_db`
+
+Functions and constants importable from `uni_db` itself.
+
+| Signature | Description |
+|---|---|
+| `transact_with_retry(session: Session, fn: Callable[[Transaction], T], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> T` | — |
+| `execute_with_retry(session: Session, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
+| `async async_transact_with_retry(session: AsyncSession, fn: Callable[[AsyncTransaction], Awaitable[T]], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> T` | — |
+| `async async_execute_with_retry(session: AsyncSession, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
+| `probe() -> dict[str, Any]` | Report the installed wheel variant and its host runtime checks. |
+| `recommend() -> str` | Name the published uni-db wheel best suited to this host. |
+
+**Constants**
+
+| Name | Type |
+|---|---|
+| `RETRIABLE_EXCEPTIONS` | `tuple[type[BaseException], ...]` |
+| `VARIANT` | `str` |
 
 ---
 
@@ -98,7 +120,9 @@ Result of applying a DerivedFactSet to a transaction.
 | Name | Type |
 |---|---|
 | `facts_applied` | `int` |
+| `facts_unmatched` | `int` |
 | `version_gap` | `int` |
+| `warnings` | `list[QueryWarning]` |
 
 ---
 
@@ -136,7 +160,7 @@ Async bulk writer for high-throughput data ingestion.
 | Signature | Description |
 |---|---|
 | `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
-| `async insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | — |
+| `async insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `async insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
 | `touched_labels() -> list[str]` | — |
@@ -173,8 +197,9 @@ Async builder for defining an edge type.
 
 | Signature | Description |
 |---|---|
-| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
+| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | Declare a NOT NULL property of the edge type. |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncEdgeTypeBuilder` | — |
+| `unique(properties: str | builtins.list[str]) -> AsyncEdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
 | `async apply() -> None` | — |
 
@@ -227,6 +252,7 @@ Async builder for defining a vertex label.
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncLabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> AsyncLabelBuilder` | — |
 | `index(property: str, index_type: str | dict[str, Any]) -> AsyncLabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `unique(properties: str | builtins.list[str]) -> AsyncLabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
 | `async apply() -> None` | — |
 
@@ -239,9 +265,9 @@ Async streaming cursor for large result sets.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
-| `async fetch_many(n: int) -> list[dict[str, Any]]` | — |
-| `async fetch_all() -> list[dict[str, Any]]` | — |
+| `async fetch_one() -> Row | None` | — |
+| `async fetch_many(n: int) -> list[Row]` | — |
+| `async fetch_all() -> list[Row]` | — |
 | `async close() -> None` | — |
 
 ---
@@ -309,18 +335,18 @@ An async query session with scoped variables.
 | `async clear_hooks() -> None` | — |
 | `async watch() -> AsyncCommitStream` | — |
 | `async watch_with() -> WatchBuilder` | — |
-| `async cancel() -> None` | — |
+| `async cancel() -> None` | Cancel the statements in flight, without waiting for them; they |
 | `async cancellation_token() -> CancellationToken` | — |
 | `async id() -> str` | — |
 | `async capabilities() -> SessionCapabilities` | — |
 | `async metrics() -> SessionMetrics` | — |
 | `set_plugin_id(plugin_id: str) -> None` | — |
 | `set_plugin_version(version: str) -> None` | — |
-| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure') -> Callable[..., Any]` | — |
-| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure') -> Callable[..., Any]` | — |
-| `procedure(name: str, args: Any, yields: Any, mode: str='read') -> Callable[..., Any]` | — |
+| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
+| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
+| `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
 | `async compile_locy_with_config(program: str, config: LocyConfig | dict[str, Any]) -> CompiledProgram` | — |
 | `async build_fork_local_index(label: str, column: str, kind: str) -> None` | — |
 | `async execute_with_retry(cypher: str) -> ExecuteResult` | — |
@@ -360,7 +386,7 @@ Async fluent builder for parameterized read queries on a session.
 | `max_memory(bytes: int) -> AsyncSessionQueryBuilder` | — |
 | `cancellation_token(token: CancellationToken) -> AsyncSessionQueryBuilder` | — |
 | `async fetch_all() -> QueryResult` | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
+| `async fetch_one() -> Row | None` | — |
 | `async cursor() -> AsyncQueryCursor` | — |
 | `async explain() -> ExplainOutput` | — |
 | `async profile() -> tuple[QueryResult, ProfileOutput]` | — |
@@ -398,7 +424,7 @@ Async streaming data appender for a single label.
 
 | Signature | Description |
 |---|---|
-| `async append(properties: dict[str, Any]) -> None` | — |
+| `async append(properties: dict[str, Any]) -> None` | Buffer one row, staging the buffer once it is full. |
 | `async write_batch(batch: Any) -> None` | — |
 | `async finish() -> BulkStats` | — |
 | `async abort() -> None` | — |
@@ -419,7 +445,7 @@ An async database transaction with context manager support.
 | `async locy(program: str, params: dict[str, Any] | None=None) -> LocyResult` | — |
 | `locy_with(program: str) -> AsyncTxLocyBuilder` | — |
 | `async apply(derived: DerivedFactSet, require_fresh: bool=True, max_version_gap: int | None=None) -> ApplyResult` | — |
-| `async apply_with(derived: DerivedFactSet) -> AsyncApplyBuilder` | — |
+| `apply_with(derived: DerivedFactSet) -> AsyncApplyBuilder` | — |
 | `rules() -> RuleRegistry` | — |
 | `async prepare(cypher: str) -> PreparedQuery` | — |
 | `async prepare_locy(program: str) -> PreparedLocy` | — |
@@ -456,7 +482,8 @@ Async builder for a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> AsyncTxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_scalar_indexes(defer: bool) -> AsyncTxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> AsyncTxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> AsyncTxAppenderBuilder` | — |
 | `async build() -> AsyncStreamingAppender` | — |
@@ -469,13 +496,13 @@ Async builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | — |
-| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
+| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
 | `batch_size(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | — |
+| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | — |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
 | `skip_before_triggers(skip: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `async build() -> AsyncBulkWriter` | — |
 
@@ -527,7 +554,7 @@ Async fluent builder for read queries within a transaction.
 | `cancellation_token(token: CancellationToken) -> AsyncTxQueryBuilder` | — |
 | `async profile() -> tuple[QueryResult, ProfileOutput]` | — |
 | `async fetch_all() -> QueryResult` | — |
-| `async fetch_one() -> dict[str, Any] | None` | — |
+| `async fetch_one() -> Row | None` | — |
 | `async execute() -> ExecuteResult` | — |
 | `async cursor() -> AsyncQueryCursor` | — |
 
@@ -547,9 +574,11 @@ The main asynchronous Uni database interface.
 | `builder() -> AsyncUniBuilder` *(static)* | — |
 | `session() -> AsyncSession` | — |
 | `session_template() -> AsyncSessionTemplateBuilder` | — |
-| `async load_rhai_plugin(script: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
+| `async remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 | `schema() -> AsyncSchemaBuilder` | — |
 | `async label_exists(name: str) -> bool` | — |
 | `async edge_type_exists(name: str) -> bool` | — |
@@ -572,6 +601,7 @@ The main asynchronous Uni database interface.
 | `async delete_snapshot(snapshot_id: str) -> None` | — |
 | `async list_forks() -> list[ForkInfo]` | — |
 | `async fork_info(name: str) -> ForkInfo | None` | — |
+| `async check_forks(name: str | None=None) -> list[ForkCheck]` | Check that forks find the files they inherited. |
 | `async drop_fork(name: str) -> None` | — |
 | `async drop_fork_cascade(name: str) -> None` | — |
 | `async tag_fork(fork_name: str, tag: str) -> None` | — |
@@ -585,8 +615,9 @@ The main asynchronous Uni database interface.
 | `config() -> dict[str, Any]` | — |
 | `write_lease() -> WriteLease | None` | — |
 | `async shutdown() -> None` | — |
+| `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
-| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `async load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 
 ---
 
@@ -721,7 +752,7 @@ High-performance bulk data loader.
 | Signature | Description |
 |---|---|
 | `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
-| `insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | — |
+| `insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
 | `touched_labels() -> list[str]` | — |
@@ -729,7 +760,24 @@ High-performance bulk data loader.
 | `commit() -> BulkStats` | — |
 | `abort() -> None` | — |
 | `__enter__() -> BulkWriter` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
+
+---
+
+## `CalendarDuration`
+
+A duration with months, or one too long for a ``timedelta``.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | timedelta | CalendarDuration) -> Self` | — |
+| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `isoformat() -> str` | — |
+| `months() -> int` *(property)* | — |
+| `days() -> int` *(property)* | — |
+| `seconds() -> int` *(property)* | — |
+| `nanoseconds() -> int` *(property)* | — |
+| `parts() -> DurationParts` *(property)* | — |
 
 ---
 
@@ -788,6 +836,7 @@ A commit notification describing the effects of a committed transaction.
 | `session_id` | `str` |
 | `causal_version` | `int` |
 | `dropped_before` | `int` |
+| `redacted` | `bool` |
 
 ---
 
@@ -821,7 +870,7 @@ A synchronous iterator over commit notifications.
 |---|---|
 | `close() -> None` | — |
 | `__enter__() -> CommitStream` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -868,9 +917,13 @@ A compiled Locy program ready for evaluation.
 
 ---
 
-## `ConflictPolicy` — extends `Enum`
+## `ConflictPolicy`
 
 How a baseline-aware promote resolves concurrent divergent edits.
+
+**Members**
+
+`ConflictPolicy.Skip`, `ConflictPolicy.Overwrite`
 
 ---
 
@@ -971,6 +1024,30 @@ Database-wide metrics snapshot.
 | `total_commits` | `int` |
 | `storage_metadata_cache_bytes` | `int` |
 | `storage_index_cache_bytes` | `int` |
+| `adjacency_cache_bytes` | `int` |
+| `adjacency_cache_max_bytes` | `int` |
+| `adjacency_cache_evictions` | `int` |
+| `adjacency_cache_warms` | `int` |
+| `adjacency_cache_oversize_admissions` | `int` |
+| `adjacency_overlay_bytes` | `int` |
+| `adjacency_shadow_bytes` | `int` |
+| `property_cache_bytes` | `int` |
+
+---
+
+## `DateTime` — extends `datetime`
+
+A ``datetime.datetime`` with nanoseconds.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | datetime) -> Self` | — |
+| `fromisoformat(cls, date_string: str, /) -> Self` | — |
+| `nanosecond() -> int` *(property)* | — |
+| `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
+| `time() -> Time` | — |
+| `timetz() -> Time` | — |
+| `combine(cls, date: _Date, time: _Time, tzinfo: tzinfo | Literal[True] | None=True) -> Self` | — |
 
 ---
 
@@ -1038,6 +1115,35 @@ A vertex row from one side of a fork diff.
 
 ---
 
+## `Duration` — extends `timedelta`
+
+A ``timedelta`` that keeps nanoseconds, and its days apart from its hours.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | timedelta) -> Self` | — |
+| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `isoformat() -> str` | — |
+| `parts() -> DurationParts` *(property)* | — |
+| `nanoseconds() -> int` *(property)* | — |
+
+---
+
+## `DurationParts` — extends `NamedTuple`
+
+The counts a duration was written with, each on its own.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `months` | `int` |
+| `days` | `int` |
+| `seconds` | `int` |
+| `nanoseconds` | `int` |
+
+---
+
 ## `Edge`
 
 A graph edge (relationship) returned from a Cypher query.
@@ -1101,8 +1207,9 @@ Builder for defining an edge type.
 
 | Signature | Description |
 |---|---|
-| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
+| `property(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | Declare a NOT NULL property of the edge type. |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> EdgeTypeBuilder` | — |
+| `unique(properties: str | builtins.list[str]) -> EdgeTypeBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |
 | `apply() -> None` | — |
 
@@ -1257,6 +1364,20 @@ Sync builder returned by `Session.fork(name)`. Drive via `.build()`.
 
 ---
 
+## `ForkCheck`
+
+What `check_forks` found for one fork. ``state`` is the worst of its tables.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `name` | `str` |
+| `state` | `Literal['sound', 'at_risk', 'damaged', 'moved', 'copied']` |
+| `tables` | `list[ForkTableCheck]` |
+
+---
+
 ## `ForkDiff`
 
 Structural delta between two fork views, or a fork and primary.
@@ -1318,9 +1439,32 @@ Sync builder returned by `Session.fork_schema()`. Drive via `.apply()`.
 
 ---
 
-## `ForkStatus` — extends `Enum`
+## `ForkStatus`
 
 Lifecycle status of a fork in the registry.
+
+**Members**
+
+`ForkStatus.Pending`, `ForkStatus.Active`, `ForkStatus.Tombstoned`, `ForkStatus.Unknown`
+
+---
+
+## `ForkTableCheck`
+
+What `check_forks` found for one table of a fork.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `table` | `str` |
+| `state` | `Literal['sound', 'at_risk', 'damaged', 'moved', 'copied']` |
+| `base` | `str` |
+| `pinned` | `bool` |
+| `missing_data` | `int` |
+| `missing_deletions` | `int` |
+| `missing_indexes` | `list[str]` |
+| `example` | `str | None` |
 
 ---
 
@@ -1424,6 +1568,7 @@ Builder for defining a vertex label.
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> LabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> LabelBuilder` | — |
 | `index(property: str, index_type: str | dict[str, Any]) -> LabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `unique(properties: str | builtins.list[str]) -> LabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |
 | `apply() -> None` | — |
 
@@ -1465,11 +1610,10 @@ Configuration for Locy program evaluation.
 | `exact_probability() -> bool` *(property)* | — |
 | `max_bdd_variables() -> int` *(property)* | — |
 | `top_k_proofs() -> int` *(property)* | — |
-| `top_k_proofs_training() -> int | None` *(property)* | — |
 | `goal_directed() -> Literal['auto', 'off', 'on', 'shadow']` *(property)* | — |
 | `returned_rules() -> Literal['all', 'none'] | list[str]` *(property)* | — |
-| `classifier_aliases() -> list[str]` *(property)* | — |
-| `register_classifier(alias: str, callable: Callable[..., Any]) -> None` | — |
+| `classifier_aliases() -> list[str]` | — |
+| `register_classifier(alias: str, callable: Callable[..., Any], calibrator: Calibrator | None=None) -> None` | — |
 | `semiring() -> str | dict[str, int]` *(property)* | — |
 | `neural_predicates_preview() -> bool` *(property)* | — |
 | `classifier_cache_max() -> int` *(property)* | — |
@@ -1525,7 +1669,7 @@ Result of a Locy program evaluation.
 | `columns() -> list[str] | None` | — |
 | `iterations() -> int` *(property)* | — |
 | `timed_out() -> bool` *(property)* | — |
-| `incomplete() -> bool` *(property)* | — |
+| `incomplete() -> dict[str, Any] | None` *(property)* | — |
 
 **Attributes**
 
@@ -1706,6 +1850,7 @@ Typed output from ``session.query_with(cypher).profile()``.
 | `logical_planning_ms` | `float` |
 | `physical_planning_ms` | `float` |
 | `physical_plans` | `int` |
+| `warnings` | `list[str]` |
 
 ---
 
@@ -1750,7 +1895,6 @@ Outcome counts from `Uni.promote_from_fork`.
 | `vertices_inserted` | `int` |
 | `vertices_updated` | `int` |
 | `vertices_skipped_no_op` | `int` |
-| `vertices_inserted_unverified` | `int` |
 | `vertices_deleted` | `int` |
 | `vertices_skipped_no_ext_id_for_delete` | `int` |
 | `vertices_conflicting` | `int` |
@@ -1759,8 +1903,6 @@ Outcome counts from `Uni.promote_from_fork`.
 | `edges_skipped` | `int` |
 | `edges_skipped_duplicate` | `int` |
 | `edges_skipped_no_endpoint` | `int` |
-| `edges_inserted_unverified` | `int` |
-| `vertices_deletes_unverified` | `int` |
 | `per_pattern_inserted` | `list[int]` |
 
 ---
@@ -1814,12 +1956,12 @@ Streaming cursor for large result sets.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
-| `fetch_many(n: int) -> list[dict[str, Any]]` | — |
-| `fetch_all() -> list[dict[str, Any]]` | — |
+| `fetch_one() -> Row | None` | — |
+| `fetch_many(n: int) -> list[Row]` | — |
+| `fetch_all() -> list[Row]` | — |
 | `close() -> None` | — |
 | `__enter__() -> QueryCursor` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -1856,6 +1998,8 @@ Query performance metrics returned with every query result.
 | `physical_plan_time_ms` | `float` |
 | `shortest_path_searches` | `int` |
 | `shortest_path_adjacency_reads` | `int` |
+| `rewrites_declined` | `int` |
+| `rewrites_declined_by_reason` | `dict[str, int]` |
 
 ---
 
@@ -1867,6 +2011,7 @@ Rich query result with rows, metrics, warnings, and column names.
 |---|---|
 | `rows() -> list[Row]` *(property)* | — |
 | `__getitem__(idx: int) -> Row` | — |
+| `__getitem__(idx: slice) -> list[Row]` | — |
 
 **Attributes**
 
@@ -1910,7 +2055,7 @@ A query result row with named columns.
 | Signature | Description |
 |---|---|
 | `columns() -> list[str]` *(property)* | — |
-| `get(column: str) -> Any` | — |
+| `get(column: str, default: Any=None) -> Any` | — |
 | `to_dict() -> dict[str, Any]` | — |
 | `__getitem__(key: str | int) -> Any` | — |
 
@@ -2028,13 +2173,13 @@ A query session with scoped variables.
 | `metrics() -> SessionMetrics` | — |
 | `set_plugin_id(plugin_id: str) -> None` | — |
 | `set_plugin_version(version: str) -> None` | — |
-| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure') -> Callable[..., Any]` | — |
-| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure') -> Callable[..., Any]` | — |
-| `procedure(name: str, args: Any, yields: Any, mode: str='read') -> Callable[..., Any]` | — |
+| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `finalize_plugin(plugin_id: str, version: str | None=None, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `scalar_fn(name: str, args: Any, returns: str, vectorized: bool=False, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare a scalar function of the plugin under construction. |
+| `aggregate_fn(name: str, args: Any, returns: str, determinism: str='pure', null_handling: str='propagate') -> Callable[..., Any]` | Declare an aggregate of the plugin under construction. |
+| `procedure(name: str, args: Any, yields: Any, mode: str='read', null_handling: str='user_handled') -> Callable[..., Any]` | Declare a procedure of the plugin under construction. |
 | `__enter__() -> Session` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `compile_locy_with_config(program: str, config: LocyConfig | dict[str, Any]) -> CompiledProgram` | — |
 | `build_fork_local_index(label: str, column: str, kind: str) -> None` | — |
 | `execute_with_retry(cypher: str) -> ExecuteResult` | — |
@@ -2113,7 +2258,7 @@ Fluent builder for parameterized read queries on a session.
 | `max_memory(bytes: int) -> SessionQueryBuilder` | — |
 | `cancellation_token(token: CancellationToken) -> SessionQueryBuilder` | — |
 | `fetch_all() -> QueryResult` | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
+| `fetch_one() -> Row | None` | — |
 | `cursor() -> QueryCursor` | — |
 | `explain() -> ExplainOutput` | — |
 | `profile() -> tuple[QueryResult, ProfileOutput]` | — |
@@ -2179,13 +2324,26 @@ Streaming data appender for a single label.
 
 | Signature | Description |
 |---|---|
-| `append(properties: dict[str, Any]) -> None` | — |
+| `append(properties: dict[str, Any]) -> None` | Buffer one row, staging the buffer once it is full. |
 | `write_batch(batch: Any) -> None` | — |
 | `finish() -> BulkStats` | — |
 | `abort() -> None` | — |
 | `buffered_count() -> int` | — |
 | `__enter__() -> StreamingAppender` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
+
+---
+
+## `Time` — extends `time`
+
+A ``datetime.time`` with nanoseconds.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | time) -> Self` | — |
+| `fromisoformat(cls, time_string: str, /) -> Self` | — |
+| `nanosecond() -> int` *(property)* | — |
+| `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
 
 ---
 
@@ -2232,7 +2390,7 @@ A database transaction with ACID guarantees.
 | `appender(label: str) -> StreamingAppender` | — |
 | `appender_builder(label: str) -> TxAppenderBuilder` | — |
 | `__enter__() -> Transaction` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 
 ---
 
@@ -2255,7 +2413,8 @@ Builder for configuring a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> TxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_scalar_indexes(defer: bool) -> TxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> TxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> TxAppenderBuilder` | — |
 | `build() -> StreamingAppender` | — |
@@ -2268,13 +2427,13 @@ Builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | — |
-| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | — |
+| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
+| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
 | `batch_size(size: int) -> TxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | — |
+| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
 | `validate_constraints(validate: bool) -> TxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> TxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | — |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
 | `skip_before_triggers(skip: bool) -> TxBulkWriterBuilder` | — |
 | `build() -> BulkWriter` | — |
 
@@ -2326,7 +2485,7 @@ Fluent builder for read queries within a transaction.
 | `cancellation_token(token: CancellationToken) -> TxQueryBuilder` | — |
 | `profile() -> tuple[QueryResult, ProfileOutput]` | — |
 | `fetch_all() -> QueryResult` | — |
-| `fetch_one() -> dict[str, Any] | None` | — |
+| `fetch_one() -> Row | None` | — |
 | `execute() -> ExecuteResult` | — |
 | `cursor() -> QueryCursor` | — |
 
@@ -2368,6 +2527,7 @@ The main synchronous Uni database interface.
 | `delete_snapshot(snapshot_id: str) -> None` | — |
 | `list_forks() -> list[ForkInfo]` | — |
 | `fork_info(name: str) -> ForkInfo | None` | — |
+| `check_forks(name: str | None=None) -> list[ForkCheck]` | Check that forks find the files they inherited. |
 | `drop_fork(name: str) -> None` | — |
 | `drop_fork_cascade(name: str) -> None` | — |
 | `tag_fork(fork_name: str, tag: str) -> None` | — |
@@ -2381,13 +2541,40 @@ The main synchronous Uni database interface.
 | `config() -> dict[str, Any]` | — |
 | `write_lease() -> WriteLease | None` | — |
 | `shutdown() -> None` | — |
-| `load_rhai_plugin(script: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
 | `__enter__() -> Uni` | — |
-| `__exit__(exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> bool` | — |
+| `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
+| `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
 | `background_task_count() -> int` | — |
-| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None) -> dict[str, Any]` | — |
+| `load_python_plugin(module_src: str, module_name: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
+| `remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
+
+---
+
+## `UniAuthenticationError` — extends `UniError`
+
+The credentials matched no authentication provider, or it rejected them.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
+## `UniAuthorizationDeniedError` — extends `UniPermissionDeniedError`
+
+An authorization policy denied the operation for the session's principal.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
 
 ---
 
@@ -2449,6 +2636,44 @@ Whether a bulk load committed is unknown.
 | Name | Type |
 |---|---|
 | `load_id` | `str` |
+| `reason` | `str` |
+
+---
+
+## `UniBulkLoadBlockedByTriggerError` — extends `UniError`
+
+A bulk load was refused because a synchronous before-trigger watches it.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `trigger` | `str` |
+| `target` | `str` |
+
+---
+
+## `UniBulkLoadFailedError` — extends `UniError`
+
+An insert, append or flush of a bulk load failed after it had taken rows.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `load_id` | `str` |
+| `reason` | `str` |
+
+---
+
+## `UniBulkLoadUnsupportedError` — extends `UniError`
+
+The storage backend cannot run a bulk load (it cannot stage rows).
+
+**Attributes**
+
+| Name | Type |
+|---|---|
 | `reason` | `str` |
 
 ---
@@ -2524,6 +2749,19 @@ Edge type not found in schema.
 
 ---
 
+## `UniEphemeralWriteError` — extends `UniQueryError`
+
+A write targeted an ephemeral (in-query, return-only) node or edge.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `kind` | `str` |
+| `id` | `int` |
+
+---
+
 ## `UniError` — extends `Exception`
 
 Base exception for all Uni database errors.
@@ -2558,6 +2796,21 @@ Base exception for all Uni database errors.
 ## `UniForkCorruptRegistryError` — extends `UniError`
 
 Fork registry on disk is malformed.
+
+---
+
+## `UniForkDamagedError` — extends `UniError`
+
+Opening or reading a fork failed because files it needs are not there.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `name` | `str` |
+| `state` | `Literal['damaged', 'moved', 'copied']` |
+| `tables` | `list[str]` |
+| `missing` | `int` |
 
 ---
 
@@ -2612,6 +2865,18 @@ A 2PC step on a fork lifecycle operation failed.
 
 ---
 
+## `UniForkNameInvalidError` — extends `UniInvalidArgumentError`
+
+The fork name is empty, all whitespace, too long, or has control characters.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+
+---
+
 ## `UniForkNotFoundError` — extends `UniError`
 
 Fork with the given name does not exist.
@@ -2646,6 +2911,29 @@ Fork with the given name does not exist.
 |---|---|
 | `name` | `str` |
 | `tags` | `list[str]` |
+
+---
+
+## `UniForkWritesNotYetSupportedError` — extends `UniError`
+
+A write through a fork was refused because the fork cannot take writes.
+
+---
+
+## `UniGraphComputeIncompleteError` — extends `UniError`
+
+A graph algorithm stopped before completing.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
+| `algorithm` | `str` |
+| `elapsed_ms` | `int` |
+| `iterations` | `int` |
+| `work_charged` | `int` |
+| `work_budget` | `int` |
 
 ---
 
@@ -2752,6 +3040,20 @@ A query or Locy program was refused for exceeding a memory budget.
 
 ---
 
+## `UniModelCalibrationNotRegisteredError` — extends `UniQueryError`
+
+A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `model` | `str` |
+| `declared` | `str` |
+| `registered` | `str` |
+
+---
+
 ## `UniNotFoundError` — extends `UniError`
 
 Database path does not exist.
@@ -2779,6 +3081,71 @@ Cypher or Locy parse error.
 ## `UniPermissionDeniedError` — extends `UniError`
 
 Permission denied.
+
+---
+
+## `UniPluginAbiError` — extends `UniPluginError`
+
+The manifest's ``abi`` range matches no ABI the host supports.
+
+---
+
+## `UniPluginDependencyError` — extends `UniPluginError`
+
+A non-optional ``depends_on`` entry is not installed at a satisfying version.
+
+---
+
+## `UniPluginError` — extends `UniError`
+
+A plugin install, reload or removal was refused.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `plugin` | `str` |
+| `reason` | `str` |
+
+---
+
+## `UniPluginInUseError` — extends `UniPluginError`
+
+Another installed plugin depends on this one; remove the dependents first.
+
+---
+
+## `UniPluginInitError` — extends `UniPluginError`
+
+A plugin's ``init()`` failed; nothing of it was installed.
+
+---
+
+## `UniPluginLimitError` — extends `UniError`
+
+A call into a guest plugin went over a limit and was stopped.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `plugin` | `str` |
+| `limit` | `str` |
+
+---
+
+## `UniPropertyChangeBlockedError` — extends `UniError`
+
+`ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `entity` | `str` |
+| `property` | `str` |
+| `change` | `str` |
+| `blockers` | `list[str]` |
 
 ---
 
@@ -2822,6 +3189,18 @@ A `=~` match needed more backtracking steps than allowed.
 | Name | Type |
 |---|---|
 | `forks` | `list[str]` |
+
+---
+
+## `UniRestoreBlockedError` — extends `UniError`
+
+`restore_snapshot` refused because of what runs beside it.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `reason` | `str` |
 
 ---
 
@@ -2888,6 +3267,12 @@ Another handle holds the store open for writing; ``holder`` names it.
 
 ---
 
+## `UniStoreRestoredError` — extends `UniError`
+
+A snapshot was restored, or a property renamed or dropped, since the work began.
+
+---
+
 ## `UniTimeoutError` — extends `UniError`
 
 Operation timed out -- a Cypher query or Locy program included.
@@ -2915,6 +3300,25 @@ Transaction error.
 ## `UniTransactionExpiredError` — extends `UniError`
 
 Transaction exceeded its deadline.
+
+---
+
+## `UniTransactionRollbackOnlyError` — extends `UniTransactionError`
+
+A previous statement in this transaction failed; it can only be rolled back.
+
+---
+
+## `UniTriggerRejectedError` — extends `UniError`
+
+A synchronous before-mutation or before-commit trigger rejected the commit.
+
+**Attributes**
+
+| Name | Type |
+|---|---|
+| `trigger` | `str` |
+| `reason` | `str` |
 
 ---
 
@@ -3055,6 +3459,23 @@ Builder for configuring a commit watch stream.
 
 ---
 
+## `WideDate`
+
+A date whose year no ``datetime.date`` has: before 1 or after 9999.
+
+| Signature | Description |
+|---|---|
+| `of(cls, value: str | date | WideDate) -> Self` | — |
+| `fromisoformat(cls, date_string: str, /) -> Self` | — |
+| `fromordinal(cls, ordinal: int, /) -> Self` | — |
+| `year() -> int` *(property)* | — |
+| `month() -> int` *(property)* | — |
+| `day() -> int` *(property)* | — |
+| `toordinal() -> int` | — |
+| `isoformat() -> str` | — |
+
+---
+
 ## `WriteLease`
 
 Write lease configuration for multi-agent coordination.
@@ -3084,6 +3505,19 @@ Synchronous facade for embedding and text generation.
 | `extract_entities(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None, entity_types: list[str | dict[str, str | None]] | None=None, schema: str | dict[str, list[str]] | None=None) -> list[ExtractedEntity]` | Extract typed entities with a kniv v7 model (the rows of ``uni.nlp.entities``). |
 | `analyze_words(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None) -> list[AnalyzedWord]` | Analyse text word by word with a kniv v7 model (the rows of ``uni.nlp.words``). |
 | `analyze_sentences(input: str | list[str] | list[dict[str, str]], *, alias: str | None=None) -> list[AnalyzedSentence]` | Analyse text sentence by sentence with a kniv v7 model (the rows of ``uni.nlp.sentences``). |
+
+---
+
+## `ZoneOffset` — extends `tzinfo`
+
+The offset of a named zone, where this Python has no rules for it.
+
+| Signature | Description |
+|---|---|
+| `key() -> str` *(property)* | — |
+| `utcoffset(dt: datetime | None, /) -> timedelta` | — |
+| `dst(dt: datetime | None, /) -> None` | — |
+| `tzname(dt: datetime | None, /) -> str` | — |
 
 ---
 

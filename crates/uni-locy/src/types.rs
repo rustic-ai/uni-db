@@ -28,7 +28,8 @@ impl CompiledProgram {
     /// with `MNOR` or `MPROD` (shared-proof detection and exact inference
     /// for probabilistic folds), anywhere: at the top level or in an
     /// `ASSUME` body, its own rules and commands included, at any depth.
-    /// The runtime attaches a tracker exactly when this holds, to the
+    /// The runtime attaches a tracker when this holds, and under exact or
+    /// top-k inference also when [`Self::derives_probabilities`] does, to the
     /// program's own run and to every re-evaluation of it (after a write, in
     /// a hypothetical state), unless the planned program shows it has nothing
     /// to record (no `EXPLAIN RULE`, no fact that can share a proof, default
@@ -53,6 +54,29 @@ impl CompiledProgram {
             })
         });
         has_prob_fold || commands_need_provenance_tracker(&self.commands)
+    }
+
+    /// Whether a rule of this program has a PROB column, folded or not.
+    ///
+    /// The rules of `ASSUME` bodies count, at any depth. Exact and top-k
+    /// inference need the lineage of every such rule: a fact of a rule
+    /// without a fold can have several derivations, or read one piece of
+    /// evidence twice, as a folded one can.
+    #[must_use]
+    pub fn derives_probabilities(&self) -> bool {
+        fn any_body(commands: &[CompiledCommand]) -> bool {
+            commands.iter().any(|c| match c {
+                CompiledCommand::Assume(ca) => {
+                    ca.body_program.derives_probabilities() || any_body(&ca.body_commands)
+                }
+                _ => false,
+            })
+        }
+        self.strata
+            .iter()
+            .flat_map(|s| &s.rules)
+            .any(|r| r.yield_schema.iter().any(|c| c.is_prob))
+            || any_body(&self.commands)
     }
 
     /// Whether something in this program reads recorded derivations: an
@@ -122,7 +146,11 @@ pub struct CompiledModel {
     /// `USING xervo('classify/X', embedder='alias')`. When `None`,
     /// `semantic_match` query-text embedding falls back to `"default"`.
     pub embedder_alias: Option<String>,
+    /// `CALIBRATION <method>`: a contract that the registered classifier
+    /// carries a fitted calibrator of this method, checked by
+    /// [`crate::check_declared_calibrations`] before evaluation.
     pub calibration: Option<uni_cypher::locy_ast::CalibrationMethod>,
+    /// `VERSION 'string'`, reported on EXPLAIN's `NeuralProvenance`.
     pub version: Option<String>,
     pub annotations: uni_cypher::locy_ast::ModelAnnotations,
 }
@@ -320,6 +348,9 @@ pub struct ModelInvocation {
     /// `None`, the runtime falls back to alias `"default"` for
     /// `semantic_match` query-text embedding.
     pub embedder_alias: Option<String>,
+    /// The model's `VERSION 'string'`, copied onto every
+    /// [`crate::NeuralProvenance`] EXPLAIN reports for this invocation.
+    pub model_version: Option<String>,
 }
 
 /// A column in a rule's YIELD schema.
@@ -365,7 +396,9 @@ pub enum WarningCode {
     /// The fitted probability flows into the probabilistic stack
     /// (MNOR / MPROD / complement) — without calibration, the
     /// downstream aggregates compound the miscalibration. Run a
-    /// `CALIBRATE` statement to fit a transform, or explicitly mark
+    /// `CALIBRATE` statement to fit a transform, register the classifier
+    /// wrapped with it and declare `CALIBRATION <method>` (enforced by
+    /// [`crate::check_declared_calibrations`] before evaluation), or explicitly mark
     /// the choice with `CALIBRATION none` to acknowledge the risk
     /// (the warning still fires for the explicit-`none` case to keep
     /// the acknowledgement visible — same pattern as Phase A's

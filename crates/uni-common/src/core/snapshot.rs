@@ -19,8 +19,9 @@ pub struct SnapshotManifest {
     pub edges: HashMap<String, EdgeSnapshot>,
     /// Writer features of the binary that saved this manifest
     /// (`uni_common::core::schema::WRITER_FEATURES`); stamped by
-    /// `SnapshotManager::save_snapshot`. Empty in a manifest an older binary
-    /// wrote.
+    /// `SnapshotManager::save_snapshot`, which does not add
+    /// `WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS` to one that lacks it. Empty
+    /// in a manifest an older binary wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writer_features: Vec<String>,
     /// Bulk-load versions at or below `version_high_water_mark` that were
@@ -40,6 +41,15 @@ pub struct SnapshotManifest {
     /// EID counterpart of [`next_vid`](Self::next_vid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_eid: Option<u64>,
+    /// How many restores, and renames and drops of a property, the store has
+    /// been through. Only a restore takes rows out of a published table, so
+    /// between two manifests with the same count the later one has every row
+    /// of the earlier; and only a restore, or such a change of a property,
+    /// changes stored rows together with the catalog, so a read-only handle
+    /// reads the catalog again when the count moves. Zero in a manifest an
+    /// older binary wrote.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restores: u64,
     /// The read cut: the Lance version of every table and index dataset
     /// that readers of this manifest read. Keys are backend table names and,
     /// for index datasets, their paths under the table root
@@ -55,11 +65,16 @@ pub struct SnapshotManifest {
 /// Labels and edge types capture the identical shape, so one struct serves
 /// both via the [`LabelSnapshot`] / [`EdgeSnapshot`] aliases — the map key
 /// (in [`SnapshotManifest::vertices`] vs `edges`) already conveys which kind.
+///
+/// The Lance version of each table a manifest names lives in
+/// [`SnapshotManifest::tables`]. Manifests written before this struct lost
+/// its `lance_version` field (always written `0`) still load: the key is
+/// ignored. It was read as a row-version ceiling, a different unit from a
+/// Lance dataset version, so a stamped value would have hidden rows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EntitySnapshot {
     pub version: u32,
     pub count: u64,
-    pub lance_version: u64,
 }
 
 /// Snapshot counters for a vertex label. Alias of [`EntitySnapshot`].
@@ -67,6 +82,11 @@ pub type LabelSnapshot = EntitySnapshot;
 
 /// Snapshot counters for an edge type. Alias of [`EntitySnapshot`].
 pub type EdgeSnapshot = EntitySnapshot;
+
+/// Whether serde leaves out [`SnapshotManifest::restores`].
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
 
 impl SnapshotManifest {
     pub fn new(snapshot_id: String, schema_version: u32) -> Self {
@@ -84,6 +104,7 @@ impl SnapshotManifest {
             unpublished_bulk_versions: Vec::new(),
             next_vid: None,
             next_eid: None,
+            restores: 0,
             tables: std::collections::BTreeMap::new(),
         }
     }
@@ -108,5 +129,18 @@ mod tests {
         let back: SnapshotManifest =
             serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!((back.next_vid, back.next_eid), (Some(1000), Some(2000)));
+    }
+
+    #[test]
+    fn a_manifest_with_the_retired_lance_version_key_still_loads() {
+        let old = r#"{"snapshot_id":"s","name":null,"created_at":"2026-01-01T00:00:00Z",
+            "parent_snapshot":null,"schema_version":1,"version_high_water_mark":3,
+            "wal_high_water_mark":2,
+            "vertices":{"P":{"version":1,"count":4,"lance_version":0}},
+            "edges":{"R":{"version":2,"count":5,"lance_version":7}}}"#;
+        let m: SnapshotManifest = serde_json::from_str(old).unwrap();
+        assert_eq!((m.vertices["P"].version, m.vertices["P"].count), (1, 4));
+        assert_eq!((m.edges["R"].version, m.edges["R"].count), (2, 5));
+        assert!(!serde_json::to_string(&m).unwrap().contains("lance_version"));
     }
 }

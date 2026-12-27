@@ -173,6 +173,276 @@ impl PredecessorDag {
     }
 }
 
+/// One level of the backward DFS, made explicit.
+///
+/// `idx` is the position in the predecessor chain of this level's
+/// `(vid, state, remaining)` key that it is currently considering; `descended` records that the
+/// child for `idx` is on the stack, so the undo happens exactly once when
+/// control comes back.
+#[derive(Debug, Clone)]
+struct DfsFrame {
+    vid: Vid,
+    remaining: u32,
+    idx: i32,
+    descended: bool,
+}
+
+/// A resumable backward DFS over a [`PredecessorDag`].
+///
+/// The recursive enumerator it replaces could only run to completion: a
+/// `ControlFlow::Break` from the callback unwound the Rust stack and threw the
+/// position away, so a consumer that wanted the first `n` paths of a large set
+/// had to enumerate all of them and discard the rest. That is why `LIMIT 5`
+/// over an unbounded pattern on a cyclic graph cost exactly what no limit cost
+/// (#285): the operator above could stop asking, but this could not stop
+/// producing.
+///
+/// Holding the DFS stack in a struct makes `Break` a pause instead of an abort.
+/// `resume` returns `ControlFlow::Break(())` with every frame intact, and the
+/// next call picks up at the path after the one that broke.
+///
+/// The DAG is passed to each call rather than borrowed by the struct so the
+/// cursor can be parked in an operator's state alongside the DAG it walks,
+/// which a self-referential borrow would not allow.
+pub struct PathEnumerator {
+    source: Vid,
+    target: Vid,
+    accepting_state: NfaStateId,
+    /// Depth currently being walked, and the inclusive bound it stops at.
+    depth: u32,
+    max_depth: u32,
+    mode: PathMode,
+    stack: Vec<DfsFrame>,
+    /// Path under construction, in backward order (target first).
+    nodes: Vec<Vid>,
+    edges: Vec<Eid>,
+    /// How many times each vid appears on the path under construction.
+    ///
+    /// A count, not a set. `Simple` admits one repeat -- the source may equal
+    /// the target -- so the same vid can be pushed twice, and with a set the
+    /// first undo erases the seeded target entry, after which every later
+    /// branch wrongly re-admits it. The recursion this replaced had the same
+    /// defect; it is unreachable from Cypher (the planner only ever emits
+    /// `Trail`) but wrong all the same, and the brute-force oracle in the
+    /// tests is what surfaced it.
+    node_counts: FxHashMap<Vid, u32>,
+    edge_set: FxHashSet<Eid>,
+    /// A zero-length path is owed for the current depth (`depth == 0` and
+    /// `source == target`), and has not been handed over yet.
+    zero_pending: bool,
+    /// The current depth's stack has been seeded.
+    seeded: bool,
+    finished: bool,
+}
+
+impl PathEnumerator {
+    /// Start a cursor over paths of every depth in `[min_depth, max_depth]`.
+    pub fn new(
+        dag: &PredecessorDag,
+        source: Vid,
+        target: Vid,
+        accepting_state: NfaStateId,
+        min_depth: u32,
+        max_depth: u32,
+        mode: PathMode,
+    ) -> Self {
+        let mut this = Self {
+            source,
+            target,
+            accepting_state,
+            depth: min_depth,
+            max_depth,
+            mode,
+            stack: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            node_counts: FxHashMap::default(),
+            edge_set: FxHashSet::default(),
+            zero_pending: false,
+            seeded: false,
+            finished: min_depth > max_depth,
+        };
+        if !this.finished {
+            this.seed(dag);
+        }
+        this
+    }
+
+    /// True once every path in the depth range has been handed over.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Prepare the walk for `self.depth`, leaving `seeded` true.
+    fn seed(&mut self, dag: &PredecessorDag) {
+        self.stack.clear();
+        self.nodes.clear();
+        self.edges.clear();
+        self.node_counts.clear();
+        self.edge_set.clear();
+        self.zero_pending = false;
+        self.seeded = true;
+
+        if self.depth == 0 {
+            self.zero_pending = self.source == self.target;
+            return;
+        }
+
+        let key = (self.target, self.accepting_state, self.depth);
+        let Some(&head) = dag.pred_head.get(&key) else {
+            return;
+        };
+
+        self.nodes.push(self.target);
+        if matches!(self.mode, PathMode::Acyclic | PathMode::Simple) {
+            *self.node_counts.entry(self.target).or_insert(0) += 1;
+        }
+        self.stack.push(DfsFrame {
+            vid: self.target,
+            remaining: self.depth,
+            idx: head,
+            descended: false,
+        });
+    }
+
+    /// Advance to the next depth, or finish.
+    fn next_depth(&mut self, dag: &PredecessorDag) {
+        if self.depth >= self.max_depth {
+            self.finished = true;
+            return;
+        }
+        self.depth += 1;
+        self.seed(dag);
+    }
+
+    /// Hand paths to `yield_path` until the range is exhausted, or until the
+    /// callback breaks.
+    ///
+    /// Returns `Continue` when there is nothing left (and [`Self::is_finished`]
+    /// is then true), or `Break` with the walk paused exactly after the path
+    /// the callback rejected.
+    pub fn resume<F>(&mut self, dag: &PredecessorDag, yield_path: &mut F) -> ControlFlow<()>
+    where
+        F: FnMut(&[Vid], &[Eid]) -> ControlFlow<()>,
+    {
+        loop {
+            if self.finished {
+                return ControlFlow::Continue(());
+            }
+            if !self.seeded {
+                self.seed(dag);
+            }
+
+            if self.zero_pending {
+                self.zero_pending = false;
+                let src = self.source;
+                if yield_path(&[src], &[]).is_break() {
+                    return ControlFlow::Break(());
+                }
+            }
+
+            let Some(li) = self.stack.len().checked_sub(1) else {
+                self.next_depth(dag);
+                continue;
+            };
+
+            if self.stack[li].descended {
+                // The child for the current `idx` has finished; undo what was
+                // pushed for it, then step past it in the chain.
+                self.stack[li].descended = false;
+                let node = self.nodes.pop().expect("node pushed with the child frame");
+                let edge = self.edges.pop().expect("edge pushed with the child frame");
+                match self.mode {
+                    PathMode::Trail => {
+                        self.edge_set.remove(&edge);
+                    }
+                    PathMode::Acyclic | PathMode::Simple => {
+                        if let Some(count) = self.node_counts.get_mut(&node) {
+                            *count -= 1;
+                            if *count == 0 {
+                                self.node_counts.remove(&node);
+                            }
+                        }
+                    }
+                    PathMode::Walk => {}
+                }
+                let idx = self.stack[li].idx;
+                self.stack[li].idx = dag.pred_pool[idx as usize].next;
+            }
+
+            let remaining = self.stack[li].remaining;
+            if remaining == 0 {
+                let vid = self.stack[li].vid;
+                self.stack.pop();
+                if vid == self.source {
+                    let fwd_nodes: Vec<Vid> = self.nodes.iter().rev().copied().collect();
+                    let fwd_edges: Vec<Eid> = self.edges.iter().rev().copied().collect();
+                    if yield_path(&fwd_nodes, &fwd_edges).is_break() {
+                        return ControlFlow::Break(());
+                    }
+                }
+                continue;
+            }
+
+            // Walk the chain forward past predecessors the mode rejects.
+            loop {
+                let idx = self.stack[li].idx;
+                if idx < 0 {
+                    break;
+                }
+                let pred = &dag.pred_pool[idx as usize];
+                let skip = match self.mode {
+                    PathMode::Walk => false,
+                    PathMode::Trail => self.edge_set.contains(&pred.eid),
+                    PathMode::Acyclic => self.node_counts.contains_key(&pred.src_vid),
+                    PathMode::Simple => {
+                        // No repeated nodes except source may equal target.
+                        self.node_counts.contains_key(&pred.src_vid)
+                            && !(remaining == 1 && pred.src_vid == self.source)
+                    }
+                };
+                if skip {
+                    self.stack[li].idx = pred.next;
+                } else {
+                    break;
+                }
+            }
+
+            let idx = self.stack[li].idx;
+            if idx < 0 {
+                self.stack.pop();
+                continue;
+            }
+
+            let pred = dag.pred_pool[idx as usize].clone();
+            self.nodes.push(pred.src_vid);
+            self.edges.push(pred.eid);
+            match self.mode {
+                PathMode::Trail => {
+                    self.edge_set.insert(pred.eid);
+                }
+                PathMode::Acyclic | PathMode::Simple => {
+                    *self.node_counts.entry(pred.src_vid).or_insert(0) += 1;
+                }
+                PathMode::Walk => {}
+            }
+            self.stack[li].descended = true;
+
+            let child_head = dag
+                .pred_head
+                .get(&(pred.src_vid, pred.src_state, remaining - 1))
+                .copied()
+                .unwrap_or(-1);
+            self.stack.push(DfsFrame {
+                vid: pred.src_vid,
+                remaining: remaining - 1,
+                idx: child_head,
+                descended: false,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,275 +1168,5 @@ mod tests {
         assert_eq!(edges[0], eid(100)); // A→B
         assert_eq!(edges[1], eid(200)); // B→C
         assert_eq!(edges[2], eid(300)); // C→D
-    }
-}
-
-/// One level of the backward DFS, made explicit.
-///
-/// `idx` is the position in the predecessor chain of this level's
-/// `(vid, state, remaining)` key that it is currently considering; `descended` records that the
-/// child for `idx` is on the stack, so the undo happens exactly once when
-/// control comes back.
-#[derive(Debug, Clone)]
-struct DfsFrame {
-    vid: Vid,
-    remaining: u32,
-    idx: i32,
-    descended: bool,
-}
-
-/// A resumable backward DFS over a [`PredecessorDag`].
-///
-/// The recursive enumerator it replaces could only run to completion: a
-/// `ControlFlow::Break` from the callback unwound the Rust stack and threw the
-/// position away, so a consumer that wanted the first `n` paths of a large set
-/// had to enumerate all of them and discard the rest. That is why `LIMIT 5`
-/// over an unbounded pattern on a cyclic graph cost exactly what no limit cost
-/// (#285): the operator above could stop asking, but this could not stop
-/// producing.
-///
-/// Holding the DFS stack in a struct makes `Break` a pause instead of an abort.
-/// `resume` returns `ControlFlow::Break(())` with every frame intact, and the
-/// next call picks up at the path after the one that broke.
-///
-/// The DAG is passed to each call rather than borrowed by the struct so the
-/// cursor can be parked in an operator's state alongside the DAG it walks,
-/// which a self-referential borrow would not allow.
-pub struct PathEnumerator {
-    source: Vid,
-    target: Vid,
-    accepting_state: NfaStateId,
-    /// Depth currently being walked, and the inclusive bound it stops at.
-    depth: u32,
-    max_depth: u32,
-    mode: PathMode,
-    stack: Vec<DfsFrame>,
-    /// Path under construction, in backward order (target first).
-    nodes: Vec<Vid>,
-    edges: Vec<Eid>,
-    /// How many times each vid appears on the path under construction.
-    ///
-    /// A count, not a set. `Simple` admits one repeat -- the source may equal
-    /// the target -- so the same vid can be pushed twice, and with a set the
-    /// first undo erases the seeded target entry, after which every later
-    /// branch wrongly re-admits it. The recursion this replaced had the same
-    /// defect; it is unreachable from Cypher (the planner only ever emits
-    /// `Trail`) but wrong all the same, and the brute-force oracle in the
-    /// tests is what surfaced it.
-    node_counts: FxHashMap<Vid, u32>,
-    edge_set: FxHashSet<Eid>,
-    /// A zero-length path is owed for the current depth (`depth == 0` and
-    /// `source == target`), and has not been handed over yet.
-    zero_pending: bool,
-    /// The current depth's stack has been seeded.
-    seeded: bool,
-    finished: bool,
-}
-
-impl PathEnumerator {
-    /// Start a cursor over paths of every depth in `[min_depth, max_depth]`.
-    pub fn new(
-        dag: &PredecessorDag,
-        source: Vid,
-        target: Vid,
-        accepting_state: NfaStateId,
-        min_depth: u32,
-        max_depth: u32,
-        mode: PathMode,
-    ) -> Self {
-        let mut this = Self {
-            source,
-            target,
-            accepting_state,
-            depth: min_depth,
-            max_depth,
-            mode,
-            stack: Vec::new(),
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            node_counts: FxHashMap::default(),
-            edge_set: FxHashSet::default(),
-            zero_pending: false,
-            seeded: false,
-            finished: min_depth > max_depth,
-        };
-        if !this.finished {
-            this.seed(dag);
-        }
-        this
-    }
-
-    /// True once every path in the depth range has been handed over.
-    pub fn is_finished(&self) -> bool {
-        self.finished
-    }
-
-    /// Prepare the walk for `self.depth`, leaving `seeded` true.
-    fn seed(&mut self, dag: &PredecessorDag) {
-        self.stack.clear();
-        self.nodes.clear();
-        self.edges.clear();
-        self.node_counts.clear();
-        self.edge_set.clear();
-        self.zero_pending = false;
-        self.seeded = true;
-
-        if self.depth == 0 {
-            self.zero_pending = self.source == self.target;
-            return;
-        }
-
-        let key = (self.target, self.accepting_state, self.depth);
-        let Some(&head) = dag.pred_head.get(&key) else {
-            return;
-        };
-
-        self.nodes.push(self.target);
-        if matches!(self.mode, PathMode::Acyclic | PathMode::Simple) {
-            *self.node_counts.entry(self.target).or_insert(0) += 1;
-        }
-        self.stack.push(DfsFrame {
-            vid: self.target,
-            remaining: self.depth,
-            idx: head,
-            descended: false,
-        });
-    }
-
-    /// Advance to the next depth, or finish.
-    fn next_depth(&mut self, dag: &PredecessorDag) {
-        if self.depth >= self.max_depth {
-            self.finished = true;
-            return;
-        }
-        self.depth += 1;
-        self.seed(dag);
-    }
-
-    /// Hand paths to `yield_path` until the range is exhausted, or until the
-    /// callback breaks.
-    ///
-    /// Returns `Continue` when there is nothing left (and [`Self::is_finished`]
-    /// is then true), or `Break` with the walk paused exactly after the path
-    /// the callback rejected.
-    pub fn resume<F>(&mut self, dag: &PredecessorDag, yield_path: &mut F) -> ControlFlow<()>
-    where
-        F: FnMut(&[Vid], &[Eid]) -> ControlFlow<()>,
-    {
-        loop {
-            if self.finished {
-                return ControlFlow::Continue(());
-            }
-            if !self.seeded {
-                self.seed(dag);
-            }
-
-            if self.zero_pending {
-                self.zero_pending = false;
-                let src = self.source;
-                if yield_path(&[src], &[]).is_break() {
-                    return ControlFlow::Break(());
-                }
-            }
-
-            let Some(li) = self.stack.len().checked_sub(1) else {
-                self.next_depth(dag);
-                continue;
-            };
-
-            if self.stack[li].descended {
-                // The child for the current `idx` has finished; undo what was
-                // pushed for it, then step past it in the chain.
-                self.stack[li].descended = false;
-                let node = self.nodes.pop().expect("node pushed with the child frame");
-                let edge = self.edges.pop().expect("edge pushed with the child frame");
-                match self.mode {
-                    PathMode::Trail => {
-                        self.edge_set.remove(&edge);
-                    }
-                    PathMode::Acyclic | PathMode::Simple => {
-                        if let Some(count) = self.node_counts.get_mut(&node) {
-                            *count -= 1;
-                            if *count == 0 {
-                                self.node_counts.remove(&node);
-                            }
-                        }
-                    }
-                    PathMode::Walk => {}
-                }
-                let idx = self.stack[li].idx;
-                self.stack[li].idx = dag.pred_pool[idx as usize].next;
-            }
-
-            let remaining = self.stack[li].remaining;
-            if remaining == 0 {
-                let vid = self.stack[li].vid;
-                self.stack.pop();
-                if vid == self.source {
-                    let fwd_nodes: Vec<Vid> = self.nodes.iter().rev().copied().collect();
-                    let fwd_edges: Vec<Eid> = self.edges.iter().rev().copied().collect();
-                    if yield_path(&fwd_nodes, &fwd_edges).is_break() {
-                        return ControlFlow::Break(());
-                    }
-                }
-                continue;
-            }
-
-            // Walk the chain forward past predecessors the mode rejects.
-            loop {
-                let idx = self.stack[li].idx;
-                if idx < 0 {
-                    break;
-                }
-                let pred = &dag.pred_pool[idx as usize];
-                let skip = match self.mode {
-                    PathMode::Walk => false,
-                    PathMode::Trail => self.edge_set.contains(&pred.eid),
-                    PathMode::Acyclic => self.node_counts.contains_key(&pred.src_vid),
-                    PathMode::Simple => {
-                        // No repeated nodes except source may equal target.
-                        self.node_counts.contains_key(&pred.src_vid)
-                            && !(remaining == 1 && pred.src_vid == self.source)
-                    }
-                };
-                if skip {
-                    self.stack[li].idx = pred.next;
-                } else {
-                    break;
-                }
-            }
-
-            let idx = self.stack[li].idx;
-            if idx < 0 {
-                self.stack.pop();
-                continue;
-            }
-
-            let pred = dag.pred_pool[idx as usize].clone();
-            self.nodes.push(pred.src_vid);
-            self.edges.push(pred.eid);
-            match self.mode {
-                PathMode::Trail => {
-                    self.edge_set.insert(pred.eid);
-                }
-                PathMode::Acyclic | PathMode::Simple => {
-                    *self.node_counts.entry(pred.src_vid).or_insert(0) += 1;
-                }
-                PathMode::Walk => {}
-            }
-            self.stack[li].descended = true;
-
-            let child_head = dag
-                .pred_head
-                .get(&(pred.src_vid, pred.src_state, remaining - 1))
-                .copied()
-                .unwrap_or(-1);
-            self.stack.push(DfsFrame {
-                vid: pred.src_vid,
-                remaining: remaining - 1,
-                idx: child_head,
-                descended: false,
-            });
-        }
     }
 }

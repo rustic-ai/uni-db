@@ -110,9 +110,15 @@ per-trigger events and drains on interval/size thresholds with lossless back-pre
 Full-text indexes now honor tokenizer/analyzer/stemmer/stop-word configuration end-to-end:
 
 ```cypher
-CREATE FULLTEXT INDEX ... OPTIONS {
-  analyzer, language, stemmer, stopwords,
-  ascii_folding, lower_case, max_token_length, ngram_min, ngram_max
+// OPTIONS keys: analyzer, language, stemmer, stopwords,
+// ascii_folding, lower_case, max_token_length, ngram_min, ngram_max
+CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.body] OPTIONS {
+  analyzer: 'standard', language: 'english', stemmer: true, stopwords: true,
+  ascii_folding: true, lower_case: true, max_token_length: 40
+}
+
+CREATE FULLTEXT INDEX doc_title_ngram FOR (d:Doc) ON EACH [d.title] OPTIONS {
+  analyzer: 'ngram', ngram_min: 3, ngram_max: 4
 }
 ```
 

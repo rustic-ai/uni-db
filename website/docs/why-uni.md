@@ -90,7 +90,7 @@ Every derived conclusion in Uni carries its reasoning. `EXPLAIN RULE` returns a 
 
 Each tool in the current ecosystem solves a real problem. None of them solve the right problem.
 
-### Graph Databases (Neo4j, etc.)
+### Graph Databases
 
 Relationships without reasoning. Graph databases store and traverse structured data well, but they don't do recursive logic programming, hypothetical reasoning, or abductive inference. Queries are ad-hoc Cypher statements, not declared rules that compose and propagate. There's no `ASSUME`, no `ABDUCE`, no stratified negation. And every query crosses a network boundary — a separate server process with its own deployment, scaling, and failure modes.
 

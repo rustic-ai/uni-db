@@ -14,8 +14,9 @@ from typing import (
 )
 from weakref import WeakValueDictionary
 
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 
+from ._identifiers import validate_identifier
 from .async_query import AsyncQueryBuilder
 from .base import UniEdge, UniNode, _resolve_type_hints
 from .exceptions import (
@@ -38,13 +39,16 @@ from .hooks import (
     run_hooks,
 )
 from .query import (
-    _edge_pattern,
     _row_to_node_dict,
+    _unhydratable,
     _validate_property,
-    _warn_unhydratable,
+    check_relationship_names,
+    eager_relationship_names,
+    hydrate_relationship_rows,
+    relationship_query,
 )
 from .schema import SchemaGenerator
-from .session import _NODE_RETURN, UniSession, _cypher_node_target
+from .session import _NODE_RETURN, UniSession, _cache_related, _cypher_node_target
 from .types import db_to_python_value, python_to_db_value
 
 if TYPE_CHECKING:
@@ -97,6 +101,7 @@ class AsyncUniTransaction:
         properties: UniEdge | None = None,
     ) -> None:
         """Create an edge between two nodes in this transaction (sync — just collects)."""
+        validate_identifier(edge_type, "edge type")
         for node in (source, target):
             if not node.is_persisted and not self._is_pending(node):
                 raise NotPersisted(node)
@@ -130,13 +135,17 @@ class AsyncUniTransaction:
                 )
             await self._tx.commit()
             self._committed = True
-            # Committed: a later rollback has nothing to undo.
-            self._created_nodes.clear()
-            for node in self._pending_nodes:
-                node._mark_clean()
         except Exception as e:
             await self.rollback()
             raise TransactionError(f"Commit failed: {e}") from e
+
+        # As `UniTransaction.commit`: `after_create` hooks run once committed.
+        created = self._created_nodes
+        self._created_nodes = []
+        for node in created:
+            run_hooks(node, _AFTER_CREATE)
+        for node in self._pending_nodes:
+            node._mark_clean()
 
     async def rollback(self) -> None:
         """Rollback the transaction.
@@ -263,7 +272,11 @@ class AsyncUniSession:
         uid: str | None = None,
         **kwargs: Any,
     ) -> NodeT | None:
-        """Get an entity by ID or unique properties."""
+        """Get an entity by ID or unique properties.
+
+        Relationships declared ``eager=True`` are loaded on the result (one
+        level).
+        """
         if vid is not None:
             cached = self._identity_map.get((model.__label__, vid))
             if cached is not None:
@@ -294,7 +307,12 @@ class AsyncUniSession:
         node_data = _row_to_node_dict(results[0].to_dict())
         if node_data is None:
             return None
-        return self._result_to_model(node_data, model)
+        instance = self._result_to_model(node_data, model)
+        if instance is not None:
+            eager = eager_relationship_names(model, [])
+            if eager:
+                await self._async_eager_load_relationships([instance], eager)
+        return instance
 
     async def refresh(self, entity: UniNode) -> None:
         """Refresh an entity's properties from the database."""
@@ -323,20 +341,60 @@ class AsyncUniSession:
         entity._mark_clean()
 
     async def commit(self) -> None:
-        """Commit all pending changes."""
-        for entity in self._pending_new:
-            await self._create_node(entity)
+        """Commit all pending changes as one database transaction.
 
-        for (label, vid), entity in list(self._identity_map.items()):
-            if entity.is_dirty and entity.is_persisted:
-                await self._update_node(entity)
+        As ``UniSession.commit``: every change is applied or none is,
+        ``before_*`` hooks run before anything is written, ``after_*`` hooks
+        once the transaction has committed, and on failure the transaction is
+        rolled back, the error propagates unchanged and the pending changes are
+        kept for another ``commit()``.
+        """
+        to_create = list(self._pending_new)
+        to_update = [
+            entity
+            for entity in self._identity_map.values()
+            if entity.is_dirty and entity.is_persisted
+        ]
+        to_delete = list(self._pending_delete)
 
-        for entity in self._pending_delete:
-            await self._delete_node(entity)
+        for entity in to_create:
+            run_hooks(entity, _BEFORE_CREATE)
+        for entity in to_update:
+            run_hooks(entity, _BEFORE_UPDATE)
+        for entity in to_delete:
+            run_hooks(entity, _BEFORE_DELETE)
 
-        await self._db.flush()
+        created: list[tuple[UniNode, int | None]] = []
+        tx = await self._db_session.tx()
+        try:
+            for entity in to_create:
+                created.append((entity, await self._insert_node(entity, tx)))
+            for entity in to_update:
+                await self._write_update(entity, tx)
+            for entity in to_delete:
+                await self._write_delete(entity, tx)
+            await tx.commit()
+        except BaseException:
+            if not await tx.is_completed():
+                await tx.rollback()
+            raise
+
+        for entity, vid in created:
+            if vid is not None:
+                entity._attach_session(self, vid)
+                self._identity_map[(entity.__class__.__label__, vid)] = entity
+            run_hooks(entity, _AFTER_CREATE)
+            entity._mark_clean()
+        for entity in to_update:
+            run_hooks(entity, _AFTER_UPDATE)
+            entity._mark_clean()
+        for entity in to_delete:
+            self._forget_deleted(entity)
+            run_hooks(entity, _AFTER_DELETE)
+
         self._pending_new.clear()
         self._pending_delete.clear()
+        await self._db.flush()
 
     async def rollback(self) -> None:
         """Discard all pending changes."""
@@ -349,8 +407,19 @@ class AsyncUniSession:
                 await self.refresh(entity)
 
     async def transaction(self) -> AsyncUniTransaction:
-        """Create an async transaction. Use as `async with session.transaction() as tx:`."""
+        """Create an async transaction.
+
+        Use as ``async with await session.transaction() as tx:``; the database
+        transaction starts on entry.
+        """
         return AsyncUniTransaction(self)
+
+    async def begin(self) -> AsyncUniTransaction:
+        """Begin a new transaction, already started; finish it with ``commit()``
+        or ``rollback()``."""
+        tx = AsyncUniTransaction(self)
+        tx._tx = await self._db_session.tx()
+        return tx
 
     async def cypher(
         self,
@@ -395,18 +464,14 @@ class AsyncUniSession:
     ) -> None:
         """Create an edge between two nodes."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
-        props = UniSession._normalize_edge_properties(properties)
-
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[r:{edge_type}]->(b)"
-
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = UniSession._create_edge_cypher(src_label, edge_type, dst_label, pairs)
         async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, {"src": src_vid, "dst": dst_vid, **props})
+            await tx.execute(cypher, {"src": src_vid, "dst": dst_vid, **prop_params})
             await tx.commit()
 
     async def delete_edge(
@@ -414,7 +479,7 @@ class AsyncUniSession:
     ) -> int:
         """Delete edges between two nodes. Returns the number of deleted edges."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
-            source, target
+            source, target, edge_type
         )
         cypher = (
             f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
@@ -425,6 +490,48 @@ class AsyncUniSession:
             results = await tx.query(cypher, {"src": src_vid, "dst": dst_vid})
             await tx.commit()
         return cast(int, results[0]["count"]) if results else 0
+
+    async def update_edge(
+        self,
+        source: UniNode,
+        edge_type: str,
+        target: UniNode,
+        properties: dict[str, Any],
+    ) -> int:
+        """Update properties on edges between two nodes. Returns the number of updated edges."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target, edge_type
+        )
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = UniSession._update_edge_cypher(src_label, edge_type, dst_label, pairs)
+        params: dict[str, Any] = {"src": src_vid, "dst": dst_vid, **prop_params}
+        async with await self._db_session.tx() as tx:
+            results = await tx.query(cypher, params)
+            await tx.commit()
+        return cast(int, results[0]["count"]) if results else 0
+
+    async def get_edge(
+        self,
+        source: UniNode,
+        edge_type: str,
+        target: UniNode,
+        edge_model: type[EdgeT] | None = None,
+    ) -> list[dict[str, Any]] | list[EdgeT]:
+        """Get edges between two nodes. Returns dicts or edge model instances."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target, edge_type
+        )
+        cypher = (
+            f"MATCH (a:{src_label})-[r:{edge_type}]->(b:{dst_label}) "
+            f"WHERE a._vid = $src AND b._vid = $dst "
+            f"RETURN properties(r) AS _props, id(r) AS _eid"
+        )
+        results = await self._db_session.query(cypher, {"src": src_vid, "dst": dst_vid})
+        return UniSession._edges_from_rows(
+            [r.to_dict() for r in results], src_vid, dst_vid, edge_model, self
+        )
 
     async def bulk_add(self, entities: Sequence[UniNode]) -> list[int]:
         """Bulk-add entities using bulk_writer.
@@ -496,36 +603,25 @@ class AsyncUniSession:
 
     # ---- Internal methods ----
 
-    async def _create_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_CREATE)
+    @staticmethod
+    async def _insert_node(entity: UniNode, tx: uni_db.AsyncTransaction) -> int | None:
+        """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
-        props = entity.to_properties()
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
+        pairs, params = UniSession._node_property_params(entity.to_properties())
+        props_str = ", ".join(f"{k}: ${p}" for k, p in pairs)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-        async with await self._db_session.tx() as tx:
-            results = await tx.query(cypher, props)
-            await tx.commit()
-        if results:
-            vid = results[0]["vid"]
-            entity._attach_session(self, vid)
-            self._identity_map[(label, vid)] = entity
-        run_hooks(entity, _AFTER_CREATE)
-        entity._mark_clean()
+        results = await tx.query(cypher, params)
+        return cast(int, results[0]["vid"]) if results else None
 
     async def _create_node_in_tx(
         self, entity: UniNode, tx: uni_db.AsyncTransaction
     ) -> None:
+        """As ``UniSession._create_node_in_tx``."""
         run_hooks(entity, _BEFORE_CREATE)
-        label = entity.__class__.__label__
-        props = entity.to_properties()
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
-        results = await tx.query(cypher, props)
-        if results:
-            vid = results[0]["vid"]
+        vid = await self._insert_node(entity, tx)
+        if vid is not None:
             entity._attach_session(self, vid)
-            self._identity_map[(label, vid)] = entity
-        run_hooks(entity, _AFTER_CREATE)
+            self._identity_map[(entity.__class__.__label__, vid)] = entity
 
     async def _create_edge_in_tx(
         self,
@@ -535,19 +631,19 @@ class AsyncUniSession:
         properties: UniEdge | None,
         tx: uni_db.AsyncTransaction,
     ) -> None:
-        props = properties.to_properties() if properties else {}
-        src_label = source.__class__.__label__
-        dst_label = target.__class__.__label__
-        props_str = ", ".join(f"{k}: ${k}" for k in props)
-        if props_str:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type} {{{props_str}}}]->(b)"
-        else:
-            cypher = f"MATCH (a:{src_label}), (b:{dst_label}) WHERE a._vid = $src AND b._vid = $dst CREATE (a)-[:{edge_type}]->(b)"
-        params = {"src": source._vid, "dst": target._vid, **props}
-        await tx.query(cypher, params)
+        """As ``UniSession._create_edge_in_tx``."""
+        src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
+            source, target, edge_type
+        )
+        pairs, prop_params = UniSession._edge_property_params(
+            edge_type, properties, self._schema_gen._edge_models
+        )
+        cypher = UniSession._create_edge_cypher(src_label, edge_type, dst_label, pairs)
+        await tx.query(cypher, {"src": src_vid, "dst": dst_vid, **prop_params})
 
-    async def _update_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_UPDATE)
+    @staticmethod
+    async def _write_update(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
+        """Write ``entity``'s dirty properties in ``tx``."""
         label = entity.__class__.__label__
         hints = _resolve_type_hints(type(entity))
         dirty_props = {}
@@ -558,29 +654,27 @@ class AsyncUniSession:
             dirty_props[name] = value
         if not dirty_props:
             return
-        set_clause = ", ".join(f"n.{k} = ${k}" for k in dirty_props)
+        pairs, params = UniSession._node_property_params(dirty_props)
+        set_clause = ", ".join(f"n.{k} = ${p}" for k, p in pairs)
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        params = {"vid": entity._vid, **dirty_props}
-        async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, params)
-            await tx.commit()
-        run_hooks(entity, _AFTER_UPDATE)
-        entity._mark_clean()
+        await tx.execute(cypher, {"vid": entity._vid, **params})
 
-    async def _delete_node(self, entity: UniNode) -> None:
-        run_hooks(entity, _BEFORE_DELETE)
+    @staticmethod
+    async def _write_delete(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
+        """Delete ``entity`` (and its edges) in ``tx``."""
+        label = entity.__class__.__label__
+        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
+        await tx.execute(cypher, {"vid": entity._vid})
+
+    def _forget_deleted(self, entity: UniNode) -> None:
+        """Drop a committed deletion's identity-map entry and database ids."""
         label = entity.__class__.__label__
         vid = entity._vid
-        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
-        async with await self._db_session.tx() as tx:
-            await tx.execute(cypher, {"vid": vid})
-            await tx.commit()
         if vid is not None and (label, vid) in self._identity_map:
             del self._identity_map[(label, vid)]
         entity._vid = None
         entity._uid = None
         entity._session = None
-        run_hooks(entity, _AFTER_DELETE)
 
     def _result_to_model(
         self,
@@ -605,9 +699,8 @@ class AsyncUniSession:
 
         try:
             instance = model.from_properties(data, vid=vid, session=self)
-        except ValidationError as exc:
-            _warn_unhydratable(model, vid, exc)
-            return None
+        except PydanticValidationError as exc:
+            raise _unhydratable(model, vid, exc) from exc
 
         if vid is not None:
             existing = self._identity_map.get((model.__label__, vid))
@@ -635,60 +728,31 @@ class AsyncUniSession:
         entities: list[NodeT],
         relationships: list[str],
     ) -> None:
-        """Eager load relationships for a list of entities (async)."""
+        """Eager load relationships for a list of entities of one class (async).
+
+        The only relationship path an async session has: lazy access raises.
+
+        Raises:
+            RelationshipError: a name is not a relationship of the class.
+            NotRegisteredError: a relationship's target model is not
+                registered with this session.
+        """
         if not entities:
             return
 
         model = type(entities[0])
+        check_relationship_names(model, relationships)
         rel_configs = model.get_relationship_fields()
+        vids = [e._vid for e in entities if e._vid is not None]
 
         for rel_name in relationships:
-            if rel_name not in rel_configs:
-                continue
-
             config = rel_configs[rel_name]
-            label = model.__label__
-            vids = [e._vid for e in entities if e._vid is not None]
-
-            if not vids:
-                continue
-
-            pattern = _edge_pattern(config.edge_type, config.direction)
-            cypher = (
-                f"MATCH (a:{label}){pattern}(b) WHERE id(a) IN $vids "
-                f"RETURN id(a) as src_vid, properties(b) AS _props, id(b) AS _vid, labels(b) AS _labels"
-            )
-            results = await self._db_session.query(cypher, {"vids": vids})
-
-            # Hydrate, mirroring the sync session. This matters more here:
-            # `_load_relationship` raises on an async session and tells the
-            # caller to use `eager_load()`, so this is the *only* relationship
-            # path async has -- and it was the broken one.
-            descriptor = getattr(model, rel_name, None)
-            is_list = getattr(descriptor, "is_list", True)
-
             by_source: dict[int, list[Any]] = {}
-            for raw_row in results:
-                row = raw_row.to_dict()
-                src_vid = row["src_vid"]
-                node_data = _row_to_node_dict(row)
-                if node_data is None:
-                    continue
-                node_label = node_data.get("_label")
-                if not node_label or node_label not in self._schema_gen._node_models:
-                    continue
-                target_model = self._schema_gen._node_models[node_label]
-                instance = self._result_to_model(node_data, target_model)
-                if instance is None:
-                    continue
-                by_source.setdefault(src_vid, []).append(instance)
-
-            cache_attr = f"_rel_cache_{rel_name}"
-            for entity in entities:
-                related = (
-                    by_source.get(entity._vid, []) if entity._vid is not None else []
+            if vids:
+                cypher = relationship_query(model.__label__, config, batch=True)
+                result = await self._db_session.query(cypher, {"vids": vids})
+                rows = [r.to_dict() for r in result]
+                by_source = hydrate_relationship_rows(
+                    self, model, rel_name, config, rows
                 )
-                if is_list:
-                    setattr(entity, cache_attr, related)
-                else:
-                    setattr(entity, cache_attr, related[0] if related else None)
+            _cache_related(model, rel_name, entities, by_source)

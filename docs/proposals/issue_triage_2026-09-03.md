@@ -105,7 +105,7 @@ not defects.
    operator accounts for what it allocates — and fixing them one at a time
    re-litigates the same design each time.
 6. **#224**, then the rest of Tier 4.
-7. Tier 5, and Track 0 (the differential oracle) whenever a Neo4j instance
+7. Tier 5, and Track 0 (the differential oracle) whenever a reference-engine instance
    exists — it remains the one thing that would have found most of the Tier 1
    items without anyone probing.
 

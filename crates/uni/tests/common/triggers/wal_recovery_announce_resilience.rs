@@ -28,6 +28,14 @@ const DECLARE_CREATE: &str = r#"CALL uni.plugin.declareTrigger(
     'CREATE (:AuditLog {msg: "create"})'
 )"#;
 
+/// Declares `CREATE ON :A WHEN gate(n.x) = 1`, `gate` being a custom function,
+/// with an action that writes `:AuditLog {msg: "gated"}`.
+const DECLARE_GATED: &str = r#"CALL uni.plugin.declareTrigger(
+    'test.wal_gated',
+    'CREATE ON :A WHEN gate(n.x) = 1',
+    'CREATE (:AuditLog {msg: "gated"})'
+)"#;
+
 /// Declares `UPDATE ON :A` with an action that writes `:AuditLog {msg: "update"}`.
 const DECLARE_UPDATE: &str = r#"CALL uni.plugin.declareTrigger(
     'test.wal_update',
@@ -127,7 +135,10 @@ async fn a_shut_down_database_does_not_announce_its_commits_again_resilience() {
 mod crash {
     use std::time::Duration;
 
-    use super::{DECLARE_CREATE, DECLARE_UPDATE, commit, open, settled_audit_count, setup};
+    use super::{
+        DECLARE_CREATE, DECLARE_GATED, DECLARE_UPDATE, audit_count, commit, open,
+        settled_audit_count, setup,
+    };
     use crate::crash_harness;
 
     const ENTRY: &str =
@@ -196,6 +207,17 @@ mod crash {
                 crash_harness::abort_at("commit::before-notify");
                 commit(&db, "MATCH (a:A) SET a.x = 2").await;
             }
+            // A plain create trigger and one whose predicate calls the
+            // custom function `gate`, then die before announcing a create.
+            "gated_commit_then_crash" => {
+                let db = open(&path).await;
+                db.functions()
+                    .register("gate", |args| Ok(args[0].clone()))
+                    .expect("register gate");
+                setup(&db, &[DECLARE_CREATE, DECLARE_GATED]).await;
+                crash_harness::abort_at("commit::before-notify");
+                commit(&db, "CREATE (:A {x: 1})").await;
+            }
             other => crash_harness::unknown_scenario(ENTRY, other),
         }
     }
@@ -255,6 +277,58 @@ mod crash {
             1,
             "the create trigger fired only for the create, before the crash"
         );
+    }
+
+    /// A trigger whose predicate calls a custom function the reopening
+    /// handle registers only after the open cannot be routed for the commits
+    /// recovered at open. It used to fail the whole recovery router, so no
+    /// trigger at all fired for them (logged only); now the other triggers
+    /// fire, and the one that cannot is recorded with the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_calling_a_later_function_is_skipped_and_recorded_resilience() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("store");
+        crash_harness::run_child_async(ENTRY, "gated_commit_then_crash", &root).await;
+
+        let db = open(&root).await;
+        assert_eq!(count_a(&db).await, 1, "the commit is durable");
+        assert_eq!(
+            settled_audit_count(&db, "create", 1).await,
+            1,
+            "the plain trigger fires for the recovered commit"
+        );
+        assert_eq!(
+            audit_count(&db, "gated").await,
+            0,
+            "the gated trigger cannot be routed"
+        );
+        let skips = db.recovery_trigger_skips();
+        assert_eq!(skips.len(), 1, "{skips:?}");
+        assert_eq!(skips[0].trigger, "test.wal_gated");
+        assert!(skips[0].reason.contains("gate"), "{skips:?}");
+        assert_eq!(skips[0].recovered_commits, 1);
+    }
+
+    /// The function registered on the builder exists during recovery: the
+    /// gated trigger fires for the recovered commit, and nothing is skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_calling_a_builder_function_fires_for_recovered_commits_resilience() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("store");
+        crash_harness::run_child_async(ENTRY, "gated_commit_then_crash", &root).await;
+
+        let db = uni_db::Uni::open(root.to_string_lossy())
+            .function("gate", |args| Ok(args[0].clone()))
+            .build()
+            .await
+            .expect("open store");
+        assert_eq!(settled_audit_count(&db, "create", 1).await, 1);
+        assert_eq!(
+            settled_audit_count(&db, "gated", 1).await,
+            1,
+            "the gated trigger fires once for the recovered commit"
+        );
+        assert!(db.recovery_trigger_skips().is_empty());
     }
 }
 

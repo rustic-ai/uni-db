@@ -130,8 +130,7 @@ Apply a hypothetical mutation inside a transaction savepoint. All rules re-evalu
 
 ```locy
 ABDUCE compliant 
-WHERE system.name = 'ProductionCluster' 
-RETURN required_changes
+WHERE system.name = 'ProductionCluster'
 ```
 
 The system searches backward from a desired conclusion to the minimal set of world modifications that would make it true. The agent doesn't generate candidate plans and hope. The reasoning engine searches for the minimal intervention.
@@ -144,8 +143,7 @@ Every conclusion Uni reaches via Locy has a full derivation tree.
 
 ```locy
 EXPLAIN RULE flagged 
-WHERE account.id = 'ACC-001' 
-RETURN derivation
+WHERE account.id = 'ACC-001'
 ```
 
 "This account was flagged (rule: risk_chain, iteration 3) because it received a transfer from Account X (rule: risk_chain, iteration 2) which was flagged (rule: flagged, base case) because its fraud_score exceeded 0.8."
@@ -171,7 +169,7 @@ This is a **cognitive architecture for structured domains** — the working memo
 
 ## 6. Competitive Landscape
 
-|  | Uni | CozoDB | TypeDB | Neo4j |
+|  | Uni | CozoDB | TypeDB | Server graph DB |
 |---|:---:|:---:|:---:|:---:|
 | Embedded (in-process) | ✅ | ✅ | ✗ | ✗ |
 | Property graph + OpenCypher | ✅ | ✗ | ✗ | ✅ |
@@ -267,7 +265,7 @@ Apache 2.0 embedded library drives adoption. Commercial value captured via: mana
 |---|---|---|
 | **Embedded/Serverless** | `Uni::open("./my-graph").build()` | No Docker, no ports, no ops. In-process like SQLite. |
 | **Object-Store-First** | S3/GCS/Azure native backends | Cloud durability without managing infrastructure. |
-| **OpenCypher (100% TCK)** | Standard graph query language | Existing Cypher knowledge transfers. Migration path from Neo4j. |
+| **OpenCypher (100% TCK)** | Standard graph query language | Existing Cypher knowledge transfers. Migration path from other Cypher databases. |
 | **Columnar Analytics** | Arrow/DataFusion engine | Analytical performance without a separate warehouse. |
 | **42 Graph Algorithms** | `CALL algo.pageRank(...)` | Centrality, community, pathfinding, flow — built in. |
 | **Hybrid Search** | Vector + FTS with RRF fusion | Semantic and lexical retrieval unified in `uni.search`. |

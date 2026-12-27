@@ -15,7 +15,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
@@ -23,10 +22,12 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use uni_plugin::QName;
 use uni_plugin::adapter_common::arrow_types::argtype_to_arrow;
+use uni_plugin::adapter_common::batch_builder::record_batch_with_rows;
 use uni_plugin::errors::FnError;
+use uni_plugin::limits::{GuestLimits, GuestRuntime};
 use uni_plugin::traits::procedure::{ProcedureContext, ProcedurePlugin, ProcedureSignature};
 
-use crate::adapter_common::{acquire, extism_err_to_fn_err, sanitize_qname};
+use crate::adapter_common::{call_export, extism_err_to_fn_err, lease, sanitize_qname};
 use crate::ipc::{decode_batches, encode_batch};
 use crate::pool::ExtismInstancePool;
 
@@ -43,6 +44,7 @@ pub(crate) fn proc_invoke_export_name(qname: &QName) -> String {
 /// `ProcedurePlugin` adapter wrapping an Extism plugin pool.
 pub struct ExtismProcedure {
     pool: Arc<ExtismInstancePool<extism::Plugin>>,
+    limits: Arc<GuestLimits>,
     qname: QName,
     invoke_export: String,
     sig: ProcedureSignature,
@@ -71,6 +73,7 @@ impl ExtismProcedure {
         let args_schema = build_args_schema(&sig);
         let yields_schema = Arc::new(Schema::new(sig.yields.clone()));
         Self {
+            limits: GuestLimits::defaults(GuestRuntime::Extism, qname.to_string()),
             pool,
             qname,
             invoke_export,
@@ -78,6 +81,14 @@ impl ExtismProcedure {
             args_schema,
             yields_schema,
         }
+    }
+
+    /// Holds the calls of this adapter to `limits`, instead of the defaults of
+    /// Extism plugins.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Arc<GuestLimits>) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -117,7 +128,9 @@ impl ProcedurePlugin for ExtismProcedure {
             ));
         }
         let args_batch =
-            RecordBatch::try_new(Arc::clone(&self.args_schema), arrays).map_err(|e| {
+            // One row of arguments, zero columns included (a zero-argument
+            // call).
+            record_batch_with_rows(Arc::clone(&self.args_schema), arrays, 1).map_err(|e| {
                 FnError::new(
                     FnError::CODE_TYPE_COERCION,
                     format!("procedure `{}` args RecordBatch: {e}", self.qname),
@@ -125,20 +138,12 @@ impl ProcedurePlugin for ExtismProcedure {
             })?;
         let ipc = encode_batch(&args_batch).map_err(extism_err_to_fn_err)?;
 
-        let mut leased = acquire(&self.pool)?;
-        let out_bytes: Vec<u8> = leased
-            .get_mut()
-            .call::<&[u8], &[u8]>(&self.invoke_export, &ipc)
-            .map_err(|e| {
-                FnError::new(
-                    FnError::CODE_UNEXPECTED_NULL,
-                    format!("extism call `{}` failed: {e}", self.invoke_export),
-                )
-            })?
-            .to_vec();
+        let (guest, mut leased) = lease(&self.pool, &self.limits)?;
+        let out_bytes = call_export(leased.get_mut(), &guest, &self.invoke_export, &ipc)?;
         drop(leased);
 
         let batches = decode_batches(&out_bytes).map_err(extism_err_to_fn_err)?;
+        guest.check_rows(batches.iter().map(|b| b.num_rows()).sum())?;
 
         // Validate every batch matches the declared yields schema.
         for (i, b) in batches.iter().enumerate() {
@@ -183,6 +188,7 @@ mod tests {
         ProcedureSignature {
             args: vec![NamedArgType {
                 name: "arg0".into(),
+                names: uni_plugin::traits::procedure::ArgNames::Nothing,
                 ty: ArgType::Primitive(DataType::Utf8),
                 default: None,
                 doc: String::new(),
@@ -191,10 +197,10 @@ mod tests {
                 Field::new("yield0", DataType::Int64, true),
                 Field::new("yield1", DataType::Utf8, true),
             ],
+            reads: uni_plugin::traits::procedure::GraphReads::Nothing,
             mode: ProcedureMode::Read,
             side_effects: SideEffects::default(),
-            retry_contract: None,
-            batch_input: None,
+            null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
             docs: String::new(),
         }
     }

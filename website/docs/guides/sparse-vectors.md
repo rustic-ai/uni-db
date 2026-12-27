@@ -51,6 +51,8 @@ A sparse column has type `sparse_vector(N)`, where `N` is the **term-space cardi
 
 A sparse index uses the `sparse` index type. It stores an inverted layout (term id → posting list of `(vid, weight)`) and scores candidates by **dot product** of the query weights against the stored document weights.
 
+The index needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1; on an undeclared property `CREATE VECTOR INDEX` is refused.
+
 ```cypher
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc)
@@ -145,7 +147,7 @@ YIELD vid, score, rerank_score
 | `k` | Integer | Number of results |
 | `filter` | String | (optional) Pre-filter clause applied before scoring |
 | `threshold` | Float | (optional) Minimum `score` to return |
-| `options` | Map | (optional) e.g. `{over_fetch: 4.0}` |
+| `options` | Map | (optional) `over_fetch` (>= 1.0, default 4.0) and the reranker options (`reranker`, `reranker_property`, `reranker_k`, `reranker_query`, `maxsim_query`, `maxsim_metric`; see [Reranking](../features/hybrid-search.md#reranking-cross-encoder-maxsim)). Any other key is refused |
 
 ### YIELD columns
 
@@ -153,7 +155,7 @@ YIELD vid, score, rerank_score
 |---|---|---|
 | `vid` | Integer | Vertex id of the matched document |
 | `score` | Float | The sparse **dot product** of query against document weights — **higher = more similar** |
-| `rerank_score` | Float | Equal to `score` (`uni.sparse.query` does not apply a reranker) |
+| `rerank_score` | Float | The reranker's score with a `reranker`; otherwise equal to `score` |
 
 !!! note "`score` is the dot product"
     Unlike cosine-based dense search, `uni.sparse.query` returns the raw **dot product** of the query weights against the stored document weights. Higher is more similar. There is no separate `distance` or `sparse_score` column — the relevance value is `score`.
@@ -197,6 +199,8 @@ ORDER BY score DESC
 ## Auto-Embedding a Sparse Column
 
 Instead of supplying `{indices, values}` by hand, attach an embedding alias to the sparse index. On insert, Uni passes the source text through the aliased model's sparse head and stores the resulting sparse vector automatically.
+
+This also needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1, and it replaces the Step 2 index rather than adding to it: create it instead of Step 2's `doc_sparse`, or drop that one first (`DROP INDEX doc_sparse`), since the two share a name.
 
 ```cypher
 CREATE VECTOR INDEX doc_sparse

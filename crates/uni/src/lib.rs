@@ -62,7 +62,8 @@ pub use api::schema::{
     VectorMetric,
 };
 pub use api::session::{
-    Session, SessionCapabilities, SessionMetrics, TransactionBuilder, WriteLeaseSummary,
+    Session, SessionCancelHandle, SessionCapabilities, SessionMetrics, TransactionBuilder,
+    WriteLeaseSummary,
 };
 pub use api::sync::{
     ApplyBuilderSync, ExecuteBuilderSync, LocyBuilderSync, QueryBuilderSync, RuleRegistrySync,
@@ -83,9 +84,14 @@ pub use uni_bulk::{AppenderBuilder, StreamingAppender};
 pub use uni_bulk::{
     BulkPhase, BulkProgress, BulkStats, BulkWriter, BulkWriterBuilder, EdgeData, IntoArrow,
 };
+/// Credentials for [`Uni::session_with_credentials`] and the identity an
+/// authenticated [`Session`] carries ([`Session::principal`]).
+pub use uni_plugin::traits::connector::{Credentials, Principal};
+/// How a statement ended, as [`SessionHook::after_query_outcome`] is told.
+pub use uni_plugin::traits::hook::StatementOutcome;
 
 // Fork diff/promote value types, re-exported from `uni-fork`.
-pub use api::{DatabaseMetrics, ThrottlePressure, Uni, UniBuilder};
+pub use api::{DatabaseMetrics, RecoveryTriggerSkip, ThrottlePressure, Uni, UniBuilder};
 pub use uni_fork::{
     ConflictPolicy, DiffEdge, DiffVertex, EdgeDiff, EdgePropertyChange, ForkDiff, PromoteBaseline,
     PromoteOptions, PromotePattern, PromoteReport, PropertyChange, VertexDiff,
@@ -122,8 +128,10 @@ pub use uni_xervo::runtime::ModelRuntime;
 
 // Re-exports from internal crates
 pub use uni_common::{
-    CloudStorageConfig, CrdtType, DataType, DeclaredTypeConflict, Eid, LocyIncomplete,
-    LocyIncompleteReason, Result, Schema, UniConfig, UniError, UniId, Vid, unival,
+    CloudStorageConfig, CrdtType, DataType, DeclaredTypeConflict, Eid, ForkCheck, ForkState,
+    ForkTableCheck, LimitOverride, LocyIncomplete, LocyIncompleteReason, PluginLimit, PluginLimits,
+    PluginRefusal, PluginRuntimeLimits, Result, RuntimeLimits, Schema, UniConfig, UniError, UniId,
+    Vid, unival,
 };
 pub use uni_query::{
     Edge, ExecuteResult, ExplainOutput, FromValue, Node, Path, ProfileOutput, QueryMetrics,

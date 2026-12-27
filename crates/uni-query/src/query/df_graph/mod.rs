@@ -43,11 +43,13 @@ pub mod catalog_scan;
 pub mod common;
 pub mod comprehension;
 pub mod deadline_guard;
+pub(crate) mod deep_stack_exec;
 pub mod edge_source_scan;
 pub mod endpoint_hydrate;
 mod exists_decorrelate;
 pub mod expr_compiler;
 pub mod ext_id_lookup;
+pub(crate) mod fetch_pushdown;
 pub mod iteration_driver;
 pub mod locy_abduce;
 pub mod locy_assume;
@@ -64,6 +66,7 @@ pub mod locy_explain;
 pub mod locy_fixpoint;
 pub mod locy_fold;
 pub mod locy_generate;
+pub(crate) mod locy_keys;
 pub(crate) mod locy_lineage;
 pub mod locy_model_invoke;
 pub mod locy_priority;
@@ -95,6 +98,7 @@ pub mod reduce;
 pub mod scan;
 pub mod shortest_path;
 pub(crate) mod similar_to_expr;
+pub mod subquery_join;
 mod trail_reach;
 pub mod traverse;
 pub mod unwind;
@@ -108,9 +112,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uni_algo::algo::AlgorithmRegistry;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::NameKind;
+use uni_common::core::schema::Schema;
 use uni_store::runtime::context::QueryContext;
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::property_manager::PropertyManager;
+use uni_store::storage::adjacency_budget::CsrLease;
 use uni_store::storage::adjacency_manager::AdjacencyManager;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
@@ -250,6 +257,14 @@ fn effective_deadline(deadline: Option<Instant>, credit: &AtomicU64) -> Option<I
 /// struct by construction, so a field added later cannot reintroduce the bug.
 #[derive(Clone)]
 pub struct GraphExecutionContext {
+    /// The plugin registries and principal of the statement, captured where it
+    /// was planned. An operator can run on another task or thread, where the
+    /// task-locals they came from are not set ([`Self::plugin_context`]).
+    plugins: crate::PluginContext,
+
+    /// See [`Self::statement_time`].
+    statement_time: chrono::DateTime<chrono::Utc>,
+
     /// Storage manager for schema and dataset access.
     storage: Arc<StorageManager>,
 
@@ -292,6 +307,14 @@ pub struct GraphExecutionContext {
     /// Runtime warnings collected during query execution.
     warnings: Arc<Mutex<Vec<QueryWarning>>>,
 
+    /// Leases on the adjacency CSRs this query warmed, one per
+    /// `(edge_type, direction)`.
+    ///
+    /// Shared by every clone of the context, so they live until the query's
+    /// last operator drops it: no CSR the query reads can be evicted under it
+    /// (see `uni_store::storage::adjacency_budget`).
+    csr_leases: Arc<parking_lot::Mutex<std::collections::HashMap<(u32, Direction), CsrLease>>>,
+
     /// Per-query execution counters, shared with the executor.
     ///
     /// Unlike `warnings`, this needs no harvest step: it is an `Arc` of atomics
@@ -304,6 +327,9 @@ pub struct GraphExecutionContext {
     /// statement draws on one `max_query_memory` budget. `None` outside an
     /// executor-built plan.
     memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+
+    /// See [`Self::statement_limits`].
+    limits: Option<Arc<uni_common::statement_limits::StatementLimits>>,
 
     /// Cooperative cancellation token, threaded from `QueryContext`.
     cancellation_token: Option<tokio_util::sync::CancellationToken>,
@@ -335,6 +361,16 @@ pub struct GraphExecutionContext {
     /// `K` for a `~=` vector search no `LIMIT` sized
     /// (`UniConfig::vector_knn_default_k`).
     vector_knn_default_k: usize,
+
+    /// The statement's planning environment. A subquery, sub-plan or
+    /// procedure body planned during execution plans under it.
+    planner_env: Arc<crate::query::planner::PlannerEnv>,
+
+    /// The executor running the statement, when it was built by one: a
+    /// procedure host derives the executor for its inner query from it
+    /// ([`crate::Executor::child`]), so the inner query inherits the
+    /// database's configuration and functions.
+    parent_executor: Option<Arc<crate::Executor>>,
 }
 
 impl std::fmt::Debug for GraphExecutionContext {
@@ -378,8 +414,13 @@ impl GraphExecutionContext {
         property_manager: Arc<PropertyManager>,
         deadline: Option<Instant>,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         Self {
+            planner_env,
+            parent_executor: None,
+            plugins: crate::PluginContext::current(),
+            statement_time: uni_common::statement_limits::statement_time(),
             storage,
             l0_context,
             property_manager,
@@ -390,14 +431,109 @@ impl GraphExecutionContext {
             plugin_registry: None,
             xervo_runtime: None,
             warnings: Arc::new(Mutex::new(Vec::new())),
+            csr_leases: Arc::default(),
             counters: None,
             memory_pool: None,
+            limits: None,
             cancellation_token,
             writer: None,
             handle_scope: Arc::new(HandleScope::new()),
             vector_knn_default_k: uni_common::config::DEFAULT_VECTOR_KNN_K,
             transient_ids: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The plugin registries and principal the statement runs with.
+    ///
+    /// An operator that calls a procedure or runs a sub-plan does so under
+    /// this ([`crate::PluginContext::sync_scope`]): a repartitioned input is
+    /// polled by a task of its own and a subquery expression runs on a thread
+    /// of its own, and there the statement would be judged as the anonymous
+    /// principal's.
+    pub(crate) fn plugin_context(&self) -> &crate::PluginContext {
+        &self.plugins
+    }
+
+    /// The context of a plan nested in this statement: a subquery's, a
+    /// correlated body's, a Locy rule's or command's.
+    ///
+    /// It reads `storage` and `l0_context`, plans under `planner_env`, and has
+    /// everything else of the statement: its principal and plugins, clock,
+    /// deadline, cancellation token, counters, memory pool, warnings, writer
+    /// and registries. This is the only handover from a statement to a plan
+    /// inside it. Every field is named, so one added later does not compile
+    /// until it is decided here whether a nested plan has it.
+    #[must_use]
+    pub fn nested(
+        &self,
+        storage: Arc<StorageManager>,
+        l0_context: L0Context,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
+    ) -> Self {
+        let Self {
+            plugins,
+            statement_time,
+            storage: _,
+            l0_context: _,
+            property_manager,
+            deadline,
+            deadline_credit,
+            algo_registry,
+            procedure_registry,
+            plugin_registry,
+            xervo_runtime,
+            warnings,
+            // Keyed by edge type for the adjacency of one storage view, which
+            // is not the nested plan's.
+            csr_leases: _,
+            counters,
+            memory_pool,
+            limits,
+            cancellation_token,
+            writer,
+            // A plan owns the values it interns: they are released when it
+            // ends, once per outer row, rather than with the statement.
+            handle_scope: _,
+            transient_ids,
+            vector_knn_default_k,
+            planner_env: _,
+            parent_executor,
+        } = self;
+        Self {
+            plugins: plugins.clone(),
+            statement_time: *statement_time,
+            storage,
+            l0_context,
+            property_manager: Arc::clone(property_manager),
+            deadline: *deadline,
+            deadline_credit: Arc::clone(deadline_credit),
+            algo_registry: algo_registry.clone(),
+            procedure_registry: procedure_registry.clone(),
+            plugin_registry: plugin_registry.clone(),
+            xervo_runtime: xervo_runtime.clone(),
+            warnings: Arc::clone(warnings),
+            csr_leases: Arc::default(),
+            counters: counters.clone(),
+            memory_pool: memory_pool.clone(),
+            limits: limits.clone(),
+            cancellation_token: cancellation_token.clone(),
+            writer: writer.clone(),
+            handle_scope: Arc::new(HandleScope::new()),
+            transient_ids: Arc::clone(transient_ids),
+            vector_knn_default_k: *vector_knn_default_k,
+            planner_env,
+            parent_executor: parent_executor.clone(),
+        }
+    }
+
+    /// The statement clock: the instant every no-argument temporal constructor
+    /// (`datetime()`, `date()`, ...) in the statement folds to.
+    ///
+    /// One value for the statement, its subqueries included, so that the
+    /// filters a planner translates and the index-key bounds it folds (see
+    /// `KeyedPredicate::lance_bound`) read the same clock.
+    pub(crate) fn statement_time(&self) -> chrono::DateTime<chrono::Utc> {
+        self.statement_time
     }
 
     /// The interning scope owning values registered during this query.
@@ -412,10 +548,12 @@ impl GraphExecutionContext {
     /// * `storage` - Storage manager for schema and dataset access
     /// * `l0` - Current L0 buffer for MVCC visibility
     /// * `property_manager` - Manager for lazy property loading
+    /// * `planner_env` - The statement's planning environment
     pub fn new(
         storage: Arc<StorageManager>,
         l0: Arc<RwLock<L0Buffer>>,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         Self::with_parts(
             storage,
@@ -423,6 +561,7 @@ impl GraphExecutionContext {
             property_manager,
             None,
             None,
+            planner_env,
         )
     }
 
@@ -433,12 +572,21 @@ impl GraphExecutionContext {
     /// * `storage` - Storage manager for schema and dataset access
     /// * `l0_context` - L0 visibility context with all buffers
     /// * `property_manager` - Manager for lazy property loading
+    /// * `planner_env` - The statement's planning environment
     pub fn with_l0_context(
         storage: Arc<StorageManager>,
         l0_context: L0Context,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
-        Self::with_parts(storage, l0_context, property_manager, None, None)
+        Self::with_parts(
+            storage,
+            l0_context,
+            property_manager,
+            None,
+            None,
+            planner_env,
+        )
     }
 
     /// Create context from a query context.
@@ -446,6 +594,7 @@ impl GraphExecutionContext {
         storage: Arc<StorageManager>,
         query_ctx: &QueryContext,
         property_manager: Arc<PropertyManager>,
+        planner_env: Arc<crate::query::planner::PlannerEnv>,
     ) -> Self {
         let mut ctx = Self::with_parts(
             storage,
@@ -453,6 +602,7 @@ impl GraphExecutionContext {
             property_manager,
             query_ctx.deadline,
             query_ctx.cancellation_token.clone(),
+            planner_env,
         );
         ctx.counters = query_ctx.counters.clone();
         ctx
@@ -481,6 +631,57 @@ impl GraphExecutionContext {
         self.memory_pool.as_ref()
     }
 
+    /// Hold the expression evaluators to this context's deadline, token and
+    /// memory pool, set before. `config` holds the numbers a refusal reports.
+    ///
+    /// When the statement runs under limits already, the deadline has passed
+    /// only if it has for those too: a Locy program's evaluators outlast its
+    /// own check of the time, which reports what was derived so far.
+    #[must_use]
+    pub fn with_statement_limits(mut self, config: &uni_common::UniConfig) -> Self {
+        use uni_common::statement_limits::{Interrupt, StatementLimits};
+        let budget = self.budget();
+        let pool = self.memory_pool.clone();
+        let outer = uni_common::statement_limits::current();
+        self.limits = Some(Arc::new(
+            StatementLimits::new(config.max_query_memory, config.query_timeout)
+                .with_interrupt(move || {
+                    let cancelled = budget.token.as_ref().is_some_and(|t| t.is_cancelled());
+                    match budget.check() {
+                        Ok(()) => None,
+                        Err(_) if cancelled => Some(Interrupt::Cancelled),
+                        Err(_) => match &outer {
+                            Some(outer) => outer.interrupted(),
+                            None => Some(Interrupt::TimedOut),
+                        },
+                    }
+                })
+                .with_used(move || pool.as_ref().map_or(0, |p| p.reserved()))
+                .with_statement_time(self.statement_time),
+        ));
+        self
+    }
+
+    /// What this statement's expression evaluators ask before a large
+    /// allocation or in a long loop: see [`uni_common::statement_limits`].
+    ///
+    /// Without limits of its own, those the calling thread runs under.
+    pub(crate) fn statement_limits(
+        &self,
+    ) -> Option<Arc<uni_common::statement_limits::StatementLimits>> {
+        self.limits
+            .clone()
+            .or_else(uni_common::statement_limits::current)
+    }
+
+    /// Runs `f` with [`Self::statement_limits`] installed on this thread.
+    pub(crate) fn under_limits<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.limits {
+            Some(limits) => limits.enter(f),
+            None => f(),
+        }
+    }
+
     /// The per-query counter set, if this context belongs to a counted query.
     pub fn counters(&self) -> Option<&Arc<uni_store::QueryCounters>> {
         self.counters.as_ref()
@@ -498,31 +699,10 @@ impl GraphExecutionContext {
         self.vector_knn_default_k
     }
 
-    /// Share `sink` as this context's warning collector.
-    ///
-    /// For a sub-plan: its context is built fresh, so without this the
-    /// warnings its operators raise land in a collector nobody harvests.
-    #[must_use]
-    pub(crate) fn with_warnings_sink(mut self, sink: Arc<Mutex<Vec<QueryWarning>>>) -> Self {
-        self.warnings = sink;
-        self
-    }
-
-    /// The warning collector, for a sub-plan to share.
-    pub(crate) fn warnings_sink(&self) -> Arc<Mutex<Vec<QueryWarning>>> {
-        Arc::clone(&self.warnings)
-    }
-
-    /// The query's transient-id stream, for a procedure host or a sub-plan to
-    /// share. See the field.
+    /// The query's transient-id stream, for a procedure host to share. See the
+    /// field.
     pub(crate) fn transient_ids(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.transient_ids)
-    }
-
-    /// Draw transient ids from `ids` — the enclosing query's stream.
-    pub(crate) fn with_transient_ids(mut self, ids: Arc<AtomicU64>) -> Self {
-        self.transient_ids = ids;
-        self
     }
 
     /// Records `n` rows served from an L0 buffer, if counting is active.
@@ -618,6 +798,35 @@ impl GraphExecutionContext {
         self.plugin_registry.as_ref()
     }
 
+    /// The statement's planning environment.
+    pub fn planner_env(&self) -> &Arc<crate::query::planner::PlannerEnv> {
+        &self.planner_env
+    }
+
+    /// A planner for a plan nested in the statement (a subquery body planned
+    /// during execution), over `schema` and inheriting every other setting
+    /// of the statement's environment.
+    pub(crate) fn subquery_planner(
+        &self,
+        schema: &Arc<uni_common::core::schema::Schema>,
+    ) -> crate::query::planner::QueryPlanner {
+        self.planner_env.with_schema(Arc::clone(schema)).planner()
+    }
+
+    /// Record the executor running the statement; see
+    /// [`Self::parent_executor`].
+    #[must_use]
+    pub fn with_parent_executor(mut self, parent: Option<Arc<crate::Executor>>) -> Self {
+        self.parent_executor = parent;
+        self
+    }
+
+    /// The executor running the statement, from which a procedure host
+    /// derives its inner query's executor.
+    pub fn parent_executor(&self) -> Option<&Arc<crate::Executor>> {
+        self.parent_executor.as_ref()
+    }
+
     pub fn xervo_runtime(&self) -> Option<&Arc<ModelRuntime>> {
         self.xervo_runtime.as_ref()
     }
@@ -632,6 +841,27 @@ impl GraphExecutionContext {
             && !w.contains(&warning)
         {
             w.push(warning);
+        }
+    }
+
+    /// Warns when `schema` has the label `name` only in another case.
+    pub(crate) fn warn_of_unknown_label(&self, schema: &Schema, name: &str) {
+        self.warn_of_other_case(NameKind::Label, name, schema.label_in_other_case(name));
+    }
+
+    /// Warns when `schema` has the edge type `name` only in another case.
+    pub(crate) fn warn_of_unknown_edge_type(&self, schema: &Schema, name: &str) {
+        let similar = schema.edge_type_in_other_case(name);
+        self.warn_of_other_case(NameKind::EdgeType, name, similar);
+    }
+
+    fn warn_of_other_case(&self, kind: NameKind, name: &str, similar: Option<&str>) {
+        if let Some(similar) = similar {
+            self.push_warning(QueryWarning::NameInOtherCase {
+                kind,
+                name: name.to_owned(),
+                similar: similar.to_owned(),
+            });
         }
     }
 
@@ -807,9 +1037,10 @@ impl GraphExecutionContext {
     /// Ensure adjacency CSRs are warmed for the given edge types and direction.
     ///
     /// This loads any missing CSR data from storage into the adjacency manager
-    /// so that subsequent `get_neighbors` calls return complete results.
-    /// Skips warming if the adjacency manager already has data (Main CSR or
-    /// active overlay) for the edge type, avoiding duplicate entries.
+    /// so that subsequent `get_neighbors` calls return complete results, and
+    /// takes a lease on each CSR that this context holds until the query ends,
+    /// so the cache budget cannot evict a CSR the query reads. Call it before
+    /// any neighbor read of the types; debug builds assert the lease.
     pub async fn ensure_adjacency_warmed(
         &self,
         edge_type_ids: &[u32],
@@ -847,11 +1078,21 @@ impl GraphExecutionContext {
                 {
                     self.storage.invalidate_adjacency_csr(etype_id, dir);
                 }
-                if !am.has_csr(etype_id, dir) {
-                    self.storage
-                        .warm_adjacency_coalesced(etype_id, dir, version)
-                        .await?;
+                // The query keeps a lease on every CSR it reads, so the cache
+                // budget cannot evict one between this warm and the reads.
+                let key = (etype_id, dir);
+                if self.csr_leases.lock().contains_key(&key) && am.has_csr(etype_id, dir) {
+                    continue;
                 }
+                let lease = match am.lease(etype_id, dir) {
+                    Some(lease) => lease,
+                    None => {
+                        self.storage
+                            .warm_adjacency_coalesced(etype_id, dir, version)
+                            .await?
+                    }
+                };
+                self.csr_leases.lock().insert(key, lease);
             }
         }
         Ok(())
@@ -879,8 +1120,8 @@ impl GraphExecutionContext {
     /// of `edge_type_ids` along `direction` — a superset of it.
     ///
     /// Reads the layers `get_neighbors` reads and no others: the adjacency
-    /// manager (with the shadow CSR when this is a versioned read) and, for a
-    /// live read, the transaction L0's edges. A vertex whose edges are all
+    /// manager (with the shadow CSR when this is a versioned read), the buffers
+    /// a transaction was pinned with and the transaction L0's edges. A vertex whose edges are all
     /// tombstoned may be reported; a vertex with a visible edge is never
     /// missed. Warm the types first ([`Self::ensure_adjacency_warmed`]), as
     /// a traversal does, or the Main CSR is not there to enumerate.
@@ -894,28 +1135,18 @@ impl GraphExecutionContext {
         let am = self.adjacency_manager();
         let mut out = std::collections::HashSet::new();
         for &edge_type in edge_type_ids {
-            am.collect_source_vids(edge_type, direction, pinned, &mut out);
+            am.collect_source_vids(edge_type, direction, pinned, &mut out, &*self.csr_leases);
         }
+        self.storage
+            .collect_pinned_edge_sources(edge_type_ids, direction, &mut out);
         // `neighbors_for_vid` overlays the transaction L0 on top.
         if let Some(tx_l0) = &self.l0_context.transaction_l0 {
-            let guard = tx_l0.read();
-            for edge in guard.graph.edges() {
-                if !edge_type_ids.contains(&edge.edge_type) {
-                    continue;
-                }
-                match direction {
-                    Direction::Outgoing => {
-                        out.insert(edge.src_vid);
-                    }
-                    Direction::Incoming => {
-                        out.insert(edge.dst_vid);
-                    }
-                    Direction::Both => {
-                        out.insert(edge.src_vid);
-                        out.insert(edge.dst_vid);
-                    }
-                }
-            }
+            uni_store::runtime::l0_visibility::collect_l0_edge_sources(
+                &tx_l0.read(),
+                edge_type_ids,
+                direction,
+                &mut out,
+            );
         }
         out
     }
@@ -1083,10 +1314,13 @@ impl GraphExecutionContext {
         };
         // Returns the edge type that places `eid` on `vid`'s outgoing side.
         // The type is a by-product of the search, not extra work.
+        // Best effort: a type this query did not warm is probed through
+        // whatever is cached plus the overlay, and a miss falls through to the
+        // inconclusive branch below.
         let outgoing_type = |vid: Vid| -> Option<u32> {
             probe_types.iter().copied().find(|&etype| {
                 self.storage
-                    .neighbors(vid, etype, Direction::Outgoing)
+                    .neighbors_best_effort(vid, etype, Direction::Outgoing)
                     .iter()
                     .any(|&(_, e)| e == eid)
             })
@@ -1136,7 +1370,11 @@ impl GraphExecutionContext {
     ) -> Vec<(Vid, Eid)> {
         // Main CSR + overlay (dual-write), filtered to what this view sees
         // when it is pinned — a time-travel snapshot or a transaction.
-        let mut neighbors = self.storage.neighbors(vid, edge_type, direction);
+        // The query's own leases go with the read: debug builds check that
+        // one of them covers the CSR read.
+        let mut neighbors = self
+            .storage
+            .neighbors(vid, edge_type, direction, &*self.csr_leases);
 
         // Overlay the transaction's own writes (they bypass Writer/AM), which
         // it always sees whatever its pin.
@@ -1151,8 +1389,8 @@ impl GraphExecutionContext {
             );
         }
 
-        if record_reads {
-            self.record_neighbor_reads(vid, &neighbors);
+        if record_reads && let Some(tx_guard) = tx_guard {
+            Self::record_neighbor_reads(tx_guard, vid, &neighbors);
         }
 
         neighbors
@@ -1164,12 +1402,13 @@ impl GraphExecutionContext {
     /// only then), so read-only and analytical traversals pay nothing. Recording
     /// the source plus each neighbour vid and edge id gives item-level
     /// antidependency coverage for traversals, matching the keyed read paths.
-    fn record_neighbor_reads(&self, src: Vid, neighbors: &[(Vid, Eid)]) {
-        let Some(tx_l0) = &self.l0_context.transaction_l0 else {
-            return;
-        };
-        let guard = tx_l0.read();
-        let Some(read_set) = &guard.occ_read_set else {
+    ///
+    /// Takes the transaction's buffer already locked. Locking it here again
+    /// deadlocked with a writer queued between the two reads: the lock is
+    /// fair, so the second read waited for the writer and the writer for the
+    /// first.
+    fn record_neighbor_reads(tx_l0: &L0Buffer, src: Vid, neighbors: &[(Vid, Eid)]) {
+        let Some(read_set) = &tx_l0.occ_read_set else {
             return;
         };
         let mut rs = read_set.lock();
@@ -1258,6 +1497,73 @@ impl GraphExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One traversal takes the transaction buffer's read lock once.
+    ///
+    /// Taken twice, a writer that queues between the two deadlocks it: the
+    /// lock lets no new reader past a waiting writer. Runs on threads of its
+    /// own, so a hang fails the test instead of stalling it.
+    #[tokio::test]
+    async fn neighbors_are_read_under_one_lock_while_writers_queue() {
+        use uni_common::core::schema::SchemaManager;
+        use uni_store::runtime::l0::OccReadSet;
+
+        const TRAVERSALS: usize = 50_000;
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(
+            SchemaManager::load(dir.path().join("schema.json"))
+                .await
+                .unwrap(),
+        );
+        let edge_type = schema.add_edge_type("R", vec![], vec![]).unwrap();
+        let storage = Arc::new(
+            StorageManager::new(
+                dir.path().join("storage").to_str().unwrap(),
+                Arc::clone(&schema),
+            )
+            .await
+            .unwrap(),
+        );
+        let properties = Arc::new(PropertyManager::new(
+            Arc::clone(&storage),
+            schema,
+            uni_store::runtime::property_manager::PRIVATE_CACHE_BYTES,
+        ));
+        let read_set = Arc::new(parking_lot::Mutex::new(OccReadSet::default()));
+        let mut buffer = L0Buffer::new(0, None);
+        buffer.occ_read_set = Some(Arc::clone(&read_set));
+        let tx_l0 = Arc::new(RwLock::new(buffer));
+        let mut l0 = L0Context::with_current(Arc::new(RwLock::new(L0Buffer::new(0, None))));
+        l0.transaction_l0 = Some(Arc::clone(&tx_l0));
+        let env = Arc::new(crate::query::planner::PlannerEnv::detached(
+            storage.schema_manager().schema(),
+        ));
+        let ctx = GraphExecutionContext::with_l0_context(storage, l0, properties, env);
+        ctx.ensure_adjacency_warmed(&[edge_type], Direction::Outgoing)
+            .await
+            .unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !writer_stop.load(Ordering::Relaxed) {
+                drop(tx_l0.write());
+            }
+        });
+        std::thread::spawn(move || {
+            for _ in 0..TRAVERSALS {
+                ctx.get_neighbors(Vid::from(7), edge_type, Direction::Outgoing);
+            }
+            let _ = done.send(());
+        });
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        // `Timeout` is the deadlock; `Disconnected` a panic in the traversal.
+        assert_eq!(outcome, Ok(()), "the traversal did not finish");
+        // The source is recorded as read even with no neighbours.
+        assert!(read_set.lock().vertices.contains(&Vid::from(7)));
+    }
 
     #[test]
     fn test_l0_context_empty() {

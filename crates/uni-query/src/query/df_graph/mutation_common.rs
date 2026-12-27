@@ -10,13 +10,15 @@
 //! - [`MutationExec`]: Eager-barrier RecordBatchStream that collects all input, applies
 //!   mutations via Writer, and yields output batches.
 
+use crate::query::df_expr::split_column;
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
+use crate::query::planner;
 use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -25,9 +27,11 @@ use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use uni_common::arrow_value::{encode_column, is_raw_bytes};
 use uni_common::core::id::{Eid, Vid};
-use uni_common::{Path, Properties, Value};
+use uni_common::{Properties, Value};
 use uni_cypher::ast::{Expr, Pattern, PatternElement, RemoveItem, SetClause, SetItem};
+use uni_plugin::metered::OperatorMeter;
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -53,7 +57,7 @@ pub struct MutationContext {
     pub prop_manager: Arc<PropertyManager>,
 
     /// Query parameters (e.g., `$param` references in Cypher).
-    pub params: HashMap<String, Value>,
+    pub params: uni_common::Params,
 
     /// Query context for L0 buffer visibility.
     pub query_ctx: Option<uni_store::QueryContext>,
@@ -61,6 +65,10 @@ pub struct MutationContext {
     /// When set, mutations are routed to this private L0 buffer instead of
     /// the global L0. Passed explicitly to Writer methods during mutation execution.
     pub tx_l0_override: Option<Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+
+    /// The plugin registries and principal of the statement, which its
+    /// mutations run with on whatever task polls them.
+    pub plugins: crate::PluginContext,
 }
 
 impl std::fmt::Debug for MutationContext {
@@ -171,14 +179,16 @@ pub(crate) async fn prefetch_remove_targets(
     collect_and_fetch_vertex_prefetch(&touched_vars, rows, pm, ctx).await
 }
 
-/// Read the stored `created_at` of the prefetched vertices in one batch, so
-/// the per-row updates that follow keep their stamps without a storage read
-/// each ([`Writer::carry_stored_created_at`]).
-async fn carry_created_at(
+/// Hand the writer what the per-row updates that follow would otherwise read
+/// from storage one by one: the `created_at` of the prefetched vertices, read
+/// here in one batch ([`Writer::carry_stored_created_at`]), and the CRDT state
+/// of the prefetched edges ([`Writer::carry_stored_edge_crdts`]).
+async fn carry_stored_state(
     prefetch: &Prefetch,
     writer: &Writer,
     tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
 ) -> DFResult<()> {
+    writer.carry_stored_edge_crdts(&prefetch.edge, tx_l0);
     if prefetch.vertex.is_empty() {
         return Ok(());
     }
@@ -186,9 +196,7 @@ async fn carry_created_at(
     writer
         .carry_stored_created_at(&vids, tx_l0)
         .await
-        .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("created_at read failed: {e}"))
-        })
+        .map_err(|e| crate::typed_error::df_error_with(format!("created_at read failed: {e}"), e))
 }
 
 /// Inspect a property-access expr (e.g. `n.prop` or `n[expr]`) and return
@@ -264,97 +272,50 @@ async fn collect_and_fetch_vertex_prefetch(
         if eids.is_empty() {
             continue;
         }
-        if let Ok(type_results) = pm
+        match pm
             .get_batch_edge_props_for_type(&eids, &type_name, ctx)
             .await
         {
-            for (eid, props) in type_results {
-                prefetch.edge.entry(eid).or_insert(props);
+            Ok(type_results) => {
+                for (eid, props) in type_results {
+                    prefetch.edge.entry(eid).or_insert(props);
+                }
             }
+            // As above: each row then reads its own properties.
+            Err(e) => tracing::warn!(
+                edge_type = %type_name,
+                eids = eids.len(),
+                error = %e,
+                "batched property prefetch failed; falling back to per-row reads"
+            ),
         }
     }
     Ok(prefetch)
 }
 
-/// Extract (vid, labels) from a bound vertex value (`Value::Node` or a
-/// `Value::Map` that has the `_vid`/`_labels` shape produced by the
-/// planner). Returns `None` for edges, paths, scalars, or untyped maps.
+/// The id and labels of a bound node; `None` for anything else.
 fn vertex_vid_and_labels(val: &Value) -> Option<(Vid, Vec<String>)> {
     match val {
         Value::Node(node) => Some((node.vid, node.labels.clone())),
-        Value::Map(map) => {
-            // Requiring `_vid` to be a `Value::Int` meant every other spelling
-            // of the same id resolved to `None`, and `None` here is not an
-            // error — the row is dropped, so the SET or DELETE reports success
-            // having touched nothing. `entity_ref_from_map` accepts every
-            // spelling and still refuses an edge, which is what the `_eid`
-            // guard here used to do by hand.
-            let vid = match uni_common::value::entity_ref_from_map(map) {
-                Some(uni_common::value::EntityRef::Vertex(vid)) => vid,
-                _ => return None,
-            };
-            let labels = map
-                .get("_labels")
-                .and_then(|v| match v {
-                    Value::List(items) => Some(
-                        items
-                            .iter()
-                            .filter_map(|x| {
-                                if let Value::String(s) = x {
-                                    Some(s.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            Some((vid, labels))
-        }
         _ => None,
     }
 }
 
-/// Extract (eid, type_name) from a bound edge value. Mirrors
-/// [`vertex_vid_and_labels`] for the edge case. The type name is
-/// resolved from `_type_name` (string) or `_type` (string) on map-encoded
-/// edges, and from `Value::Edge::edge_type` on typed edges.
+/// The id and type name of a bound relationship; `None` for anything else.
 fn edge_eid_and_type(val: &Value) -> Option<(Eid, String)> {
     match val {
         Value::Edge(edge) => Some((edge.eid, edge.edge_type.clone())),
-        Value::Map(map) => {
-            // Must be edge-shaped, and the id may be spelled several ways —
-            // see the vertex twin above for why a silent `None` is costly here.
-            let eid = match uni_common::value::entity_ref_from_map(map) {
-                Some(uni_common::value::EntityRef::Edge(eid)) => eid,
-                _ => return None,
-            };
-            // Through the accessor, so every spelling of the type resolves
-            // here and not just the two this knew. An id cannot become a name
-            // without the schema, and the empty string is what this reported
-            // for an unreadable type before.
-            let type_name = val
-                .edge_type_ref()
-                .and_then(|t| t.name().map(str::to_string))
-                .unwrap_or_default();
-            Some((eid, type_name))
-        }
         _ => None,
     }
 }
 
 /// Convert RecordBatches to row-based HashMaps for mutation processing.
 ///
-/// Handles special metadata on fields:
-/// - `cv_encoded=true`: Parse string value as JSON to restore original type
-/// - DateTime/Time struct types: Decode to temporal values
+/// A decoded string is that string: a second pass that parsed it as JSON made `UNWIND ['123'] AS c CREATE (:A
+/// {code: c})` store the integer 123.
 ///
-/// NOTE: This does NOT merge system fields (like `n._vid`) into bare variable
-/// maps. The raw column names are preserved so that `rows_to_batches` can
-/// reconstruct the RecordBatch with the same schema. System field merging
-/// happens later in `Executor::record_batches_to_rows()` for user-facing output.
+/// The raw column names (like `n._vid`) are preserved so that
+/// `rows_to_batches` can reconstruct the RecordBatch with the same schema.
 pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Value>>> {
     let mut rows = Vec::new();
 
@@ -367,37 +328,12 @@ pub fn batches_to_rows(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Va
 
             for (col_idx, field) in schema.fields().iter().enumerate() {
                 let column = batch.column(col_idx);
-                // Infer Uni DataType from Arrow type for DateTime/Time struct decoding
-                let data_type = if uni_common::core::schema::is_datetime_struct(field.data_type()) {
-                    Some(&uni_common::DataType::DateTime)
-                } else if uni_common::core::schema::is_time_struct(field.data_type()) {
-                    Some(&uni_common::DataType::Time)
-                } else {
-                    None
-                };
-                let mut value = arrow_convert::arrow_to_value(column.as_ref(), row_idx, data_type)?
-                    .canonical_entity();
-
-                // Check if this field contains JSON-encoded values (e.g., from UNWIND)
-                // Parse JSON string to restore the original type
-                if field
-                    .metadata()
-                    .get("cv_encoded")
-                    .is_some_and(|v| v == "true")
-                    && let Value::String(s) = &value
-                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
-                {
-                    value = Value::from(parsed);
-                }
+                let value = arrow_convert::column_value(column.as_ref(), row_idx, field)?;
 
                 row.insert(field.name().clone(), value);
             }
 
-            // Also merge system fields into bare variable maps for the write helpers.
-            // The write helpers (execute_set_items_locked, etc.) expect variables
-            // as bare Maps with _vid/_labels inside. We do this AFTER preserving
-            // the raw keys so rows_to_batches can reconstruct the schema.
-            merge_system_fields_for_write(&mut row);
+            bind_flattened_entities(&mut row);
 
             rows.push(row);
         }
@@ -418,7 +354,7 @@ fn sync_all_props_in_maps(rows: &mut [HashMap<String, Value>]) {
     for row in rows {
         let map_keys: Vec<String> = row
             .keys()
-            .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
+            .filter(|k| matches!(row.get(*k), Some(Value::Map(_))) && is_binding(row, k))
             .cloned()
             .collect();
 
@@ -459,9 +395,7 @@ fn sync_dotted_columns(rows: &mut [HashMap<String, Value>], schema: &SchemaRef) 
     for row in rows {
         for field in schema.fields() {
             let name = field.name();
-            if let Some(dot_pos) = name.find('.') {
-                let var_name = &name[..dot_pos];
-                let prop_name = &name[dot_pos + 1..];
+            if let Some((var_name, prop_name)) = split_column(name, |base| row.contains_key(base)) {
                 // Syncing only from a `Value::Map` left every dotted column of a
                 // natively-encoded entity unwritten, and a non-nullable
                 // `{var}._vid` then failed batch reconstruction outright (#234).
@@ -491,80 +425,61 @@ fn normalize_edge_field_names(map: &mut HashMap<String, Value>) {
     }
 }
 
-/// Merge system fields into bare variable maps for write helper consumption.
-///
-/// The write helpers expect variables like `n` to be a Map containing `_vid`, `_labels`, etc.
-/// This merges dotted columns (like `n._vid`, `n._labels`) into the variable Map,
-/// while KEEPING the dotted columns in the row so `rows_to_batches` still works.
-fn merge_system_fields_for_write(row: &mut HashMap<String, Value>) {
-    // Vertex system fields (overwrite into the bare map) and edge system fields
-    // (insert only if absent) that should be copied from dotted columns.
-    const VERTEX_FIELDS: &[&str] = &["_vid", "_labels"];
-    const EDGE_FIELDS: &[&str] = &["_eid", "_type", "_src_vid", "_dst_vid"];
+/// Whether `row` holds the identity column of a variable `name`.
+fn has_identity(row: &HashMap<String, Value>, name: &str) -> bool {
+    ["_vid", "_eid"]
+        .iter()
+        .any(|id| row.contains_key(&format!("{name}.{id}")))
+}
 
-    // Collect all variable names that have dotted columns (var.field).
+/// Whether `name`, a key of `row`, is a variable rather than a column of one.
+pub(crate) fn is_binding(row: &HashMap<String, Value>, name: &str) -> bool {
+    split_column(name, |base| {
+        row.contains_key(base) || has_identity(row, base)
+    })
+    .is_none()
+}
+
+/// Binds every variable the row holds only as dotted columns.
+///
+/// The write helpers read `n` itself; an operator that flattened it (a
+/// schemaless traversal's relationship) left `n._eid`, `n._type`, ... alone.
+/// The dotted columns stay, so [`rows_to_batches`] can rebuild the batch. A
+/// row that holds `n` keeps the value it holds: a user's map beside such
+/// columns is not the element they describe.
+fn bind_flattened_entities(row: &mut HashMap<String, Value>) {
     let dotted_vars: HashSet<String> = row
         .keys()
-        .filter_map(|key| key.find('.').map(|pos| key[..pos].to_string()))
-        .collect();
-
-    // For each variable with dotted columns, ensure a bare Map exists.
-    // If the variable is only represented via dotted columns (e.g., edge from
-    // TraverseMainByType), assemble a Map from those columns.
-    for var in &dotted_vars {
-        if !row.contains_key(var) {
-            let prefix = format!("{var}.");
-            let mut map: HashMap<String, Value> = row
-                .iter()
-                .filter_map(|(k, v)| {
-                    k.strip_prefix(prefix.as_str())
-                        .map(|field| (field.to_string(), v.clone()))
-                })
-                .collect();
-            normalize_edge_field_names(&mut map);
-            if !map.is_empty() {
-                row.insert(var.clone(), Value::Map(map));
-            }
-        }
-    }
-
-    // Merge system fields from dotted columns into bare Maps and normalize edge names.
-    // Single pass: vertex fields overwrite, edge fields insert-if-absent, then normalize.
-    let bare_vars: Vec<String> = row
-        .keys()
-        .filter(|k| !k.contains('.') && matches!(row.get(*k), Some(Value::Map(_))))
-        .cloned()
-        .collect();
-
-    for var in &bare_vars {
-        // Collect dotted values to merge (avoids borrowing row mutably while reading)
-        let vertex_vals: Vec<(&str, Value)> = VERTEX_FIELDS
-            .iter()
-            .filter_map(|&field| {
-                row.get(&format!("{var}.{field}"))
-                    .cloned()
-                    .map(|v| (field, v))
+        .filter_map(|key| {
+            split_column(key, |base| has_identity(row, base)).or_else(|| {
+                // `` `a.b` `` of a Locy rule beside `a.b._vid` is a binding.
+                (!has_identity(row, key)).then_some(key)?.split_once('.')
             })
-            .collect();
-        let edge_vals: Vec<(&str, Value)> = EDGE_FIELDS
-            .iter()
-            .filter_map(|&field| {
-                row.get(&format!("{var}.{field}"))
-                    .cloned()
-                    .map(|v| (field, v))
-            })
-            .collect();
-
-        if let Some(Value::Map(map)) = row.get_mut(var) {
-            for (field, v) in vertex_vals {
-                map.insert(field.to_string(), v);
-            }
-            for (field, v) in edge_vals {
-                map.entry(field.to_string()).or_insert(v);
-            }
-            normalize_edge_field_names(map);
-        }
+        })
+        .filter(|(var, _)| !row.contains_key(*var))
+        .map(|(var, _)| var.to_owned())
+        .collect();
+    for var in dotted_vars {
+        let value = flattened_value(row, &var);
+        row.insert(var, value);
     }
+}
+
+/// The value of `var` made of its dotted columns in `row`: the node or
+/// relationship they describe, else a map of them.
+///
+/// A statement cannot name a column `n._vid`, so an identity among them is the
+/// engine's.
+pub(crate) fn flattened_value(row: &HashMap<String, Value>, var: &str) -> Value {
+    let mut map: HashMap<String, Value> = row
+        .iter()
+        .filter_map(|(k, v)| {
+            let field = k.strip_prefix(var)?.strip_prefix('.')?;
+            Some((field.to_string(), v.clone()))
+        })
+        .collect();
+    normalize_edge_field_names(&mut map);
+    Value::Map(map).canonical_entity()
 }
 
 /// Convert row-based HashMaps back to RecordBatches.
@@ -572,9 +487,9 @@ fn merge_system_fields_for_write(row: &mut HashMap<String, Value>) {
 /// This is the inverse of `batches_to_rows`. Schema-driven: iterates over the
 /// output schema fields and extracts named values from each row HashMap.
 ///
-/// - Entity columns (LargeBinary with `cv_encoded=true`): serialize Map/Node/Edge values
-///   to CypherValue binary encoding.
-/// - Scalar columns: use `arrow_convert::values_to_array()` for type-appropriate conversion.
+/// # Errors
+///
+/// Fails, naming the column, if its field cannot hold a row's value.
 pub fn rows_to_batches(
     rows: &[HashMap<String, Value>],
     schema: &SchemaRef,
@@ -604,67 +519,14 @@ pub fn rows_to_batches(
 
     for field in schema.fields() {
         let name = field.name();
-        let values: Vec<Value> = rows
-            .iter()
-            .map(|row| row.get(name).cloned().unwrap_or(Value::Null))
-            .collect();
-
-        let array = value_column_to_arrow(&values, field.data_type(), field)?;
+        let cells: Vec<Option<&Value>> = rows.iter().map(|row| row.get(name)).collect();
+        let array = encode_column(&cells, field, arrow_convert::CRDT)
+            .map_err(|e| anyhow::Error::new(e).context(format!("column '{name}'")))?;
         columns.push(array);
     }
 
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     Ok(vec![batch])
-}
-
-/// Convert a column of Values to an Arrow array, handling entity-encoded columns.
-fn value_column_to_arrow(
-    values: &[Value],
-    arrow_type: &DataType,
-    field: &arrow_schema::Field,
-) -> Result<arrow_array::ArrayRef> {
-    let is_cv_encoded = field
-        .metadata()
-        .get("cv_encoded")
-        .is_some_and(|v| v == "true");
-
-    if *arrow_type == DataType::LargeBinary || is_cv_encoded {
-        Ok(encode_as_large_binary(values))
-    } else if *arrow_type == DataType::Binary {
-        // Binary columns (e.g., CRDT payloads): encode as Binary, not LargeBinary
-        Ok(encode_as_binary(values))
-    } else {
-        // Use arrow_convert for scalar types, falling back to CypherValue encoding
-        arrow_convert::values_to_array(values, arrow_type)
-            .or_else(|_| Ok(encode_as_large_binary(values)))
-    }
-}
-
-/// Encode values as CypherValue blobs using the given builder type.
-macro_rules! encode_as_cv {
-    ($builder_ty:ty, $values:expr) => {{
-        let values = $values;
-        let mut builder = <$builder_ty>::with_capacity(values.len(), values.len() * 64);
-        for v in values {
-            if v.is_null() {
-                builder.append_null();
-            } else {
-                let bytes = uni_common::cypher_value_codec::encode(v);
-                builder.append_value(&bytes);
-            }
-        }
-        Arc::new(builder.finish()) as arrow_array::ArrayRef
-    }};
-}
-
-/// Encode values as CypherValue Binary blobs.
-fn encode_as_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    encode_as_cv!(arrow_array::builder::BinaryBuilder, values)
-}
-
-/// Encode values as CypherValue LargeBinary blobs.
-fn encode_as_large_binary(values: &[Value]) -> arrow_array::ArrayRef {
-    encode_as_cv!(arrow_array::builder::LargeBinaryBuilder, values)
 }
 
 /// Execute a mutation stream: collect all input batches, apply mutations, yield output.
@@ -684,7 +546,7 @@ pub fn execute_mutation_stream(
     mutation_kind: MutationKind,
     partition: usize,
     task_ctx: Arc<datafusion::execution::TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<SendableRecordBatchStream> {
     if mutation_ctx.query_ctx.is_none() {
         tracing::warn!(
@@ -692,21 +554,26 @@ pub fn execute_mutation_stream(
         );
     }
 
-    let stream = futures::stream::once(execute_mutation_inner(
+    let plugins = mutation_ctx.plugins.clone();
+    // One operator polls the next: on the heap, and scoped per poll, a level
+    // takes a fraction of the stack a future moved through scopes takes, which
+    // the budget of `deep_stack` does not cover.
+    let mut mutation = Box::pin(execute_mutation_inner(
         input,
         output_schema.clone(),
         mutation_ctx,
         mutation_kind,
         partition,
         task_ctx,
-        baseline,
-    ))
-    .try_flatten();
+        meter.clone(),
+    ));
+    let scoped = std::future::poll_fn(move |cx| plugins.sync_scope(|| mutation.as_mut().poll(cx)));
+    let stream = futures::stream::once(scoped).try_flatten();
 
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
+    Ok(meter.output(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,
         stream,
-    )))
+    ))))
 }
 
 /// Inner async function for mutation execution.
@@ -725,11 +592,8 @@ async fn execute_mutation_inner(
     mutation_kind: MutationKind,
     partition: usize,
     task_ctx: Arc<datafusion::execution::TaskContext>,
-    baseline: BaselineMetrics,
+    meter: OperatorMeter,
 ) -> DFResult<futures::stream::Iter<std::vec::IntoIter<DFResult<RecordBatch>>>> {
-    // Time the whole eager-barrier body: input collection, mutation writes,
-    // and output batch reconstruction. Timer records on Drop.
-    let _timer = baseline.elapsed_compute().timer();
     let mutation_label = mutation_kind_label(&mutation_kind);
 
     // 1. Collect all input batches (eager barrier)
@@ -739,7 +603,7 @@ async fn execute_mutation_inner(
     // it below -- which is *larger* than the Arrow original, because a columnar
     // batch amortises what a per-row map repeats.
     let mut reservation = operator_reservation("MutationExec", partition, &task_ctx);
-    let input_stream = input.execute(partition, task_ctx)?;
+    let input_stream = meter.input(input.execute(partition, task_ctx)?);
     let input_batches = collect_accounted(input_stream, &mut reservation).await?;
 
     let input_row_count: usize = input_batches.iter().map(|b| b.num_rows()).sum();
@@ -758,9 +622,7 @@ async fn execute_mutation_inner(
     let mut footprint = crate::query::df_graph::common::BatchFootprint::new();
     reservation.try_grow(input_batches.iter().map(|b| footprint.add(b)).sum())?;
     let mut rows = batches_to_rows(&input_batches).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!(
-            "Failed to convert batches to rows: {e}"
-        ))
+        crate::typed_error::df_error_with(format!("Failed to convert batches to rows: {e}"), e)
     })?;
 
     // 3. Apply mutations.
@@ -778,6 +640,7 @@ async fn execute_mutation_inner(
         let params = &mutation_ctx.params;
         let ctx = mutation_ctx.query_ctx.as_ref();
 
+        let mark = WriteMark::take(&mutation_ctx.writer, mutation_ctx.tx_l0_override.as_ref());
         let mut result_rows = exec
             .execute_merge(
                 rows,
@@ -790,9 +653,7 @@ async fn execute_mutation_inner(
                 mutation_ctx.tx_l0_override.as_ref(),
             )
             .await
-            .map_err(|e| {
-                datafusion::error::DataFusionError::Execution(format!("MERGE failed: {e}"))
-            })?;
+            .map_err(|e| crate::typed_error::df_error_with(format!("MERGE failed: {e}"), e))?;
 
         tracing::debug!(
             mutation = mutation_label,
@@ -801,22 +662,26 @@ async fn execute_mutation_inner(
             "MERGE mutation complete"
         );
 
+        // An earlier row's binding misses the ON MATCH / ON CREATE writes of
+        // the rows after it (see the non-MERGE arm below).
+        refresh_after_write(&mark, &mut result_rows, &mutation_ctx).await?;
+
         // Reconstruct output batches from modified rows so downstream operators
         // (RETURN, WITH, subsequent mutations) see the merged/created variables.
         sync_all_props_in_maps(&mut result_rows);
         sync_dotted_columns(&mut result_rows, &output_schema);
         let result_batches = rows_to_batches(&result_rows, &output_schema).map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to reconstruct MERGE batches: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Failed to reconstruct MERGE batches: {e}"),
+                e,
+            )
         })?;
-        let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-        baseline.record_output(output_rows);
         let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
         return Ok(futures::stream::iter(results));
     }
 
     let tx_l0 = mutation_ctx.tx_l0_override.as_ref();
+    let mark = WriteMark::take(&mutation_ctx.writer, tx_l0);
     apply_mutations(
         &mutation_ctx,
         &mutation_kind,
@@ -825,6 +690,16 @@ async fn execute_mutation_inner(
         tx_l0,
     )
     .await?;
+    // A row ran before the rows after it wrote, so its bindings miss their
+    // writes; the clauses after this one must see them all. CREATE writes
+    // only the entities it binds, each in its one row, and DELETE changes no
+    // property, so neither leaves a binding behind.
+    if matches!(
+        mutation_kind,
+        MutationKind::Set { .. } | MutationKind::Remove { .. }
+    ) {
+        refresh_after_write(&mark, &mut rows, &mutation_ctx).await?;
+    }
 
     tracing::debug!(
         mutation = mutation_label,
@@ -839,12 +714,32 @@ async fn execute_mutation_inner(
     sync_all_props_in_maps(&mut rows);
     sync_dotted_columns(&mut rows, &output_schema);
     let result_batches = rows_to_batches(&rows, &output_schema).map_err(|e| {
-        datafusion::error::DataFusionError::Execution(format!("Failed to reconstruct batches: {e}"))
+        crate::typed_error::df_error_with(format!("Failed to reconstruct batches: {e}"), e)
     })?;
-    let output_rows: usize = result_batches.iter().map(|b| b.num_rows()).sum();
-    baseline.record_output(output_rows);
     let results: Vec<DFResult<RecordBatch>> = result_batches.into_iter().map(Ok).collect();
     Ok(futures::stream::iter(results))
+}
+
+/// Refreshes the bindings `rows` hold of entities written since `mark`, after
+/// a SET, REMOVE or MERGE has run every row.
+///
+/// Those operators write through the binding they change, which the write
+/// itself refreshes, so only an entity bound more than once (in two rows, or
+/// under two variables) can be left stale.
+async fn refresh_after_write(
+    mark: &WriteMark,
+    rows: &mut [HashMap<String, Value>],
+    mutation_ctx: &MutationContext,
+) -> DFResult<()> {
+    mark.refresh_rows(
+        rows,
+        2,
+        &mutation_ctx.writer,
+        &mutation_ctx.prop_manager,
+        mutation_ctx.query_ctx.as_ref(),
+    )
+    .await
+    .map_err(|e| crate::typed_error::df_error_with(format!("refreshing written entities: {e}"), e))
 }
 
 /// Collects and classifies DELETE targets into nodes and edges.
@@ -875,40 +770,30 @@ impl DeleteCollector {
         }
     }
 
-    fn add(&mut self, val: Value) {
-        if val.is_null() {
-            return;
-        }
-
-        // Try to resolve value as a Path (native or map-encoded).
-        let path = match &val {
-            Value::Path(p) => Some(p.clone()),
-            _ => Path::try_from(&val).ok(),
-        };
-
-        if let Some(path) = path {
-            for edge in &path.edges {
-                if !self.dedup || self.seen_eids.insert(edge.eid.as_u64()) {
-                    self.edge_vals.push(Value::Edge(edge.clone()));
+    /// Collects what one `DELETE` value names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a type error for a value that is not a node, relationship,
+    /// path or null.
+    fn add(&mut self, val: Value) -> Result<()> {
+        match val {
+            Value::Null => {}
+            Value::Path(path) => {
+                for edge in path.edges {
+                    if !self.dedup || self.seen_eids.insert(edge.eid.as_u64()) {
+                        self.edge_vals.push(Value::Edge(edge));
+                    }
+                }
+                for node in path.nodes {
+                    self.add_node(node.vid, Some(node.labels));
                 }
             }
-            for node in &path.nodes {
-                self.add_node(node.vid, Some(node.labels.clone()));
-            }
-            return;
+            Value::Node(node) => self.add_node(node.vid, Some(node.labels)),
+            Value::Edge(_) => self.edge_vals.push(val),
+            other => return Err(crate::query::executor::write::not_deletable(&other)),
         }
-
-        // Not a path -- try as a node (by VID).
-        if let Ok(vid) = Executor::vid_from_value(&val) {
-            let labels = Executor::extract_labels_from_node(&val);
-            self.add_node(vid, labels);
-            return;
-        }
-
-        // Otherwise treat as an edge value.
-        if matches!(&val, Value::Map(_) | Value::Edge(_)) {
-            self.edge_vals.push(val);
-        }
+        Ok(())
     }
 
     fn add_node(&mut self, vid: Vid, labels: Option<Vec<String>>) {
@@ -916,6 +801,357 @@ impl DeleteCollector {
             return;
         }
         self.node_entries.push((vid, labels));
+    }
+}
+
+/// The identity of the entity `val` binds, if it binds one, through the one
+/// identity accessor ([`Value::entity_ref`]).
+pub(crate) fn entity_id(val: &Value) -> Option<EntityId> {
+    val.entity_ref()
+}
+
+/// The identity of a bound node or relationship.
+pub(crate) type EntityId = uni_common::value::EntityRef;
+
+/// The variable a `SET` item writes through, when it names one.
+pub(crate) fn set_item_variable(item: &SetItem) -> Option<&str> {
+    match item {
+        SetItem::Property { expr, .. } => match expr {
+            Expr::Property(base, _) => match base.as_ref() {
+                Expr::Variable(v) => Some(v.as_str()),
+                _ => None,
+            },
+            _ => None,
+        },
+        SetItem::Labels { variable, .. }
+        | SetItem::Variable { variable, .. }
+        | SetItem::VariablePlus { variable, .. } => Some(variable.as_str()),
+    }
+}
+
+/// The variables a `SET` clause writes through.
+fn set_target_variables(items: &[SetItem]) -> Vec<String> {
+    let mut vars: Vec<String> = Vec::new();
+    for var in items.iter().filter_map(set_item_variable) {
+        if !vars.iter().any(|v| v == var) {
+            vars.push(var.to_string());
+        }
+    }
+    vars
+}
+
+/// Replaces each target binding of `row` whose entity an earlier row already
+/// wrote with that row's post-write binding, and refreshes the row's flat
+/// `var.prop` columns from it.
+pub(crate) fn refresh_entity_bindings(
+    row: &mut HashMap<String, Value>,
+    targets: &[String],
+    latest: &HashMap<EntityId, Value>,
+) {
+    for var in targets {
+        let Some(fresh) = row
+            .get(var)
+            .and_then(entity_id)
+            .and_then(|id| latest.get(&id))
+            .cloned()
+        else {
+            continue;
+        };
+        row.insert(var.clone(), fresh);
+        sync_flat_properties(row, var);
+    }
+}
+
+/// Copies the user properties of the entity bound to `var` into the row's
+/// flat `var.prop` columns.
+///
+/// The expression evaluator reads `n.p` from the flat column before the
+/// binding, and a write updates only the binding. Called between clauses (a
+/// FOREACH body's clauses and iterations, rows of one SET), never between the
+/// items of one SET clause, whose right-hand sides read the row as it entered
+/// the clause.
+pub(crate) fn sync_flat_properties(row: &mut HashMap<String, Value>, var: &str) {
+    let Some(binding) = row.get(var).cloned() else {
+        return;
+    };
+    let prefix = format!("{var}.");
+    let flat: Vec<String> = row
+        .keys()
+        .filter(|k| {
+            k.strip_prefix(prefix.as_str())
+                .is_some_and(|prop| !uni_common::core::schema::is_reserved_property_name(prop))
+        })
+        .cloned()
+        .collect();
+    for key in flat {
+        let prop = &key[prefix.len()..];
+        row.insert(key.clone(), binding.entity_property(prop));
+    }
+}
+
+/// The variables of `row` that bind a node or relationship.
+pub(crate) fn entity_variables(row: &HashMap<String, Value>) -> Vec<String> {
+    row.iter()
+        .filter(|(name, value)| entity_id(value).is_some() && is_binding(row, name))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// How far the buffer a write operator writes to had got when it started.
+///
+/// An operator that runs its writes once per input row hands every row the
+/// entities its input bound, each as it was when the input read it. A row
+/// must see the writes of the rows before it, and the operators after it
+/// must see the writes of every row, as running the statement one clause at
+/// a time does: `MATCH (n) UNWIND [1, 2] AS x CALL { WITH n, x SET n.p =
+/// n.p + x } RETURN n.p` leaves `p = 3` and returns 3 twice.
+///
+/// The write helpers update a row's binding when they write *through* it,
+/// which covers neither a write made through another variable bound to the
+/// same entity nor one made inside a sub-plan (a `CALL` body, a `FOREACH`
+/// body's `MERGE`). Every write of the statement lands in one buffer,
+/// though, stamped with that buffer's next version, so the entities written
+/// since the mark are exactly those whose stamp is past it. Those are read
+/// back whole and handed to [`refresh_entity_bindings`], the same
+/// replacement a SET uses for the rows of its own input.
+#[derive(Debug)]
+pub(crate) struct WriteMark {
+    /// The buffer the operator's writes land in.
+    l0: Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>,
+    /// Its version when the mark was taken.
+    version: u64,
+    /// Whether `l0` is the main buffer, which a flush can rotate away.
+    main: bool,
+}
+
+impl WriteMark {
+    /// Marks the buffer writes go to: the transaction's own when there is
+    /// one, the writer's current main buffer otherwise.
+    pub(crate) fn take(
+        writer: &Writer,
+        tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
+    ) -> Self {
+        let (l0, main) = match tx_l0 {
+            Some(l0) => (Arc::clone(l0), false),
+            None => (writer.l0_manager.get_current(), true),
+        };
+        let version = l0.read().current_version;
+        Self { l0, version, main }
+    }
+
+    /// The current form of every entity among `bindings` written since the
+    /// mark and bound at least `min_occurrences` times.
+    ///
+    /// Each is built from the first binding seen, so it keeps that binding's
+    /// encoding, with its properties (and a vertex's labels) as stored now.
+    /// A deleted entity is left out: its binding stays as it was.
+    ///
+    /// `min_occurrences` lets an operator whose writes always go through the
+    /// binding they change (SET, REMOVE, MERGE) skip the read for an entity
+    /// bound once, which that write already refreshed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties fails.
+    pub(crate) async fn fresh_bindings<'a>(
+        &self,
+        bindings: &[&'a Value],
+        min_occurrences: usize,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> Result<HashMap<EntityId, Value>> {
+        let mut seen: HashMap<EntityId, (usize, &'a Value)> = HashMap::new();
+        for &binding in bindings {
+            if let Some(id) = entity_id(binding) {
+                seen.entry(id).or_insert((0, binding)).0 += 1;
+            }
+        }
+        seen.retain(|_, (n, _)| *n >= min_occurrences);
+        if seen.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A rotated main buffer took the stamps with it: every entity is
+        // then a candidate.
+        let rotated = self.main && !Arc::ptr_eq(&writer.l0_manager.get_current(), &self.l0);
+        let written: Vec<(EntityId, &Value)> = {
+            let l0 = self.l0.read();
+            seen.into_iter()
+                .filter(|(id, _)| {
+                    rotated
+                        || match id {
+                            EntityId::Vertex(vid) => l0.vertex_write_version(*vid) > self.version,
+                            EntityId::Edge(eid) => {
+                                l0.edge_versions.get(eid).is_some_and(|v| *v > self.version)
+                            }
+                        }
+                })
+                .map(|(id, (_, binding))| (id, binding))
+                .collect()
+        };
+        let mut fresh = HashMap::with_capacity(written.len());
+        for (id, binding) in written {
+            let stored = match id {
+                EntityId::Vertex(vid) => pm.get_all_vertex_props_with_ctx(vid, ctx).await?,
+                EntityId::Edge(eid) => pm.get_all_edge_props_with_ctx(eid, ctx).await?,
+            };
+            let Some(stored) = stored else {
+                continue;
+            };
+            let props: HashMap<String, Value> = stored
+                .into_iter()
+                .filter(|(k, v)| {
+                    !v.is_null() && !uni_common::core::schema::is_reserved_property_name(k)
+                })
+                .collect();
+            let removed: Vec<String> = binding
+                .property_names()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|k| !props.contains_key(k))
+                .collect();
+            let mut value = binding.clone();
+            // A map binding spells its properties as top-level keys as well
+            // as in its container; a native one ignores the per-key writes
+            // after the whole-map replacement below.
+            for name in &removed {
+                value.set_entity_property(name, Value::Null);
+            }
+            for (name, v) in &props {
+                value.set_entity_property(name, v.clone());
+            }
+            value.set_entity_properties(props, &removed);
+            if let (EntityId::Vertex(vid), Some(ctx)) = (id, ctx)
+                && let Some(labels) =
+                    uni_store::runtime::l0_visibility::get_vertex_labels_optional(vid, ctx)
+            {
+                value.set_entity_labels(labels);
+            }
+            fresh.insert(id, value);
+        }
+        Ok(fresh)
+    }
+
+    /// Refreshes, in every row, each binding of an entity written since the
+    /// mark (see [`WriteMark::fresh_bindings`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties fails.
+    pub(crate) async fn refresh_rows(
+        &self,
+        rows: &mut [HashMap<String, Value>],
+        min_occurrences: usize,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> Result<()> {
+        let vars: Vec<Vec<String>> = rows.iter().map(entity_variables).collect();
+        let bindings: Vec<&Value> = rows
+            .iter()
+            .zip(&vars)
+            .flat_map(|(row, vars)| vars.iter().filter_map(|v| row.get(v)))
+            .collect();
+        let fresh = self
+            .fresh_bindings(&bindings, min_occurrences, writer, pm, ctx)
+            .await?;
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        for (row, vars) in rows.iter_mut().zip(&vars) {
+            refresh_entity_bindings(row, vars, &fresh);
+            sync_label_columns(row, vars);
+        }
+        Ok(())
+    }
+
+    /// [`WriteMark::refresh_rows`] over an Arrow batch: the cells that change
+    /// are re-encoded in their column's type, every other cell is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading an entity's properties or re-encoding a
+    /// cell fails.
+    pub(crate) async fn refresh_batch(
+        &self,
+        batch: &RecordBatch,
+        writer: &Writer,
+        pm: &PropertyManager,
+        ctx: Option<&QueryContext>,
+    ) -> DFResult<RecordBatch> {
+        let df_err = |e: anyhow::Error| {
+            crate::typed_error::df_error_with(format!("refreshing written entities: {e}"), e)
+        };
+        if batch.num_rows() == 0 {
+            return Ok(batch.clone());
+        }
+        let before = batches_to_rows(std::slice::from_ref(batch)).map_err(df_err)?;
+        let mut after = before.clone();
+        self.refresh_rows(&mut after, 1, writer, pm, ctx)
+            .await
+            .map_err(df_err)?;
+        let schema = batch.schema();
+        let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(batch.num_columns());
+        let mut any_changed = false;
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let name = field.name();
+            let changed = |r: usize| cell_changed(before[r].get(name), after[r].get(name));
+            if !(0..batch.num_rows()).any(changed) {
+                columns.push(Arc::clone(batch.column(idx)));
+                continue;
+            }
+            any_changed = true;
+            let cells = (0..batch.num_rows())
+                .map(|r| {
+                    if changed(r) {
+                        super::apply::value_to_single_row_array(
+                            after[r].get(name).unwrap_or(&Value::Null),
+                            field,
+                        )
+                    } else {
+                        Ok(batch.column(idx).slice(r, 1))
+                    }
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            let refs: Vec<&dyn arrow_array::Array> = cells.iter().map(|a| a.as_ref()).collect();
+            columns.push(arrow::compute::concat(&refs)?);
+        }
+        if !any_changed {
+            // Also the only way through for a batch with no columns, which
+            // `RecordBatch::try_new` cannot rebuild without a row count.
+            return Ok(batch.clone());
+        }
+        Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+/// Whether a refresh changed a cell. Entities compare by identity
+/// (`Value`'s `PartialEq`), so their properties and labels are compared too.
+fn cell_changed(before: Option<&Value>, after: Option<&Value>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) if entity_id(b).is_some() => {
+            b != a
+                || b.entity_properties() != a.entity_properties()
+                || b.entity_labels() != a.entity_labels()
+        }
+        (b, a) => b != a,
+    }
+}
+
+/// Copies the labels of each vertex bound to one of `vars` into the row's
+/// `var._labels` column, where it has one.
+fn sync_label_columns(row: &mut HashMap<String, Value>, vars: &[String]) {
+    for var in vars {
+        let key = format!("{var}._labels");
+        if !row.contains_key(&key) {
+            continue;
+        }
+        if let Some(labels) = row.get(var).and_then(Value::entity_labels) {
+            row.insert(
+                key,
+                Value::List(labels.into_iter().map(Value::String).collect()),
+            );
+        }
     }
 }
 
@@ -938,9 +1174,8 @@ async fn apply_mutations(
     let params = &mutation_ctx.params;
     let ctx = mutation_ctx.query_ctx.as_ref();
 
-    let df_err = |msg: &str, e: anyhow::Error| {
-        datafusion::error::DataFusionError::Execution(format!("{msg}: {e}"))
-    };
+    let df_err =
+        |msg: &str, e: anyhow::Error| crate::typed_error::df_error_with(format!("{msg}: {e}"), e);
 
     match mutation_kind {
         MutationKind::Create { pattern } => {
@@ -972,20 +1207,40 @@ async fn apply_mutations(
             let prefetch = prefetch_set_targets(items, rows, pm, ctx)
                 .await
                 .map_err(|e| df_err("SET prefetch failed", e))?;
-            carry_created_at(&prefetch, writer, tx_l0).await?;
+            carry_stored_state(&prefetch, writer, tx_l0).await?;
+            // Rows run in order, and a row sees the writes of the rows before
+            // it: `MATCH (n) UNWIND [1, 1, 2] AS x SET n.v = coalesce(n.v, 0)
+            // + x` leaves 4, as running the SET once per row does. Each row
+            // carries its own copy of `n` from the MATCH, so the latest
+            // post-SET binding of every entity is kept and copied into a
+            // later row that binds the same entity before it runs -- under
+            // every variable of that row that binds it, not only the SET's
+            // targets: `MATCH (n), (m) ... SET n.p = m.p + x` with `m` and `n`
+            // one node reads the earlier rows' writes through `m`.
+            let targets = set_target_variables(items);
+            let mut latest: HashMap<EntityId, Value> = HashMap::new();
             for row in rows.iter_mut() {
+                let bound = entity_variables(row);
+                refresh_entity_bindings(row, &bound, &latest);
                 exec.execute_set_items_locked(
                     items, row, writer, pm, params, ctx, tx_l0, &prefetch,
                 )
                 .await
                 .map_err(|e| df_err("SET failed", e))?;
+                for var in &targets {
+                    if let Some(binding) = row.get(var)
+                        && let Some(id) = entity_id(binding)
+                    {
+                        latest.insert(id, binding.clone());
+                    }
+                }
             }
         }
         MutationKind::Remove { items } => {
             let prefetch = prefetch_remove_targets(items, rows, pm, ctx)
                 .await
                 .map_err(|e| df_err("REMOVE prefetch failed", e))?;
-            carry_created_at(&prefetch, writer, tx_l0).await?;
+            carry_stored_state(&prefetch, writer, tx_l0).await?;
             for row in rows.iter_mut() {
                 exec.execute_remove_items_locked(items, row, writer, pm, ctx, tx_l0, &prefetch)
                     .await
@@ -1001,8 +1256,15 @@ async fn apply_mutations(
                         .evaluate_expr(expr, row, pm, params, ctx)
                         .await
                         .map_err(|e| df_err("DELETE eval failed", e))?;
-                    collector.add(val);
+                    collector.add(val).map_err(|e| df_err("DELETE failed", e))?;
                 }
+            }
+
+            // Both arms below write a batch of vertices, past the check
+            // `execute_delete_vertex` makes of one.
+            for (vid, labels) in &collector.node_entries {
+                exec.reject_unstored_node(*vid, labels.as_deref().unwrap_or_default(), "DELETE")
+                    .map_err(|e| df_err("DELETE failed", e))?;
             }
 
             // Delete edges before nodes so non-detach DELETE satisfies constraints.
@@ -1132,6 +1394,123 @@ fn normalize_mutation_schema(schema: &SchemaRef) -> SchemaRef {
         .collect();
 
     Arc::new(Schema::new(fields))
+}
+
+/// Whether `kind` can change the labels of a matched node.
+fn relabels(kind: &MutationKind) -> bool {
+    let clause_sets =
+        |c: &Option<SetClause>| c.as_ref().is_some_and(|c| planner::sets_labels(&c.items));
+    match kind {
+        MutationKind::Set { items } => planner::sets_labels(items),
+        MutationKind::Remove { items } => {
+            items.iter().any(|i| matches!(i, RemoveItem::Labels { .. }))
+        }
+        MutationKind::Merge {
+            on_match,
+            on_create,
+            ..
+        } => clause_sets(on_match) || clause_sets(on_create),
+        MutationKind::Create { .. }
+        | MutationKind::CreateBatch { .. }
+        | MutationKind::Delete { .. } => false,
+    }
+}
+
+/// Whether an operator of `plan` can have changed the labels of a node.
+pub(crate) fn relabeled_by(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<MutationExec>()
+        .is_some_and(|m| relabels(&m.kind))
+        || plan
+            .downcast_ref::<super::mutation_foreach::ForeachExec>()
+            .is_some_and(super::mutation_foreach::ForeachExec::relabels)
+        || plan
+            .downcast_ref::<super::apply::GraphApplyExec>()
+            .is_some_and(super::apply::GraphApplyExec::relabels)
+        || plan.children().into_iter().any(relabeled_by)
+}
+
+/// The columns of `schema` in types that hold what `kind` may write.
+fn schema_for_writes(
+    schema: SchemaRef,
+    input: &Arc<dyn ExecutionPlan>,
+    kind: &MutationKind,
+) -> SchemaRef {
+    let writes = matches!(kind, MutationKind::Set { .. } | MutationKind::Merge { .. });
+    if writes && (relabels(kind) || relabeled_by(input)) {
+        any_property_schema(&schema)
+    } else {
+        schema
+    }
+}
+
+/// The columns of `schema`, with the entities and properties encoded.
+///
+/// A property column has the type the labels of the `MATCH` declare. Once the
+/// statement has changed the labels, a property can be of any type, so its
+/// column becomes one of encoded values, and so does the entity's own.
+pub(crate) fn any_property_schema(schema: &SchemaRef) -> SchemaRef {
+    use arrow_schema::{Field, Schema};
+
+    let is_typed_property = |field: &Field| {
+        field
+            .name()
+            .rsplit_once('.')
+            .is_some_and(|(_, property)| !property.starts_with('_'))
+            && (field.data_type() != &DataType::LargeBinary || is_raw_bytes(field))
+    };
+    let fields: Vec<Arc<Field>> = normalize_mutation_schema(schema)
+        .fields()
+        .iter()
+        .map(|field| {
+            if is_typed_property(field) {
+                let metadata = HashMap::from([("cv_encoded".to_string(), "true".to_string())]);
+                Arc::new(
+                    Field::new(field.name(), DataType::LargeBinary, true).with_metadata(metadata),
+                )
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+/// The rows of `batch` in the columns of `schema`.
+///
+/// `schema` is [`any_property_schema`] of the batch's own. A column it leaves
+/// alone is not copied.
+///
+/// # Errors
+///
+/// Fails if a cell cannot be read, or its column cannot hold it.
+pub(crate) fn in_any_property_schema(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+) -> DFResult<RecordBatch> {
+    let from = batch.schema();
+    let kept = |i: usize| {
+        let (old, new) = (from.field(i), schema.field(i));
+        old.data_type() == new.data_type() && is_raw_bytes(old) == is_raw_bytes(new)
+    };
+    if (0..batch.num_columns()).all(kept) {
+        return Ok(batch.clone());
+    }
+    let columns = (0..batch.num_columns())
+        .map(|i| {
+            let column = batch.column(i);
+            if kept(i) {
+                return Ok(Arc::clone(column));
+            }
+            let cells = (0..batch.num_rows())
+                .map(|row| arrow_convert::column_value(column.as_ref(), row, from.field(i)))
+                .collect::<Result<Vec<Value>, _>>()
+                .map_err(crate::typed_error::df_error)?;
+            let cells: Vec<Option<&Value>> = cells.iter().map(Some).collect();
+            encode_column(&cells, schema.field(i), arrow_convert::CRDT)
+                .map_err(crate::typed_error::df_error)
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Compute an extended output schema that includes columns for newly created variables.
@@ -1303,7 +1682,8 @@ impl MutationExec {
     /// Create a new `MutationExec` with the given kind.
     ///
     /// The output schema is derived from the input schema with Struct entity
-    /// columns normalized to cv_encoded LargeBinary. For mutations that
+    /// columns normalized to cv_encoded LargeBinary, and typed property
+    /// columns too once labels have changed. For mutations that
     /// introduce new variables (CREATE, MERGE), use [`Self::new_with_schema`] instead.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
@@ -1311,7 +1691,7 @@ impl MutationExec {
         display_name: &'static str,
         mutation_ctx: Arc<MutationContext>,
     ) -> Self {
-        let schema = normalize_mutation_schema(&input.schema());
+        let schema = schema_for_writes(normalize_mutation_schema(&input.schema()), &input, &kind);
         let properties = compute_plan_properties(schema.clone());
         Self {
             input,
@@ -1399,7 +1779,7 @@ impl ExecutionPlan for MutationExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let meter = OperatorMeter::new(&self.metrics, partition);
         execute_mutation_stream(
             self.input.clone(),
             self.schema.clone(),
@@ -1407,7 +1787,7 @@ impl ExecutionPlan for MutationExec {
             self.kind.clone(),
             partition,
             context,
-            baseline,
+            meter,
         )
     }
 
@@ -1449,15 +1829,16 @@ pub fn new_merge_exec(
     on_create: Option<SetClause>,
     mutation_ctx: Arc<MutationContext>,
 ) -> MutationExec {
-    let output_schema =
-        extended_schema_for_new_vars(&input.schema(), std::slice::from_ref(&pattern));
+    let extended = extended_schema_for_new_vars(&input.schema(), std::slice::from_ref(&pattern));
+    let kind = MutationKind::Merge {
+        pattern,
+        on_match,
+        on_create,
+    };
+    let output_schema = schema_for_writes(extended, &input, &kind);
     MutationExec::new_with_schema(
         input,
-        MutationKind::Merge {
-            pattern,
-            on_match,
-            on_create,
-        },
+        kind,
         "MutationMergeExec",
         mutation_ctx,
         output_schema,
@@ -1576,15 +1957,15 @@ mod tests {
         let field = Field::new("n", DataType::LargeBinary, true).with_metadata(metadata);
         let schema = Arc::new(Schema::new(vec![field]));
 
-        // A node's entity map, as the engine encodes one (`_vid` and `_labels`).
-        let mut node_map = HashMap::new();
-        node_map.insert("name".to_string(), Value::String("Alice".into()));
-        node_map.insert("_vid".to_string(), Value::Int(1));
-        node_map.insert("_labels".to_string(), Value::List(vec![]));
-        let map_val = Value::Map(node_map);
+        // A node, as the engine encodes one. A map with its fields is a map.
+        let node = Value::Node(uni_common::Node {
+            vid: uni_common::Vid::from(1),
+            labels: Vec::new(),
+            properties: HashMap::from([("name".to_owned(), Value::from("Alice"))]),
+        });
 
         // Encode to CypherValue bytes
-        let encoded = uni_common::cypher_value_codec::encode(&map_val);
+        let encoded = uni_common::cypher_value_codec::encode(&node);
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(
@@ -1597,11 +1978,8 @@ mod tests {
         let rows = batches_to_rows(&[batch]).unwrap();
         assert_eq!(rows.len(), 1);
 
-        // The decoded value is the entity itself, in its native form: the
-        // decoder canonicalises an entity map so one entity has one encoding
-        // (#234). Asserting identity and properties rather than the variant is
-        // the stronger check — it is what the round-trip has to preserve, and it
-        // holds whichever encoding the decoder settles on.
+        // Asserting identity and properties rather than the variant is the
+        // stronger check: it is what the round-trip has to preserve.
         let val = rows[0].get("n").unwrap();
         assert_eq!(
             val.entity_vid(),

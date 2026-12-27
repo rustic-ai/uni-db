@@ -8,7 +8,7 @@
 //! Requires the graph to be bipartite.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::{Algorithm, BipartiteCheck, BipartiteCheckConfig};
+use crate::algo::algorithms::{Algorithm, BipartiteCheck, BipartiteCheckConfig, on_growing_stack};
 use uni_common::core::id::Vid;
 
 pub struct MaximumMatching;
@@ -132,7 +132,7 @@ impl Algorithm for MaximumMatching {
 
             // DFS
             for &u in &u_nodes {
-                if pair_u[u].is_none() && dfs(u, graph, &mut pair_u, &mut pair_v, &dist) {
+                if pair_u[u].is_none() && dfs(u, graph, &mut pair_u, &mut pair_v, &mut dist) {
                     matching_size += 1;
                 }
             }
@@ -157,7 +157,7 @@ fn dfs(
     graph: &GraphProjection,
     pair_u: &mut [Option<usize>],
     pair_v: &mut [Option<usize>],
-    dist: &[u32],
+    dist: &mut [u32],
 ) -> bool {
     if dist[u] == u32::MAX {
         return false;
@@ -171,19 +171,9 @@ fn dfs(
 
     for &v_u32 in &neighbors {
         let v = v_u32 as usize;
-        // Check if dist logic holds
-        let _next_dist = if let Some(next_u) = pair_v[v] {
-            dist[next_u]
-        } else {
-            u32::MAX // null node
-        };
-
-        // Target condition: next_dist == dist[u] + 1
-        // If pair_v[v] is None, dist[null] is conceptually dist[u]+1 if we reached free node.
-        // Wait, standard DFS logic:
-
         let proceed = if let Some(next_u) = pair_v[v] {
-            dist[next_u] == dist[u] + 1 && dfs(next_u, graph, pair_u, pair_v, dist)
+            dist[next_u] == dist[u] + 1
+                && on_growing_stack(|| dfs(next_u, graph, pair_u, pair_v, dist))
         } else {
             true // Found free vertex, augmenting path found
         };
@@ -195,10 +185,10 @@ fn dfs(
         }
     }
 
-    // Mark as visited/useless for this phase
-    // In standard HK, we reset dist to infinity? No, just don't visit again.
-    // Usually dist is not modified in DFS.
-
+    // No augmenting path leaves `u` in this phase. Taking it off the layers
+    // keeps the search linear: without it every path to `u` searches it again,
+    // which doubles per layer when a layer has two ways into the next.
+    dist[u] = u32::MAX;
     false
 }
 

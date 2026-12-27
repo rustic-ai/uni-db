@@ -199,10 +199,11 @@ fn project_schema(schema: &SchemaRef, projection: &[usize]) -> SchemaRef {
 
 /// Translate `FnError` into a `DataFusionError` for stream emission.
 fn fn_err_to_df(e: FnError) -> DataFusionError {
-    DataFusionError::Execution(format!(
+    let message = format!(
         "plugin Storage::read_batch failed (code 0x{:x}): {}",
         e.code, e.message
-    ))
+    );
+    crate::errors::fn_error_to_datafusion(message, e)
 }
 
 /// Wrap a batch stream with client-side projection and limit. Avoids

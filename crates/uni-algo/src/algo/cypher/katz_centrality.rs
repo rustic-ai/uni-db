@@ -4,7 +4,9 @@
 //! uni.algo.katzCentrality procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, KatzCentrality, KatzCentralityConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, vid_pair_rows};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, opt_u64, vid_pair_rows,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -33,7 +35,7 @@ impl GraphAlgoAdapter for KatzCentralityAdapter {
         Ok(KatzCentralityConfig {
             alpha: args[0].as_f64().unwrap_or(0.1),
             beta: args[1].as_f64().unwrap_or(1.0),
-            max_iterations: args[2].as_u64().unwrap_or(100) as usize,
+            max_iterations: opt_u64(&args, 2, Self::NAME, "maxIterations")?.unwrap_or(100) as usize,
             tolerance: args[3].as_f64().unwrap_or(1e-6),
         })
     }

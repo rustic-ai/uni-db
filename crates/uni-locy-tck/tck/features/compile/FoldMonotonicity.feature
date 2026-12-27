@@ -10,7 +10,7 @@ Feature: FOLD Aggregate Monotonicity in Recursive Strata
 
   COLLECT and COUNT are `monotone_join: true` in the builtin registry and are
   therefore ACCEPTED in recursion, which earlier prose here denied. Both are
-  monotone but unbounded (`has_top: false`), so a rule folding over them can
+  monotone but unbounded, so a rule folding over them can
   iterate to `max_iterations` rather than converging; the iteration cap is the
   backstop. That is the correct answer from the lattice metadata, not a
   loophole.

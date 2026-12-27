@@ -2,131 +2,251 @@
 // Copyright 2024-2026 Dragonscale Team
 
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::HashMap;
 use uni_common::Value;
+use uni_common::options::OptionMap;
+use uni_common::vector_index_opts::{
+    take_embedding_config, take_vector_index_type, take_vector_metric,
+};
 use uni_common::{
     UniError,
     core::schema::{
-        Constraint, ConstraintTarget, ConstraintType, DataType, EmbeddingConfig, IndexDefinition,
-        ScalarIndexConfig, ScalarIndexType, VectorIndexConfig, validate_identifier,
+        ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType, DistanceMetric,
+        EmbeddingConfig, IndexDefinition, ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft,
+        VectorIndexConfig, VectorIndexType, dry_run_draft, no_widening, validate_identifier,
     },
 };
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::StorageManager;
 use uni_store::storage::declared_values::DeclaredEntity;
 
-#[derive(Deserialize)]
+use super::core::Executor;
+
+/// The `config` map of `uni.schema.createLabel` / `createEdgeType`.
 struct LabelConfig {
-    #[serde(default)]
     properties: HashMap<String, PropertyConfig>,
-    #[serde(default)]
     indexes: Vec<IndexConfig>,
-    #[serde(default)]
     constraints: Vec<ConstraintConfig>,
-    #[serde(default)]
-    pub description: Option<String>,
+    description: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// One entry of a label config's `properties` map.
 struct PropertyConfig {
-    #[serde(rename = "type")]
     data_type: String,
-    #[serde(default = "default_nullable")]
+    /// Stored nullability; see `required_for_writes`.
     nullable: bool,
-    #[serde(default)]
-    pub description: Option<String>,
+    /// Declared `NOT NULL` over existing rows: stored nullable, enforced on
+    /// every later write (`PropertyMeta::required_for_writes`).
+    required_for_writes: bool,
+    description: Option<String>,
 }
 
-fn default_nullable() -> bool {
-    true
+/// What kind of index an [`IndexConfig`] declares, with the options of that
+/// kind only.
+enum IndexKindConfig {
+    Vector {
+        index_type: VectorIndexType,
+        metric: DistanceMetric,
+        embedding: Option<EmbeddingConfig>,
+    },
+    Scalar(ScalarIndexType),
+    Inverted {
+        normalize: bool,
+        max_terms_per_doc: usize,
+    },
+    Sparse {
+        quantize: bool,
+        idf: bool,
+        embedding: Option<EmbeddingConfig>,
+    },
 }
 
-#[derive(Deserialize)]
+/// The config map of `uni.schema.createIndex`, or one entry of a label
+/// config's `indexes` list.
 struct IndexConfig {
     property: Option<String>,
-    #[serde(rename = "type")]
-    index_type: String,
-    // Vector specific
-    #[expect(dead_code)]
-    dimensions: Option<usize>,
-    metric: Option<String>,
-    algorithm: Option<String>,
-    partitions: Option<u32>,
-    m: Option<u32>,
-    ef_construction: Option<u32>,
-    sub_vectors: Option<u32>,
-    num_bits: Option<u8>,
-    // MUVERA-specific (algorithm == "muvera"): FDE encoder params + inner ANN type.
-    k_sim: Option<u32>,
-    reps: Option<u32>,
-    d_proj: Option<u32>,
-    seed: Option<u64>,
-    inner: Option<String>,
-    embedding: Option<EmbeddingOptions>,
-    // Sparse-specific: 8-bit weight quantization (default on).
-    quantize: Option<bool>,
-    // Sparse-specific: IDF query-weight modifier (default off, #120).
-    idf: Option<bool>,
-    // Generic
+    /// `type` as given, for the default index name.
+    type_name: String,
+    kind: IndexKindConfig,
     name: Option<String>,
 }
 
-/// Embedding configuration for vector indexes via procedure API.
-#[derive(Deserialize)]
-struct EmbeddingOptions {
-    alias: String,
-    source: Vec<String>,
-    #[serde(default = "default_batch_size")]
-    batch_size: usize,
-    #[serde(default)]
-    document_prefix: Option<String>,
-    #[serde(default)]
-    query_prefix: Option<String>,
-}
-
-fn default_batch_size() -> usize {
-    32
-}
-
-#[derive(Deserialize)]
+/// One entry of a label config's `constraints` list.
 struct ConstraintConfig {
-    #[serde(rename = "type")]
     constraint_type: String,
     properties: Vec<String>,
     name: Option<String>,
 }
 
-/// Deserialize the `config` map of `create_label` / `create_edge_type`.
-fn parse_label_config(config_val: &Value) -> Result<LabelConfig> {
-    let json_val: serde_json::Value = config_val.clone().into();
-    serde_json::from_value(json_val).map_err(|e| {
-        UniError::InvalidArgument {
-            arg: "config".to_string(),
-            message: e.to_string(),
+/// The index types `uni.schema.createIndex` accepts (case-insensitive).
+const PROCEDURE_INDEX_TYPES: &str =
+    "VECTOR, SCALAR (or BTREE), HASH, BITMAP, LABEL_LIST, INVERTED, SPARSE";
+
+/// Reads an index config map. `property` is taken from the map only when
+/// `with_property` (a label config's `indexes` entry); `createIndex` takes it
+/// as an argument.
+fn parse_index_config(value: &Value, with_property: bool, context: &str) -> Result<IndexConfig> {
+    let mut opts = OptionMap::from_value(context, value)?;
+    let property = if with_property {
+        opts.take::<String>("property")?
+    } else {
+        None
+    };
+    let name = opts.take::<String>("name")?;
+    let type_name: String = opts.require("type")?;
+    let upper = type_name.to_uppercase();
+    opts.set_mode(format!("type '{type_name}'"));
+    let kind = match upper.as_str() {
+        "VECTOR" => IndexKindConfig::Vector {
+            index_type: take_vector_index_type(&mut opts, "algorithm")?,
+            metric: take_vector_metric(&mut opts)?,
+            embedding: take_embedding_config(&mut opts)?,
+        },
+        "SCALAR" | "BTREE" => IndexKindConfig::Scalar(ScalarIndexType::BTree),
+        "HASH" => IndexKindConfig::Scalar(ScalarIndexType::Hash),
+        "BITMAP" => IndexKindConfig::Scalar(ScalarIndexType::Bitmap),
+        "LABEL_LIST" | "LABELLIST" => IndexKindConfig::Scalar(ScalarIndexType::LabelList),
+        "INVERTED" => IndexKindConfig::Inverted {
+            normalize: opts.take_or("normalize", true)?,
+            max_terms_per_doc: opts
+                .take_in::<usize, _>("max_terms_per_doc", 1..)?
+                .unwrap_or(10_000),
+        },
+        "SPARSE" => IndexKindConfig::Sparse {
+            // 8-bit weight quantization (default on).
+            quantize: opts.take_or("quantize", true)?,
+            // IDF query-weight modifier (default off, #120).
+            idf: opts.take_or("idf", false)?,
+            embedding: take_embedding_config(&mut opts)?,
+        },
+        _ => {
+            return Err(UniError::InvalidArgument {
+                arg: "type".into(),
+                message: format!(
+                    "Unsupported index type: {type_name} (expected one of {PROCEDURE_INDEX_TYPES})"
+                ),
+            }
+            .into());
         }
-        .into()
+    };
+    opts.finish()?;
+    Ok(IndexConfig {
+        property,
+        type_name,
+        kind,
+        name,
     })
 }
 
-/// Register every declared property against `name` (a label or an edge type).
+/// Reads the `config` map of `create_label` / `create_edge_type`; every key
+/// it does not read, at any depth, is refused.
+fn parse_label_config(config_val: &Value, context: &str) -> Result<LabelConfig> {
+    let mut opts = OptionMap::from_value(context, config_val)?;
+    let mut properties = HashMap::new();
+    if let Some(props) = opts.take_map("properties")? {
+        // A map keyed by property name: every key is data, so it is read
+        // whole and each entry parsed as its own map.
+        let names: Vec<String> = props.remaining_keys();
+        let mut props = props;
+        for prop_name in names {
+            let Some(entry) = props.take_value(&prop_name) else {
+                return Err(props
+                    .invalid(&prop_name, "must be a map such as {type: 'STRING'}")
+                    .into());
+            };
+            let mut p = props.sub_map(&prop_name, entry)?;
+            let config = PropertyConfig {
+                data_type: p.require("type")?,
+                nullable: p.take_or("nullable", true)?,
+                // Decided against the rows the entity holds, at declaration.
+                required_for_writes: false,
+                description: p.take("description")?,
+            };
+            p.finish()?;
+            properties.insert(prop_name, config);
+        }
+        props.finish()?;
+    }
+    let mut indexes = Vec::new();
+    if let Some(list) = opts.take_value("indexes") {
+        let Value::List(items) = list.as_ref() else {
+            return Err(opts
+                .invalid("indexes", "must be a list of index maps")
+                .into());
+        };
+        for item in items {
+            indexes.push(parse_index_config(
+                item,
+                true,
+                &format!("{context} indexes"),
+            )?);
+        }
+    }
+    let mut constraints = Vec::new();
+    if let Some(list) = opts.take_value("constraints") {
+        let Value::List(items) = list.as_ref() else {
+            return Err(opts
+                .invalid("constraints", "must be a list of constraint maps")
+                .into());
+        };
+        for item in items {
+            let mut c = OptionMap::from_value(format!("{context} constraints"), item)?;
+            let config = ConstraintConfig {
+                constraint_type: c.require("type")?,
+                properties: c.require("properties")?,
+                name: c.take("name")?,
+            };
+            c.finish()?;
+            constraints.push(config);
+        }
+    }
+    let description = opts.take("description")?;
+    opts.finish()?;
+    Ok(LabelConfig {
+        properties,
+        indexes,
+        constraints,
+        description,
+    })
+}
+
+/// Register every declared property against `name` (a label or an edge type)
+/// on `draft`.
 fn add_properties(
-    storage: &StorageManager,
+    draft: &mut SchemaDraft<'_>,
     name: &str,
-    properties: HashMap<String, PropertyConfig>,
+    properties: &HashMap<String, PropertyConfig>,
 ) -> Result<()> {
     for (prop_name, prop_config) in properties {
-        validate_identifier(&prop_name)?;
+        validate_identifier(prop_name)?;
         let data_type = parse_data_type(&prop_config.data_type)?;
-        storage.schema_manager().add_property_with_desc(
+        draft.add_property_with_desc(
             name,
-            &prop_name,
+            prop_name,
             data_type,
             prop_config.nullable,
-            prop_config.description,
+            prop_config.description.clone(),
         )?;
+        draft.set_required_for_writes(name, prop_name, prop_config.required_for_writes)?;
     }
     Ok(())
+}
+
+/// The `(entity, property)` pairs `prepare_declaration` widened for
+/// `properties`, for [`uni_common::core::schema::SchemaChangeSet::ensure_widened`].
+///
+/// Collected, not a lazy iterator: the pairs are moved into the `transact`
+/// future, and an iterator adapter's closure there makes the future's type
+/// depend on a closure over borrowed lifetimes, which fails the higher-ranked
+/// `Send` check where it is spawned ("FnOnce is not general enough").
+fn widened_pairs<'a>(
+    name: &'a str,
+    properties: &'a HashMap<String, PropertyConfig>,
+) -> Vec<(&'a str, &'a str)> {
+    properties
+        .keys()
+        .map(move |prop| (name, prop.as_str()))
+        .collect()
 }
 
 /// The storage half of declaring `properties` on `name`, before the catalog
@@ -141,7 +261,8 @@ async fn prepare_declaration(
     kind: DeclaredEntity,
     properties: &HashMap<String, PropertyConfig>,
 ) -> Result<Option<uni_store::runtime::DeclarationLock>> {
-    if properties.is_empty() {
+    // A label may also get properties from an edge type of its name.
+    if properties.is_empty() && storage.inherited_by_new_label(name).is_empty() {
         return Ok(None);
     }
     let mut declared = Vec::with_capacity(properties.len());
@@ -170,35 +291,44 @@ async fn prepare_declaration(
 /// indexes are built (#304). `writer` supplies the flush barrier that copy
 /// needs; see `Writer::backfill_declared_label`.
 pub async fn create_label(
-    storage: &StorageManager,
+    exec: &Executor,
     writer: Option<&Writer>,
     name: &str,
     config_val: &Value,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    if storage.schema_manager().schema().labels.contains_key(name) {
+    if storage
+        .schema_manager()
+        .schema()
+        .resolve_label(name)
+        .is_some()
+    {
         return Err(UniError::LabelAlreadyExists {
             label: name.to_string(),
         }
         .into());
     }
 
-    let mut config = parse_label_config(config_val)?;
+    let mut config = parse_label_config(config_val, "uni.schema.createLabel")?;
 
     // Rows that already carry the label cannot satisfy a NOT NULL property,
-    // so it is recorded nullable, as `SchemaBuilder::apply` does.
+    // so it is stored nullable and enforced on later writes, as
+    // `SchemaBuilder::apply` does.
     let l0 = writer.map(|w| w.committed_l0_context()).unwrap_or_default();
     for (prop_name, prop_config) in config.properties.iter_mut() {
+        let declared_nullable = prop_config.nullable;
         prop_config.nullable = storage
-            .new_property_nullability(name, prop_name, prop_config.nullable, &l0)
+            .new_property_nullability(name, prop_name, declared_nullable, &l0)
             .await?;
+        prop_config.required_for_writes = !declared_nullable && prop_config.nullable;
     }
 
     // Existing schemaless values must fit the declared types, or the backfill
     // would store them as NULL; refused before anything changes. See
     // `StorageManager::check_declared_values`.
-    let declaration_lock = prepare_declaration(
+    let mut declaration_lock = prepare_declaration(
         storage,
         writer,
         name,
@@ -207,16 +337,54 @@ pub async fn create_label(
     )
     .await?;
 
+    // Label, properties and constraints are built on a draft and published
+    // together, after every one of them (and every index definition, checked
+    // on a scratch copy) is accepted: a refusal leaves no label behind for a
+    // later commit to persist. Index definitions are registered after the
+    // backfill, as before, so the backfill writes the label table without
+    // them.
+    let description = config.description.clone();
+    let widened = widened_pairs(name, &config.properties);
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        draft.add_label_with_desc(name, description.clone())?;
+        add_properties(draft, name, &config.properties)?;
+        for c in &config.constraints {
+            declare_constraint(draft, name, c, true)?;
+        }
+        let mut scratch = draft.schema().clone();
+        let mut check = SchemaDraft::new(&mut scratch);
+        for idx in &config.indexes {
+            if idx.property.is_none() {
+                return Err(UniError::InvalidArgument {
+                    arg: "indexes".into(),
+                    message: "Property name required for index definition".into(),
+                }
+                .into());
+            }
+            let def = index_definition(check.schema(), name, idx)?;
+            // What the build would refuse from the schema alone is refused
+            // before the label is published.
+            uni_store::storage::index_manager::check_index_declaration(check.schema(), &def)?;
+            check.add_index(def)?;
+        }
+        Ok(())
+    };
+    // The constraints are checked against the rows the label already holds
+    // (created schemaless) before anything is recorded.
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    exec.prepare_constraint_declaration(&mut declaration_lock, &added)
+        .await?;
+
     // The marker precedes the live catalog; see `mark_label_backfill_pending`.
     storage.mark_label_backfill_pending(name).await?;
 
-    // Create label
     storage
         .schema_manager()
-        .add_label_with_desc(name, config.description)?;
-
-    // Add properties
-    add_properties(storage, name, config.properties)?;
+        .transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
+        .await?;
 
     // Commits from here re-validate against the declaration.
     drop(declaration_lock);
@@ -226,46 +394,35 @@ pub async fn create_label(
     };
 
     // Add indexes
-    for idx in config.indexes {
-        if idx.property.is_none() {
-            return Err(UniError::InvalidArgument {
-                arg: "indexes".into(),
-                message: "Property name required for index definition".into(),
-            }
-            .into());
-        }
-        create_index_internal(storage, name, &idx).await?;
+    for idx in &config.indexes {
+        create_index_internal(storage, name, idx).await?;
     }
 
-    // Add constraints
-    for c in config.constraints {
-        create_constraint_internal(storage, name, &c, true).await?;
-    }
-
-    storage.schema_manager().save().await?;
+    storage.schema_manager().save_if_dirty().await?;
     storage.clear_label_backfill_marker(name).await?;
     Ok(true)
 }
 
 pub async fn create_edge_type(
-    storage: &StorageManager,
+    exec: &Executor,
     writer: Option<&Writer>,
     name: &str,
     src_labels: Vec<String>,
     dst_labels: Vec<String>,
     config_val: &Value,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    let config = parse_label_config(config_val)?;
+    let mut config = parse_label_config(config_val, "uni.schema.createEdgeType")?;
 
     // Relationships written under the type schemaless keep their values,
     // which must fit the declared types; see `prepare_declaration`.
-    let declaration_lock = if storage
+    let mut declaration_lock = if storage
         .schema_manager()
         .schema()
-        .edge_types
-        .contains_key(name)
+        .resolve_edge_type(name)
+        .is_some()
     {
         None
     } else {
@@ -279,22 +436,45 @@ pub async fn create_edge_type(
         .await?
     };
 
-    storage.schema_manager().add_edge_type_with_desc(
-        name,
-        src_labels,
-        dst_labels,
-        config.description,
-    )?;
-
-    add_properties(storage, name, config.properties)?;
-    drop(declaration_lock);
-
-    // Constraints
-    for c in config.constraints {
-        create_constraint_internal(storage, name, &c, false).await?;
+    // Relationships already written under the type cannot satisfy a NOT NULL
+    // property, so it is stored nullable and enforced on later writes, as
+    // for a label.
+    let l0 = writer.map(|w| w.committed_l0_context()).unwrap_or_default();
+    for (prop_name, prop_config) in config.properties.iter_mut() {
+        let declared_nullable = prop_config.nullable;
+        prop_config.nullable = storage
+            .new_property_nullability(name, prop_name, declared_nullable, &l0)
+            .await?;
+        prop_config.required_for_writes = !declared_nullable && prop_config.nullable;
     }
 
-    storage.schema_manager().save().await?;
+    let widened = widened_pairs(name, &config.properties);
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        draft.add_edge_type_with_desc(
+            name,
+            src_labels.clone(),
+            dst_labels.clone(),
+            config.description.clone(),
+        )?;
+        add_properties(draft, name, &config.properties)?;
+        for c in &config.constraints {
+            declare_constraint(draft, name, c, false)?;
+        }
+        Ok(())
+    };
+    // The constraints are checked against the relationships the type already
+    // holds (written schemaless) before anything is recorded.
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    exec.prepare_constraint_declaration(&mut declaration_lock, &added)
+        .await?;
+    storage
+        .schema_manager()
+        .transact(&mut build, |changes| async move {
+            changes.ensure_widened(widened)
+        })
+        .await?;
+    drop(declaration_lock);
     Ok(true)
 }
 
@@ -304,69 +484,158 @@ pub async fn create_index(
     property: &str,
     config_val: &Value,
 ) -> Result<bool> {
-    let json_val: serde_json::Value = config_val.clone().into();
-    let mut config: IndexConfig =
-        serde_json::from_value(json_val).map_err(|e| UniError::InvalidArgument {
-            arg: "config".to_string(),
-            message: e.to_string(),
-        })?;
+    let mut config = parse_index_config(config_val, false, "uni.schema.createIndex")?;
 
     // Override property from args
     config.property = Some(property.to_string());
 
     create_index_internal(storage, label, &config).await?;
-    storage.schema_manager().save().await?;
+    storage.schema_manager().save_if_dirty().await?;
     Ok(true)
 }
 
+/// `uni.schema.createConstraint(target, type, properties)`.
+///
+/// `target` names a declared label or a declared edge type; a name declared
+/// as both is refused as ambiguous (use Cypher `CREATE CONSTRAINT ... ON
+/// (n:L)` or `ON ()-[r:T]-()`). The constraint is checked against the rows
+/// the target already holds before it is recorded.
+///
+/// # Errors
+/// An unknown or ambiguous target, an unsupported type, a constraint the
+/// catalog cannot record (`Schema::name_new_constraint`), or an existing row
+/// that violates it (`UniError::Constraint`).
 pub async fn create_constraint(
-    storage: &StorageManager,
-    label: &str,
+    exec: &Executor,
+    target_name: &str,
     constraint_type: &str,
     properties: Vec<String>,
 ) -> Result<bool> {
+    let storage = &*exec.storage;
+    exec.refuse_constraint_ddl_on_fork()?;
     let config = ConstraintConfig {
         constraint_type: constraint_type.to_string(),
         properties,
         name: None,
     };
-    // Assume label target
-    create_constraint_internal(storage, label, &config, true).await?;
-    storage.schema_manager().save().await?;
+    let is_label = {
+        let schema = storage.schema_manager().schema();
+        match (
+            schema.resolve_label(target_name).is_some(),
+            schema.resolve_edge_type(target_name).is_some(),
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => {
+                return Err(UniError::InvalidArgument {
+                    arg: "label".into(),
+                    message: format!(
+                        "'{target_name}' is declared both as a label and as an edge type; \
+                         use CREATE CONSTRAINT ... ON (n:{target_name}) or \
+                         ON ()-[r:{target_name}]-() to say which"
+                    ),
+                }
+                .into());
+            }
+            // Neither: refused by `name_new_constraint` with what to declare.
+            (false, false) => true,
+        }
+    };
+    let mut build = |draft: &mut SchemaDraft<'_>| -> Result<()> {
+        declare_constraint(draft, target_name, &config, is_label)
+    };
+    let base = storage.schema_manager().schema();
+    let added = base.constraints_added_in(&dry_run_draft(&base, build)?);
+    let mut held = None;
+    exec.prepare_constraint_declaration(&mut held, &added)
+        .await?;
+    storage
+        .schema_manager()
+        .transact(&mut build, no_widening)
+        .await?;
+    drop(held);
     Ok(true)
 }
 
 pub async fn drop_label(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_label(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_label(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_edge_type(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_edge_type(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_edge_type(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_index(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().remove_index(name)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.remove_index(name), no_widening)
+        .await?;
     Ok(true)
 }
 
 pub async fn drop_constraint(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage.schema_manager().drop_constraint(name, true)?;
-    storage.schema_manager().save().await?;
+    storage
+        .schema_manager()
+        .transact(|draft| draft.drop_constraint(name, true), no_widening)
+        .await?;
     Ok(true)
 }
 
 // Internal helpers
 
+/// Registers the index `config` describes on `label` (through
+/// [`uni_common::core::schema::SchemaManager::transact`]) and builds it.
 async fn create_index_internal(
     storage: &StorageManager,
     label: &str,
     config: &IndexConfig,
 ) -> Result<()> {
+    // As registered: a scalar index's key is resolved there. What the build
+    // would refuse from the schema alone is refused before it is recorded.
+    let def = storage
+        .schema_manager()
+        .transact(
+            |draft| {
+                let mut def = index_definition(draft.schema(), label, config)?;
+                uni_store::storage::index_manager::check_index_declaration(draft.schema(), &def)?;
+                // The catalog never holds the sentinel for "not named".
+                if let IndexDefinition::Vector(cfg) = &mut def {
+                    uni_store::storage::index_manager::resolve_declared_vector_index(
+                        draft.schema(),
+                        cfg,
+                    );
+                }
+                draft.add_index(def.clone())?;
+                Ok(draft.get_index(def.name()).unwrap_or(def))
+            },
+            no_widening,
+        )
+        .await?;
+    // The catalog holds the index now: a failed build records it as not built,
+    // not the ONLINE of the declaration.
+    let name = def.name().to_string();
+    if let Err(e) = build_index(storage, label, def).await {
+        storage
+            .index_manager()
+            .record_failed_builds(&[name.as_str()], &e)
+            .await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The definition of the index `config` describes on `label`, as `schema`
+/// declares the label's properties. Refuses an index without a property and
+/// an unsupported type.
+fn index_definition(schema: &Schema, label: &str, config: &IndexConfig) -> Result<IndexDefinition> {
     let prop_name = config
         .property
         .as_ref()
@@ -380,99 +649,53 @@ async fn create_index_internal(
             "{}_{}_{}",
             label,
             prop_name,
-            config.index_type.to_lowercase()
+            config.type_name.to_lowercase()
         )
     });
 
-    let def = match config.index_type.to_uppercase().as_str() {
-        "VECTOR" => {
-            // Distance metric + index type are parsed via the SAME helpers as the DDL
-            // `CREATE VECTOR INDEX` path so dense / native-multivector / MUVERA behave
-            // identically across both entry points (incl. the default ANN = IVF_PQ).
-            let metric =
-                uni_common::vector_index_opts::parse_vector_metric(config.metric.as_deref())
-                    .map_err(|e| UniError::InvalidArgument {
-                        arg: "metric".into(),
-                        message: e.to_string(),
-                    })?;
-
-            // Parse embedding config from procedure options
-            let embedding_config = config.embedding.as_ref().map(|emb| EmbeddingConfig {
-                alias: emb.alias.clone(),
-                source_properties: emb.source.clone(),
-                batch_size: emb.batch_size,
-                document_prefix: emb.document_prefix.clone(),
-                query_prefix: emb.query_prefix.clone(),
-            });
-
-            let index_type = uni_common::vector_index_opts::build_vector_index_type(
-                &uni_common::vector_index_opts::VectorIndexOpts {
-                    type_name: config.algorithm.as_deref(),
-                    partitions: config.partitions,
-                    m: config.m,
-                    ef_construction: config.ef_construction,
-                    sub_vectors: config.sub_vectors,
-                    num_bits: config.num_bits,
-                    k_sim: config.k_sim,
-                    reps: config.reps,
-                    d_proj: config.d_proj,
-                    seed: config.seed,
-                    inner: config.inner.as_deref(),
-                },
-            );
-
-            IndexDefinition::Vector(VectorIndexConfig {
-                name: index_name,
-                label: label.to_string(),
-                property: prop_name.clone(),
-                index_type,
-                metric,
-                embedding_config,
-                metadata: Default::default(),
-                default_refine_factor: None,
-            })
-        }
-        "SCALAR" | "BTREE" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::BTree,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "BITMAP" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::Bitmap,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "LABEL_LIST" | "LABELLIST" => IndexDefinition::Scalar(ScalarIndexConfig {
-            name: index_name,
-            label: label.to_string(),
-            properties: vec![prop_name.clone()],
-            index_type: ScalarIndexType::LabelList,
-            where_clause: None,
-            metadata: Default::default(),
-            key: None,
-        }),
-        "INVERTED" => IndexDefinition::Inverted(uni_common::core::schema::InvertedIndexConfig {
+    let def = match &config.kind {
+        IndexKindConfig::Vector {
+            index_type,
+            metric,
+            embedding,
+        } => IndexDefinition::Vector(VectorIndexConfig {
             name: index_name,
             label: label.to_string(),
             property: prop_name.clone(),
-            normalize: true,
-            max_terms_per_doc: 10_000,
+            index_type: index_type.clone(),
+            metric: metric.clone(),
+            embedding_config: embedding.clone(),
+            metadata: Default::default(),
+            default_refine_factor: None,
+        }),
+        IndexKindConfig::Scalar(index_type) => IndexDefinition::Scalar(ScalarIndexConfig {
+            name: index_name,
+            label: label.to_string(),
+            properties: vec![prop_name.clone()],
+            index_type: index_type.clone(),
+            where_clause: None,
+            metadata: Default::default(),
+            key: None,
+        }),
+        IndexKindConfig::Inverted {
+            normalize,
+            max_terms_per_doc,
+        } => IndexDefinition::Inverted(uni_common::core::schema::InvertedIndexConfig {
+            name: index_name,
+            label: label.to_string(),
+            property: prop_name.clone(),
+            normalize: *normalize,
+            max_terms_per_doc: *max_terms_per_doc,
             metadata: Default::default(),
         }),
-        "SPARSE" => {
+        IndexKindConfig::Sparse {
+            quantize,
+            idf,
+            embedding,
+        } => {
             // The term-space cardinality comes from the declared
             // `DataType::SparseVector { dimensions }` of the column.
-            let dimensions = storage
-                .schema_manager()
-                .schema()
+            let dimensions = schema
                 .properties
                 .get(label)
                 .and_then(|props| props.get(prop_name))
@@ -486,44 +709,24 @@ async fn create_index_internal(
                         "Property '{prop_name}' is not a SparseVector column; cannot create a sparse index"
                     ),
                 })?;
-            // Auto-embed config, same shape as the VECTOR arm.
-            let embedding_config = config.embedding.as_ref().map(|emb| EmbeddingConfig {
-                alias: emb.alias.clone(),
-                source_properties: emb.source.clone(),
-                batch_size: emb.batch_size,
-                document_prefix: emb.document_prefix.clone(),
-                query_prefix: emb.query_prefix.clone(),
-            });
             IndexDefinition::Sparse(uni_common::core::schema::SparseVectorIndexConfig {
                 name: index_name,
                 label: label.to_string(),
                 property: prop_name.clone(),
                 dimensions,
-                // `OPTIONS{type:'sparse', quantize:false}` stores lossless f32.
-                quantize: config.quantize.unwrap_or(true),
-                // `OPTIONS{type:'sparse', idf:true}` reweights query terms by
-                // inverse document frequency (#120). Off unless asked for.
-                idf_modifier: config.idf.unwrap_or(false),
-                embedding_config,
+                quantize: *quantize,
+                idf_modifier: *idf,
+                embedding_config: embedding.clone(),
                 metadata: Default::default(),
             })
         }
-        _ => {
-            return Err(UniError::InvalidArgument {
-                arg: "type".into(),
-                message: format!("Unsupported index type: {}", config.index_type),
-            }
-            .into());
-        }
     };
 
-    storage.schema_manager().add_index(def.clone())?;
-    // As registered: a scalar index's key is resolved there.
-    let def = storage
-        .schema_manager()
-        .get_index(def.name())
-        .unwrap_or(def);
+    Ok(def)
+}
 
+/// Builds the registered index `def` on `label`.
+async fn build_index(storage: &StorageManager, label: &str, def: IndexDefinition) -> Result<()> {
     let idx_mgr = storage.index_manager();
     match def {
         // Vector indexes ALWAYS build, matching the DDL `CREATE VECTOR INDEX` path:
@@ -582,21 +785,20 @@ async fn create_index_internal(
     Ok(())
 }
 
-async fn create_constraint_internal(
-    storage: &StorageManager,
+/// The constraint `config` describes on `target_name`.
+/// Records the constraint `config` declares on `target_name` (a label when
+/// `is_label`, else an edge type), named and validated by
+/// `Schema::name_new_constraint`.
+///
+/// An unnamed constraint gets the name every surface gives it
+/// (`Constraint::derived_name`); re-declaring a rule the catalog records is a
+/// no-op.
+fn declare_constraint(
+    draft: &mut SchemaDraft<'_>,
     target_name: &str,
     config: &ConstraintConfig,
     is_label: bool,
 ) -> Result<()> {
-    let name = config.name.clone().unwrap_or_else(|| {
-        format!(
-            "{}_{}_{}",
-            target_name,
-            config.constraint_type.to_lowercase(),
-            config.properties.join("_")
-        )
-    });
-
     let constraint_type = match config.constraint_type.to_uppercase().as_str() {
         "UNIQUE" => ConstraintType::Unique {
             properties: config.properties.clone(),
@@ -621,30 +823,34 @@ async fn create_constraint_internal(
         _ => {
             return Err(UniError::InvalidArgument {
                 arg: "type".into(),
-                message: format!("Unsupported constraint type: {}", config.constraint_type),
+                message: format!(
+                    "Unsupported constraint type: {}; use UNIQUE, NODE_KEY or EXISTS (a CHECK \
+                     constraint is declared with Cypher CREATE CONSTRAINT)",
+                    config.constraint_type
+                ),
             }
             .into());
         }
     };
-
     let target = if is_label {
         ConstraintTarget::Label(target_name.to_string())
     } else {
         ConstraintTarget::EdgeType(target_name.to_string())
     };
-
-    let constraint = Constraint {
-        name,
-        constraint_type,
+    let decision = draft.schema().name_new_constraint(
+        config.name.as_deref(),
         target,
-        enabled: true,
-    };
-
-    storage.schema_manager().add_constraint(constraint)?;
+        constraint_type,
+        true,
+    )?;
+    if let ConstraintDeclaration::Add(constraint) = decision {
+        draft.add_constraint(constraint)?;
+    }
     Ok(())
 }
 
 fn parse_data_type(s: &str) -> Result<DataType> {
+    uni_common::core::schema::check_type_nesting(s)?;
     let s = s.trim();
     if s.to_uppercase().starts_with("LIST<") && s.ends_with('>') {
         let inner = &s[5..s.len() - 1];

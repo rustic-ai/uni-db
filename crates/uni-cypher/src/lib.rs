@@ -2,14 +2,13 @@ pub mod ast;
 mod grammar;
 pub mod locy_ast;
 pub mod pattern_requirements;
-pub mod plugin_aggregates;
+mod source;
+pub mod visit;
 
+pub use ast::is_builtin_aggregate_name;
 pub use grammar::{
-    ParseError, parse, parse_expression, parse_locy, parse_locy_with_parameters,
-    parse_with_parameters,
-};
-pub use plugin_aggregates::{
-    is_known_plugin_aggregate, register_plugin_aggregate, unregister_plugin_aggregate,
+    ParseError, StatementDepth, locy_statement_depth, parse, parse_expression, parse_locy,
+    parse_locy_with_parameters, parse_with_parameters, statement_depth,
 };
 
 #[cfg(test)]
@@ -746,12 +745,14 @@ mod locy_tests {
 
     #[test]
     fn test_locy_abduce_query() {
-        let program = parse_locy("ABDUCE NOT reachable WHERE a.name = 'Alice' RETURN b").unwrap();
+        // ABDUCE takes no RETURN (its result is the list of candidate
+        // modifications); `locy_command_trailing_clauses` covers the refusal.
+        let program = parse_locy("ABDUCE NOT reachable WHERE a.name = 'Alice'").unwrap();
         assert_eq!(program.statements.len(), 1);
         if let locy_ast::LocyStatement::AbduceQuery(aq) = &program.statements[0] {
             assert!(aq.negated);
             assert_eq!(aq.rule_name.parts, vec!["reachable"]);
-            assert!(aq.return_clause.is_some());
+            assert!(aq.where_expr.is_some());
         } else {
             panic!("Expected AbduceQuery, got: {:?}", program.statements[0]);
         }
@@ -762,7 +763,7 @@ mod locy_tests {
         let program = parse_locy("ABDUCE reachable WHERE a.name = 'Bob'").unwrap();
         if let locy_ast::LocyStatement::AbduceQuery(aq) = &program.statements[0] {
             assert!(!aq.negated);
-            assert!(aq.return_clause.is_none());
+            assert!(aq.where_expr.is_some());
         } else {
             panic!("Expected AbduceQuery");
         }
@@ -778,7 +779,7 @@ mod locy_tests {
         assert_eq!(program.statements.len(), 1);
         if let locy_ast::LocyStatement::ExplainRule(eq) = &program.statements[0] {
             assert_eq!(eq.rule_name.parts, vec!["reachable"]);
-            assert!(eq.return_clause.is_none());
+            assert!(eq.where_expr.is_some());
         } else {
             panic!("Expected ExplainRule, got: {:?}", program.statements[0]);
         }

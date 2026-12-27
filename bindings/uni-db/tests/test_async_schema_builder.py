@@ -300,3 +300,21 @@ class TestAsyncSchemaBuilder:
         )
 
         assert await db.edge_type_exists("KNOWS")
+
+
+async def test_vector_index_on_a_string_property_refuses_the_whole_apply():
+    """Async twin: the build's schema checks run before the batch is published."""
+    db = await uni_db.AsyncUni.temporary()
+    with pytest.raises(uni_db.UniSchemaError, match=r"VECTOR\(N\)"):
+        await (
+            db.schema()
+            .label("G")
+            .property("name", "string")
+            .done()
+            .label("B")
+            .property("title", "string")
+            .index("title", {"type": "vector", "metric": "l2"})
+            .apply()
+        )
+    assert not await db.label_exists("G")
+    assert not await db.label_exists("B")

@@ -9,15 +9,18 @@
 //! the configurable `weightProperty` projection knob.
 
 use crate::algo::algorithms::{Algorithm, Dijkstra, DijkstraConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, parse_vid_arg};
+use crate::algo::procedure_template::{
+    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, parse_vid_arg,
+};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 pub struct DijkstraAdapter;
 
 impl GraphAlgoAdapter for DijkstraAdapter {
     const NAME: &'static str = "uni.algo.dijkstra";
+    const READS_DISTANCES: bool = true;
     type Algo = Dijkstra;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
@@ -30,9 +33,8 @@ impl GraphAlgoAdapter for DijkstraAdapter {
     }
 
     fn yields() -> Vec<(&'static str, ValueType)> {
-        // One row per result. When `endNode` is supplied and reached, a
-        // single row is emitted carrying the path; otherwise one row per
-        // reachable node with an empty `path` is emitted (SSSP mode).
+        // With `endNode`, one row carrying the path, or none when it is out of
+        // reach. Without it, one row per reachable node with an empty `path`.
         vec![
             ("nodeId", ValueType::Int),
             ("distance", ValueType::Float),
@@ -55,9 +57,7 @@ impl GraphAlgoAdapter for DijkstraAdapter {
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
-        // `Dijkstra::run` now returns a `Result`: propagate weight-validation
-        // errors (e.g. a negative edge) into the adapter's `anyhow::Result`.
-        let result = result.map_err(|e| anyhow!(e))?;
+        let result = result.map_err(|e| negative_weight::<Self>(&e))?;
         if let Some(path) = result.path {
             let target = match path.last() {
                 Some(v) => *v,

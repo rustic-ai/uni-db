@@ -363,3 +363,26 @@ async def test_profile_with_aggregation():
     assert len(results) == 1
     assert results[0]["total_orders"] == 10
     assert results[0]["total_amount"] == 550.0  # 10+20+30+...+100
+
+
+@pytest.mark.asyncio
+async def test_async_metrics_reports_adjacency_cache():
+    """The async facade reports the adjacency cache budget too."""
+    budget = 64 * 1024
+    db = await uni_db.AsyncUniBuilder.temporary().cache_size(budget).build()
+    m = db.metrics()
+    assert m.adjacency_cache_max_bytes == budget
+    assert m.adjacency_cache_bytes <= budget
+
+
+@pytest.mark.asyncio
+async def test_async_compaction_worker_threads_refused():
+    """The async builder refuses compaction.worker_threads other than 1."""
+    with pytest.raises(
+        uni_db.UniInvalidArgumentError, match="compaction.worker_threads"
+    ):
+        await (
+            uni_db.AsyncUniBuilder.temporary()
+            .config({"compaction": {"worker_threads": 2}})
+            .build()
+        )

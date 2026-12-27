@@ -1,6 +1,6 @@
 # uni-pydantic OGM Reference
 
-**Package:** `uni-pydantic` v1.0.0 — Pydantic v2 Object-Graph Mapping for Uni.
+**Package:** `uni-pydantic` v7.0.0 — Pydantic v2 Object-Graph Mapping for Uni.
 
 ---
 
@@ -118,16 +118,16 @@ def Field(
 
 | Parameter | Type | Description |
 |---|---|---|
-| `index` | `"btree" \| "hash" \| "fulltext" \| "vector" \| "sparse"` | Index type to create |
-| `unique` | `bool` | Unique constraint (recorded, not yet enforced) |
-| `tokenizer` | `str` | Tokenizer for fulltext index |
-| `metric` | `"l2" \| "cosine" \| "dot"` | Distance metric for vector index |
-| `generated` | `str` | Computed property expression (recorded, not yet applied) |
+| `index` | `"btree" \| "hash" \| "bitmap" \| "inverted" \| "fulltext" \| "vector" \| "sparse"` | Index type to create; any other value raises `SchemaError` in `Field()`. `"vector"` needs a `Vector[N]` field (the only type that maps to `VECTOR(N)`), `"sparse"` a `SparseVector[N]` field; on any other type the engine refuses the index and `sync_schema()` raises `SchemaError`. Refused on `UniEdge` fields |
+| `unique` | `bool` | Enforced UNIQUE constraint `{Label}_{field}_unique` (node and edge fields). Duplicate writes fail with `uni_db.UniConstraintError`; `sync_schema()` raises `SchemaError` if existing rows already share a value |
+| `tokenizer` | `"standard" \| "whitespace" \| "ngram"` | Fulltext tokenizer (default `"standard"`); requires `index="fulltext"`, else `SchemaError` |
+| `metric` | `"l2" \| "cosine" \| "dot"` | Vector-index metric (default `"l2"`); requires `index="vector"` or a `Vector[N]` field, else `SchemaError` |
+| `generated` | `str` | Not supported: raises `SchemaError` (compute the value in a `@before_create` / `@before_update` hook) |
 
 ### Type Aliases
 
 ```python
-IndexType  = Literal["btree", "hash", "fulltext", "vector", "sparse"]
+IndexType  = Literal["btree", "hash", "bitmap", "inverted", "fulltext", "vector", "sparse"]
 Direction  = Literal["outgoing", "incoming", "both"]
 VectorMetric = Literal["l2", "cosine", "dot"]
 ```
@@ -144,17 +144,20 @@ def Relationship(
     direction: Direction = "outgoing",
     edge_model: type[UniEdge] | None = None,
     eager: bool = False,
-    cascade_delete: bool = False,
+    cascade_delete: bool = <unset>,   # deprecated
 ) -> Any
 ```
 
 | Parameter | Type | Description |
 |---|---|---|
 | `edge_type` | `str` | Edge type name |
-| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction |
-| `edge_model` | `type[UniEdge] \| None` | Edge model for typed properties |
-| `eager` | `bool` | Eager-load by default |
-| `cascade_delete` | `bool` | Delete edges when node deleted |
+| `direction` | `"outgoing" \| "incoming" \| "both"` | Traversal direction; anything else raises `SchemaError` |
+| `edge_model` | `type[UniEdge] \| None` | Edge model (an explicit `__edge_type__` must match); annotate the field `list[tuple[Target, Edge]]` / `tuple[Target, Edge] \| None`; loads `(node, edge)` pairs |
+| `eager` | `bool` | Load with every `all()`/`first()`/`one()`/`get()` returning the model (one level, sync and async) |
+| `cascade_delete` | `bool` | Deprecated: deletes always remove relationships. `True` warns (`DeprecationWarning`), `False` raises `SchemaError` |
+
+`Relationship()` on a `UniEdge` raises `SchemaError`. Loading a relationship whose target model
+is not registered raises `NotRegisteredError`.
 
 **Example:**
 
@@ -191,7 +194,7 @@ class Document(UniNode):
     custom_vec: Vector[384] = Field(metric="cosine")   # Custom metric
 ```
 
-At runtime, `Vector[N]` stores `list[float]` and validates `len(values) == N`. Schema sync auto-creates a vector index.
+At runtime the field holds a `Vector` instance (a list is converted on validation), checked for `len == N`. It supports `len()`, iteration and `==` against a list, but not indexing: use `doc.embedding.values` (a `list[float]`) or `list(doc.embedding)`. Schema sync auto-creates a vector index.
 
 ---
 
@@ -235,6 +238,8 @@ class UniSession:
     def delete_edge(self, source, edge_type: str, target) -> int
     def update_edge(self, source, edge_type: str, target, properties: dict) -> int
     def get_edge(self, source, edge_type: str, target, edge_model=None) -> list
+    # edge_type, labels and property keys must be plain identifiers (CypherInjectionError);
+    # with a registered edge model, dict keys must be its fields. Values are bound parameters.
 
     # Bulk
     def bulk_add(self, entities: Sequence[UniNode]) -> list[int]
@@ -252,11 +257,13 @@ class UniSession:
     def load_schema(self, path: str) -> None
 ```
 
-**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes. `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput. `cypher(query, result_type=Person)` hydrates raw Cypher results.
+**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry). `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
 
 ### AsyncUniSession
 
-Same API; `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**. Everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
+Same API as `UniSession` (`begin()`, `update_edge()` and `get_edge()` included, awaited). `register`, `add`, `add_all`, `delete`, `query`, `close` remain **sync**; everything else is `async`. Constructor takes `uni_db.AsyncUni`. Returns `AsyncQueryBuilder` from `query()`.
+
+`transaction()` is a plain `async def` that returns the transaction, so await it before entering the context: `async with await session.transaction() as tx:`. On `AsyncUniTransaction`, `add()` and `create_edge()` are sync; `commit()` / `rollback()` are awaited.
 
 ---
 
@@ -340,10 +347,16 @@ FTS and dense auto-embed. `method="weighted"` takes `weights=[vector, fts, spars
 | `all()` | `list[NodeT]` | All matching results |
 | `first()` | `NodeT \| None` | First result or None |
 | `one()` | `NodeT` | Exactly one result; raises `QueryError` if != 1 |
-| `count()` | `int` | Count of matching results |
-| `exists()` | `bool` | Whether any match exists |
-| `delete()` | `int` | DETACH DELETE, returns count |
-| `update(**kwargs)` | `int` | SET properties, returns count |
+| `count()` | `int` | Count of the rows `all()` returns (honours distinct/skip/limit; search rows for a search) |
+| `exists()` | `bool` | Whether `all()` returns any row |
+| `delete()` | `int` | DETACH DELETE of the scoped matches (order_by/skip/limit/timeout/max_memory honoured), returns count; `QueryError` with a search or traverse |
+| `update(**kwargs)` | `int` | SET on the scoped matches, as `delete()`, returns count |
+
+Refusals (`QueryError`): a second search call on one builder, a search combined with
+`traverse()`. In a search, `order_by()` replaces the score order and `skip()`/`limit()` page
+(`limit(0)` returns nothing). `eager_load("typo")` raises `RelationshipError`. `traverse()`
+results hydrate as `target_model` or the relationship's target model. A row that does not
+fit its model raises `uni_pydantic.ValidationError` (never dropped).
 
 ### Search Scores
 
@@ -370,6 +383,13 @@ Builder methods are identical (sync). Terminal methods are `async`.
 **Example:**
 
 ```python
+# Assumes the Person model from §1, plus a Document model with
+# `embedding: Vector[4]`, `content: str` and `splade: SparseVector[30522]`.
+from uni_pydantic import SparseVector
+
+query_vec = [0.1, 0.2, 0.3, 0.4]
+sparse_vec = SparseVector.from_dict({1: 1.4, 7: 0.9})
+
 results = (
     session.query(Person)
     .filter(Person.age >= 18)
@@ -398,9 +418,13 @@ hits = (
     .all()
 )
 top = hits[0].search_scores.score  # fused score
+# weights=/alpha= need a method that reads them (weights: weighted/relative_score/rsf/dbsf;
+# alpha: two-way weighted) and rrf_k needs 'rrf', else QueryError. weights has 3 entries
+# with a sparse arm, 2 ([vector, fts]) without.
 
 deleted = session.query(Person).filter(Person.age < 18).delete()
-updated = session.query(Person).filter(Person.age < 18).update(status="minor")
+updated = session.query(Person).filter(Person.age < 18).update(age=None)
+# update() keys must be fields declared on the model; any other name raises CypherInjectionError
 ```
 
 ---
@@ -447,14 +471,15 @@ class SchemaGenerator:
 def generate_schema(*models) -> DatabaseSchema   # convenience
 ```
 
-Schema sync flow: `generate()` -> iterate labels/edges (skip existing, create new) -> `builder.apply()` -> second pass for vector/fulltext indexes.
+Schema sync flow: `generate()` -> one builder declaring every label and edge type (new and
+existing) with all properties, indexes and UNIQUE constraints -> `builder.apply()` once (atomic).
 
 ### Gotchas
 
-- **Additive-only** -- existing labels/edge types are skipped entirely (no new properties added)
-- **Unique constraints** -- recorded in `FieldConfig` but **not created** in `apply_to_database()`
-- **Generated properties** -- `Field(generated=...)` stored but **not applied**
-- **Fulltext/vector index errors** -- silently swallowed (`try/except pass`)
+- **Additive-only** -- never drops; new fields/indexes/constraints on existing labels are added; an unchanged re-sync is a no-op
+- **Failures raise `SchemaError`** (uni-db error as `__cause__`), and nothing of the sync applies: type conflicts, impossible indexes, UNIQUE over duplicate rows, read-only databases
+- **Edge endpoints cannot be widened** -- an existing edge type whose stored endpoints lack one the models add raises `SchemaError` (drop the edge type first)
+- **No edge-property indexes** -- `index=`/`metric=`/`tokenizer=` on `UniEdge` fields raise at class definition (`unique=` works)
 
 **Preferred usage:** `session.register(...)` then `session.sync_schema()` (calls `SchemaGenerator` internally).
 
@@ -462,7 +487,7 @@ Schema sync flow: `generate()` -> iterate labels/edges (skip existing, create ne
 
 ## 12. Lifecycle Hooks
 
-Decorators for model lifecycle events on `UniNode`/`UniEdge` subclasses:
+Decorators for model lifecycle events on `UniNode` subclasses. The session runs them on node paths only; a hook declared on a `UniEdge` raises `SchemaError` at class definition, as does a `@before_load` that is not a classmethod.
 
 | Decorator | When |
 |---|---|
@@ -472,7 +497,7 @@ Decorators for model lifecycle events on `UniNode`/`UniEdge` subclasses:
 | `@after_update` | After update committed |
 | `@before_delete` | Before delete |
 | `@after_delete` | After delete committed |
-| `@before_load` | Before hydration from DB result |
+| `@before_load` | Before hydration from DB result. A classmethod that receives the raw property dict and returns the (possibly modified) dict |
 | `@after_load` | After hydration from DB result |
 
 Utility: `get_hooks(model, hook_type) -> list[Callable]`, `run_hooks(entity, hook_type)`, `run_class_hooks(model, hook_type)`.
@@ -492,6 +517,13 @@ class User(UniNode):
     def guard_admin(self):
         if self.name == "admin":
             raise ValueError("Cannot delete admin user")
+
+    @classmethod
+    @before_load
+    def normalize(cls, props: dict) -> dict:
+        if "name" in props:
+            props["name"] = props["name"].strip()
+        return props
 ```
 
 ---
@@ -501,16 +533,20 @@ class User(UniNode):
 | Python Type | Uni DataType | Notes |
 |---|---|---|
 | `str` | `string` | UTF-8 |
-| `int` | `int` | 64-bit |
-| `float` | `float` | 64-bit |
+| `int` | `int64` | |
+| `float` | `float64` | |
 | `bool` | `bool` | |
 | `datetime` | `datetime` | |
 | `date` | `date` | |
 | `time` | `time` | |
 | `timedelta` | `duration` | |
 | `bytes` | `bytes` | |
-| `dict` | `json` | |
-| `list[T]` | `list:T` | Typed list |
+| `Btic` | `btic` | Banded temporal interval |
+| `dict` | `json` | Untyped dict |
+| `dict[str, V]` | `map:string:V` | When `V` maps to a Uni type; otherwise `json` |
+| `list[str\|int\|float\|bool]` | `list:string` / `list:int64` / `list:float64` / `list:bool` | Typed list |
+| `list[Vector[N]]` | `list:vector:N` | Multi-vector (ColBERT-style) column |
+| other `list[T]` | `json` | Stored as JSON |
 | `Vector[N]` | `vector:N` | N-dimensional vector |
 | `SparseVector[N]` | `sparse_vector:N` | Learned-sparse vector; saved as `uni_db.SparseVector` |
 | `T \| None` | `T` + nullable | Optional field (`Vector[N] \| None` is a nullable vector column) |
@@ -586,7 +622,11 @@ with UniSession(db) as session:
 ### RAG with Hybrid Search
 
 ```python
+from uni_db import Uni
 from uni_pydantic import UniNode, UniSession, Field, Vector, SparseVector
+
+db = Uni.temporary()
+query_vec = [0.2] * 1536                              # precomputed dense query embedding
 
 class Document(UniNode):
     title: str = Field(index="btree")
@@ -605,7 +645,8 @@ with UniSession(db) as session:
             vector=("embedding", query_vec),          # precomputed dense (or bare "embedding" to auto-embed)
             fts=("content", "quarterly revenue"),      # FTS query text (also the auto-embed text)
             sparse=("splade", SparseVector.from_dict({1: 1.4, 7: 0.9})),
-            method="rrf",                              # or "weighted" + weights=[v, f, s] / alpha=
+            method="rrf",                              # None (default) = engine's 'rrf'; or "weighted" /
+                                                       # "relative_score" / "rsf" / "dbsf" + weights=[v, f, s]
             k=10,
         )
         .all()
@@ -625,10 +666,11 @@ All inherit from `UniPydanticError`.
 |---|---|
 | `SchemaError` | Model missing `__label__` or `__edge_type__` |
 | `TypeMappingError` | Unsupported Python type in model field |
-| `ValidationError` | Model validation failure |
-| `NotRegisteredError` | Model not registered with `session.register()` |
+| `ValidationError` | A stored row does not satisfy its model while hydrating (query, `get`, relationships, `cypher(result_type=)`); pydantic error chained; constructing a model directly still raises pydantic's own `pydantic.ValidationError` |
+| `NotRegisteredError` | Loading a relationship whose target model is not registered |
 | `NotPersisted` | `refresh()` or edge op on entity without VID (a node `add`-ed to the same transaction is accepted by `tx.create_edge`) |
-| `NotTrackedError` | Operating on entity not tracked by session |
+| `NotTrackedError` | Deprecated, never raised; accessing it warns; removed in 8.0.0 |
+| `RelationshipError` | `eager_load()` names a field that is not a relationship |
 | `TransactionError` | Transaction state violation (double commit, etc.) |
 | `QueryError` | Query failure or `one()` with != 1 result |
 | `CypherInjectionError` | Property name fails validation |

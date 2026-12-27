@@ -42,7 +42,7 @@ pub const PAD_NODES: i64 = 54;
 ///
 /// Omitting a nullable property in `CREATE` leaves it genuinely NULL — that is
 /// how the `IS NULL` partition gets non-empty input.
-const SEED_STATEMENTS: &[&str] = &[
+pub const SEED_STATEMENTS: &[&str] = &[
     // Persons: 12 rows, mixing present and NULL nullable props plus duplicates.
     "CREATE (:Person {name: 'p1', age: 30, score: 0.5, city: 'NYC'})",
     "CREATE (:Person {name: 'p2', age: 25, score: 0.0, city: 'SF'})",
@@ -82,6 +82,28 @@ const SEED_STATEMENTS: &[&str] = &[
 /// writes.
 pub async fn build_seed() -> anyhow::Result<Uni> {
     let db = Uni::in_memory().build().await?;
+    apply_seed_schema(&db).await?;
+    let session = db.session();
+    let tx = session.tx().await?;
+    for stmt in SEED_STATEMENTS {
+        tx.execute(stmt).await?;
+    }
+    tx.execute(&format!("UNWIND range(1, {PAD_NODES}) AS i CREATE (:Pad)"))
+        .await?;
+    tx.commit().await?;
+    Ok(db)
+}
+
+/// Declares the seed graph's schema on `db`; [`build_seed`] then writes
+/// [`SEED_STATEMENTS`] and the [`PAD_NODES`] pads.
+///
+/// Public so a harness that needs the seed graph in another kind of database
+/// (on disk, split across a flush) builds the same graph.
+///
+/// # Errors
+///
+/// Returns any error from schema application.
+pub async fn apply_seed_schema(db: &Uni) -> anyhow::Result<()> {
     db.schema()
         .label("Person")
         .property("name", DataType::String)
@@ -96,16 +118,7 @@ pub async fn build_seed() -> anyhow::Result<Uni> {
         .edge_type("WORKS_AT", &["Person"], &["Company"])
         .apply()
         .await?;
-
-    let session = db.session();
-    let tx = session.tx().await?;
-    for stmt in SEED_STATEMENTS {
-        tx.execute(stmt).await?;
-    }
-    tx.execute(&format!("UNWIND range(1, {PAD_NODES}) AS i CREATE (:Pad)"))
-        .await?;
-    tx.commit().await?;
-    Ok(db)
+    Ok(())
 }
 
 #[cfg(test)]

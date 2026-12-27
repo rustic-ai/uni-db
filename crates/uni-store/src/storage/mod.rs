@@ -2,6 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 
 pub mod adjacency;
+pub mod adjacency_budget;
 pub mod adjacency_manager;
 pub mod adjacency_overlay;
 pub mod arrow_convert;
@@ -29,12 +30,14 @@ pub mod main_vertex;
 pub mod manager;
 pub mod muvera_index;
 pub mod property_builder;
+pub mod property_change;
 pub mod read_cut;
 pub mod resilient_store;
 pub mod schema_evolution;
 pub mod shadow_csr;
 #[cfg(feature = "lance-backend")]
 pub mod sparse_index;
+pub mod store_state;
 pub mod value_codec;
 pub mod vertex;
 pub mod vid_labels;
@@ -100,7 +103,7 @@ pub use direction::Direction;
 pub use edge::EdgeDataset;
 #[cfg(feature = "lance-backend")]
 pub use index::UidIndex;
-pub use index_manager::{IndexManager, IndexRebuildStatus, IndexRebuildTask};
+pub use index_manager::{IndexKinds, IndexManager, IndexRebuildStatus, IndexRebuildTask};
 pub use index_rebuild::IndexRebuildManager;
 #[cfg(feature = "lance-backend")]
 pub use inverted_index::InvertedIndex;
@@ -110,3 +113,79 @@ pub use manager::StorageManager;
 pub use resilient_store::ResilientObjectStore;
 pub use vertex::VertexDataset;
 pub use vid_labels::{EidTypeIndex, VidLabelsIndex};
+
+/// Whether an entity's row replaces the best one read so far.
+///
+/// Both are `(_version, _deleted)`. The higher version wins, and a tombstone
+/// wins a tie against a live row: scans return rows in no set order, so
+/// "the last row read" would answer either way for the same data.
+fn supersedes(row: (u64, bool), best: (u64, bool)) -> bool {
+    row.0 > best.0 || (row.0 == best.0 && (row.1 || !best.1))
+}
+
+/// Where a vertex row stands among the rows of its vertex: the greatest holds.
+///
+/// Every row is a whole row, so one of them answers for the vertex. The newer
+/// version wins and a tombstone wins a tie, as in [`supersedes`]. No writer is
+/// known to store two live rows of a vertex at one version; if a store has
+/// them, the content UID decides, because the order of a scan must not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RowRank {
+    // Compared in this order.
+    version: u64,
+    deleted: bool,
+    uid: Option<[u8; 32]>,
+}
+
+/// The columns of a label table's batch that rank its rows.
+struct RankedRows<'a> {
+    vids: &'a arrow_array::UInt64Array,
+    versions: &'a arrow_array::UInt64Array,
+    deleted: &'a arrow_array::BooleanArray,
+    uids: &'a arrow_array::FixedSizeBinaryArray,
+}
+
+impl<'a> RankedRows<'a> {
+    /// # Errors
+    ///
+    /// Returns an error if `batch` lacks one of the columns, or has it with
+    /// another type.
+    fn new(batch: &'a arrow_array::RecordBatch) -> anyhow::Result<Self> {
+        fn column<'a, T: 'static>(
+            batch: &'a arrow_array::RecordBatch,
+            name: &str,
+        ) -> anyhow::Result<&'a T> {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<T>())
+                .ok_or_else(|| anyhow::anyhow!("a vertex table has no usable `{name}` column"))
+        }
+        Ok(Self {
+            vids: column(batch, "_vid")?,
+            versions: column(batch, "_version")?,
+            deleted: column(batch, "_deleted")?,
+            uids: column(batch, "_uid")?,
+        })
+    }
+
+    fn vid(&self, row: usize) -> uni_common::core::id::Vid {
+        uni_common::core::id::Vid::new(self.vids.value(row))
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the row's content UID is not 32 bytes long.
+    fn rank(&self, row: usize) -> anyhow::Result<RowRank> {
+        use arrow_array::Array;
+        let uid = if self.uids.is_null(row) {
+            None
+        } else {
+            Some(self.uids.value(row).try_into()?)
+        };
+        Ok(RowRank {
+            version: self.versions.value(row),
+            deleted: !self.deleted.is_null(row) && self.deleted.value(row),
+            uid,
+        })
+    }
+}

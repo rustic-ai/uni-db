@@ -5,10 +5,9 @@
 // diverged from the general path in ways that silently created duplicate nodes
 // where it should have matched an existing one.
 //
-//   * Label case: the fast path keyed L0 / the persisted scan on the *raw*
-//     label, while the general path matches labels case-insensitively. So
-//     `MERGE (:person …)` against an existing `:Person` row missed and created a
-//     duplicate.
+//   * Label case: the fast path looked the label up as written, the general
+//     path ignoring case. Case now matters on every route, so both take
+//     `:person` for another label than `:Person`.
 //   * Numeric key type: match keys used derived `Value` equality, so `Int(1)`
 //     did not match a node stored with `Float(1.0)` (and vice versa), creating a
 //     duplicate.
@@ -26,37 +25,38 @@ async fn node_count(db: &Uni, label: &str) -> Result<i64> {
     Ok(r.rows()[0].get::<i64>("c").unwrap())
 }
 
-/// `MERGE (:person {...})` must match a previously-created `:Person` node — the
-/// fast path now resolves the label to its schema-canonical case.
+/// Labels are case-sensitive: `MERGE (:person {..})` does not match a `:Person`
+/// vertex, whichever of the two MERGE paths runs, and matches its own next time.
 #[tokio::test]
-async fn merge_matches_across_label_case() -> Result<()> {
-    let db = Uni::in_memory().build().await?;
-    db.schema()
-        .label("Person")
-        .property("name", DataType::String)
-        .done()
-        .apply()
-        .await?;
-
-    let tx = db.session().tx().await?;
-    tx.execute("CREATE (:Person {name: 'alice'})").await?;
-    tx.commit().await?;
-
-    // Different label case — must MATCH the existing node, not create a new one.
-    let tx = db.session().tx().await?;
-    let res = tx.execute("MERGE (:person {name: 'alice'})").await?;
-    tx.commit().await?;
-    assert_eq!(
-        res.nodes_created(),
-        0,
-        "MERGE with a different-case label must match, not create"
-    );
-
-    assert_eq!(
-        node_count(&db, "Person").await?,
-        1,
-        "exactly one Person node must exist (no case-divergent duplicate)"
-    );
+async fn merge_takes_a_label_in_another_case_for_another_label() -> Result<()> {
+    for flushed in [false, true] {
+        for merge in [
+            "MERGE (:person {name: 'alice'})",
+            "UNWIND ['alice'] AS name MERGE (p:person {name: name}) ON MATCH SET p.seen = true",
+        ] {
+            let db = Uni::in_memory().build().await?;
+            db.schema()
+                .label("Person")
+                .property("name", DataType::String)
+                .done()
+                .apply()
+                .await?;
+            let tx = db.session().tx().await?;
+            tx.execute("CREATE (:Person {name: 'alice'})").await?;
+            tx.commit().await?;
+            for created in [1, 0] {
+                if flushed {
+                    db.flush().await?;
+                }
+                let tx = db.session().tx().await?;
+                let res = tx.execute(merge).await?;
+                tx.commit().await?;
+                assert_eq!(res.nodes_created(), created, "{merge}, flushed: {flushed}");
+            }
+            assert_eq!(node_count(&db, "Person").await?, 1, "{merge}");
+            assert_eq!(node_count(&db, "person").await?, 1, "{merge}");
+        }
+    }
     Ok(())
 }
 

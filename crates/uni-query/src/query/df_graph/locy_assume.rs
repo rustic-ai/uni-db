@@ -100,7 +100,8 @@ pub async fn evaluate_assume(
         let query = Query::Single(uni_cypher::ast::Statement {
             clauses: assume.mutations.clone(),
         });
-        ctx.execute_mutation(query, config.params.clone()).await?;
+        ctx.execute_mutation(query, config.params.clone().into())
+            .await?;
         stats.mutations_executed += 1;
     }
 

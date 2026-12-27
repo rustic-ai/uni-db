@@ -14,18 +14,22 @@ use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::prelude::SessionContext;
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
+use uni_common::arrow_value::encode_column;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr};
+use uni_query_functions::row_eval::{self, RowEnv};
+use uni_store::storage::arrow_convert::CRDT;
 use uni_store::storage::direction::Direction;
 use uni_store::storage::manager::StorageManager;
 
 use super::GraphExecutionContext;
 use super::procedure_call::map_yield_to_canonical;
-use super::unwind::arrow_to_json_value;
+use super::unwind::{batch_cell_value, field_cell_value};
 use crate::query::df_graph::MutationContext;
 use crate::query::executor::procedure::ProcedureRegistry;
 
@@ -33,9 +37,9 @@ use crate::query::executor::procedure::ProcedureRegistry;
 /// encoding.
 ///
 /// A handle is only meaningful while the query scope that registered it is
-/// alive, and results outlive that scope — `execute_datafusion_with_plan`
-/// returns its batches and drops the planner that owns the scope. So the
-/// engine's boundary is where handles stop: call this before results escape.
+/// alive, and a plan's output outlives that scope: the planner that owns it is
+/// dropped when the batches are returned. So the edge of a plan is where handles
+/// stop, the statement's and a sub-plan's alike.
 ///
 /// Cheap when there is nothing to do — a column with no handle in it is passed
 /// through by `Arc` rather than rebuilt — and it operates on the *final* row
@@ -45,42 +49,22 @@ use crate::query::executor::procedure::ProcedureRegistry;
 ///
 /// If a handle can no longer be resolved, which means its scope ended early.
 pub(crate) fn materialize_handles_in_batches(batches: &mut [RecordBatch]) -> DFResult<()> {
-    use arrow_array::LargeBinaryArray;
-    use uni_common::cypher_value_codec::{is_handle, materialize};
-
     for batch in batches.iter_mut() {
-        let mut replaced: Option<Vec<ArrayRef>> = None;
-        for (idx, col) in batch.columns().iter().enumerate() {
-            let Some(lb) = col.as_any().downcast_ref::<LargeBinaryArray>() else {
-                continue;
-            };
-            if !(0..lb.len()).any(|i| !lb.is_null(i) && is_handle(lb.value(i))) {
-                continue;
-            }
-            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(lb.len());
-            for i in 0..lb.len() {
-                if lb.is_null(i) {
-                    out.push(None);
-                    continue;
-                }
-                let bytes = materialize(lb.value(i))
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-                out.push(Some(bytes.into_owned()));
-            }
-            let rebuilt: ArrayRef = Arc::new(LargeBinaryArray::from_iter(out));
-            if let Some(slot) = replaced
-                .get_or_insert_with(|| batch.columns().to_vec())
-                .get_mut(idx)
-            {
-                *slot = rebuilt;
+        let mut columns = batch.columns().to_vec();
+        let mut replaced = false;
+        for column in &mut columns {
+            if let Some(whole) = uni_plugin::handles::materialize_array(column)? {
+                *column = whole;
+                replaced = true;
             }
         }
-        if let Some(columns) = replaced {
+        if replaced {
             *batch = RecordBatch::try_new(batch.schema(), columns).map_err(arrow_err)?;
         }
     }
     Ok(())
 }
+
 use crate::query::df_planner::HybridPhysicalPlanner;
 use crate::query::executor::core::{OperatorStats, collect_plan_metrics};
 use crate::query::planner::LogicalPlan;
@@ -94,13 +78,17 @@ pub fn arrow_err(e: arrow::error::ArrowError) -> datafusion::error::DataFusionEr
     datafusion::error::DataFusionError::ArrowError(Box::new(e), None)
 }
 
-/// Convert any displayable error into `DataFusionError::Execution`.
+/// Convert an error raised under a physical operator into a `DataFusionError`.
 ///
-/// Shorthand for the ubiquitous
-/// `.map_err(|e| DataFusionError::Execution(e.to_string()))` closure used when
-/// bubbling storage/plugin errors out of a physical operator.
-pub(crate) fn exec_err<E: std::fmt::Display>(e: E) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Execution(e.to_string())
+/// `DataFusionError::Execution` with the error's text, unless the error
+/// carries a typed engine error (a writer's constraint violation, an option
+/// refusal), which is kept as the source so the API reports its `UniError`
+/// variant (see [`crate::typed_error`]).
+pub(crate) fn exec_err<E>(e: E) -> datafusion::error::DataFusionError
+where
+    E: std::fmt::Display + Send + Sync + 'static,
+{
+    crate::typed_error::df_error(e)
 }
 
 /// Check a query's cancellation token and deadline.
@@ -154,11 +142,10 @@ where
     use uni_store::runtime::io_runtime::{BridgeError, block_on_io_runtime};
 
     match block_on_io_runtime(fut) {
-        Ok(r) => r.map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("{what} failed: {e}"))
-        }),
-        Err(BridgeError::Runtime(e)) => Err(datafusion::error::DataFusionError::Execution(
+        Ok(r) => r.map_err(|e| crate::typed_error::df_error_with(format!("{what} failed: {e}"), e)),
+        Err(BridgeError::Runtime(e)) => Err(crate::typed_error::df_error_with(
             format!("Runtime creation failed: {e}"),
+            e,
         )),
         Err(BridgeError::Panicked) => Err(datafusion::error::DataFusionError::Execution(format!(
             "{what} thread panicked"
@@ -274,6 +261,22 @@ pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
     BatchFootprint::new().add(batch)
 }
 
+/// Bytes of repeated input columns after which an operator closes a batch.
+///
+/// A batch is otherwise closed at the session's batch size, 8192 rows. A column
+/// of 256 KiB values that something above reads made that one 2 GiB batch. Small
+/// rows never reach this first.
+pub(crate) const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes `array` refers to, not those of the buffers it is a slice of.
+///
+/// 0 for a layout Arrow cannot measure: such a column does not close a batch.
+pub(crate) fn slice_bytes(array: &arrow_array::ArrayRef) -> usize {
+    arrow_array::Array::to_data(array)
+        .get_slice_memory_size()
+        .unwrap_or(0)
+}
+
 /// Register a memory-pool consumer for one operator instance (#261).
 ///
 /// The name reaches the user verbatim in a `ResourcesExhausted` message, and
@@ -367,7 +370,7 @@ pub fn labels_data_type() -> DataType {
 /// Extract a `UInt64Array` of vertex/edge IDs from an Arrow column.
 ///
 /// Accepts both `UInt64` (native VID type) and `Int64` (from parameter
-/// injection where `arrow_to_json_value` round-trips through `Value::Int`).
+/// injection where `field_cell_value` round-trips through `Value::Int`).
 /// For `Int64` columns the values are cast to `UInt64`.
 ///
 /// # Errors
@@ -395,14 +398,21 @@ pub fn column_as_vid_array(
         && let DataType::Struct(fields) = arr.data_type()
         && let Some((vid_idx, _)) = fields.find("_vid")
     {
-        return column_as_vid_array(arr.column(vid_idx).as_ref());
+        let vids = column_as_vid_array(arr.column(vid_idx).as_ref())?;
+        // A null entity is marked on the struct; its `_vid` child still holds a
+        // placeholder 0. Without the parent's nulls a null node read as the
+        // vertex 0, and a traversal from it walked that vertex's edges.
+        let nulls = arrow::buffer::NullBuffer::union(arr.nulls(), vids.nulls());
+        return Ok(std::borrow::Cow::Owned(UInt64Array::new(
+            vids.values().clone(),
+            nulls,
+        )));
     }
 
     // Support CypherValue-encoded Node values in LargeBinary columns
     // (e.g., from list comprehension loop variables over node collections)
-    // Also handles JSON round-tripped nodes (Value::Map with _id field)
     if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        let vids = vids_from_large_binary(arr);
+        let vids = vids_from_large_binary(arr)?;
         return Ok(std::borrow::Cow::Owned(vids));
     }
 
@@ -508,6 +518,53 @@ pub fn used_edge_id_arrays<'a>(
     Ok(used)
 }
 
+/// `rows` without the columns `unread` covers.
+///
+/// An operator that copies its input's columns into several rows drops them
+/// itself, before the copy; above any other operator this is a projection. When
+/// nothing is left, one constant column stays to count the rows by: operators
+/// that build batches column by column have no other way to.
+pub(crate) fn drop_columns(
+    rows: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    unread: &crate::query::planner::UnreadColumns,
+) -> anyhow::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    use super::{apply::GraphApplyExec, unwind::GraphUnwindExec};
+    use datafusion::physical_expr::expressions::{Column, lit};
+    use datafusion::physical_plan::PhysicalExpr;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let schema = rows.schema();
+    let mut kept: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !unread.covers(field.name()))
+        .map(|(index, field)| {
+            let column = Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
+            (column, field.name().clone())
+        })
+        .collect();
+    if kept.len() == schema.fields().len() {
+        return Ok(rows);
+    }
+    crate::query::planner::count_unread_column_drop();
+    if let Some(unwind) = rows.downcast_ref::<GraphUnwindExec>()
+        && let Some(narrowed) = unwind.without_columns(unread)
+    {
+        return Ok(Arc::new(narrowed));
+    }
+    if let Some(apply) = rows.downcast_ref::<GraphApplyExec>()
+        && let Some(narrowed) = apply.without_columns(unread)
+    {
+        return Ok(Arc::new(narrowed));
+    }
+    if kept.is_empty() {
+        let first = unread.variables().next().unwrap_or_default();
+        kept.push((lit(true), format!("__row_of_{first}")));
+    }
+    Ok(Arc::new(ProjectionExec::try_new(kept, rows)?))
+}
+
 /// The outer columns that expressions hidden from `children()` read, as
 /// `Column`s against `outer`.
 ///
@@ -527,11 +584,15 @@ pub fn outer_column_refs(
     inner_names: &[&str],
 ) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::expressions::{Column, Literal};
 
     let mut indices = std::collections::BTreeSet::new();
+    let mut opaque = false;
     for expr in hidden {
         let _ = expr.apply(|e| {
+            // `EXISTS`, a pattern predicate and a subquery comprehension read
+            // the batch by name and have no children to say what.
+            opaque |= e.children().is_empty() && !e.is::<Column>() && !e.is::<Literal>();
             if let Some(col) = e.downcast_ref::<Column>()
                 && col.index() < outer.fields().len()
                 && outer.field(col.index()).name() == col.name()
@@ -542,11 +603,80 @@ pub fn outer_column_refs(
             Ok(TreeNodeRecursion::Continue)
         });
     }
+    if opaque {
+        indices.extend(
+            (0..outer.fields().len())
+                .filter(|&index| !inner_names.contains(&outer.field(index).name().as_str())),
+        );
+    }
     indices
         .into_iter()
         .map(|idx| {
             Arc::new(Column::new(outer.field(idx).name(), idx))
                 as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+        })
+        .collect()
+}
+
+/// Renames the columns that belong to a variable `name` of the outer row.
+///
+/// A node or relationship is spread over `n._vid`, `n.t` and the like. Where a
+/// loop variable takes over the name, those columns must go with it: they
+/// stayed, so `MATCH (n:Doc) RETURN [n IN [{t: 1}] | n.t]` read the outer
+/// `n.t`. The columns keep their place, which the executors rely on.
+pub(crate) fn hide_columns_of(fields: &mut [arrow_schema::FieldRef], name: &str) {
+    for field in fields {
+        if let Some(rest) = field
+            .name()
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            let hidden = format!("__hidden_{name}:{rest}");
+            *field = std::sync::Arc::new(field.as_ref().clone().with_name(hidden));
+        }
+    }
+}
+
+/// The columns of `batch` with row `indices[i]` at position `i`, for the rows a
+/// list's elements or a pattern's matches are evaluated against.
+///
+/// Only the columns `outer_refs` names (see [`outer_column_refs`]) are copied.
+/// Copying all of them made `[x IN xs | x]` cost every other column of the row
+/// once per element (#373). The rest keep their place with NULLs, or with empty
+/// values where NULL is not allowed.
+pub(crate) fn repeat_outer_columns(
+    batch: &arrow_array::RecordBatch,
+    indices: &arrow_array::UInt32Array,
+    outer_refs: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
+) -> datafusion::error::Result<Vec<arrow_array::ArrayRef>> {
+    use datafusion::physical_expr::expressions::Column;
+
+    // By name: a projection above may have renumbered the references, and
+    // `batch` is back in the compiled layout.
+    let read: std::collections::HashSet<&str> = outer_refs
+        .iter()
+        .filter_map(|expr| expr.downcast_ref::<Column>())
+        .map(Column::name)
+        .collect();
+    let rows = arrow_array::Array::len(indices);
+    batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            let data_type = field.data_type();
+            // As cheap to copy as to blank out.
+            if !read.contains(field.name().as_str()) && !data_type.is_primitive() {
+                if field.is_nullable() {
+                    return Ok(arrow_array::new_null_array(data_type, rows));
+                }
+                if let Ok(empty) = datafusion::scalar::ScalarValue::new_default(data_type) {
+                    return empty.to_array_of_size(rows);
+                }
+            }
+            arrow::compute::take(column, indices, None)
+                .map_err(|e| crate::typed_error::df_error_with(format!("Take failed: {e}"), e))
         })
         .collect()
 }
@@ -594,47 +724,83 @@ pub fn realign_by_name(
     .map_err(arrow_err)
 }
 
-/// Extract a VID from a CypherValue that is a vertex.
+/// The ids of the nodes in a column of CypherValue-encoded values, null for a
+/// null.
 ///
-/// Delegates to [`uni_common::Value::entity_vid`], the one definition of vertex
-/// identity. Kept as a named wrapper because this module's callers work in
-/// `u64` rather than `Vid`.
-fn extract_vid_from_value(val: &Value) -> Option<u64> {
-    val.entity_vid().map(|vid| vid.as_u64())
-}
-
-/// Extract VIDs from a `LargeBinaryArray` of CypherValue-encoded values.
+/// # Errors
 ///
-/// Decodes each element and delegates to [`extract_vid_from_value`].
-/// Null elements and decode failures produce null VID entries.
-fn vids_from_large_binary(arr: &arrow_array::LargeBinaryArray) -> arrow_array::UInt64Array {
+/// An element that does not decode, or that is not a node: a null id means
+/// "no entity here", and a map or number standing where a pattern needs a
+/// node is not the vertex it spells.
+fn vids_from_large_binary(
+    arr: &arrow_array::LargeBinaryArray,
+) -> DFResult<arrow_array::UInt64Array> {
     use uni_common::cypher_value_codec;
 
     (0..arr.len())
         .map(|i| {
             if arr.is_null(i) {
-                return None;
+                return Ok(None);
             }
-            // Documented exception (#233 class): this builds a `UInt64Array`
-            // and has no error channel. A blob that will not decode yields no
-            // vid, which the caller reads as "no entity here" — logged so the
-            // corruption is at least visible.
-            match cypher_value_codec::decode(arr.value(i)) {
-                Ok(v) => extract_vid_from_value(&v),
-                Err(e) => {
-                    tracing::error!(error = %e, "vid column: CypherValue failed to decode");
-                    None
-                }
+            let value = cypher_value_codec::decode(arr.value(i)).map_err(|e| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "an entity column's value failed to decode: {e}"
+                ))
+            })?;
+            match value {
+                Value::Node(node) => Ok(Some(node.vid.as_u64())),
+                Value::Null => Ok(None),
+                _ => Err(not_a_node()),
             }
         })
         .collect()
 }
 
+/// The error of a pattern whose variable holds something other than a node.
+pub(crate) fn not_a_node() -> datafusion::error::DataFusionError {
+    crate::typed_error::df_error(uni_common::UniError::Type {
+        expected: "a node bound to the variable of a pattern".to_owned(),
+        actual: "another value".to_owned(),
+    })
+}
+
+/// The ids of the nodes `name` is bound to: its identity column
+/// `{name}._vid`, or the bare column holding the nodes themselves.
+///
+/// `column` is the identity column's name. `None` when the batch has neither.
+///
+/// # Errors
+///
+/// When the bare column holds anything but nodes. A number is not a node's id
+/// there: `UNWIND [1, 2] AS n` with a pattern for `n` matched vertices 1 and 2.
+pub(crate) fn bound_node_vids<'b>(
+    batch: &'b RecordBatch,
+    column: &str,
+) -> DFResult<Option<std::borrow::Cow<'b, arrow_array::UInt64Array>>> {
+    if let Some(ids) = batch.column_by_name(column) {
+        return column_as_vid_array(ids.as_ref()).map(Some);
+    }
+    let Some(nodes) = column
+        .strip_suffix("._vid")
+        .and_then(|name| batch.column_by_name(name))
+    else {
+        return Ok(None);
+    };
+    match nodes.data_type() {
+        DataType::Struct(_) | DataType::LargeBinary => {
+            column_as_vid_array(nodes.as_ref()).map(Some)
+        }
+        _ if nodes.null_count() == nodes.len() => Ok(Some(std::borrow::Cow::Owned(
+            arrow_array::UInt64Array::new_null(nodes.len()),
+        ))),
+        _ => Err(not_a_node()),
+    }
+}
+
 /// Extract VIDs from a column of CypherValue-encoded Node values.
 ///
 /// Takes a `LargeBinary` array where each element is a CypherValue-encoded
-/// value and extracts VIDs from Node values. Non-Node values produce nulls.
-/// Also handles JSON round-tripped node Maps from `cv_array_to_large_list`.
+/// value and extracts VIDs from Node values.
 pub fn extract_vids_from_cypher_value_column(col: &dyn Array) -> DFResult<arrow_array::ArrayRef> {
     let binary_col = col
         .as_any()
@@ -644,7 +810,7 @@ pub fn extract_vids_from_cypher_value_column(col: &dyn Array) -> DFResult<arrow_
                 "extract_vids_from_cypher_value_column: expected LargeBinary column".to_string(),
             )
         })?;
-    Ok(Arc::new(vids_from_large_binary(binary_col)) as arrow_array::ArrayRef)
+    Ok(Arc::new(vids_from_large_binary(binary_col)?) as arrow_array::ArrayRef)
 }
 
 /// Extract a typed value from a column at a given row index.
@@ -862,9 +1028,10 @@ impl EntityPropertyCache {
 
         let pm = graph_ctx.property_manager();
         let to_df = |e: anyhow::Error| {
-            datafusion::error::DataFusionError::Execution(format!(
-                "Failed to pre-fetch path element properties: {e}"
-            ))
+            crate::typed_error::df_error_with(
+                format!("Failed to pre-fetch path element properties: {e}"),
+                e,
+            )
         };
 
         let mut cache = Self::default();
@@ -1312,215 +1479,37 @@ pub fn append_node_to_struct_optional_with_labels(
     }
 }
 
-/// Re-encode a `LargeListArray` of CypherValue elements into a `LargeBinaryArray` of CypherValue arrays.
-///
-/// Each row in the input `LargeListArray` contains zero or more `LargeBinary`
-/// elements that are individually CypherValue-encoded values. This function decodes
-/// each element, wraps them into a `serde_json::Value::Array`, and re-encodes
-/// the whole array as a single CypherValue blob in the output `LargeBinaryArray`.
-///
-/// Null rows in the input produce null entries in the output.
+/// The lists of `list` as a CypherValue column. A null list is a null cell.
 ///
 /// # Errors
 ///
-/// Returns a `DataFusionError::Execution` if the input is not a
-/// `LargeListArray` or if CypherValue decoding fails.
-pub fn large_list_of_cv_to_cv_array(
-    list: &datafusion::arrow::array::LargeListArray,
-) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::{LargeBinaryArray, LargeBinaryBuilder};
-
-    let values = list.values();
-    let binary_values = values
-        .as_any()
-        .downcast_ref::<LargeBinaryArray>()
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(
-                "large_list_of_cv_to_cv_array: inner values must be LargeBinaryArray".to_string(),
-            )
-        })?;
-
-    let mut builder = LargeBinaryBuilder::new();
-
-    for row_idx in 0..list.len() {
-        if list.is_null(row_idx) {
-            builder.append_null();
-            continue;
-        }
-
-        let start = list.offsets()[row_idx] as usize;
-        let end = list.offsets()[row_idx + 1] as usize;
-
-        // Stay in Value-space when rebuilding the CypherValue list. The
-        // `Value -> serde_json::Value` bridge base64-stringifies `Value::Bytes`,
-        // silently corrupting raw-`Bytes` list elements; the codec round-trips
-        // `Bytes` and CV-encoded values identically, so this detour is lossless.
-        let mut items = Vec::with_capacity(end - start);
-        for elem_idx in start..end {
-            if binary_values.is_null(elem_idx) {
-                items.push(uni_common::Value::Null);
-            } else {
-                let blob = binary_values.value(elem_idx);
-                // A corrupt element is not a null element: pushing Null here
-                // made a list silently shorter in content than it looks (#233).
-                items.push(uni_common::cypher_value_codec::decode(blob).map_err(|e| {
-                    datafusion::error::DataFusionError::Execution(format!(
-                        "list element {elem_idx} failed to decode: {e}"
-                    ))
-                })?);
-            }
-        }
-
-        let bytes = uni_common::cypher_value_codec::encode(&uni_common::Value::List(items));
-        builder.append_value(&bytes);
-    }
-
-    Ok(Arc::new(builder.finish()))
-}
-
-/// Convert a single Arrow array element at `idx` to `serde_json::Value`.
-///
-/// Handles the common scalar types (UInt64, Int64, Float64, Utf8, Boolean, LargeBinary).
-/// Returns `serde_json::Value::Null` for null values or unsupported types.
-fn arrow_element_to_json(
-    col: &dyn datafusion::arrow::array::Array,
-    idx: usize,
-) -> serde_json::Value {
-    use datafusion::arrow::array::{
-        BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
-    };
-
-    if col.is_null(idx) {
-        return serde_json::Value::Null;
-    }
-
-    if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
-        serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-    } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-        serde_json::Value::Number(serde_json::Number::from(arr.value(idx)))
-    } else if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-        serde_json::Number::from_f64(arr.value(idx))
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
-    } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        serde_json::Value::String(arr.value(idx).to_string())
-    } else if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
-        serde_json::Value::Bool(arr.value(idx))
-    } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::LargeBinaryArray>() {
-        // Documented exception (#233 class): `arrow_element_to_json` is
-        // infallible and is handed to a boxed `Fn(usize) -> Value` closure at
-        // its call site, so a failure has no channel. Logged, then degraded —
-        // note the surrounding arms also yield Null, so the two are
-        // indistinguishable to the caller and only the log separates them.
-        match uni_common::cypher_value_codec::decode(arr.value(idx)) {
-            Ok(v) => v.into(),
-            Err(e) => {
-                tracing::error!(error = %e, "JSON element: CypherValue failed to decode");
-                serde_json::Value::Null
-            }
-        }
-    } else {
-        serde_json::Value::Null
-    }
-}
-
-/// Convert a typed `LargeListArray` to a `LargeBinaryArray` of CypherValue arrays.
-///
-/// Each row in the input `LargeListArray` contains zero or more elements of a
-/// specific type (Int64, Float64, Utf8, Boolean, or nested LargeBinary). This
-/// function converts each row into a JSON array and encodes it as a CypherValue blob.
-///
-/// If the inner type is already `LargeBinary` (CypherValue), delegates to
-/// `large_list_of_cv_to_cv_array()`.
-///
-/// Null rows in the input produce null entries in the output.
-///
-/// # Errors
-///
-/// Returns a `DataFusionError::Execution` if CypherValue encoding fails.
+/// An element that cannot be decoded.
 pub fn typed_large_list_to_cv_array(
     list: &datafusion::arrow::array::LargeListArray,
 ) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::{LargeBinaryBuilder, StructArray};
-
     let values = list.values();
-
-    // If inner type is LargeBinary, delegate to existing function
-    if values.data_type() == &DataType::LargeBinary {
-        return large_list_of_cv_to_cv_array(list);
-    }
-
-    // Build the element converter. For Struct arrays, we need to iterate over
-    // fields; for the common scalar arrays, use arrow_element_to_json directly;
-    // every other element type goes through the canonical decoder.
-    type ElemFn = Box<dyn Fn(usize) -> datafusion::error::Result<uni_common::Value>>;
-    let elem_to_value: ElemFn = match values.data_type() {
-        DataType::UInt64
-        | DataType::Int64
-        | DataType::Float64
-        | DataType::Utf8
-        | DataType::Boolean => {
-            let values = values.clone();
-            Box::new(move |idx| Ok(arrow_element_to_json(values.as_ref(), idx).into()))
-        }
-        DataType::Struct(_) => {
-            let typed = values
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "Expected StructArray".to_string(),
-                    )
-                })?;
-            let fields: Vec<_> = typed.fields().iter().cloned().collect();
-            let columns: Vec<_> = (0..typed.num_columns())
-                .map(|i| typed.column(i).clone())
-                .collect();
-            let nulls = typed.nulls().cloned();
-            Box::new(move |idx| {
-                if nulls.as_ref().is_some_and(|n| n.is_null(idx)) {
-                    return Ok(uni_common::Value::Null);
-                }
-                let mut map = serde_json::Map::new();
-                for (field_idx, field) in fields.iter().enumerate() {
-                    let value = arrow_element_to_json(columns[field_idx].as_ref(), idx);
-                    map.insert(field.name().clone(), value);
-                }
-                Ok(serde_json::Value::Object(map).into())
-            })
-        }
-        // Anything else — the `Null` element type of an empty list literal,
-        // temporals, narrower numerics — used to be rejected outright, so
-        // `c.v = []` with `c.v` a CypherValue failed to run.
-        _ => {
-            let values = values.clone();
-            Box::new(move |idx| {
-                uni_store::storage::arrow_convert::arrow_to_value(values.as_ref(), idx, None)
-                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-            })
-        }
+    let item = match list.data_type() {
+        DataType::LargeList(item) => Arc::clone(item),
+        _ => unreachable!("a LargeListArray has a LargeList type"),
     };
-
-    let mut builder = LargeBinaryBuilder::new();
-
-    for row_idx in 0..list.len() {
-        if list.is_null(row_idx) {
-            builder.append_null();
-            continue;
-        }
-
-        let start = list.offsets()[row_idx] as usize;
-        let end = list.offsets()[row_idx + 1] as usize;
-        let elements = (start..end)
-            .map(&elem_to_value)
-            .collect::<datafusion::error::Result<Vec<_>>>()?;
-
-        let uni_val = uni_common::Value::List(elements);
-        let bytes = uni_common::cypher_value_codec::encode(&uni_val);
-        builder.append_value(&bytes);
-    }
-
-    Ok(Arc::new(builder.finish()))
+    let lists = (0..list.len())
+        .map(|row| {
+            if list.is_null(row) {
+                return Ok(Value::Null);
+            }
+            let (start, end) = (
+                list.offsets()[row] as usize,
+                list.offsets()[row + 1] as usize,
+            );
+            (start..end)
+                .map(|element| field_cell_value(&item, values.as_ref(), element))
+                .collect::<datafusion::error::Result<Vec<_>>>()
+                .map(Value::List)
+        })
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    let cells: Vec<Option<&Value>> = lists.iter().map(Some).collect();
+    let field = Field::new("list", DataType::LargeBinary, true);
+    encode_column(&cells, &field, CRDT).map_err(crate::typed_error::df_error)
 }
 
 /// `list` with its values trimmed to the rows it covers and offsets from 0.
@@ -1554,21 +1543,20 @@ pub fn compact_large_list(
     LargeListArray::new(field, rebased, values, list.nulls().cloned())
 }
 
-/// Convert a `LargeBinaryArray` of CypherValue-encoded arrays into a `LargeListArray`.
+/// The lists of a CypherValue column, each element a CypherValue cell.
 ///
-/// Each element in the input array is a CypherValue blob encoding a JSON array (e.g. `[1,2,3]`).
-/// Elements are converted to the specified `element_type`. For example, if `element_type`
-/// is `Int64`, CypherValue numbers are parsed as i64 values.
+/// A null list is a null cell. A value that is no list is an empty one.
 ///
-/// Non-array CypherValue values and nulls produce empty lists.
+/// # Errors
+///
+/// A column that is no `LargeBinary`, or a list that does not decode.
 pub fn cv_array_to_large_list(
     array: &dyn datafusion::arrow::array::Array,
-    element_type: &DataType,
 ) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::LargeBinaryArray;
-    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::array::{LargeBinaryArray, LargeListArray};
+    use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 
-    let binary_arr = array
+    let blobs = array
         .as_any()
         .downcast_ref::<LargeBinaryArray>()
         .ok_or_else(|| {
@@ -1576,136 +1564,29 @@ pub fn cv_array_to_large_list(
                 "cv_array_to_large_list: expected LargeBinaryArray".to_string(),
             )
         })?;
+    let lists = blobs
+        .iter()
+        .map(
+            |blob| match blob.map(uni_common::cypher_value_codec::decode) {
+                Some(Ok(uni_common::Value::List(elements))) => Ok(elements),
+                Some(Ok(_)) | None => Ok(Vec::new()),
+                Some(Err(e)) => Err(crate::typed_error::df_error_with(
+                    format!("a list value failed to decode: {e}"),
+                    e,
+                )),
+            },
+        )
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
 
-    // Collect all elements across all rows in Value-space (not serde_json).
-    // The `Value -> serde_json::Value` bridge base64-stringifies `Value::Bytes`,
-    // which corrupts raw-`Bytes` list elements (e.g. `[x IN collect(b.data) | x]`).
-    // The codec round-trips `Bytes` and CV-encoded values identically, so staying
-    // in Value-space is lossless for every element kind.
-    let num_rows = binary_arr.len();
-    let mut all_elements: Vec<Vec<uni_common::Value>> = Vec::with_capacity(num_rows);
-    let mut nulls = Vec::with_capacity(num_rows);
-
-    for i in 0..num_rows {
-        if binary_arr.is_null(i) {
-            all_elements.push(Vec::new());
-            nulls.push(false);
-            continue;
-        }
-
-        let blob = binary_arr.value(i);
-        match uni_common::cypher_value_codec::decode(blob) {
-            Ok(uni_common::Value::List(elements)) => {
-                all_elements.push(elements);
-                nulls.push(true);
-            }
-            Ok(_) => {
-                all_elements.push(Vec::new());
-                nulls.push(true);
-            }
-            Err(_) => {
-                all_elements.push(Vec::new());
-                nulls.push(false);
-            }
-        }
-    }
-
-    // Build typed values array and offsets
-    let mut offsets: Vec<i64> = Vec::with_capacity(num_rows + 1);
-    offsets.push(0);
-
-    let values_array: Arc<dyn datafusion::arrow::array::Array> = match element_type {
-        DataType::Int64 => {
-            let mut builder = datafusion::arrow::array::builder::Int64Builder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Int(i) => builder.append_value(*i),
-                        uni_common::Value::Float(f) => builder.append_value(*f as i64),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Float64 => {
-            let mut builder = datafusion::arrow::array::builder::Float64Builder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Float(f) => builder.append_value(*f),
-                        uni_common::Value::Int(i) => builder.append_value(*i as f64),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Utf8 | DataType::LargeUtf8 => {
-            let mut builder = datafusion::arrow::array::builder::StringBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::String(s) => builder.append_value(s),
-                        uni_common::Value::Null => builder.append_null(),
-                        // Non-string element in a Utf8-typed list: preserve the
-                        // prior rendering (never reached for raw `Bytes` lists).
-                        other => {
-                            let json: serde_json::Value = other.clone().into();
-                            builder.append_value(json.to_string());
-                        }
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::Boolean => {
-            let mut builder = datafusion::arrow::array::builder::BooleanBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    match elem {
-                        uni_common::Value::Bool(b) => builder.append_value(*b),
-                        _ => builder.append_null(),
-                    }
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-        // Fallback: keep as CypherValue LargeBinary blobs. Encoding straight from
-        // the decoded `Value` preserves raw `Bytes` (and CV-encoded values).
-        _ => {
-            let mut builder = datafusion::arrow::array::builder::LargeBinaryBuilder::new();
-            for elems in &all_elements {
-                for elem in elems {
-                    let bytes = uni_common::cypher_value_codec::encode(elem);
-                    builder.append_value(&bytes);
-                }
-                offsets.push(offsets.last().unwrap() + elems.len() as i64);
-            }
-            Arc::new(builder.finish())
-        }
-    };
-
-    // The item type is the one the values were built as, not the one asked
-    // for: an element type with no arm here (`Null`, say, for a `reduce` whose
-    // accumulator starts as `null`) is built as encoded blobs by the fallback,
-    // and declaring it as asked made `LargeListArray::new` panic.
-    let field = Arc::new(Field::new("item", values_array.data_type().clone(), true));
-    let offset_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets));
-    let null_buffer = datafusion::arrow::buffer::NullBuffer::from(nulls);
-
-    let large_list = datafusion::arrow::array::LargeListArray::new(
+    let elements: Vec<Option<&uni_common::Value>> = lists.iter().flatten().map(Some).collect();
+    let field = Arc::new(Field::new("item", DataType::LargeBinary, true));
+    let values = encode_column(&elements, &field, CRDT).map_err(crate::typed_error::df_error)?;
+    Ok(Arc::new(LargeListArray::new(
         field,
-        offset_buffer,
-        values_array,
-        Some(null_buffer),
-    );
-
-    Ok(Arc::new(large_list))
+        OffsetBuffer::from_lengths(lists.iter().map(Vec::len)),
+        values,
+        Some(NullBuffer::from_iter(blobs.iter().map(|b| b.is_some()))),
+    )))
 }
 
 /// Collect all record batches from all partitions of an execution plan.
@@ -1738,6 +1619,24 @@ pub async fn collect_all_partitions(
     Ok(all_batches)
 }
 
+/// [`collect_all_partitions`] for an operator's own child: every partition's
+/// stream goes through `meter`'s input probe, so the time spent producing the
+/// child's rows is charged to the child, not to the operator collecting them.
+pub(crate) async fn collect_input_partitions(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+    reservation: &mut datafusion::execution::memory_pool::MemoryReservation,
+    meter: &uni_plugin::metered::OperatorMeter,
+) -> DFResult<Vec<RecordBatch>> {
+    let partition_count = plan.properties().output_partitioning().partition_count();
+    let mut all_batches = Vec::new();
+    for partition in 0..partition_count {
+        let stream = meter.input(plan.execute(partition, task_ctx.clone())?);
+        all_batches.extend(collect_accounted(stream, reservation).await?);
+    }
+    Ok(all_batches)
+}
+
 /// Execute a logical plan using a fresh HybridPhysicalPlanner with the given params.
 ///
 /// Shared by `RecursiveCTEExec`, `GraphApplyExec`, and `ExistsExecExpr`.
@@ -1750,7 +1649,7 @@ pub async fn collect_all_partitions(
 )]
 pub async fn execute_subplan(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1785,7 +1684,7 @@ pub async fn execute_subplan(
 )]
 pub async fn execute_subplan_with_outer_row(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_row: RecordBatch,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1835,7 +1734,7 @@ pub async fn execute_subplan_with_outer_row(
 )]
 pub async fn execute_locy_clause_body(
     body: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
     storage: &Arc<StorageManager>,
@@ -1878,7 +1777,7 @@ pub async fn execute_locy_clause_body(
 )]
 pub async fn execute_subplan_collecting(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1914,7 +1813,7 @@ pub async fn execute_subplan_collecting(
 /// references in nested pattern-predicate EXISTS.
 pub async fn execute_subplan_with_outer_vars(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1957,7 +1856,7 @@ pub async fn execute_subplan_with_outer_vars(
 )]
 pub async fn execute_subplan_with_properties(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -1989,7 +1888,7 @@ pub async fn execute_subplan_with_properties(
 )]
 async fn execute_subplan_planned_with(
     plan: &LogicalPlan,
-    params: &HashMap<String, Value>,
+    params: &uni_common::Params,
     outer_values: &HashMap<String, Value>,
     graph_ctx: &Arc<GraphExecutionContext>,
     session_ctx: &Arc<RwLock<SessionContext>>,
@@ -2003,75 +1902,25 @@ async fn execute_subplan_planned_with(
     Vec<RecordBatch>,
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 )> {
-    let mut planner = HybridPhysicalPlanner::with_l0_context(
+    // The sub-plan plans under the outer statement's environment, over the
+    // sub-plan's schema and parameters.
+    let planner_env = Arc::new(crate::query::planner::PlannerEnv {
+        schema: Arc::clone(schema_info),
+        params: crate::query::planner::ParamBinding::bound(params.clone()),
+        ..(**graph_ctx.planner_env()).clone()
+    });
+    // Everything else of the statement crosses here, by one handover.
+    let mut planner = HybridPhysicalPlanner::nested(
         session_ctx.clone(),
         storage.clone(),
-        graph_ctx.l0_context().clone(),
-        graph_ctx.property_manager().clone(),
-        schema_info.clone(),
+        graph_ctx,
+        planner_env,
         params.clone(),
         outer_values.clone(),
     );
     planner.set_outer_entity_vars(outer_entity_vars.clone());
     if let Some(row) = outer_row {
         planner = planner.with_outer_row(row);
-    }
-
-    // A sub-plan inherits the outer query's budget: the planner builds its own
-    // `GraphExecutionContext` from the L0 context alone, so without this the
-    // deadline stops at the subquery boundary and a correlated comprehension
-    // re-enters unbounded work once per outer row. See #207.
-    planner = planner.with_inherited_deadline(
-        &graph_ctx.deadline_clock(),
-        graph_ctx.cancellation_token_for_host(),
-    );
-
-    // The execution counters inherit for the same reason, and were missing for
-    // the same reason: the fresh `GraphExecutionContext` defaults them to
-    // `None`, so every scan below this boundary counted into nothing. Unlike a
-    // lost deadline this is silent — the query still answers, the counter just
-    // reads low, or zero when *all* the work is under a sub-plan. That is the
-    // Locy case: a rule body is executed through here, so
-    // `LocyResult::metrics().rows_scanned` reported 0 no matter what the rules
-    // scanned. Cypher subqueries and correlated `Apply` were under-counting the
-    // same way.
-    planner = planner.with_counters(graph_ctx.counters().cloned());
-
-    // The sub-plan already runs on the outer `SessionContext`, and so on its
-    // memory pool; the pool handle travels too so a procedure called inside
-    // the sub-plan hands it to its inner query.
-    planner = planner.with_memory_pool(graph_ctx.memory_pool().cloned());
-
-    // Warnings and the `~=` default `K` cross the boundary for the same
-    // reason: a fresh context would collect a sub-plan's warnings where
-    // nobody harvests them, and size its vector searches by the built-in
-    // default instead of the database's.
-    planner = planner
-        .with_inherited_warnings(graph_ctx)
-        .with_vector_knn_default_k(graph_ctx.vector_knn_default_k());
-
-    // Propagate registries from parent context so procedures remain available
-    // inside correlated subqueries (Apply operator).
-    if let Some(registry) = graph_ctx.algo_registry() {
-        planner = planner.with_algo_registry(registry.clone());
-    }
-    if let Some(registry) = graph_ctx.procedure_registry() {
-        planner = planner.with_procedure_registry(registry.clone());
-        // The host's plugin registry, as the top-level planner gets it
-        // (`executor/read.rs`): without it a sub-plan, which is how a Locy
-        // rule body runs, resolves plugin surfaces against the built-ins only.
-        if let Some(plugins) = registry.plugin_registry() {
-            planner = planner.with_plugin_registry(plugins);
-        }
-    }
-    if let Some(runtime) = graph_ctx.xervo_runtime() {
-        planner = planner.with_xervo_runtime(runtime.clone());
-    }
-    // The transaction's writer, for the same reason: an in-query `CALL` of a
-    // `WRITE` procedure runs as a sub-plan of `Apply`, and without the writer
-    // its host refused the write that the standalone call performs.
-    if let Some(writer) = graph_ctx.writer() {
-        planner = planner.with_writer(Arc::clone(writer));
     }
 
     // Propagate the outer MutationContext so writes inside CALL { ... }
@@ -2085,7 +1934,7 @@ async fn execute_subplan_planned_with(
         Some(extra) => planner.plan_with_properties(plan, extra.clone()),
         None => planner.plan(plan),
     }
-    .map_err(|e| datafusion::error::DataFusionError::Execution(format!("Sub-plan error: {e}")))?;
+    .map_err(|e| crate::typed_error::df_error_with(format!("Sub-plan error: {e}"), e))?;
 
     let task_ctx = session_ctx.read().task_ctx();
     // #261. `execute_subplan` is how `RecursiveCTEExec` runs each iteration and
@@ -2094,9 +1943,59 @@ async fn execute_subplan_planned_with(
     // when this call returns: the batches become the caller's, and the caller
     // has its own reservation for whatever it goes on to retain.
     let mut reservation = operator_reservation("RecursiveCTEExec", 0, &task_ctx);
-    let all_batches = collect_all_partitions(&execution_plan, task_ctx, &mut reservation).await?;
+    let mut all_batches =
+        collect_all_partitions(&execution_plan, task_ctx, &mut reservation).await?;
+
+    // `planner` owns the scope of whatever the body interned, and ends here.
+    // The scope is not the enclosing statement's: a body runs once per outer
+    // row, and what each run interned would be held until the statement ended,
+    // for lists as well that never leave the body.
+    materialize_handles_in_batches(&mut all_batches)?;
 
     Ok((all_batches, execution_plan))
+}
+
+/// The variable that `field`, an engine column `{variable}.{held}` of type
+/// `data_type`, belongs to.
+///
+/// A property can have a name that ends like such a column: `` `a._vid` `` of
+/// `n` is the column `n.a._vid`, which is no identity of an `n.a`. A variable
+/// of a statement has no dot in a plan ([`uni_common::core::names::in_plan`]),
+/// and one of a Locy rule may. There the type decides: a property with a dot in
+/// its name cannot be declared, so its values are encoded ones.
+///
+/// Every operator that looks for such columns asks here or
+/// [`is_identity_column`], never for the end of a name.
+pub(crate) fn owner_of_engine_column<'f>(
+    field: &'f Field,
+    held: &str,
+    data_type: &DataType,
+) -> Option<&'f str> {
+    let variable = field.name().strip_suffix(held)?.strip_suffix('.')?;
+    (!variable.contains('.') || field.data_type() == data_type).then_some(variable)
+}
+
+/// The variable whose node or relationship id `field` holds, as `n._vid` does
+/// that of `n`; see [`owner_of_engine_column`].
+pub(crate) fn identified_by(field: &Field) -> Option<&str> {
+    ["_vid", "_eid"]
+        .iter()
+        .find_map(|id| owner_of_engine_column(field, id, &DataType::UInt64))
+}
+
+/// Whether `field` holds the ids of a variable; see [`identified_by`].
+pub(crate) fn is_identity_column(field: &Field) -> bool {
+    identified_by(field).is_some()
+}
+
+/// Whether `name` is a column of a variable of `schema` (`n._vid`, `n.k`)
+/// rather than one that holds a variable whole.
+pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool {
+    let has = |column: &str| schema.column_with_name(column).is_some();
+    crate::query::df_expr::split_column(name, |base| {
+        has(base) || has(&format!("{base}._vid")) || has(&format!("{base}._eid"))
+    })
+    .is_some()
 }
 
 /// Extract a single row from a RecordBatch as a HashMap of column name → Value.
@@ -2105,14 +2004,14 @@ async fn execute_subplan_planned_with(
 ///
 /// # Errors
 ///
-/// Fails when a column cannot be decoded (see `arrow_to_json_value`); a
+/// Fails when a column cannot be decoded (see `field_cell_value`); a
 /// subquery must not run against a parameter silently replaced by `NULL`.
 pub fn extract_row_params(batch: &RecordBatch, row_idx: usize) -> DFResult<HashMap<String, Value>> {
     let schema = batch.schema();
     (0..batch.num_columns())
         .map(|col_idx| {
             let col_name = schema.field(col_idx).name().clone();
-            let val = arrow_to_json_value(batch.column(col_idx).as_ref(), row_idx)?;
+            let val = batch_cell_value(batch, col_idx, row_idx)?;
             Ok((col_name, val))
         })
         .collect()
@@ -2139,10 +2038,13 @@ fn infer_procedure_call_schema(
             },
             "uni.schema.edgeTypes" | "uni.schema.relationshipTypes" => match name {
                 "propertyCount" => DataType::Int64,
+                "sourceLabels" | "targetLabels" => DataType::LargeBinary,
                 _ => DataType::Utf8,
             },
+            "uni.schema.indexes" if name == "properties" => DataType::LargeBinary,
             "uni.schema.constraints" => match name {
                 "enabled" => DataType::Boolean,
+                "properties" => DataType::LargeBinary,
                 _ => DataType::Utf8,
             },
             "uni.schema.labelInfo" => match name {
@@ -2156,7 +2058,7 @@ fn infer_procedure_call_schema(
             n if super::procedure_call::is_node_yield_procedure_static(n) => {
                 super::procedure_call::canonical_search_type(map_yield_to_canonical(name))
             }
-            // uni.schema.indexes, unknown procedures, and fallback: all Utf8
+            // Other uni.schema.indexes yields, unknown procedures, and fallback: all Utf8
             _ => DataType::Utf8,
         }
     };
@@ -2181,6 +2083,25 @@ fn infer_procedure_call_schema(
     Arc::new(Schema::new(fields))
 }
 
+/// Whether running `plan` can change the labels of a node, as far as its
+/// clauses and the declarations of the procedures it calls say.
+///
+/// A property its rows carry can then be of any type, whatever the labels of
+/// its `MATCH` declare.
+pub(crate) fn may_change_labels(
+    plan: &LogicalPlan,
+    procedures: Option<&ProcedureRegistry>,
+) -> bool {
+    let registries = crate::query::df_udfs_plugin::PluginContext::current_or(
+        procedures.and_then(ProcedureRegistry::plugin_registry),
+    );
+    plan.may_change_labels(&|name| {
+        registries
+            .procedure_mode(name)
+            .is_some_and(|mode| mode != uni_plugin::traits::procedure::ProcedureMode::Read)
+    })
+}
+
 /// Infer the output schema of a logical plan using UniSchema property metadata.
 ///
 /// This is needed because correlated subqueries reference outer variables that
@@ -2190,6 +2111,8 @@ fn infer_procedure_call_schema(
 ///
 /// `procedures` types the yields of a `ProcedureCall` from the procedures'
 /// declarations; without it they fall back to a built-in table and `Utf8`.
+///
+/// The properties of a plan that can change labels are typed as stored values.
 pub fn infer_logical_plan_schema(
     plan: &LogicalPlan,
     schema_info: &UniSchema,
@@ -2197,11 +2120,15 @@ pub fn infer_logical_plan_schema(
 ) -> SchemaRef {
     // Walk to outermost Project
     if let LogicalPlan::Project { projections, .. } = plan {
-        let scopes = entity_scopes(plan, schema_info);
+        let scopes = if may_change_labels(plan, procedures) {
+            HashMap::new()
+        } else {
+            entity_scopes(plan, schema_info)
+        };
         let fields: Vec<Field> = projections
             .iter()
             .map(|(expr, alias)| {
-                let name = alias.clone().unwrap_or_else(|| expr.to_string_repr());
+                let name = alias.clone().unwrap_or_else(|| expr.column_name());
                 let dt = infer_expr_type(expr, schema_info, &scopes);
                 Field::new(name, dt, true)
             })
@@ -2223,6 +2150,29 @@ pub fn infer_logical_plan_schema(
             yield_items,
             ..
         } => infer_procedure_call_schema(procedure_name, yield_items, schema_info, procedures),
+
+        // Both arms return the same names. Without this a `CALL { … UNION … }`
+        // exported no column, and read as a unit subquery it kept one row.
+        LogicalPlan::Union { left, right, .. } => {
+            let left = infer_logical_plan_schema(left, schema_info, procedures);
+            let right = infer_logical_plan_schema(right, schema_info, procedures);
+            let fields: Vec<Field> = left
+                .fields()
+                .iter()
+                .map(|l| {
+                    let dt = match right.field_with_name(l.name()).map(Field::data_type) {
+                        Ok(r) if r == l.data_type() || *r == DataType::Null => {
+                            l.data_type().clone()
+                        }
+                        Ok(r) if *l.data_type() == DataType::Null => r.clone(),
+                        // Neither arm's type holds the other's values.
+                        _ => DataType::LargeBinary,
+                    };
+                    Field::new(l.name(), dt, true)
+                })
+                .collect();
+            Arc::new(Schema::new(fields))
+        }
 
         _ => {
             // Fallback: empty schema
@@ -2273,7 +2223,10 @@ fn entity_scopes(plan: &LogicalPlan, schema_info: &UniSchema) -> HashMap<String,
             }
             | LogicalPlan::ScanMainByLabels {
                 labels, variable, ..
-            } => bind(scopes, variable, Some(VarScope::AllOf(labels.clone()))),
+            } => {
+                let labels = schema_info.typing_labels(labels).into_owned();
+                bind(scopes, variable, Some(VarScope::AllOf(labels)));
+            }
             LogicalPlan::ScanAll { variable, .. } | LogicalPlan::ExtIdLookup { variable, .. } => {
                 bind(scopes, variable, None)
             }
@@ -2428,16 +2381,13 @@ fn infer_expr_type(
                     DataType::LargeBinary
                 }
             }
-            "tostring" | "trim" | "ltrim" | "rtrim" | "tolower" | "toupper" | "left" | "right"
-            | "substring" | "replace" | "reverse" | "type" => DataType::Utf8,
-            "tointeger" | "toint" | "size" | "length" | "id" => DataType::Int64,
-            "tofloat" => DataType::Float64,
             // Numeric statistical aggregates always yield Float64.
             "stdev" | "stddev" | "stdevp" | "stddevp" | "variance" | "variancep" => {
                 DataType::Float64
             }
-            "toboolean" => DataType::Boolean,
-            _ => DataType::LargeBinary,
+            name => {
+                uni_query_functions::functions::result_type(name).unwrap_or(DataType::LargeBinary)
+            }
         },
         _ => DataType::LargeBinary,
     }
@@ -2483,113 +2433,70 @@ pub(crate) fn is_simple_evaluable(expr: &Expr) -> bool {
     }
 }
 
-/// Evaluate a simple expression to get a `uni_common::Value`.
-///
-/// Supports:
-/// - Literal values
-/// - Parameter references ($param)
-/// - Variable references (node/edge variables from MATCH)
-/// - Literal lists
-/// - Literal maps ({key: value, ...})
-/// - Unary (`-x`, `NOT x`) and binary operators over any of these
-/// - Built-in scalar functions of any of these
-///
-/// [`is_simple_evaluable`] says which expressions need no `outer_values`.
-pub(crate) fn evaluate_simple_expr(
-    expr: &Expr,
-    params: &HashMap<String, Value>,
-    outer_values: &HashMap<String, Value>,
-) -> DFResult<Value> {
-    match expr {
-        Expr::Literal(lit) => Ok(lit.to_value()),
+/// The names in an operator's argument: the statement's parameters, and the
+/// outer row's values.
+struct OuterValues<'a> {
+    params: &'a uni_common::Params,
+    values: &'a HashMap<String, Value>,
+    functions: &'a uni_query_functions::expr_eval::ScalarFallback<'a>,
+}
 
-        Expr::Parameter(name) => params.get(name).cloned().ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(format!("Parameter '{}' not found", name))
-        }),
-
-        Expr::Variable(name) => {
-            // Node variables are stored as "{name}._vid" in outer_values
-            let vid_key = format!("{}._vid", name);
-            if let Some(val) = outer_values.get(&vid_key) {
-                return Ok(val.clone());
-            }
-            // Fall back to plain name (edge variables, scalar columns)
-            outer_values.get(name).cloned().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Variable '{}' not found in scope (looked for '{}' and '{}')",
-                    name, vid_key, name
-                ))
+impl RowEnv for OuterValues<'_> {
+    /// A node is held as its id, under `{name}._vid`.
+    fn variable(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        let vid_key = format!("{name}._vid");
+        self.values
+            .get(&vid_key)
+            .or_else(|| self.values.get(name))
+            .map(Cow::Borrowed)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Variable '{name}' not found in scope (looked for '{vid_key}' and '{name}')"
+                )
             })
-        }
+    }
 
-        Expr::List(items) => {
-            let values: Vec<Value> = items
-                .iter()
-                .map(|item| evaluate_simple_expr(item, params, outer_values))
-                .collect::<DFResult<_>>()?;
-            Ok(Value::List(values))
-        }
+    fn parameter(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
+        self.params
+            .get(name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| row_eval::missing_parameter(name))
+    }
 
-        Expr::Map(entries) => {
-            let map: HashMap<String, Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    evaluate_simple_expr(v, params, outer_values).map(|val| (k.clone(), val))
-                })
-                .collect::<DFResult<_>>()?;
-            Ok(Value::Map(map))
-        }
+    fn column(&self, variable: &str, property: &str) -> anyhow::Result<Option<Cow<'_, Value>>> {
+        Ok(self
+            .values
+            .get(&format!("{variable}.{property}"))
+            .map(Cow::Borrowed))
+    }
 
-        Expr::UnaryOp { op, expr: inner } => {
-            let value = evaluate_simple_expr(inner, params, outer_values)?;
-            eval_simple_unary(op, value)
-        }
-
-        Expr::BinaryOp { left, op, right } => {
-            let l = evaluate_simple_expr(left, params, outer_values)?;
-            let r = evaluate_simple_expr(right, params, outer_values)?;
-            uni_query_functions::expr_eval::eval_binary_op(&l, op, &r)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-        }
-
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct: false,
-            window_spec: None,
-        } if uni_query_functions::expr_eval::is_scalar_function(name) => {
-            let values = args
-                .iter()
-                .map(|arg| evaluate_simple_expr(arg, params, outer_values))
-                .collect::<DFResult<Vec<_>>>()?;
-            uni_query_functions::expr_eval::eval_scalar_function(name, &values, None)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
-        }
-
-        _ => Err(datafusion::error::DataFusionError::Execution(format!(
-            "Unsupported expression type for procedure argument: {:?}",
-            expr
-        ))),
+    fn other_function(&self, name: &str, args: &[&Value]) -> Option<anyhow::Result<Value>> {
+        (self.functions)(name, args)
     }
 }
 
-/// Applies `-` or `NOT` to an evaluated constant, with Cypher's NULL rules.
+/// Evaluates an operator's argument, such as one of a procedure's.
 ///
-/// `-i64::MIN` is an overflow error rather than a wrapped value.
-fn eval_simple_unary(op: &uni_cypher::ast::UnaryOp, value: Value) -> DFResult<Value> {
-    use uni_cypher::ast::UnaryOp;
-    let err = |msg: String| datafusion::error::DataFusionError::Execution(msg);
-    match (op, value) {
-        (_, Value::Null) => Ok(Value::Null),
-        (UnaryOp::Neg, Value::Int(i)) => i
-            .checked_neg()
-            .map(Value::Int)
-            .ok_or_else(|| err(format!("integer overflow negating {i}"))),
-        (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
-        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (UnaryOp::Neg, other) => Err(err(format!("cannot negate {other:?}"))),
-        (UnaryOp::Not, other) => Err(err(format!("NOT requires a boolean, got {other:?}"))),
-    }
+/// `functions` resolves the statement's plugin scalars and custom functions.
+/// [`is_simple_evaluable`] says which expressions need no `outer_values`.
+///
+/// # Errors
+///
+/// Those of [`row_eval::eval`], and for a variable the outer row lacks.
+pub(crate) fn evaluate_simple_expr(
+    expr: &Expr,
+    params: &uni_common::Params,
+    outer_values: &HashMap<String, Value>,
+    functions: &uni_query_functions::expr_eval::ScalarFallback<'_>,
+) -> DFResult<Value> {
+    let env = OuterValues {
+        params,
+        values: outer_values,
+        functions,
+    };
+    row_eval::eval(expr, &env)
+        .map(Cow::into_owned)
+        .map_err(crate::typed_error::df_error)
 }
 
 /// Merge edge property metadata across multiple edge types.
@@ -2633,7 +2540,7 @@ pub fn uniform_target_schema_props(
     sorted_ids.sort_unstable();
     for edge_type_id in sorted_ids {
         let name = uni_schema.edge_type_name_by_id_unified(edge_type_id)?;
-        let meta = uni_schema.edge_types.get(name.as_str())?;
+        let meta = uni_schema.resolve_edge_type(name.as_str())?;
         // Traversing outgoing lands on the declared destination, incoming on the
         // declared source; an undirected hop can land on either.
         let sides: &[&Vec<String>] = match direction {
@@ -2674,7 +2581,7 @@ pub fn merged_label_props(
     for prop in properties {
         let mut agreed: Option<uni_common::core::schema::PropertyMeta> = None;
         for label in labels {
-            let meta = uni_schema.properties.get(label.as_str())?.get(prop)?;
+            let meta = uni_schema.label_properties(label)?.get(prop)?;
             match &mut agreed {
                 Some(acc) => {
                     if acc.r#type != meta.r#type {
@@ -2753,113 +2660,6 @@ pub fn merged_edge_schema_props(
     merged
 }
 
-// ---------------------------------------------------------------------------
-// Shared key extraction for Locy operators (Priority, Fold, BestBy, Fixpoint)
-// ---------------------------------------------------------------------------
-
-/// A hashable scalar key extracted from an Arrow array row.
-///
-/// Used across Locy operators for grouping and deduplication.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ScalarKey {
-    Null,
-    Bool(bool),
-    Int64(i64),
-    Utf8(String),
-    Binary(Vec<u8>),
-}
-
-/// Extract a composite key from a row of a `RecordBatch`.
-///
-/// For each column index in `key_indices`, reads the scalar value at `row_idx`
-/// and converts it to a `ScalarKey`. Float64 values are hashed by their bit
-/// representation for exact grouping.
-pub(crate) fn extract_scalar_key(
-    batch: &RecordBatch,
-    key_indices: &[usize],
-    row_idx: usize,
-) -> Vec<ScalarKey> {
-    use arrow::array::Array;
-    key_indices
-        .iter()
-        .map(|&col_idx| {
-            let col = batch.column(col_idx);
-            if col.is_null(row_idx) {
-                return ScalarKey::Null;
-            }
-            match col.data_type() {
-                arrow_schema::DataType::Boolean => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::BooleanArray>()
-                        .unwrap();
-                    ScalarKey::Bool(arr.value(row_idx))
-                }
-                arrow_schema::DataType::Int64 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::Int64Array>()
-                        .unwrap();
-                    ScalarKey::Int64(arr.value(row_idx))
-                }
-                arrow_schema::DataType::Utf8 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::StringArray>()
-                        .unwrap();
-                    ScalarKey::Utf8(arr.value(row_idx).to_string())
-                }
-                arrow_schema::DataType::LargeBinary => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::LargeBinaryArray>()
-                        .unwrap();
-                    ScalarKey::Binary(arr.value(row_idx).to_vec())
-                }
-                arrow_schema::DataType::Float64 => {
-                    // Hash f64 as bits for grouping
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::Float64Array>()
-                        .unwrap();
-                    ScalarKey::Int64(arr.value(row_idx).to_bits() as i64)
-                }
-                arrow_schema::DataType::LargeUtf8 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<arrow_array::LargeStringArray>()
-                        .unwrap();
-                    ScalarKey::Utf8(arr.value(row_idx).to_string())
-                }
-                _ => {
-                    // Fallback (including Struct): use arrow display formatter
-                    let formatter = arrow::util::display::ArrayFormatter::try_new(
-                        col.as_ref(),
-                        &arrow::util::display::FormatOptions::default(),
-                    );
-                    match formatter {
-                        Ok(f) => ScalarKey::Utf8(f.value(row_idx).to_string()),
-                        // #233 listed this as a silent wrong answer: the key is
-                        // distinct per row within a batch (so DISTINCT and
-                        // GROUP BY stop deduplicating) and collides across
-                        // batches at the same index. Both are true *if* the
-                        // formatter can fail. Measured against arrow 58: it
-                        // cannot — `make_default_display_index` covers every
-                        // `DataType` the crate defines, so there is no array
-                        // this can be reached with. Kept as defense in depth
-                        // and pinned by `array_formatter_covers_every_key_type`
-                        // below, which fails if an arrow upgrade ever
-                        // reintroduces an unformattable type. Do not treat
-                        // this as a live defect without first making that test
-                        // fail.
-                        Err(_) => ScalarKey::Utf8(format!("opaque@{row_idx}")),
-                    }
-                }
-            }
-        })
-        .collect()
-}
-
 // `calculate_score` moved to `uni-query-functions::similar_to` (a pure
 // leaf module). Re-export for back-compat with code that imports it via
 // `df_graph::common::calculate_score`.
@@ -2871,87 +2671,39 @@ mod tests {
     use arrow_array::{LargeBinaryArray, UInt64Array};
     use arrow_schema::Schema;
 
-    /// Every type reaching `extract_scalar_key`'s catch-all is formattable.
-    ///
-    /// #233 listed the `opaque@{row_idx}` fallback as a silent wrong answer.
-    /// It is unreachable in arrow 58: `ArrayFormatter::try_new` succeeds for
-    /// every `DataType` the crate defines, so the fallback cannot produce a
-    /// grouping key. This pins that, rather than the fallback's behaviour —
-    /// if an arrow upgrade introduces an unformattable type, the fallback
-    /// becomes live and this test says so.
+    /// The end of a name does not make a column an identity.
     #[test]
-    fn array_formatter_covers_every_key_type() {
-        use arrow::util::display::{ArrayFormatter, FormatOptions};
-        use arrow_array::types::Int32Type;
-        use arrow_array::{
-            Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListArray,
-            MapArray, StringArray, StructArray,
-        };
+    fn a_property_named_like_an_identity_belongs_to_no_variable() {
+        let id = |name: &str| Field::new(name, DataType::UInt64, true);
+        let property = |name: &str| Field::new(name, DataType::LargeBinary, true);
+        assert_eq!(identified_by(&id("n._vid")), Some("n"));
+        assert_eq!(identified_by(&id("r._eid")), Some("r"));
+        // An identity that was encoded is one still.
+        assert_eq!(identified_by(&property("n._vid")), Some("n"));
+        assert_eq!(identified_by(&property("n.a._vid")), None);
+        assert_eq!(identified_by(&property("n.a._eid")), None);
+        assert_eq!(identified_by(&id("n.a_vid")), None);
+        // A variable of a Locy rule can have a dot.
+        assert_eq!(identified_by(&id("a.b._vid")), Some("a.b"));
+    }
 
-        let opts = FormatOptions::default();
-
-        // The arms `extract_scalar_key` handles explicitly, plus the nested
-        // and encoded types that fall through to the formatter.
-        let mut cases: Vec<(&str, ArrayRef)> = vec![
-            ("Boolean", Arc::new(BooleanArray::from(vec![true]))),
-            ("Int64", Arc::new(Int64Array::from(vec![1i64]))),
-            ("Float64", Arc::new(Float64Array::from(vec![1.0f64]))),
-            ("Utf8", Arc::new(StringArray::from(vec!["a"]))),
-            (
-                "LargeBinary",
-                Arc::new(LargeBinaryArray::from(vec![&b"a"[..]])),
-            ),
-            ("UInt64", Arc::new(UInt64Array::from(vec![1u64]))),
-        ];
-
-        cases.push((
-            "Struct",
-            Arc::new(StructArray::from(vec![(
-                Arc::new(Field::new("f", DataType::Int64, true)),
-                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
-            )])),
-        ));
-        cases.push((
-            "List",
-            Arc::new(ListArray::from_iter_primitive::<
-                arrow_array::types::Int64Type,
-                _,
-                _,
-            >(vec![Some(vec![Some(1)])])),
-        ));
-        let dict: DictionaryArray<Int32Type> = vec!["a"].into_iter().collect();
-        cases.push(("Dictionary", Arc::new(dict)));
-
-        // A Map array, which the catch-all also routes to the formatter.
-        let map = {
-            let keys = StringArray::from(vec!["k"]);
-            let vals = Int64Array::from(vec![1i64]);
-            let entries = StructArray::from(vec![
-                (
-                    Arc::new(Field::new("keys", DataType::Utf8, false)),
-                    Arc::new(keys) as ArrayRef,
-                ),
-                (
-                    Arc::new(Field::new("values", DataType::Int64, true)),
-                    Arc::new(vals) as ArrayRef,
-                ),
-            ]);
-            let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
-            let offsets = arrow::buffer::OffsetBuffer::new(vec![0, 1].into());
-            MapArray::try_new(field, offsets, entries, None, false)
-                .expect("map array should be valid")
-        };
-        cases.push(("Map", Arc::new(map)));
-
-        for (name, arr) in cases {
-            assert!(
-                ArrayFormatter::try_new(arr.as_ref(), &opts).is_ok(),
-                "{name} ({}) is not formattable, so extract_scalar_key's \
-                 fallback is now reachable and produces a per-row grouping \
-                 key — see the comment at the fallback site",
-                arr.data_type()
-            );
-        }
+    /// A null node is no vertex, whatever its placeholder `_vid` child holds.
+    ///
+    /// The null of an absent entity is on the struct; the child is written as
+    /// 0, and read alone it named the vertex 0.
+    #[test]
+    fn a_null_node_struct_has_no_vid() {
+        let vid = Arc::new(Field::new("_vid", DataType::UInt64, false));
+        let nodes = arrow_array::StructArray::new(
+            vec![vid].into(),
+            vec![Arc::new(UInt64Array::from(vec![7, 0, 0])) as arrow_array::ArrayRef],
+            Some(vec![true, false, true].into()),
+        );
+        let vids = column_as_vid_array(&nodes).expect("a node struct has vids");
+        assert_eq!(
+            vids.iter().collect::<Vec<_>>(),
+            vec![Some(7), None, Some(0)]
+        );
     }
 
     /// An outer column the decoder cannot read fails the subquery's

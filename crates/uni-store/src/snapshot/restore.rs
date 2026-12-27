@@ -22,7 +22,9 @@
 //! declares. A catalog column storage lacks fails every read, while a storage
 //! column the catalog does not declare is harmless; dropping the tables
 //! created since also removes columns whose type a later declaration changed.
-//! Renames are catalog-only, so rewinding the catalog undoes them.
+//! A property renamed or dropped since is back under its old name, with its
+//! values, in both: that change rewrote the tables and the catalog
+//! ([`crate::storage::property_change`]), and both are rewound.
 //!
 //! A restore point recorded before the catalog was has no catalog, and such a
 //! snapshot is refused by [`crate::Writer::restore_snapshot`]. Only an
@@ -189,6 +191,8 @@ pub async fn rewind_storage(
 ) -> Result<()> {
     let snapshot_created_at = snapshot.created_at;
     let backend = storage.head_backend();
+    // A table the snapshot had must not look like one created since.
+    storage.learn_file_names(point.tables.keys());
     let mut failures = Vec::new();
     let current = backend.table_names().await?;
     for table in &current {
@@ -332,15 +336,15 @@ async fn install_catalog(
 
 /// Sync the catalog file on a local store, so a restore whose intent is
 /// cleared afterwards cannot reopen to the pre-restore catalog over rewound
-/// tables.
-async fn sync_catalog_file(storage: &StorageManager) -> Result<()> {
+/// tables. The change of a property clears its intent under the same rule.
+pub(crate) async fn sync_catalog_file(storage: &StorageManager) -> Result<()> {
     let Some(file) = storage.schema_manager().local_file().map(Path::to_path_buf) else {
         return Ok(());
     };
     tokio::task::spawn_blocking(move || crate::runtime::wal::sync_file_and_parent(&file))
         .await
-        .map_err(|e| anyhow!("sync catalog after restore: task failed: {e}"))?
-        .context("sync catalog after restore")
+        .map_err(|e| anyhow!("sync the catalog file: task failed: {e}"))?
+        .context("sync the catalog file")
 }
 
 /// Give every property table a column for each declared property it lacks.
@@ -465,9 +469,12 @@ async fn rebuild_indexes(storage: &StorageManager, labels: &[String]) -> Result<
     .with_backend(storage.head_backend_arc())
     .with_read_cut(std::sync::Arc::clone(storage.read_cut()));
     for label in labels {
-        manager
-            .rebuild_indexes_for_label(label)
-            .await
+        // A vector index the storage engine refuses does not undo the restore:
+        // it is recorded `Stale`, and searches compare the rows.
+        let failed = manager
+            .rebuild_indexes_for_label_kinds(label, crate::storage::index_manager::IndexKinds::ALL)
+            .await;
+        crate::storage::index_manager::first_fault(failed)
             .with_context(|| format!("rebuild indexes of '{label}' after restore"))?;
     }
     Ok(())
@@ -491,36 +498,14 @@ mod index_datasets {
     use std::collections::BTreeMap;
 
     use anyhow::{Context, Result};
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-    use object_store::path::Path as ObjectStorePath;
 
     use crate::snapshot::manager::RestorePoint;
+    use crate::storage::index_datasets::{delete, list};
     use crate::storage::manager::StorageManager;
-    use crate::store_utils::{DEFAULT_TIMEOUT, list_with_timeout};
-
-    /// Every index dataset, as a path relative to the store root.
-    async fn list(storage: &StorageManager) -> Result<Vec<String>> {
-        let store = storage.store();
-        let prefix = ObjectStorePath::from("indexes");
-        let metas = list_with_timeout(&store, Some(&prefix), DEFAULT_TIMEOUT).await?;
-        let mut out: Vec<String> = metas
-            .iter()
-            .filter_map(|m| {
-                let path = m.location.as_ref();
-                let (root, rest) = path.split_once("/_versions/")?;
-                // A branch of a dataset lives in its `tree/` directory and is
-                // not a dataset of its own.
-                (rest.ends_with(".manifest") && !root.contains("/tree/")).then(|| root.to_string())
-            })
-            .collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
 
     fn uri(storage: &StorageManager, rel: &str) -> String {
-        format!("{}/{rel}", storage.base_path().trim_end_matches('/'))
+        let base = storage.base_path().trim_end_matches('/');
+        format!("{base}/{}", crate::location::uri_path(base, rel))
     }
 
     /// Record and pin the current version of every index dataset.
@@ -531,7 +516,7 @@ mod index_datasets {
         let mut out = BTreeMap::new();
         for rel in list(storage).await? {
             let uri = uri(storage, &rel);
-            let dataset = crate::backend::lance_directory::open_dataset_uri(&uri)
+            let dataset = crate::backend::lance_directory::open_for_refs(&uri)
                 .await
                 .with_context(|| format!("open index dataset {uri}"))?;
             let version = dataset.version().version;
@@ -594,20 +579,7 @@ mod index_datasets {
                     // Created after the snapshot, so it indexes only rows the
                     // rewind removed. Whatever index it belongs to is rebuilt
                     // or recreated on the next write.
-                    let store = storage.store();
-                    let prefix = ObjectStorePath::from(format!("{rel}/"));
-                    let paths: Vec<ObjectStorePath> = store
-                        .list(Some(&prefix))
-                        .map_ok(|m| m.location)
-                        .try_collect()
-                        .await
-                        .with_context(|| format!("list index dataset {rel}"))?;
-                    for path in paths {
-                        store
-                            .delete(&path)
-                            .await
-                            .with_context(|| format!("delete {path}"))?;
-                    }
+                    delete(storage, &rel).await?;
                     // Gone: a dataset created under its name starts again.
                     storage.read_cut().forget(&rel);
                 }

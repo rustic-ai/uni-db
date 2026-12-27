@@ -13,6 +13,7 @@ autotests = false
 
 [dependencies]
 uni-common = { workspace = true }
+uni-crdt = { workspace = true }
 uni-query = { workspace = true }
 uni-store = { workspace = true }
 uni-cypher = { workspace = true }

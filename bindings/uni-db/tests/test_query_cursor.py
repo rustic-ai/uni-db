@@ -225,3 +225,57 @@ class TestAsyncQueryCursor:
         )
         result = await cursor.fetch_all()
         assert len(result) == 5
+
+
+# =============================================================================
+# Row type: a cursor yields the same `Row` a query result does
+# =============================================================================
+
+CYPHER = "MATCH (p:Person) RETURN p.name AS name ORDER BY name"
+
+
+class TestCursorRowType:
+    """Every cursor read returns `uni_db.Row`, like `QueryResult` and the
+    builders' `fetch_one`; `fetch_one`, `fetch_many` and iteration returned
+    plain dicts while `fetch_all` returned rows."""
+
+    def test_sync_cursor_reads_are_rows(self, social_db_populated):
+        import uni_db
+
+        session = social_db_populated.session()
+        cursor = session.query_with(CYPHER).cursor()
+        one = cursor.fetch_one()
+        many = cursor.fetch_many(2)
+        rest = list(cursor)
+        for row in [one, *many, *rest]:
+            assert isinstance(row, uni_db.Row), type(row)
+        assert one["name"] == "Alice"
+        assert [r["name"] for r in many] == ["Bob", "Charlie"]
+        assert [r["name"] for r in rest] == ["Diana", "Eve"]
+        assert one.to_dict() == {"name": "Alice"}
+
+    def test_cursor_row_matches_builder_fetch_one(self, social_db_populated):
+        session = social_db_populated.session()
+        from_builder = session.query_with(CYPHER).fetch_one()
+        from_cursor = session.query_with(CYPHER).cursor().fetch_one()
+        assert type(from_cursor) is type(from_builder)
+        assert from_cursor.to_dict() == from_builder.to_dict()
+
+    @pytest.mark.asyncio
+    async def test_async_cursor_reads_are_rows(self, async_social_db_populated):
+        import uni_db
+
+        session = async_social_db_populated.session()
+        cursor = await session.query_with(CYPHER).cursor()
+        one = await cursor.fetch_one()
+        many = await cursor.fetch_many(2)
+        rest = [row async for row in cursor]
+        for row in [one, *many, *rest]:
+            assert isinstance(row, uni_db.Row), type(row)
+        assert [r["name"] for r in [one, *many, *rest]] == [
+            "Alice",
+            "Bob",
+            "Charlie",
+            "Diana",
+            "Eve",
+        ]

@@ -13,7 +13,7 @@ name = "_uni_db"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 uni-db = { workspace = true, default-features = true, features = ["mimalloc", "pyo3-plugins"] }
 uni-locy = { workspace = true }

@@ -6,8 +6,8 @@ see [Trust & Capabilities](trust-and-capabilities.md); for per-runtime loading
 guides see [Loaders](loaders/index.md).
 
 The Python load methods are instance-scoped: a plugin loaded through `Uni` /
-`AsyncUni` is visible to every session on that instance until the instance is
-dropped.
+`AsyncUni` is visible to every session on that instance until it is removed
+with `remove_plugin` or the instance is dropped.
 
 ## Python API
 
@@ -116,6 +116,44 @@ alternative to loading from a source string. All of these return a dict with
 `effective_capabilities` key, unlike the two WASM methods). See
 [Rhai](loaders/rhai.md) and [PyO3](loaders/pyo3.md) for usage.
 
+### Listing and removing plugins
+
+Every instance-scoped load (WASM, Extism, Rhai, Python) creates a registry
+entry. Loading a plugin whose id is already installed is refused.
+
+| Method | On | Returns |
+| --- | --- | --- |
+| `plugins()` | `Uni` (sync); `await AsyncUni.plugins()` | `list[tuple[str, int, str]]` — `(plugin_id, generation, state)`, state lowercase (e.g. `"active"`) |
+| `remove_plugin(plugin_id)` | `Uni` (sync); `await AsyncUni.remove_plugin(plugin_id)` | `None`; unregisters everything the plugin registered |
+
+```python
+for plugin_id, generation, state in db.plugins():
+    print(plugin_id, generation, state)
+db.remove_plugin("ai.example.geo")
+```
+
+### Python exceptions
+
+A refused install, removal or reload raises `UniPluginError` (a subclass of
+`UniError`). It carries `.plugin` (the plugin id) and `.reason` (the snake_case
+refusal tag, e.g. `"already_installed"`, `"in_use"`). Subclasses narrow it:
+`UniPluginInitError` (init failed), `UniPluginInUseError` (another plugin
+depends on it), `UniPluginDependencyError` (a dependency is missing) and
+`UniPluginAbiError` (ABI range unsupported). A plugin that asks for more than its
+limits has the reason `"limit_above_host"`.
+
+A call that goes over a limit raises `UniPluginLimitError` (also a `UniError`) with
+`.plugin` and `.limit`, the `plugin_limits` key that sets it.
+
+```python
+from uni_db import UniPluginError
+
+try:
+    db.load_rhai_plugin(script)
+except UniPluginError as e:
+    print(e.plugin, e.reason)
+```
+
 ## Rust host API
 
 The Rust host owns the loaders explicitly: you construct a `WasmLoader` /
@@ -152,7 +190,20 @@ pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()>;
 
 `add_plugin` is where the host **signature trust policy is enforced today**: the
 plugin's manifest is checked against the configured `PluginTrustConfig` before
-any registration runs. The default policy (`SignaturePolicy::Disabled`) accepts
+any registration runs. It then checks the ABI range, `scope = instance`, that the
+id is not already installed and that every non-optional dependency is installed;
+stages `register()`; checks the manifest's `side_effects`, `determinism` and
+`provides` against the staged registrations; runs `init()`; and commits. Any
+refusal is `UniError::PluginRefused { plugin, reason, message }` and installs
+nothing. The full order, the shutdown contract, and the `remove_plugin` /
+`reload` rules are in [Authoring native plugins → Lifecycle](authoring-rust.md#lifecycle).
+
+```rust
+pub fn plugins(&self) -> Vec<(PluginId, PluginHandle, LifecycleState)>;
+pub fn plugin(&self, id: &PluginId) -> Option<PluginHandle>;
+pub fn remove_plugin(&self, handle: &PluginHandle) -> Result<()>;
+pub fn reload<P: uni_plugin::Plugin>(&self, handle: &PluginHandle, plugin: P) -> Result<PluginHandle>;
+``` The default policy (`SignaturePolicy::Disabled`) accepts
 everything; `RequireSigned` rejects an unsigned manifest or one signed by an
 untrusted key. Compile-time built-in plugins are implicitly trusted.
 
@@ -211,18 +262,22 @@ Rust; as plain grant strings they request the variant.
 
 | Name | Attenuation | Gates |
 | --- | --- | --- |
-| `Network` | `allow` URI glob patterns | HTTP / TCP egress. |
-| `Filesystem` | `read` / `write` path globs | Filesystem read / write. |
-| `HostQuery` | `read_only`, `scopes` | Cypher / Locy queries back into the host session. |
+| `Network` | `allow` [URL patterns](trust-and-capabilities.md#url-patterns) | HTTP egress. |
+| `Filesystem` | `read` / `write` [path patterns](trust-and-capabilities.md#other-patterns) | Filesystem read / write. |
+| `HostQuery` | `read_only`, `scopes` (label / edge-type prefixes) | Cypher / Locy queries back into the host session. |
 | `Kms` | `key_ids` | KMS sign / verify. |
 | `Secret` | `ids` | Acquiring named secret handles. |
-| `Lock` | `granularity` (`Nodes`/`Edges`/`Both`/`Global`) | Explicit node / edge lock primitives. **Reserved** — the capability is declared and intersected, but the host functions are not yet callable. |
+| `Lock` | `granularity` (`Nodes`/`Edges`/`Both`/`Global`; the narrower side holds) | Explicit node / edge lock primitives. **Reserved** — the capability is declared and intersected, but the host functions are not yet callable. |
 | `Config` | `keys` patterns | Scoped configuration K/V access. |
 
 Grant strings accept either the PascalCase variant name (`HostQuery`) or the
 serde kebab-case tag (`host-query`); both fold to the same capability. Bucket-B
 names build with a permissive default payload (e.g. `HostQuery` → `read_only`,
 `scopes: ["**"]`), which the host then attenuates against its own grant.
+
+In a manifest, an omitted or empty list is **nothing** and `["**"]` (or `["*"]`)
+is **everything**; an omitted `read_only` is `true`. An unknown field and a
+pattern that does not parse refuse the manifest.
 
 ### Extension surfaces
 
@@ -241,16 +296,16 @@ register.
 | `LocyAggregate` | Locy aggregate functions. |
 | `LocyPredicate` | Locy predicates (including neural). |
 | `LocyGenerator` | Locy value generators. |
-| `Operator` | Physical operators / optimizer rules. |
-| `Index` | Index kinds. |
-| `Storage` | Storage backends by URI scheme. |
+| `Operator` | Physical optimizer rules (`PluginRegistrar::optimizer_rule`); logical rules are refused. |
+| `Index` | Index kinds. Registration is refused (`SurfaceUnsupported`). |
+| `Storage` | Per-label storage providers (`PluginRegistrar::label_storage`). |
 | `Algorithm` | Graph algorithms. |
 | `GraphCompute` | GraphCompute coarse kernels (the handle-table runtime that guest-authored graph algorithms drive) — see [Graph Algorithms](graph-algorithms.md). |
 | `Crdt` | CRDT kinds. |
 | `Hook` | Session / query lifecycle hooks. |
 | `Trigger` | Fine-grained mutation triggers. |
-| `Type` | Logical (Arrow extension) types. |
-| `Collation` | Collations (sort orders). |
+| `Type` | Logical (Arrow extension) types. Registration is refused (`SurfaceUnsupported`). |
+| `Collation` | Collations (sort orders). Registration is refused (`SurfaceUnsupported`). |
 | `PluginStorage` | Per-plugin scoped K/V store. **Reserved** — declared and intersected, host functions not yet callable. |
 
 The Python load methods default to `ScalarFn`, `AggregateFn`, `Procedure` when
@@ -321,27 +376,28 @@ the Python plugin loaders, the decorator surface, and the CLI, which warns).
 
 ### Resource quotas
 
-Quota variants carry a numeric bound.
+Quotas carry a number, so `Capability::parse_grant` rejects a bare quota name. In
+Python the number goes into the `limits` of the load. In a manifest's
+`capabilities:` list it is `value`: `{"kind": "memory-bytes", "value": 1048576}`.
 
-Quotas are **manifest-only** — they carry a value and cannot be requested as a
-bare grant string; `Capability::parse_grant` rejects a quota name with guidance
-to declare it in the plugin manifest's `capabilities:` list instead.
+A quota is a ceiling. The host's holds for a plugin that does not mention it, a
+plugin may ask for less, and one that asks for more than the host allows is refused
+(`limit_above_host`). [Quotas](trust-and-capabilities.md#quotas) has the defaults
+and what each runtime can enforce.
 
-| Name | Bound | Limits |
-| --- | --- | --- |
-| `MemoryBytes` | `u64` | Max wasm linear memory per instance. |
-| `FuelPerCall` | `u64` | Max wasmtime fuel per call. |
-| `WallClockMillisPerCall` | `u64` | Max wall-clock milliseconds per call. |
-| `ConcurrentInstances` | `u32` | Max concurrent instances in the wasm pool. |
-| `TotalMemoryBytes` | `u64` | Max total memory across all instances. |
-| `MaxResultRows` | `u64` | Cap on rows yielded by a procedure. |
-| `GraphComputeWork` | `u64` | Max GraphCompute work budget (kernel operations) per algorithm call. |
-| `GraphComputeArenaBytes` | `u64` | Max GraphCompute handle-arena bytes per algorithm call. |
-| `BackgroundJob` | `max_concurrent: u32` | Background / scheduled jobs; a registration gate that carries a concurrency quota. |
-
-Today `FuelPerCall` and `MemoryBytes` are enforced (Rhai from the granted
-capability; the WASM Component Model and Extism loaders from their manifest
-fields). The remaining quota variants are recognized but not yet enforced.
+| Name | Bound | Limits | Key in `limits` |
+| --- | --- | --- | --- |
+| `WallClockMillisPerCall` | `u64` | Wall-clock milliseconds of one call. Also the GraphCompute deadline and the ceiling on host HTTP timeouts. | `call_timeout` (seconds) |
+| `FuelPerCall` | `u64` | Rhai operations of one script function call, or WebAssembly fuel of one call. | `fuel_per_call` |
+| `MemoryBytes` | `u64` | Memory of one WebAssembly instance, or of one Rhai value. | `max_memory_bytes` |
+| `MaxOutputBytes` | `u64` | Bytes one call may return. | `max_output_bytes` |
+| `MaxCallDepth` | `u32` | Rhai script functions active at once, at most 64. | `max_call_depth` |
+| `ConcurrentInstances` | `u32` | Calls of the plugin at once. | `max_concurrent_calls` |
+| `TotalMemoryBytes` | `u64` | Memory of all WebAssembly instances of the plugin together. | |
+| `MaxResultRows` | `u64` | Rows one procedure call may return. | |
+| `GraphComputeWork` | `u64` | GraphCompute work budget (kernel operations) per algorithm call. | |
+| `GraphComputeArenaBytes` | `u64` | GraphCompute handle-arena bytes per algorithm call. | |
+| `BackgroundJob` | `max_concurrent: u32` | Background / scheduled jobs; a registration gate that carries a concurrency quota. | |
 
 > **Contract for adding a capability.** `Capability::grant_name` is an exhaustive
 > match with no wildcard arm, and the `every_variant_classified_exactly_once`

@@ -40,3 +40,30 @@
 
 pub mod arrow_types;
 pub mod batch_builder;
+
+/// The volatility a script plugin's `determinism` stands for.
+///
+/// `pure` (or `immutable`) calls may be folded and shared, `session` (or
+/// `session-scoped`, `stable`) ones within one statement, `nondeterministic`
+/// (or `volatile`) ones never. Letter case does not matter. Any other name is
+/// `None`, for the loader to refuse: the planner acts on this.
+///
+/// # Examples
+///
+/// ```
+/// use datafusion::logical_expr::Volatility;
+/// use uni_plugin::adapter_common::volatility_from_determinism;
+///
+/// assert_eq!(volatility_from_determinism("pure"), Some(Volatility::Immutable));
+/// assert_eq!(volatility_from_determinism("prue"), None);
+/// ```
+#[must_use]
+pub fn volatility_from_determinism(name: &str) -> Option<datafusion::logical_expr::Volatility> {
+    use datafusion::logical_expr::Volatility;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "pure" | "immutable" => Some(Volatility::Immutable),
+        "session" | "session-scoped" | "sessionscoped" | "stable" => Some(Volatility::Stable),
+        "nondeterministic" | "volatile" => Some(Volatility::Volatile),
+        _ => None,
+    }
+}

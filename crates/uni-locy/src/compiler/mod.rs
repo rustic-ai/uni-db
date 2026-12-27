@@ -19,7 +19,8 @@ use crate::types::{CompiledAssume, CompiledCommand, CompiledProgram, Stratum};
 use errors::LocyCompileError;
 pub(crate) use scope::free_variables;
 pub use typecheck::{
-    DirectionOracle, MonotonicityOracle, default_direction_oracle, default_monotonicity_oracle,
+    AggregateOracle, DirectionOracle, MonotonicityOracle, default_aggregate_oracle,
+    default_direction_oracle, default_monotonicity_oracle,
 };
 
 /// Validate and stratify a parsed Locy program into a `CompiledProgram`.
@@ -49,6 +50,7 @@ pub fn compile_with_external_rules(
         false,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -69,6 +71,7 @@ pub fn compile_with_external_rules_and_config(
         config.neural_predicates_preview,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -88,6 +91,7 @@ pub fn compile_with_modules(
         false,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -105,6 +109,7 @@ pub fn compile_with_config(
         config.neural_predicates_preview,
         &default_monotonicity_oracle,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -139,6 +144,7 @@ pub fn compile_with_oracle_and_config(
         config.neural_predicates_preview,
         is_monotonic,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -155,6 +161,7 @@ pub fn compile_with_oracle(
         false,
         is_monotonic,
         &default_direction_oracle,
+        &default_aggregate_oracle,
     )
 }
 
@@ -163,9 +170,11 @@ pub fn compile_with_oracle(
 ///
 /// The entry hosts holding a `PluginRegistry` use: `is_monotonic` decides which
 /// aggregates a recursive stratum may FOLD, and `direction_of` decides which
-/// way a `REQUIRE` bound over such a fold may point. Both should resolve names
-/// through the same registry, or a registered aggregate could pass one check
-/// and fail the other.
+/// way a `REQUIRE` bound over such a fold may point. `is_aggregate` decides
+/// which Cypher function calls in a YIELD item or an ALONG binding are plugin
+/// aggregates (refused outside FOLD, as built-in aggregates are). All three
+/// should resolve names through the same registries the program runs with, or
+/// a registered aggregate could pass one check and fail another.
 pub fn compile_with_oracles_and_config(
     program: &LocyProgram,
     available_modules: &HashMap<String, Vec<String>>,
@@ -173,6 +182,7 @@ pub fn compile_with_oracles_and_config(
     config: &LocyConfig,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
     compile_with_context(
         program,
@@ -181,6 +191,7 @@ pub fn compile_with_oracles_and_config(
         config.neural_predicates_preview,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )
 }
 
@@ -192,9 +203,71 @@ fn compile_with_context(
     neural_predicates_preview: bool,
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
+) -> Result<CompiledProgram, LocyCompileError> {
+    compile_with_inherited_models(
+        program,
+        &HashMap::new(),
+        available_modules,
+        external_rules,
+        neural_predicates_preview,
+        is_monotonic,
+        direction_of,
+        is_aggregate,
+    )
+}
+
+/// The model catalog of `program` merged over the models it inherits.
+///
+/// An `ASSUME` body is compiled as its own program, but the `CREATE MODEL`
+/// declarations of the program around it are in scope there, as its rules
+/// are. The grammar admits no `CREATE MODEL` in a body; a body AST built in
+/// code that declares an inherited name is refused, as two declarations in
+/// one program are.
+///
+/// # Errors
+///
+/// `ModelNameCollision` for a name both declare, and every error of
+/// [`models::compile_models`].
+fn merged_model_catalog(
+    program: &LocyProgram,
+    inherited: &HashMap<String, crate::types::CompiledModel>,
+    neural_predicates_preview: bool,
+) -> Result<
+    (
+        HashMap<String, crate::types::CompiledModel>,
+        Vec<crate::types::CompilerWarning>,
+    ),
+    LocyCompileError,
+> {
+    let (mut catalog, warnings) = models::compile_models(program, neural_predicates_preview)?;
+    for (name, model) in inherited {
+        if catalog.contains_key(name) {
+            return Err(LocyCompileError::ModelNameCollision { name: name.clone() });
+        }
+        catalog.insert(name.clone(), model.clone());
+    }
+    Ok((catalog, warnings))
+}
+
+/// [`compile_with_context`] for a program that also sees `inherited` models
+/// (an `ASSUME` body sees the enclosing program's).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compile_with_context's arguments (modules, external rules, preview gate and the caller's monotonicity, direction and aggregate oracles) plus the inherited model catalog; grouping into a struct would just move the argument list."
+)]
+fn compile_with_inherited_models(
+    program: &LocyProgram,
+    inherited_models: &HashMap<String, crate::types::CompiledModel>,
+    available_modules: &HashMap<String, Vec<String>>,
+    external_rules: &[String],
+    neural_predicates_preview: bool,
+    is_monotonic: MonotonicityOracle<'_>,
+    direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<CompiledProgram, LocyCompileError> {
     let (model_catalog, mut model_warnings) =
-        models::compile_models(program, neural_predicates_preview)?;
+        merged_model_catalog(program, inherited_models, neural_predicates_preview)?;
     let module_ctx = modules::resolve_modules(program, available_modules)?;
     let rule_groups = group_rules_with_context(program, &module_ctx);
     let mut rule_names: Vec<String> = rule_groups.keys().cloned().collect();
@@ -214,6 +287,7 @@ fn compile_with_context(
             &mut extra_warnings,
             is_monotonic,
             direction_of,
+            is_aggregate,
         )?;
         model_warnings.extend(extra_warnings);
         return Ok(CompiledProgram {
@@ -240,6 +314,7 @@ fn compile_with_context(
         &module_ctx,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )?;
     // Carry model-compilation warnings (e.g. G1-lite UncalibratedLLMLogprobs)
     // into the final program. Append after typecheck so source order is
@@ -285,6 +360,7 @@ fn compile_with_context(
         &mut extra_command_warnings,
         is_monotonic,
         direction_of,
+        is_aggregate,
     )?;
     warnings.extend(extra_command_warnings);
 
@@ -424,6 +500,7 @@ fn extract_commands(
     // silently re-defaulting at the boundary.
     is_monotonic: MonotonicityOracle<'_>,
     direction_of: DirectionOracle<'_>,
+    is_aggregate: AggregateOracle<'_>,
 ) -> Result<Vec<CompiledCommand>, LocyCompileError> {
     let validate_rule = |raw_name: &str| -> Result<(), LocyCompileError> {
         let resolved = modules::resolve_rule_name(module_ctx, raw_name);
@@ -449,30 +526,42 @@ fn extract_commands(
                 }));
             }
             LocyStatement::ExplainRule(eq) => {
-                validate_rule(&eq.rule_name.to_string())?;
-                let resolved = modules::resolve_rule_name(module_ctx, &eq.rule_name.to_string());
+                // Destructured in full, so a field added to the AST is a
+                // compile error here until it is read (or refused).
+                let ExplainRule {
+                    rule_name,
+                    where_expr,
+                } = eq;
+                validate_rule(&rule_name.to_string())?;
+                let resolved = modules::resolve_rule_name(module_ctx, &rule_name.to_string());
                 if let Some(rule) = rule_catalog.get(&resolved) {
                     check_command_where(
                         &resolved,
                         rule,
-                        eq.where_expr.as_ref(),
+                        where_expr.as_ref(),
                         "EXPLAIN RULE WHERE",
                     )?;
                 }
                 commands.push(CompiledCommand::ExplainRule(ExplainRule {
                     rule_name: qualified_name(&resolved),
-                    ..eq.clone()
+                    where_expr: where_expr.clone(),
                 }));
             }
             LocyStatement::AbduceQuery(aq) => {
-                validate_rule(&aq.rule_name.to_string())?;
-                let resolved = modules::resolve_rule_name(module_ctx, &aq.rule_name.to_string());
+                let AbduceQuery {
+                    negated,
+                    rule_name,
+                    where_expr,
+                } = aq;
+                validate_rule(&rule_name.to_string())?;
+                let resolved = modules::resolve_rule_name(module_ctx, &rule_name.to_string());
                 if let Some(rule) = rule_catalog.get(&resolved) {
-                    check_command_where(&resolved, rule, aq.where_expr.as_ref(), "ABDUCE WHERE")?;
+                    check_command_where(&resolved, rule, where_expr.as_ref(), "ABDUCE WHERE")?;
                 }
                 commands.push(CompiledCommand::Abduce(AbduceQuery {
+                    negated: *negated,
                     rule_name: qualified_name(&resolved),
-                    ..aq.clone()
+                    where_expr: where_expr.clone(),
                 }));
             }
             LocyStatement::DeriveCommand(dc) => {
@@ -523,17 +612,27 @@ fn extract_commands(
                     .chain(body_rule_groups.keys())
                     .cloned()
                     .collect();
+                // The body sees the enclosing program's models, as it sees
+                // its rules: a body rule invoking `scorer(s)` is lifted to a
+                // model invocation (and falls under the declared-calibration
+                // check) only if the catalog it compiles against holds it.
+                let (body_models, body_model_warnings) = merged_model_catalog(
+                    &body_program_ast,
+                    model_catalog,
+                    neural_predicates_preview_flag,
+                )?;
                 let mut body_extra_warnings: Vec<crate::types::CompilerWarning> = Vec::new();
                 let body_commands = extract_commands(
                     &body_program_ast,
                     &all_rule_names,
                     &body_module_ctx,
-                    model_catalog,
+                    &body_models,
                     rule_catalog,
                     neural_predicates_preview_flag,
                     &mut body_extra_warnings,
                     is_monotonic,
                     direction_of,
+                    is_aggregate,
                 )?;
                 extra_warnings.extend(body_extra_warnings);
 
@@ -542,8 +641,9 @@ fn extract_commands(
                 // them) and the neural-predicates-preview flag — instead of a
                 // bare `compile()` that drops both.
                 let body_compiled = if !body_rule_groups.is_empty() {
-                    compile_with_context(
+                    compile_with_inherited_models(
                         &body_program_ast,
+                        model_catalog,
                         &HashMap::new(),
                         &outer_visible,
                         neural_predicates_preview_flag,
@@ -554,12 +654,16 @@ fn extract_commands(
                         // The direction oracle is inherited for the same reason.
                         is_monotonic,
                         direction_of,
+                        is_aggregate,
                     )?
                 } else {
+                    // The body's own model declarations still report their
+                    // warnings; with rules they come back in `body_compiled`.
+                    extra_warnings.extend(body_model_warnings);
                     CompiledProgram {
                         strata: Vec::new(),
                         rule_catalog: HashMap::new(),
-                        model_catalog: HashMap::new(),
+                        model_catalog: body_models,
                         warnings: Vec::new(),
                         commands: Vec::new(),
                     }
@@ -636,6 +740,13 @@ fn compile_calibrate(
             model_name: name,
             inputs: model.inputs.len(),
             features: model.features.len(),
+        });
+    }
+    if let method @ uni_cypher::locy_ast::CalibrationMethod::Dirichlet = cc.method {
+        return Err(LocyCompileError::CalibrateMethodUnsupported {
+            model_name: name,
+            method: method.to_string(),
+            reason: models::DIRICHLET_REASON.to_string(),
         });
     }
     let holdout = cc.holdout.unwrap_or(0.2);
@@ -1342,6 +1453,58 @@ mod tests {
                 .iter()
                 .any(|w| w.code == WarningCode::UncalibratedLLMLogprobs)
         );
+    }
+
+    /// The program's single ASSUME, compiled.
+    fn only_assume(compiled: &CompiledProgram) -> &CompiledAssume {
+        compiled
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                CompiledCommand::Assume(a) => Some(a),
+                _ => None,
+            })
+            .expect("an ASSUME command")
+    }
+
+    #[test]
+    fn assume_body_rule_lifts_a_model_the_program_declares() {
+        let prog = parse_locy(
+            "CREATE MODEL scorer AS INPUT (s) OUTPUT PROB risk USING xervo('classify/a') \
+             ASSUME { CREATE (:S) } THEN { \
+               CREATE RULE risky AS MATCH (s:S) YIELD KEY s, scorer(s) AS risk PROB \
+               QUERY risky RETURN s, risk }",
+        )
+        .unwrap();
+        let compiled = compile_with_config(&prog, &cfg_preview_on()).unwrap();
+        let body = &only_assume(&compiled).body_program;
+        assert!(body.model_catalog.contains_key("scorer"));
+        let rule = &body.rule_catalog["risky"];
+        let invoked: Vec<&str> = rule
+            .clauses
+            .iter()
+            .flat_map(|c| c.model_invocations.iter().map(|m| m.model_name.as_str()))
+            .collect();
+        assert_eq!(
+            invoked,
+            ["scorer"],
+            "scorer(s) was not lifted to a model invocation"
+        );
+    }
+
+    /// A body cannot declare a model of its own: `CREATE MODEL` is a
+    /// top-level statement, so the program's catalog is the body's whole
+    /// catalog (the collision check in `merged_model_catalog` guards ASTs
+    /// built in code).
+    #[test]
+    fn assume_body_cannot_declare_a_model() {
+        let parsed = parse_locy(
+            "CREATE MODEL scorer AS INPUT (s) OUTPUT PROB risk USING xervo('classify/a') \
+             ASSUME { CREATE (:S) } THEN { \
+               CREATE MODEL other AS INPUT (s) OUTPUT PROB risk USING xervo('classify/b') \
+               QUERY risky RETURN s }",
+        );
+        assert!(parsed.is_err(), "CREATE MODEL parsed inside an ASSUME body");
     }
 
     #[test]

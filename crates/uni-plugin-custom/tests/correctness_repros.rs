@@ -236,7 +236,7 @@ fn repro2_drop_removes_sibling_keeps_target() {
 }
 
 // --------------------------------------------------------------------
-// [3] aggregate.rs:349 — dropDeclared leaks the plugin-aggregate hint
+// [3] aggregate.rs:349 — dropDeclared left the aggregate routable
 // --------------------------------------------------------------------
 
 #[tokio::test]
@@ -250,7 +250,6 @@ async fn repro3_drop_leaks_aggregate_hint() {
         Arc::clone(&persistence),
         Arc::clone(&registry),
     );
-    // qname unique to avoid collision with the process-global hint set.
     let registered = drive_flag(declare.invoke(
         ProcedureContext::new(),
         &utf8_args(&[
@@ -264,9 +263,13 @@ async fn repro3_drop_leaks_aggregate_hint() {
     ))
     .await;
     assert!(registered, "aggregate registered");
+    // The planner classifies a call as an aggregate by resolving it in the
+    // statement's registries (`uni_query::is_plugin_aggregate`); there is no
+    // separate hint set to publish or leak.
+    let qname = uni_plugin::QName::new("repro3agg", "myagg");
     assert!(
-        uni_cypher::is_known_plugin_aggregate("repro3agg.myagg"),
-        "hint published on declare"
+        registry.aggregate(&qname).is_some(),
+        "the declared aggregate is in the registry"
     );
 
     // Drop it through the real dropDeclared procedure.
@@ -280,12 +283,11 @@ async fn repro3_drop_leaks_aggregate_hint() {
     assert!(removed, "dropDeclared reports removed=true");
     assert!(store.get("repro3agg.myagg").is_none(), "store dropped it");
 
-    // FIXED (aggregate.rs/uni-cypher): dropDeclared now calls
-    // unregister_plugin_aggregate, so the hint is cleared and the name no longer
-    // routes through aggregate translation.
+    // Dropped from the registry, the name no longer resolves to an aggregate,
+    // so it stops routing through aggregate translation.
     assert!(
-        !uni_cypher::is_known_plugin_aggregate("repro3agg.myagg"),
-        "aggregate hint must be cleared after dropDeclared"
+        registry.aggregate(&qname).is_none(),
+        "the dropped aggregate must leave the registry"
     );
 }
 

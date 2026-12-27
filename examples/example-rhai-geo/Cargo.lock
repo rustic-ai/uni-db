@@ -1328,7 +1328,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1659,18 +1659,17 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
- "digest 0.10.7",
+ "digest 0.11.3",
  "fiat-crypto",
  "rustc_version",
  "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -2569,7 +2568,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2632,26 +2631,23 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8",
- "signature",
+ "signature 3.0.0",
 ]
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "serde",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -2694,7 +2690,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2799,9 +2795,9 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -3194,11 +3190,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -4669,9 +4663,9 @@ checksum = "34b357333733e8260735ba5894eb928c02ecc69c78715f01a8019e7fa7f2db4c"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "liblzma"
@@ -5159,7 +5153,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6424,15 +6418,16 @@ dependencies = [
 
 [[package]]
 name = "quinn-proto"
-version = "0.11.14"
+version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "434b42fec591c96ef50e21e886936e66d3cc3f737104fdb9b737c40ffb94c098"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "lru-slab",
- "rand 0.9.4",
+ "rand 0.10.3",
+ "rand_pcg",
  "ring",
  "rustc-hash",
  "rustls",
@@ -6569,6 +6564,15 @@ checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
 dependencies = [
  "num-traits",
  "rand 0.9.4",
+]
+
+[[package]]
+name = "rand_pcg"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -7048,7 +7052,7 @@ dependencies = [
  "pkcs8",
  "rand_core 0.6.4",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
  "spki",
  "subtle",
  "zeroize",
@@ -7081,15 +7085,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7147,7 +7151,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7373,10 +7377,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_json"
-version = "1.0.154"
+name = "serde_ignored"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -7559,6 +7573,12 @@ dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
 ]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 
 [[package]]
 name = "simba"
@@ -7941,7 +7961,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8516,7 +8536,7 @@ dependencies = [
 
 [[package]]
 name = "uni-algo"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8529,6 +8549,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "stacker",
  "tokio",
  "uni-common",
  "uni-store",
@@ -8536,7 +8557,7 @@ dependencies = [
 
 [[package]]
 name = "uni-btic"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -8545,7 +8566,7 @@ dependencies = [
 
 [[package]]
 name = "uni-bulk"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8567,17 +8588,22 @@ dependencies = [
 
 [[package]]
 name = "uni-common"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "fail",
  "multibase",
  "object_store 0.13.2",
+ "rmp",
  "rmp-serde",
  "rustc-hash",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -8590,7 +8616,7 @@ dependencies = [
 
 [[package]]
 name = "uni-crdt"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "rmp-serde",
  "rustc-hash",
@@ -8598,13 +8624,14 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "uni-common",
  "uni-plugin",
  "uuid",
 ]
 
 [[package]]
 name = "uni-cypher"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "pest",
  "pest_derive",
@@ -8616,7 +8643,7 @@ dependencies = [
 
 [[package]]
 name = "uni-db"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8638,8 +8665,10 @@ dependencies = [
  "rand 0.10.3",
  "reqwest 0.13.5",
  "scopeguard",
+ "semver",
  "serde",
  "serde_bytes",
+ "serde_ignored",
  "serde_json",
  "smol_str",
  "tempfile",
@@ -8671,7 +8700,7 @@ dependencies = [
 
 [[package]]
 name = "uni-fork"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8681,13 +8710,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uni-common",
+ "uni-cypher",
  "uni-query",
  "uni-store",
 ]
 
 [[package]]
 name = "uni-locy"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8702,7 +8732,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -8731,11 +8761,12 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "uni-common",
+ "url",
 ]
 
 [[package]]
 name = "uni-plugin-apoc-core"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -8755,7 +8786,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-builtin"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8771,6 +8802,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
+ "stacker",
  "tracing",
  "uni-algo",
  "uni-common",
@@ -8782,8 +8814,9 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-custom"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
+ "anyhow",
  "arrow",
  "arrow-array",
  "arrow-schema",
@@ -8798,12 +8831,13 @@ dependencies = [
  "uni-common",
  "uni-cypher",
  "uni-plugin",
+ "uni-query-functions",
  "uni-sidecar",
 ]
 
 [[package]]
 name = "uni-plugin-host"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8829,6 +8863,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uni-common",
+ "uni-crdt",
  "uni-cypher",
  "uni-plugin",
  "uni-plugin-custom",
@@ -8839,7 +8874,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-rhai"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -8863,7 +8898,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8891,6 +8926,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
+ "stacker",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -8912,7 +8948,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query-functions"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8921,6 +8957,7 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "chrono-tz",
  "datafusion",
@@ -8940,14 +8977,16 @@ dependencies = [
  "tracing",
  "uni-btic",
  "uni-common",
+ "uni-crdt",
  "uni-cypher",
+ "uni-plugin",
  "uni-sparse-vector",
  "uni-store",
 ]
 
 [[package]]
 name = "uni-sidecar"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8956,7 +8995,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sparse-vector"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -8964,7 +9003,7 @@ dependencies = [
 
 [[package]]
 name = "uni-store"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8992,9 +9031,12 @@ dependencies = [
  "object_store 0.13.2",
  "object_store 0.14.2",
  "parking_lot",
+ "rmp-serde",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha3",
+ "sqlparser",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9452,7 +9494,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9950,9 +9992,9 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.15"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"
