@@ -111,6 +111,10 @@ async fn a_crash_between_branch_and_pin_ends_in_a_complete_drop() -> Result<()> 
 }
 
 /// The pass over existing forks is on record only when it is complete.
+///
+/// The pass works on several tables at once, so a crash after the first pin of
+/// one table does not stop a pin another is writing. Within a table it makes one
+/// after the other: with two forks off main, the second pin is always missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "failpoint crash injection; run with --features failpoints"]
 async fn an_interrupted_pass_runs_again_at_the_next_open() -> Result<()> {
@@ -119,6 +123,9 @@ async fn an_interrupted_pass_runs_again_at_the_next_open() -> Result<()> {
         ("fork::pin-pass-before-mark", true),
     ] {
         let dir = store(true).await?;
+        let db = open(dir.path().to_str().unwrap()).await?;
+        drop(db.session().fork("second").await?);
+        db.shutdown().await?;
         as_an_earlier_release(dir.path())?;
         let uri = dir.path().to_str().unwrap().to_string();
         fail::cfg(seam, "panic").unwrap();
