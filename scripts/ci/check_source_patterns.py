@@ -300,9 +300,9 @@ allowlist entry carrying its reason. The rules:
   gated-test          a `#[test]` / `#[tokio::test]` compiled only with
                       `feature = "failpoints"` (its own attribute, an
                       enclosing `mod`, the file's `#![cfg]`, or the gate on
-                      its `mod` line) has a path that pr.yml's failpoints job
+                      its `mod` line) has a path that ci.yml's failpoints job
                       selects, in a package the job builds. The filter is read
-                      from pr.yml, and the runbook's copy must equal it. An
+                      from ci.yml, and the runbook's copy must equal it. An
                       ignored test may be selected by nightly.yml's failpoints
                       command instead. A gated test outside the filter is
                       compiled by one job and run by none (48 were).
@@ -310,7 +310,7 @@ allowlist entry carrying its reason. The rules:
 For failpoint-registry, the Rust test
 `fault_model::registry::failpoint_registry_is_complete` checks the same thing
 from inside the test binary; this guard runs without a build,
-in pr.yml's static-guards job. Both skip `tests/`, `benches/`, `examples/`,
+in ci.yml's static-guards job. Both skip `tests/`, `benches/`, `examples/`,
 `fuzz/` and `target/` directories, the rest of a file after its first
 `#[cfg(test)] mod`, and a match that follows `//` on its line.
 
@@ -2407,7 +2407,7 @@ def check_silent_defaults(root: Path) -> list[str]:
 
 
 GATED_FEATURE = "failpoints"
-PR_WORKFLOW = Path(".github/workflows/pr.yml")
+FAILPOINTS_WORKFLOW = Path(".github/workflows/ci.yml")
 NIGHTLY_WORKFLOW = Path(".github/workflows/nightly.yml")
 RUNBOOK = Path("docs/local_ci_runbook.md")
 # `mod name;`, `mod name {` or `fn name`; a macro's `fn $name` counts too.
@@ -2551,10 +2551,10 @@ def failpoint_lanes(path: Path) -> list[tuple[set[str], str | None]]:
 
 def check_gated_tests(root: Path) -> list[str]:
     problems: list[str] = []
-    lanes = failpoint_lanes(root / PR_WORKFLOW)
+    lanes = failpoint_lanes(root / FAILPOINTS_WORKFLOW)
     if len(lanes) != 1:
         return [
-            f"gated-test: {PR_WORKFLOW} has {len(lanes)} `cargo nextest run` commands with "
+            f"gated-test: {FAILPOINTS_WORKFLOW} has {len(lanes)} `cargo nextest run` commands with "
             f"`--features {GATED_FEATURE}`; the rule reads the filter of exactly one"
         ]
     nightly = failpoint_lanes(root / NIGHTLY_WORKFLOW)
@@ -2567,7 +2567,7 @@ def check_gated_tests(root: Path) -> list[str]:
     copies = [flt for _, flt in failpoint_lanes(root / RUNBOOK)]
     if lanes[0][1] not in copies:
         problems.append(
-            f"gated-test: {RUNBOOK} does not run the failpoints filter of {PR_WORKFLOW}: "
+            f"gated-test: {RUNBOOK} does not run the failpoints filter of {FAILPOINTS_WORKFLOW}: "
             f"{lanes[0][1]}"
         )
     for crate in sorted(p for scan in SCAN_ROOTS for p in (root / scan).glob("*") if p.is_dir()):
@@ -2825,7 +2825,7 @@ def main() -> int:
         if gated_test_problems:
             print(
                 "\nfix: end the test's or its module's name in `_resilience`, or put it in a "
-                "`mod resilience`, so that pr.yml's failpoints job selects it; copy a changed "
+                "`mod resilience`, so that ci.yml's failpoints job selects it; copy a changed "
                 f"filter to {RUNBOOK}"
             )
         if raw_seconds_problems:

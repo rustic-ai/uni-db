@@ -24,7 +24,7 @@
 //! # Case budgets
 //!
 //! Every oracle has two tiers, mirroring `uni-locy-oracle`'s soak pattern: a
-//! non-ignored smoke tier (PR gate) and an `#[ignore]` soak tier (nightly
+//! non-ignored smoke tier (every PR) and an `#[ignore]` soak tier (nightly
 //! volume). Both read the case count from `METAMORPHIC_CASES`, with a small
 //! smoke default and a larger soak default; the nightly job sets the env var
 //! high and runs `--run-ignored ignored-only`.

@@ -4,7 +4,7 @@ This document lists every CI job from `.github/workflows/pr.yml` and `.github/wo
 with the **exact command** to run it locally, plus prerequisites, ordering, and the local-only
 gotchas that bite.
 
-> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-12-20.
+> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-12-26.
 > If a command here disagrees with `.github/workflows/{pr,ci}.yml`, the YAML wins — update this doc.
 > **Bump the date above whenever you add a job or change a command.** The stamp is how drift gets
 > noticed: it sat at 2026-07-26 through four later edits while three PR-blocking jobs went
@@ -133,7 +133,7 @@ The full job list follows.
 
 ---
 
-## 2. `pr.yml` — PR checks
+## 2. `pr.yml` — PR checks, all three required
 
 ### Lint
 ```bash
@@ -151,6 +151,86 @@ CARGO_TARGET_DIR=$PWD/target PYO3_PYTHON=python3 \
 CARGO_TARGET_DIR=$PWD/target PYO3_PYTHON=python3 \
   cargo check --locked --manifest-path examples/example-pyo3-geo/Cargo.toml
 ```
+
+### Rust Tests (workspace suite)
+```bash
+./scripts/build-wasm-fixtures.sh      # builds the geo/net example wasm plugin fixtures first
+cargo nextest run --workspace --no-fail-fast \
+  --exclude uni-tck --exclude uni-python --exclude uni-python-onnx \
+  --exclude uni-python-cuda --exclude uni-python-metal \
+  --exclude uni-python-onnx-cuda --exclude uni-python-onnx-metal
+```
+
+### Python Tests
+```bash
+# uni-db  (working dir: bindings/uni-db)
+( cd bindings/uni-db
+  uv sync --group dev
+  uv run maturin develop
+  uv run ruff format --check .
+  uv run ruff check .
+  # The stub must match the extension module (stubtest imports the built .so).
+  uv run python -m mypy.stubtest uni_db --mypy-config-file stubtest-mypy.ini \
+    --allowlist stubtest-allowlist.txt --ignore-unused-allowlist \
+    --ignore-positional-only --ignore-disjoint-bases
+  uv run pytest tests/ -v -n auto )
+
+# pyo3 loader Rust tests — these exist ONLY under `--features pyo3`, and every file in
+# the crate is `#![cfg(feature = "pyo3")]`, so the workspace run above lists zero tests
+# for it. They live in this job because it is the one with a `pyarrow` environment: the
+# vectorized scalar path hands guests an Arrow array and guest bodies compute on it.
+# pyo3 `auto-initialize` links the SYSTEM interpreter, whose sys.path excludes the venv —
+# so without PYTHONPATH the package is installed and still invisible, and the tests skip.
+( cd bindings/uni-db
+  SITE=$(uv run python -c "import site; print(site.getsitepackages()[0])")
+  # The editable install of uni-db is a `.pth` file, ignored there: name its directory.
+  PYTHONPATH="$SITE:$PWD" cargo nextest run --manifest-path ../../Cargo.toml \
+    -p uni-plugin-pyo3 --features pyo3 )
+
+# uni-pydantic  (working dir: bindings/uni-pydantic) — imports the uni-db .so via editable path dep
+( cd bindings/uni-pydantic
+  uv sync --group dev
+  uv run ruff format --check .
+  uv run ruff check .
+  uv run pytest tests/ -v -n auto )
+```
+
+---
+
+## 3. `ci.yml` — everything else, on push to main
+
+`ci.yml` does **not** re-run §2: the repository's ruleset requires those three
+checks on an up-to-date branch, so they ran against the tree that was merged. To
+reproduce everything you need §2 **and** §3. Nothing here runs on a pull request,
+so a failure shows up only after the merge, and it blocks the release: the
+`Test` check that `release.yml` asks for needs every one of these jobs.
+
+### Static Guards — run these before every push
+
+The whole set is pure Python and finishes in ~0.5s. Nothing in the Rust test
+suite or clippy can catch this class, so this is the cheapest high-value check
+in the runbook — there is no reason to skip it.
+
+```bash
+python3 scripts/ci/static_guards.py                  # exactly the ci.yml job
+python3 scripts/ci/static_guards.py --with-fuzz-lock # + fuzz/Cargo.lock is current
+```
+
+`scripts/ci/static_guards.py` is the job's only list of guards: `ci.yml` runs
+it, so this section cannot drift from it. It runs every guard even after a
+failure and prints each failing one's output and fix. The guards: wheel-variant
+plugin features; Python version consistency (pyproject == workspace, no
+hardcoded `__version__`); documented counts (plugin surfaces, graph algorithms,
+both TCK suites' feature files and scenario totals, the skill reference pages);
+the generated Python API reference is current; documented Python methods exist
+in `__init__.pyi`; Rust ↔ Python parity (config fields, error variants, and the
+query, Locy, bulk-writer and appender builders); the ignored-test registry
+(`scripts/ci/ignored_tests.py`: the nightly sweep's dedicated-lane filters still
+match their workflows, and every on-demand entry names a real `#[ignore]`d test).
+
+If `gen_python_api_reference.py --check` fails, regenerate rather than hand-editing:
+`python3 scripts/gen_python_api_reference.py`. The page is generated from
+`bindings/uni-db/uni_db/__init__.pyi` and must never be edited directly.
 
 ### Supply Chain (cargo-deny)
 ```bash
@@ -197,15 +277,6 @@ cargo-fuzz statically links libc, which AddressSanitizer rejects outright.
 The nightly job is the one that finds *new* bugs; this 30 s/target lane exists so
 a parser or codec regression fails the PR that introduces it. Replaying the seed
 corpus is the real regression check — 30 s of blind mutation mostly is not.
-
-### Rust Tests (workspace suite)
-```bash
-./scripts/build-wasm-fixtures.sh      # builds the geo/net example wasm plugin fixtures first
-cargo nextest run --workspace --no-fail-fast \
-  --exclude uni-tck --exclude uni-python --exclude uni-python-onnx \
-  --exclude uni-python-cuda --exclude uni-python-metal \
-  --exclude uni-python-onnx-cuda --exclude uni-python-onnx-metal
-```
 
 ### Concurrency Model Check (loom smoke)
 ```bash
@@ -265,7 +336,7 @@ Two things worth knowing:
 # Needs the PINNED nightly plus the miri component. This is the one pinned
 # toolchain in the repo: `miri` is a rustup component that is not built for
 # every nightly, so an unpinned lane goes red on a random day on the
-# PR-blocking side of the fence.
+# release-blocking side of the fence.
 rustup toolchain install nightly-2026-07-11 --component miri rust-src
 cargo +nightly-2026-07-11 miri setup
 
@@ -296,7 +367,7 @@ MIRIFLAGS="-Zmiri-disable-isolation" \
 Budget ~10 min warm for all three (2026-12-25: `uni-common` 6 min); `uni-sparse-vector`'s proptest target alone was
 3 min 17 s on a 22-core box on 2026-09-05 (single sample, so treat it as an order
 of magnitude, not a threshold). Two older numbers are still quoted elsewhere and
-both understate it: `pr.yml`'s 1 min 41 s predates the sparse proptests actually
+both understate it: `ci.yml`'s 1 min 41 s predates the sparse proptests actually
 running (under isolation they aborted at startup on a blocked `getcwd`, so that
 timing covered a target that verified nothing), and this document's own earlier
 2 min 08 s predates the case count moving into `miri_safe_config`. The proptest
@@ -321,7 +392,7 @@ crate from the lane.
 
 ### Perf Gate (instruction counts)
 ```bash
-# valgrind is what makes this metric deterministic, and is in no other PR job.
+# valgrind is what makes this metric deterministic, and is in no other job.
 # RUNS=5 is measured, not chosen: against a 25-sample cross-runner set the worst
 # drift of a median with NO code change is 0.997% at 3 runs and 0.599% at 5;
 # 7 runs only reaches 0.581% for another 4.6 minutes.
@@ -362,96 +433,6 @@ For compliance artifacts, use `scripts/run_tck_with_report.sh --both` and
 `scripts/run_locy_tck_with_report.sh --both`. These wrappers finish reporting
 both modes and then return a nonzero status if either nextest run failed.
 Report generation alone does not establish that the suite passed.
-
-### Python Tests
-```bash
-# uni-db  (working dir: bindings/uni-db)
-( cd bindings/uni-db
-  uv sync --group dev
-  uv run maturin develop
-  uv run ruff format --check .
-  uv run ruff check .
-  # The stub must match the extension module (stubtest imports the built .so).
-  uv run python -m mypy.stubtest uni_db --mypy-config-file stubtest-mypy.ini \
-    --allowlist stubtest-allowlist.txt --ignore-unused-allowlist \
-    --ignore-positional-only --ignore-disjoint-bases
-  uv run pytest tests/ -v -n auto )
-
-# pyo3 loader Rust tests — these exist ONLY under `--features pyo3`, and every file in
-# the crate is `#![cfg(feature = "pyo3")]`, so the workspace run above lists zero tests
-# for it. They live in this job because it is the one with a `pyarrow` environment: the
-# vectorized scalar path hands guests an Arrow array and guest bodies compute on it.
-# pyo3 `auto-initialize` links the SYSTEM interpreter, whose sys.path excludes the venv —
-# so without PYTHONPATH the package is installed and still invisible, and the tests skip.
-( cd bindings/uni-db
-  SITE=$(uv run python -c "import site; print(site.getsitepackages()[0])")
-  # The editable install of uni-db is a `.pth` file, ignored there: name its directory.
-  PYTHONPATH="$SITE:$PWD" cargo nextest run --manifest-path ../../Cargo.toml \
-    -p uni-plugin-pyo3 --features pyo3 )
-
-# uni-pydantic  (working dir: bindings/uni-pydantic) — imports the uni-db .so via editable path dep
-( cd bindings/uni-pydantic
-  uv sync --group dev
-  uv run ruff format --check .
-  uv run ruff check .
-  uv run pytest tests/ -v -n auto )
-
-# The abi3 wheel `python-tests` also builds and uploads (`uni-db-abi3-wheel`)
-# for the 3.14 lane below.
-( cd bindings/uni-db
-  rm -f dist/*.whl
-  uv run maturin build --out dist )
-```
-
-### Python Tests (uni-pydantic, 3.14)
-Needs `python-tests`; installs its abi3 wheel instead of compiling. `--frozen` and
-`--no-install-package uni-db` keep uv from building the editable uni-db path source;
-`--no-sync` keeps it from swapping that build back in. A separate environment keeps
-the 3.14 lane off the default `.venv` (under the ignored `target/`).
-```bash
-( cd bindings/uni-pydantic
-  export UV_PYTHON=3.14 UV_PROJECT_ENVIRONMENT=../../target/venv-py314
-  uv sync --frozen --group dev --no-install-package uni-db
-  uv pip install --python ../../target/venv-py314/bin/python ../uni-db/dist/*.whl
-  uv run --no-sync pytest tests/ -v -n auto
-  uv run --no-sync mypy --python-version 3.14 src )
-```
-
-### Static Guards (pr.yml) — run these before every push
-
-The whole set is pure Python and finishes in ~0.5s. Nothing in the Rust test
-suite or clippy can catch this class, so this is the cheapest high-value check
-in the runbook — there is no reason to skip it.
-
-```bash
-python3 scripts/ci/static_guards.py                  # exactly the pr.yml job
-python3 scripts/ci/static_guards.py --with-fuzz-lock # + fuzz/Cargo.lock is current
-```
-
-`scripts/ci/static_guards.py` is the job's only list of guards: `pr.yml` runs
-it, so this section cannot drift from it. It runs every guard even after a
-failure and prints each failing one's output and fix. The guards: wheel-variant
-plugin features; Python version consistency (pyproject == workspace, no
-hardcoded `__version__`); documented counts (plugin surfaces, graph algorithms,
-both TCK suites' feature files and scenario totals, the skill reference pages);
-the generated Python API reference is current; documented Python methods exist
-in `__init__.pyi`; Rust ↔ Python parity (config fields, error variants, and the
-query, Locy, bulk-writer and appender builders); the ignored-test registry
-(`scripts/ci/ignored_tests.py`: the nightly sweep's dedicated-lane filters still
-match their workflows, and every on-demand entry names a real `#[ignore]`d test).
-
-If `gen_python_api_reference.py --check` fails, regenerate rather than hand-editing:
-`python3 scripts/gen_python_api_reference.py`. The page is generated from
-`bindings/uni-db/uni_db/__init__.pyi` and must never be edited directly.
-
----
-
-## 3. `ci.yml` — main-push thorough suite (the extra lanes ONLY)
-
-`ci.yml` does **not** re-run §2. Its own header says the PR gates (format,
-clippy, workspace suite, openCypher TCK schemaless, ruff + pytest) are
-"deliberately NOT repeated here", and its `gate` job depends on none of them. To
-reproduce a full main-push run you need §2 **and** §3.
 
 ### TCK sidecar + Locy TCK (both lanes)
 ```bash
@@ -573,6 +554,20 @@ sys.exit(f'version mismatch: wheel {got!r} != workspace {want!r}') if got != wan
 for nb in semiconductor pharma cyber predictive_maintenance adverse_drug_reaction drug_drug_interaction; do
   uv run --no-sync --project bindings/uni-db python website/scripts/verify_${nb}_flagship_notebook.py
 done
+```
+
+### Python Tests (uni-pydantic, 3.14)
+Needs the wheel that the notebooks job builds, and installs it instead of compiling. `--frozen` and
+`--no-install-package uni-db` keep uv from building the editable uni-db path source;
+`--no-sync` keeps it from swapping that build back in. A separate environment keeps
+the 3.14 lane off the default `.venv` (under the ignored `target/`).
+```bash
+( cd bindings/uni-pydantic
+  export UV_PYTHON=3.14 UV_PROJECT_ENVIRONMENT=../../target/venv-py314
+  uv sync --frozen --group dev --no-install-package uni-db
+  uv pip install --python ../../target/venv-py314/bin/python ../uni-db/dist/*.whl
+  uv run --no-sync pytest tests/ -v -n auto
+  uv run --no-sync mypy --python-version 3.14 src )
 ```
 
 ### Python WASM/Extism Loader Tests

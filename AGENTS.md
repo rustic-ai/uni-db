@@ -26,7 +26,7 @@
 - `cargo clippy`: lint for common issues.
 - Use `cargo nextest` instead of `cargo test` for regular test runs. The one
   exception is the miri lane, which uses `cargo miri test` — see the `miri` job
-  in `.github/workflows/pr.yml` for why.
+  in `.github/workflows/ci.yml` for why.
 
 ## Coding Style & Naming Conventions
 - Follow standard Rust style and format with `rustfmt`.
@@ -52,7 +52,7 @@
   listed in `ON_DEMAND` in `scripts/ci/ignored_tests.py` (each with the reason it
   cannot run unattended). Slow, model-backed and assertion-free probes belong in the
   sweep, not in `ON_DEMAND`: running them is what catches a hang or a rotted API.
-- **A test behind `feature = "failpoints"` runs only if its path matches the filter of pr.yml's `failpoints` job**: end its or its module's name in `_resilience` (`check_source_patterns.py`, rule `gated-test`).
+- **A test behind `feature = "failpoints"` runs only if its path matches the filter of ci.yml's `failpoints` job**: end its or its module's name in `_resilience` (`check_source_patterns.py`, rule `gated-test`).
 - For TCK compliance runs, use `scripts/run_tck_with_report.sh`.
 - For filtered TCK subsets, use `scripts/run_tck_with_report.sh "~Match1"` (replace filter as needed).
 - TCK run artifacts are written under `target/cucumber/` (results/report) and synced into `compliance_reports/` by mode.

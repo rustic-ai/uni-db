@@ -1,16 +1,17 @@
 # Continuous Integration Workflow (push to main)
 #
-# The thorough remainder of CI, run ONCE on push to main. The cheap PR gates
-# (format, clippy, the workspace test suite, openCypher TCK schemaless, and the
-# Python ruff + pytest) run on the PR in pr.yml and are deliberately NOT
-# repeated here — branch protection ("require branches to be up to date before
-# merging") guarantees those gates ran against this exact tree.
+# Everything that does not gate a pull request, run ONCE on push to main. Lint,
+# the workspace test suite and the Python binding tests run on the PR in pr.yml
+# and are deliberately NOT repeated here: the repository's ruleset requires them,
+# and requires the branch to be up to date before merging, so they ran against
+# this exact tree.
 #
-# What runs here is everything the PR does NOT: the openCypher sidecar mode,
-# both Locy TCK lanes, the ONNX reranker suites, cloud integration, the rustdoc
-# gate, the flagship-notebook executions, the WASM/Extism Python loader lane,
-# the Rust-dependent release-path guards (the toolchain-free ones moved to
-# pr.yml), and the CUDA wheel-graph smoke.
+# What runs here: openCypher and Locy conformance in both schema modes, the
+# crash, fuzz, miri, loom and metamorphic lanes, the performance gate, supply
+# chain and static guards, the ONNX reranker suites, cloud integration, the
+# rustdoc gate, the flagship notebooks, uni-pydantic on Python 3.14, the
+# WASM/Extism Python loader lane, the release-path guards and the CUDA wheel-graph
+# smoke.
 #
 # The final `gate` job is named "Test" because release.yml's publish guard
 # asserts a passing check named "Test" on the tagged commit; keeping that name
@@ -42,12 +43,17 @@ permissions:
 # move a tier onto the self-hosted aks-isolated-linux pool, set the variable to
 # the self-hosted label (shown in parens) in Settings > Secrets and variables >
 # Actions > Variables; to roll back, clear the variable.
-#   CI_RUNNER_XLARGE64  default linux-xlarge-64  → set to linux-64core  — tck-full, reranker
-#   CI_RUNNER_XLARGE32  default linux-xlarge-32  → set to linux-32core  — notebooks, release-guards
-#   CI_RUNNER_XLARGE    default ubuntu-latest    → set to linux-xlarge  — docs, wheels-cuda-smoke
+#   CI_RUNNER_XLARGE64  default linux-xlarge-64  → set to linux-64core  — tck-full, reranker;
+#                       default ubuntu-xlarge    → (the same)           — fuzz-smoke, miri, failpoints
+#   CI_RUNNER_XLARGE32  default linux-xlarge-32  → set to linux-32core  — notebooks, release-guards,
+#                                                  python-wasm-tests, python-pydantic-py314,
+#                                                  loom-smoke, metamorphic-smoke
+#   CI_RUNNER_XLARGE    default ubuntu-latest    → set to linux-xlarge  — docs, wheels-cuda-smoke,
+#                                                  static-guards, supply-chain
 # The `cloud` job is deliberately NOT indirected: it is hardcoded to the GitHub-
 # hosted linux-xlarge-32 so its LocalStack S3 tests always run on GitHub infra,
-# even after the self-hosted cutover. The `gate` job likewise stays pinned to
+# even after the self-hosted cutover. `perf-gate` is hardcoded to ubuntu-xlarge,
+# the machines its baseline was measured on. The `gate` job likewise stays pinned to
 # ubuntu-latest: it is the authoritative release check and should run on GitHub's
 # infra regardless of the self-hosted pool's health.
 # Canary order: flip XLARGE first (cheap, no secrets/Docker), then XLARGE32, then XLARGE64.
@@ -61,11 +67,11 @@ defaults:
     shell: bash
 
 jobs:
-  # Conformance modes the PR does not run: openCypher sidecar + both Locy lanes.
+  # Conformance: openCypher and Locy, each schemaless and with a sidecar schema.
   # This job is the cache "saver" for main's shared "ci" cache (no save-if:false).
   tck-full:
     if: github.repository == 'rustic-ai/uni-db'
-    name: TCK (sidecar + Locy)
+    name: TCK (openCypher + Locy)
     runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'linux-xlarge-64' }}
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +92,9 @@ jobs:
         with:
           shared-key: "ci"
           cache-on-failure: true
+
+      - name: Run openCypher TCK (schemaless)
+        run: cargo nextest run -p uni-tck --test tck
 
       - name: Run openCypher TCK (sidecar schema)
         run: UNI_TCK_SCHEMA_MODE=sidecar cargo nextest run -p uni-tck --test tck
@@ -354,6 +363,15 @@ jobs:
           rm -f dist/*.whl
           uv run maturin build --out dist
 
+      # For `python-pydantic-py314`, which would otherwise compile it again.
+      - name: Upload abi3 wheel (uni-db)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uni-db-abi3-wheel
+          path: bindings/uni-db/dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Install built wheel (uni-db)
         working-directory: bindings/uni-db
         run: uv pip install --force-reinstall dist/*.whl
@@ -505,10 +523,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      # The five pure-Python guards that used to run here now run per-PR in
-      # pr.yml's `static-guards` job — they need no toolchain, and catching
-      # generated-artifact drift after the merge meant it was always reported
-      # by a red main. What remains below genuinely needs Rust.
+      # The pure-Python guards are the `static-guards` job; these need Rust.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -558,6 +573,692 @@ jobs:
             --manifest-path bindings/uni-db-cuda/Cargo.toml \
             > /dev/null
 
+  # Static guards over generated and derived artifacts: a generated page, a
+  # documented count or a version that drifted from its source, which neither the
+  # test suite nor clippy sees. Pure Python, no toolchain, seconds. The guards
+  # that need Rust are in `release-guards` below.
+  static-guards:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Static Guards (generated docs, versions)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Every guard runs in one step, from the one list in
+      # `scripts/ci/static_guards.py`, which the local runbook runs too: when
+      # the list lived here and was copied into the runbook, a binding change
+      # reached CI with a stale generated API reference (PR #318). The script
+      # runs every guard even after a failure and prints each one's fix. The
+      # guards (see the script for each one's rationale):
+      #   - wheel-variant plugin features
+      #   - Python version consistency
+      #   - documented counts
+      #   - generated Python API reference is current
+      #   - documented Python symbols exist
+      #   - Rust <-> Python parity (Rust compared to Python; every gap allowlisted
+      #     with a reason)
+      #   - ignored-test registry (the nightly sweep's exceptions are current)
+      - name: Static guards
+        run: python3 scripts/ci/static_guards.py
+
+  # Supply-chain policy. Until 2026-08-13 no such gate existed, and the first
+  # run found 24 advisories — 10 of them vulnerabilities or unsoundness. Three
+  # were fixed outright by an in-semver `cargo update`; the rest are pinned
+  # upstream and carry a documented, blocker-named exception in `deny.toml`.
+  #
+  # Cheap and dependency-graph-only: no build of the workspace, and it does
+  # not touch the shared cargo build cache.
+  supply-chain:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Supply Chain (cargo-deny)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # `cargo install` links with the flags of .cargo/config.toml: mold.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold
+
+      # Pinned: cargo-deny ships new advisory *checks*, so an unpinned install
+      # would let the same commit pass today and fail tomorrow with no change to
+      # this repo. Bump deliberately, alongside re-testing `deny.toml`'s ignores.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.19.8 --locked
+
+      # All four checks in one invocation so the summary line reports each:
+      # `advisories ok, bans ok, licenses ok, sources ok`.
+      - name: cargo deny check
+        run: cargo deny check
+
+  # Fuzz smoke — 30 s/target instead of the nightly 5 min.
+  #
+  # The nightly job is the one that finds *new* bugs; this one exists so a
+  # parser or codec regression fails the merge that introduces it rather than
+  # surfacing a day later, when it is no longer obvious which change caused it.
+  #
+  # Seed-corpus first, and that is the load-bearing part at 30 s: a fresh
+  # libFuzzer run spends most of half a minute rediscovering basic structure,
+  # whereas `fuzz/seeds/<target>` holds inputs that previously crashed — e.g.
+  # `btic_decode/utf8-boundary-bce-suffix`, the multi-byte UTF-8 case that
+  # panicked `strip_bce_suffix` (fixed 2026-06-10). Replaying those is a real
+  # regression check; 30 s of blind mutation mostly is not.
+  fuzz-smoke:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Fuzz Smoke (parsers & codecs)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
+    # Sized for a cold build cache, not a warm one. The cache key includes the
+    # Rust version and this lane uses a floating nightly, so the cache misses
+    # whenever the toolchain rolls. Warm, the step takes 21 to 24 minutes;
+    # cold, building the dependencies adds about 13 more, which the earlier
+    # 30-minute limit cancelled mid-compile with no target having failed.
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (nightly, for libfuzzer)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-fuzz
+        # Explicit `tool:` form, not the `@cargo-fuzz` shorthand — see the
+        # nightly job for why the shorthand can leave `cargo fuzz` uninstalled.
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Cache fuzz build
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Shares the nightly job's cache key: same fuzz workspace, same
+          # targets, so each run warms from (and warms) the same artifacts.
+          shared-key: "fuzz"
+          workspaces: fuzz
+          cache-on-failure: true
+
+      - name: Verify fuzz lockfile is current
+        working-directory: fuzz
+        # `cargo fuzz` has no `--locked` passthrough, so assert it separately.
+        # Without this the build silently re-resolves a drifted lock, which is
+        # how an upstream publish (aws-smithy-types 1.7.0) broke this job with
+        # no change on our side. Fail loudly and let a human bump the lock.
+        run: cargo +nightly metadata --locked --format-version 1 > /dev/null
+
+      - name: Run fuzz targets (30 s each, seed-corpus first)
+        working-directory: fuzz
+        # `--target x86_64-unknown-linux-gnu` is load-bearing — see the nightly
+        # job's comment: without it a musl-built cargo-fuzz statically links
+        # libc, which AddressSanitizer rejects outright.
+        run: |
+          for target in cypher_parse locy_parse wal_decode btic_decode crdt_decode_merge schema_catalog_load snapshot_manifest_decode fork_registry_decode; do
+            echo "::group::fuzz $target"
+            # Corpus-dir order is load-bearing. libFuzzer writes newly-discovered
+            # inputs into the FIRST directory listed and treats the rest as
+            # read-only. So `corpus/$target` must come first: naming
+            # `seeds/$target` first makes the curated, git-tracked seed corpus
+            # the output dir, and a single 30 s run buries its handful of
+            # regression inputs under a few hundred generated files.
+            mkdir -p "corpus/$target"
+            seeds=""
+            # Only some targets have a seed dir, and a missing path makes
+            # libFuzzer error rather than skip it.
+            [ -d "seeds/$target" ] && seeds="seeds/$target"
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu \
+              "$target" "corpus/$target" $seeds -- -max_total_time=30 -timeout=10
+            echo "::endgroup::"
+          done
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  # Miri (UB interpreter) — the three crates whose suites fit in seconds.
+  #
+  # This is NOT here to police our own `unsafe`: these crates contain none. The
+  # only `unsafe` token across all four is a string literal inside an error
+  # message (crates/uni-common/src/core/schema.rs:1419). What miri checks is UB
+  # reached THROUGH dependencies as our call patterns exercise them — the
+  # pointer and aliasing work inside object_store, tokio, rmp-serde, chrono —
+  # plus leaks. The leak check is the part that has already paid: it found a
+  # `std::mem::forget(TempDir)` that leaked a directory on disk once per test
+  # run, forever (crates/uni-common/tests/repro_rename_property_bypass.rs:19-27).
+  #
+  # `uni-crdt` is deliberately not here — 40 minutes for its lib tests alone,
+  # because it pulls in uni-plugin. It runs nightly, as the long fuzz tier does.
+  # `muvera` is excluded outright rather than budgeted: its tests were KILLED at
+  # 132 minutes. It has grown since that measurement, so the number only moves
+  # the wrong way.
+  #
+  # Measured 2026-08-22 on a 22-core box, warm, exactly as the steps below run:
+  # 1 min 41 s for all three. That is more than the 31 s recorded when the lane
+  # was first priced, and the gap is scope rather than drift — that measurement
+  # was `--lib` only for two of the three crates, while these steps also run
+  # `--tests`. Included deliberately: the integration target is where miri found
+  # the TempDir leak. If this passes ~5 min, drop `--tests` from uni-common
+  # before touching the timeout.
+  #
+  # `cargo miri test`, NOT nextest — the documented exception to CLAUDE.md's
+  # nextest rule. Nextest runs a process per test and each one pays a fresh
+  # interpreter + std startup; these suites are only affordable because all
+  # their tests share one interpreted process.
+  miri:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Miri (UB interpreter)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # PINNED, and the only pinned toolchain in the repo — deliberately.
+      # `fuzz-smoke` can ride `@nightly` because cargo-fuzz is a crates.io
+      # binary that always installs. `miri` is a rustup COMPONENT, and it is not
+      # built for every nightly, so an unpinned lane goes red on a random day
+      # for reasons unrelated to the change — and the release gate with it. Miri's -Z flag surface also churns faster than anything else we
+      # run.
+      #
+      # Bump deliberately, and keep it in sync with nightly.yml's miri job: the
+      # two share the "miri" cache key, so a mismatch makes each run rebuild the
+      # other's sysroot. Pick a date that has `miri` at
+      # https://rust-lang.github.io/rustup-components-history.
+      - name: Setup Rust (pinned nightly + miri)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-11
+          components: miri, rust-src
+
+      # miri interprets our crates, but build scripts and proc macros are still
+      # compiled and LINKED natively, so mold (required by .cargo/config.toml's
+      # linux rustflags) is not optional here.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key, for the reason "tsan" has one: a different toolchain
+          # and a different build mode mean nothing in "ci" is reusable, and
+          # writing miri's artifacts into "ci" would only evict entries the
+          # stable jobs need. Shared with nightly.yml's miri job — same crates,
+          # same pinned toolchain — so each run warms from and warms the same
+          # artifacts, exactly as fuzz-smoke does.
+          shared-key: "miri"
+          # rust-cache knows nothing about ~/.cache/miri, where `cargo miri
+          # setup` puts the interpreted sysroot; without this, every run
+          # rebuilds it. The key already includes the rustc version, so a
+          # toolchain bump invalidates it correctly.
+          cache-directories: "~/.cache/miri"
+          cache-on-failure: true
+
+      # Its own step on purpose: this is what breaks when a nightly ships a
+      # broken or missing component, and separating it means that failure reads
+      # as "toolchain", not "we found UB".
+      - name: Build the miri sysroot
+        run: cargo +nightly-2026-07-11 miri setup
+
+      # Isolation stays ON here. These two are pure codecs — no clock, no
+      # filesystem, no environment — so they do not need the weakening applied
+      # to uni-common below, and keeping it that way means a new syscall
+      # dependency in a codec crate surfaces as a miri error instead of passing
+      # silently.
+      #
+      # `--lib --tests` is explicit rather than left to the default. The budget
+      # was measured on these targets; leaving the scope implicit means the next
+      # `tests/*.rs` file silently joins a release-blocking lane.
+      # No `PROPTEST_CASES` here, deliberately. It used to be set and did
+      # nothing: miri's isolation hides the environment, so
+      # `std::env::var("PROPTEST_CASES")` is `Err(NotPresent)` and proptest
+      # falls back to its built-in 256. `uni-btic` and `uni-common` do not use
+      # proptest at all, so the only crate it could ever have applied to is
+      # `uni-sparse-vector` — which runs under isolation, where it cannot be
+      # read. The case count now lives in `miri_safe_config` in
+      # `crates/uni-sparse-vector/tests/proptest.rs`, which also explains why.
+      - name: Miri — codecs (isolation ON)
+        run: |
+          echo "::group::miri uni-btic"
+          cargo +nightly-2026-07-11 miri test -p uni-btic --lib --tests 2>&1 | tee -a miri.log
+          echo "::endgroup::"
+          echo "::group::miri uni-sparse-vector"
+          cargo +nightly-2026-07-11 miri test -p uni-sparse-vector --lib --tests 2>&1 | tee -a miri.log
+          echo "::endgroup::"
+
+      # -Zmiri-disable-isolation is scoped to THIS step, and it is load-bearing
+      # twice over: uni-common calls `Utc::now()` throughout the schema/fork/
+      # snapshot paths, and tests/repro_rename_property_bypass.rs:29-33 builds a
+      # real LocalFileSystem over a tempdir. Under isolation both abort the run
+      # rather than fail a test. The cost is that miri no longer proves these
+      # tests are hermetic — which is exactly why the flag is not on the step
+      # above.
+      #
+      # The trailing `::` in `--skip 'muvera::'` is load-bearing. libtest's
+      # --skip is a plain substring match over the full test path, and the bare
+      # `muvera` form also swallows
+      # `vector_index_opts::tests::muvera_defaults_and_inner` — a test in a
+      # different module that merely has the word in its name. Measured: bare
+      # removes 14, anchored removes exactly the 13 in the module. muvera's
+      # tests are inline (crates/uni-common/src/muvera.rs) so they list as
+      # `muvera::tests::*`; there is no separate target to exclude with -p or
+      # --test.
+      - name: Miri — uni-common minus muvera (isolation OFF)
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          echo "::group::miri uni-common (--skip muvera)"
+          cargo +nightly-2026-07-11 miri test -p uni-common --lib --tests \
+            -- --test-threads=1 --skip 'muvera::' 2>&1 | tee -a miri.log
+          echo "::endgroup::"
+
+      # The log IS the triage input — a miri report is a full interpreter
+      # backtrace through dependency frames, and the web UI truncates scrollback.
+      - name: Upload miri log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: miri-log
+          path: miri.log
+          if-no-files-found: ignore
+
+  # Failpoint crash suite — the fail-rs-driven crash/reopen tests.
+  #
+  # These existed long before this job and **none of them ran**. Every test
+  # behind `#[cfg(feature = "failpoints")]` is compiled out unless that feature
+  # is on, and no workflow turned it on: `rust-tests` in pr.yml runs
+  # `cargo nextest run --workspace` with no `--features`, and the only feature
+  # flags anywhere in CI are loom, shuttle, pyo3, provider-onnx and
+  # wasm-plugins. So ssi_resilience, flush_resilience, the dense/sparse/
+  # multivector resilience suites, fork_durability, the fork recovery suites and
+  # the nested-fork capture race — 116 tests — were dormant, while the
+  # test-harness plan cited them as existing crash coverage.
+  #
+  # They were not rotten, only unrun: 116/116 green the first time this job's
+  # command was executed (2026-08-23).
+  #
+  # `--run-ignored all` is load-bearing. The env-var fault-injection tests carry
+  # `#[ignore]` because fail-rs's registry and the injection counters in
+  # `lance_branch.rs` are process-global, so they cannot run concurrently with
+  # anything that also arms them. Without the flag this job silently skips the
+  # fault-injection half of what it exists to run.
+  #
+  # The suite now also carries 21 abort tests, which re-run the crash seams in a
+  # child process killed with SIGABRT instead of a panic followed by `drop(db)`.
+  # That distinction is not cosmetic: `Drop for Uni` broadcasts the shutdown
+  # signal and the auto-flush task answers it with a full `flush_to_l1`, so the
+  # panic-path tests were validating graceful-close atomicity and racing that
+  # un-awaited flush against their own reopen. Both forms are kept — the
+  # graceful path has its own regression history (#167). See
+  # `crates/uni/tests/common/crash_harness.rs`.
+  #
+  # `crash_harness` is in the filter for its two self-tests, which assert the
+  # harness rejects a child that exits cleanly or panics instead of aborting.
+  # Without them "the child died of SIGABRT" would not establish *where* it
+  # died, and several parent assertions would pass against a child that aborted
+  # before doing any work.
+  #
+  # Cost measured on a 22-core box: 19 s warm (152 tests, up from 116/6 s — the
+  # delta is 21 child-process spawns of a large test binary), 3 min 41 s cold,
+  # of which 3 min 33 s is compilation. Like the miri lane, this job's cost is a
+  # second feature configuration being built, not the tests, which is why it
+  # gets its own cache key rather than sharing "ci".
+  failpoints:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Failpoint Crash Suite
+    runs-on: ${{ vars.CI_RUNNER_XLARGE64 || 'ubuntu-xlarge' }}
+    # Two feature sets compile from scratch on a cache miss: about 24 minutes
+    # warm, 30 cold (a cold run finished its tests and was cancelled saving the
+    # cache).
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key: `--features failpoints` is a different feature
+          # resolution for uni-db and uni-store, so none of the "ci" artifacts
+          # are reusable and writing these back would only evict entries the
+          # stable jobs need. Same reasoning as "tsan" and "miri".
+          shared-key: "failpoints"
+          cache-on-failure: true
+
+      # One `-E` filter rather than whole crates: these two packages hold
+      # thousands of tests, and this job exists for the crash/reopen ones. A
+      # new suite that wants this lane should match the pattern or extend it
+      # deliberately.
+      #
+      # `fault_model::tests::pr_` is the fault-model state machine's fixed PR seeds
+      # (crates/uni/tests/common/fault_model/, RFC 2026-12-19 section 6.1). Its
+      # long randomized run, `fault_model::tests::soak_nightly`, is #[ignore]d
+      # and deliberately not matched here: `--run-ignored all` would run it on
+      # every push. The nightly `fault-model` job runs it.
+      # `api_paths::tests::pr_` is the API-path differential's PR set (RFC
+      # section 6.2): its read-only-after-crash paths need the crash harness,
+      # which only this lane's `failpoints` build has. Its nightly set is
+      # #[ignore]d and run by the nightly ignored-test sweep.
+      - name: Run the crash/reopen suite under failpoints
+        run: |
+          cargo nextest run -p uni-db -p uni-store \
+            --features failpoints --run-ignored all \
+            -E 'test(/resilience|recovery|durability|crash_harness|fault_model::tests::pr_|api_paths::tests::pr_/)'
+
+      # The macros must stay inert without the feature, because that is the
+      # configuration every other job builds. A `fail_point!` that changed
+      # behaviour in a default build would be a production bug shipped by a
+      # test-only change.
+      - name: Verify the seams are inert without the feature
+        run: cargo nextest run -p uni-store -E 'test(/resilience|recovery/)'
+
+  # Performance gate: instruction counts of the hot paths against the committed
+  # baseline (docs/perf/iai-baseline.json).
+  perf-gate:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Perf Gate (instruction counts)
+    # GitHub-hosted, NOT the CI_RUNNER_* indirection: the committed baseline was
+    # measured on this label (perf-qualify.yml), and unchanged code has read
+    # 25-56% off on another machine. Moving this job means measuring a new
+    # baseline on the new machines first.
+    runs-on: ubuntu-xlarge
+    # 75, against ~27 minutes nominal (see the build and measure steps). The
+    # previous 45 was sized for the mean and a slow runner walked through it: a
+    # run whose measurement had taken 29 minutes on the commit before took over
+    # 53 on a one-line docs change, hit the limit, and then took ten more
+    # minutes to die, because valgrind's children do not stop promptly. The
+    # per-step budgets below are what actually attribute an overrun; this one is
+    # only the outer bound.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # valgrind is what makes this metric deterministic, and is in no other
+      # job here. mold is required by .cargo/config.toml's linux rustflags.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler valgrind
+
+      # Must match crates/uni/Cargo.toml's iai-callgrind version exactly or the
+      # runner refuses to parse the harness output.
+      - name: Install iai-callgrind-runner
+        run: cargo install iai-callgrind-runner --version 0.16.1 --locked
+
+      # save-if: false — this job never populates the shared cache. Do not
+      # "fix" the slowness by saving under this key: it would evict entries the
+      # stable jobs depend on.
+      #
+      # Note what this restore does *not* buy. The "ci" saver (ci.yml's
+      # tck-full) builds the test profile; this job builds `[profile.bench]`,
+      # which inherits release and keeps symbols. They share no artifacts, so
+      # the dependency graph is compiled from cold here every run — no job
+      # anywhere on main produces that profile, so there is nothing to restore
+      # even in principle. Confirmed rather than assumed: run the build step's
+      # command against a target directory already holding both dev and release
+      # artifacts and it still starts at `proc-macro2`. Warming it means giving some main-branch job that
+      # already builds benches (nightly's) its own key to save under; doing it
+      # in tck-full would triple an 8-minute job and make it ci.yml's long pole.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+          save-if: false
+
+      # RUNS=5 is measured, not chosen. Against the 25-sample cross-runner set
+      # (run 32810181500) the worst drift of a median with NO code change is
+      # 0.997% at 3 runs and 0.599% at 5; 7 runs only reaches 0.581% for another
+      # 4.6 minutes. 5 is where the curve flattens.
+      # Split from the measurement so an overrun says which half overran. Both
+      # used to live in one step, where a timeout and a real regression were the
+      # same red X — the ambiguity the "Upload samples" step below already
+      # exists to resolve after the fact.
+      #
+      # `RUSTC_WRAPPER=""` matches the pilot script, so this build and the
+      # measurement runs share one cache key rather than compiling twice.
+      #
+      # The `[profile.bench]` guard stays in the script rather than being copied
+      # here: a missing profile wastes this build and then fails closed at the
+      # first measurement, which is the right outcome and not worth duplicating
+      # a check to shave.
+      - name: Build the bench binary
+        timeout-minutes: 40
+        run: RUSTC_WRAPPER="" cargo bench -p uni-db --bench hot_paths_iai --no-run
+
+      # ~12 minutes of actual measurement, now that the compile is out of it.
+      - name: Measure
+        timeout-minutes: 30
+        env:
+          RUNS: "5"
+        run: bash scripts/perf/iai_pilot.sh "$RUNS"
+
+      # The gate is the last thing standing between a broken measurement and a
+      # green check, so it verifies itself in the same job that trusts it. No
+      # lane runs tests under scripts/, so a test file alone would never execute
+      # — which is the shape the gate was found to have.
+      #
+      # The collector gets the same treatment, and needs it more: it decides what
+      # every number downstream means, and it has reported a confident zero
+      # twice — once dropping `baseline_noop` from the original pilot, once
+      # reading a degenerate `summary: 0` as the instruction count for the whole
+      # suite. A gate is only as honest as the numbers fed to it.
+      - name: Self-check the gate and the collector
+        run: |
+          python3 scripts/perf/test_iai_gate.py
+          python3 scripts/perf/test_iai_collect.py
+
+      # Thresholds are explicit arguments — iai_gate.py has no defaults — so the
+      # number a build fails on is visible here and traceable to the measurement
+      # that produced it. 2% is 3.3x the worst measured false positive (0.599%).
+      # The proposal's original 5% predated any cross-runner measurement.
+      #
+      # FAIL_IMPROVE_PCT is the other side: an implausible *drop* is a collection
+      # failure, and used to pass green — a run with all 5 gated targets 88–97%
+      # below baseline reported "worst +0.00%". 50 sits far above the measured
+      # same-runner drift (0.599%) and far below that observed collapse, so it
+      # cannot fire on noise; a genuine optimization past 50% on a gated hot path
+      # is rare enough that stopping for a human to confirm it is the point, not
+      # a cost. The check is armed unless --allow-foreign-machine is passed, and
+      # CI never passes it: gating it on machine identity instead would have left
+      # it permanently off, since `generated_from.runners` holds the qualify
+      # workflow's shard artifact names rather than any machine's.
+      - name: Compare against committed baseline
+        run: |
+          python3 scripts/perf/iai_gate.py \
+            --baseline docs/perf/iai-baseline.json \
+            --current target/iai-pilot \
+            --fail-pct "${FAIL_PCT}" \
+            --warn-pct "${WARN_PCT}" \
+            --fail-improve-pct "${FAIL_IMPROVE_PCT}" \
+            --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          FAIL_PCT: "2"
+          WARN_PCT: "1"
+          FAIL_IMPROVE_PCT: "50"
+
+      # A regression and a collection failure are different problems that look
+      # identical in a red X. Keep the samples so they can be told apart.
+      - name: Upload samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-samples
+          path: target/iai-pilot/run-*.json
+          if-no-files-found: warn
+
+  # Concurrency model check — fast loom smoke over the OCC commit core. Catches
+  # regressions to the write-write / read-write conflict-detection logic
+  # (crates/uni-store/src/runtime/occ.rs) on the merge that introduces them. The
+  # exhaustive 3-committer model + shuttle run nightly (nightly.yml model-check).
+  loom-smoke:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Concurrency Model Check (loom smoke)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE32 || 'linux-xlarge-32' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+          cache-on-failure: true
+          save-if: false
+
+      # Bounded preemptions keep the smoke fast; nightly raises it to 3. Must run
+      # ONLY --test occ_model (other suites drive real Writers whose loom atomics
+      # panic outside a model).
+      - name: loom (exhaustive, bounded preemptions)
+        env:
+          LOOM_MAX_PREEMPTIONS: 2
+        run: cargo nextest run -p uni-store --features loom --test occ_model
+
+      # The GraphCompute handle trace is env-switched and always compiled. Its
+      # in-process tests force it on directly, so they run in the main suite; this
+      # step additionally exercises the real `UNI_GC_TRACE` path end-to-end, which
+      # is otherwise never taken by any job.
+      - name: GraphCompute handle trace (UNI_GC_TRACE)
+        env:
+          UNI_GC_TRACE: "1"
+        run: cargo nextest run -p uni-plugin-builtin -p uni-plugin-rhai -E 'test(graph_compute)'
+
+  # Metamorphic query-correctness smoke — the TLP + NoREC oracles
+  # (crates/uni/tests/common/metamorphic/) at a small case budget, catching
+  # silent-wrong-answer regressions (pushdown drops, three-valued-logic bugs) on
+  # the merge that introduces them. The high-volume soak runs nightly
+  # (nightly.yml metamorphic). Only the non-ignored smoke tests run here.
+  metamorphic-smoke:
+    if: github.repository == 'rustic-ai/uni-db'
+    name: Metamorphic Query Oracles (smoke)
+    runs-on: ${{ vars.CI_RUNNER_XLARGE32 || 'linux-xlarge-32' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+          cache-on-failure: true
+          save-if: false
+
+      # Runs the non-ignored smoke tier; METAMORPHIC_CASES governs the per-test
+      # case count (default 64). The targeted teeth/non-vacuity tests run too.
+      - name: Metamorphic smoke (TLP + NoREC)
+        env:
+          METAMORPHIC_CASES: 64
+        run: |
+          cargo nextest run -p uni-db --test integration \
+            -E 'test(/metamorphic::/) and not test(soak)'
+
+  # uni-pydantic on Python 3.14 (PEP 649 lazy annotations), against the abi3
+  # wheel `notebooks` built — no Rust toolchain, no second compile. The wheel
+  # is cp312-abi3, so it loads on 3.14 unchanged. It is tagged plain
+  # `linux_x86_64` (no manylinux audit), so this job runs on the same runner
+  # label that built it.
+  #
+  # uni-pydantic depends on uni-db through an editable path source, so a plain
+  # `uv sync` would build the extension from source. `--no-install-package`
+  # skips it and `--frozen` keeps uv from re-resolving (which would read
+  # uni-db's dynamic metadata through maturin); the wheel is installed after,
+  # and every later `uv run` passes `--no-sync` so uv does not swap the editable
+  # build back in.
+  #
+  # mypy runs with `--python-version 3.14`: the project config targets 3.12,
+  # under which the `annotationlib` branch is unreachable and never checked.
+  python-pydantic-py314:
+    # Also when a notebook failed: it needs the wheel, not their result.
+    if: github.repository == 'rustic-ai/uni-db' && !cancelled()
+    name: Python Tests (uni-pydantic, 3.14)
+    needs: notebooks
+    runs-on: ${{ vars.CI_RUNNER_XLARGE32 || 'linux-xlarge-32' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.14'
+
+      - name: Download abi3 wheel (uni-db)
+        uses: actions/download-artifact@v4
+        with:
+          name: uni-db-abi3-wheel
+          path: dist
+
+      - name: Install Python dependencies (uni-pydantic)
+        working-directory: bindings/uni-pydantic
+        run: uv sync --frozen --group dev --no-install-package uni-db
+
+      - name: Install built wheel (uni-db)
+        working-directory: bindings/uni-pydantic
+        run: uv pip install ../../dist/*.whl
+
+      - name: Verify interpreter and wheel
+        working-directory: bindings/uni-pydantic
+        run: |
+          uv run --no-sync python - <<'PY'
+          import sys, uni_db
+          assert sys.version_info[:2] == (3, 14), sys.version
+          assert "site-packages" in uni_db.__file__, uni_db.__file__
+          print(sys.version, uni_db.__file__)
+          PY
+
+      - name: Run Python tests (uni-pydantic)
+        working-directory: bindings/uni-pydantic
+        run: uv run --no-sync pytest tests/ -v -n auto
+
+      - name: Type-check (uni-pydantic, mypy)
+        working-directory: bindings/uni-pydantic
+        run: uv run --no-sync mypy --python-version 3.14 src
+
   # Aggregator gate. release.yml's publish guard asserts a passing check-run
   # named exactly "Test" on the tagged commit (gh api … select(.name == "Test")).
   # Keep this literal name so release.yml is unchanged; it succeeds only if every
@@ -575,6 +1276,15 @@ jobs:
         python-wasm-tests,
         release-guards,
         wheels-cuda-smoke,
+        static-guards,
+        supply-chain,
+        fuzz-smoke,
+        miri,
+        failpoints,
+        perf-gate,
+        loom-smoke,
+        metamorphic-smoke,
+        python-pydantic-py314,
       ]
     runs-on: ubuntu-latest
     steps:

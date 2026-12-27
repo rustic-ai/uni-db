@@ -49,7 +49,7 @@
 //! by the nightly ignored-test sweep) draws 256.
 //!
 //! The read-only-after-crash path needs the crash harness, which exists only
-//! with the `failpoints` feature (pr.yml's failpoints lane runs the PR set
+//! with the `failpoints` feature (ci.yml's failpoints lane runs the `pr_` set
 //! with it). Without the feature that path is skipped and the skip is printed.
 
 // Rust guideline compliant
