@@ -38,19 +38,19 @@
     },
     "B": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "LIKE": {
       "creationDate": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Message": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

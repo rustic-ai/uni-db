@@ -602,6 +602,12 @@ impl Transaction {
         }
     }
 
+    /// Holds what was written through `view` to the constraints, at the end of
+    /// an operation of several writes.
+    pub(crate) async fn check_writes(&self, view: &TxView) -> Result<()> {
+        self.db.check_writes(Some(view)).await.map_err(writer_error)
+    }
+
     /// Run `fut` under this transaction's plugin context: its session's
     /// registry and the instance registry, and its principal, installed as the
     /// task-locals every resolver reads.
@@ -1935,9 +1941,9 @@ impl Transaction {
             // commit and only when triggers are registered. The L0
             // context uses the writer's post-commit `current` buffer so
             // the action sees the data this transaction just committed;
-            // `execute_inner_query(Write)` writes land directly in main
-            // L0 + WAL (durable, immediately visible) rather than through
-            // a nested transaction, so no re-entrant commit is produced.
+            // `execute_inner_query(Write)` commits what the action writes as one
+            // statement, without the hooks and triggers of a transaction, so an
+            // action never fires another.
             if !trigger_router.is_empty()
                 && let Some(writer_arc) = self.db.writer.as_ref()
             {

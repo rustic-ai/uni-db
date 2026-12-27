@@ -21,19 +21,19 @@
   "properties": {
     "IntNode": {
       "var": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Root": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "TextNode": {
       "var": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

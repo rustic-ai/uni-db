@@ -489,6 +489,15 @@
   load). Compacted edges can be found no other way.
 - **A write that gives a key up records it** (`KeySlot::Vacant`, through
   `key_slots` and `record_*_keys`), so a commit frees the key in the main buffer.
+- **A statement is checked once, when it ends**, on the rows it leaves
+  (`Writer::check_statement_writes`), never as each clause writes: a later clause
+  may complete a row or move a key. A new way to run a writing statement opens
+  `StatementScope::writing` on the buffer and calls the check before the scope
+  closes and before it hands out a row; a new constraint defers through
+  `L0Buffer::defer_*` and is checked there.
+  `constraint_keys::statement_end` runs every rule over every shape of write.
+- **A key can have several holders until the statement ends.** Read them all
+  (`KeyIndex::holders`); one holder alone is not the answer.
 - **Pending buffers have no plain iterator.** Ask `L0Chain` (`find`,
   `vertex_labels`) for what holds now; `PendingBuffers::oldest_first` is only for
   laying newer state over older.

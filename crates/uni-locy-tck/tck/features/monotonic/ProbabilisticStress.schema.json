@@ -27,50 +27,50 @@
   },
   "properties": {
     "ALARM": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "Assembly": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "CAUSE": {
-      "strength": { "type": "Float64", "nullable": true }
+      "strength": { "type": "Float64", "nullable": false }
     },
     "Comp": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "DEP": {
-      "avail": { "type": "Float64", "nullable": true }
+      "avail": { "type": "Float64", "nullable": false }
     },
     "HAS_ASM": {
-      "rel": { "type": "Float64", "nullable": true }
+      "rel": { "type": "Float64", "nullable": false }
     },
     "Host": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "INFECTS": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Part": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Plant": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "REQ": {
-      "avail": { "type": "Float64", "nullable": true }
+      "avail": { "type": "Float64", "nullable": false }
     },
     "REQUIRES": {},
     "ROUTE": {
-      "reliability": { "type": "Float64", "nullable": true }
+      "reliability": { "type": "Float64", "nullable": false }
     },
     "Route": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "SENSOR": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "SUPPLIED_BY": {
       "rel": { "type": "Float64", "nullable": true },
@@ -78,16 +78,16 @@
     },
     "Supplier": {
       "base_rel": { "type": "Float64", "nullable": true },
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "System": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "USES": {
-      "rel": { "type": "Float64", "nullable": true }
+      "rel": { "type": "Float64", "nullable": false }
     },
     "Zone": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     }
   },
   "schema_version": 1

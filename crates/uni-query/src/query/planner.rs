@@ -2742,6 +2742,22 @@ impl LogicalPlan {
         }
     }
 
+    /// Whether running this plan may write to the graph: it has a mutation
+    /// clause, loads a file, or calls a procedure or a program, any of which
+    /// may write.
+    #[must_use]
+    pub fn may_write(&self) -> bool {
+        fn hands_over(plan: &LogicalPlan) -> bool {
+            matches!(
+                plan,
+                LogicalPlan::ProcedureCall { .. }
+                    | LogicalPlan::CopyFrom { .. }
+                    | LogicalPlan::LocyProgram { .. }
+            ) || plan.children().into_iter().any(hands_over)
+        }
+        self.contains_writes() || hands_over(self)
+    }
+
     /// Whether this plan can change the labels of a node, at any depth.
     ///
     /// Like [`Self::contains_writes`], but for the clauses that set or remove

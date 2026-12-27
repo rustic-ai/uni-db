@@ -194,6 +194,16 @@ proposed in total, so a goal that needs edges into nodes late in id order may
 need a larger budget or a more selective `WHERE`. An edit that needs two new
 edges is never validated, since each candidate is a single edge.
 
+When the relationship type has required properties (`NOT NULL`, or held to exist
+by a constraint, and without a `DEFAULT`), the candidate lists them in
+`properties` with the value null: choose the values before you create the edge.
+The candidate is tried without them, so a condition on such a property is not met.
+
+A candidate that a constraint forbids, such as a property set to zero under
+`CHECK (r.weight > 0)`, is listed with `validated` false. Only candidates are
+treated this way: a write in `ASSUME` or by `DERIVE` that breaks a constraint is
+an error.
+
 ## Safe Usage
 
 - Keep candidate search bounded.

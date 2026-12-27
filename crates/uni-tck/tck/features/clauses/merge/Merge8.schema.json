@@ -18,13 +18,13 @@
   "properties": {
     "A": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "B": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },

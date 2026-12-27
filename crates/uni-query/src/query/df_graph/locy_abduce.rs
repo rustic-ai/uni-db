@@ -557,12 +557,18 @@ async fn concrete_additions(
             break;
         }
         let remaining = budget - candidates.len();
+        // Null marks a value the proposal leaves to whoever makes it.
+        let properties: HashMap<String, Value> = ctx
+            .properties_to_supply(&hop.edge_type)
+            .into_iter()
+            .map(|property| (property, Value::Null))
+            .collect();
         for (source_vid, target_vid) in enumerate_endpoints(hop, goal, ctx, remaining).await? {
             candidates.push(Modification::AddEdge {
                 source_var: hop.source_var.clone(),
                 target_var: hop.target_var.clone(),
                 edge_type: hop.edge_type.clone(),
-                properties: HashMap::new(),
+                properties: properties.clone(),
                 source_vid: Some(source_vid),
                 target_vid: Some(target_vid),
             });
@@ -697,9 +703,12 @@ async fn validate_modification(
             message: format!("ABDUCE fork L0 failed: {}", e),
         })?;
 
-    // Execute the mutation
-    ctx.execute_mutation(mutation_query, uni_common::Params::new())
-        .await?;
+    // An edit the schema forbids is no answer, whatever it would derive. The
+    // other candidates are still tried.
+    if !ctx.apply_proposal(mutation_query).await? {
+        restore_after_candidate(ctx).await?;
+        return Ok(false);
+    }
     stats.mutations_executed += 1;
 
     // Re-evaluate strata, reusing those the modification cannot affect.
@@ -751,17 +760,22 @@ async fn validate_modification(
     };
 
     // Restore L0 (discard hypothetical mutations)
-    ctx.restore_l0()
-        .await
-        .map_err(|e| LocyError::SavepointFailed {
-            message: format!("ABDUCE restore L0 failed: {}", e),
-        })?;
+    restore_after_candidate(ctx).await?;
 
     if negated {
         Ok(matching.is_empty())
     } else {
         Ok(!matching.is_empty())
     }
+}
+
+/// Discard the state a candidate was tried in.
+async fn restore_after_candidate(ctx: &dyn LocyExecutionContext) -> Result<(), LocyError> {
+    ctx.restore_l0()
+        .await
+        .map_err(|e| LocyError::SavepointFailed {
+            message: format!("ABDUCE restore L0 failed: {e}"),
+        })
 }
 
 /// Convert a Modification to a Cypher mutation query.

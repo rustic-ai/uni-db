@@ -37,94 +37,94 @@
   },
   "properties": {
     "Sensor": {
-      "name": { "type": "String", "nullable": true },
+      "name": { "type": "String", "nullable": false },
       "val": { "type": "Float64", "nullable": true }
     },
     "Zone": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Machine": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Component": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "City": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Pipeline": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Step": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Dept": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Person": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Team": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Player": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Doc": {
-      "name": { "type": "String", "nullable": true },
-      "emb": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "emb": { "type": "CypherValue", "nullable": false }
     },
     "Item": {
-      "name": { "type": "String", "nullable": true },
-      "emb": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "emb": { "type": "CypherValue", "nullable": false }
     },
     "Asset": {
-      "name": { "type": "String", "nullable": true },
-      "ref": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "ref": { "type": "CypherValue", "nullable": false }
     },
     "Signal": {
-      "name": { "type": "String", "nullable": true },
-      "vec": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "vec": { "type": "CypherValue", "nullable": false }
     },
     "Target": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Device": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Employee": {
-      "name": { "type": "String", "nullable": true },
-      "salary": { "type": "Float64", "nullable": true },
-      "bonus": { "type": "Float64", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "salary": { "type": "Float64", "nullable": false },
+      "bonus": { "type": "Float64", "nullable": false }
     },
     "ALERT": {
       "prob": { "type": "Float64", "nullable": true }
     },
     "FAULT": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "STAGE": {
-      "reliability": { "type": "Float64", "nullable": true }
+      "reliability": { "type": "Float64", "nullable": false }
     },
     "EDGE": {
       "weight": { "type": "Float64", "nullable": true },
       "w": { "type": "Float64", "nullable": true }
     },
     "EMPLOYS": {
-      "salary": { "type": "Float64", "nullable": true }
+      "salary": { "type": "Float64", "nullable": false }
     },
     "MEMBER": {
-      "score": { "type": "Float64", "nullable": true }
+      "score": { "type": "Float64", "nullable": false }
     },
     "LINK": {
       "rel": { "type": "Float64", "nullable": true },
       "weight": { "type": "Float64", "nullable": true }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

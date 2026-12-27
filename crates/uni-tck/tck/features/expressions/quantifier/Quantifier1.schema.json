@@ -34,25 +34,25 @@
   "properties": {
     "A": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "B": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "RA": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "RB": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

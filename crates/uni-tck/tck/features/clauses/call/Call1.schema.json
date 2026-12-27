@@ -15,19 +15,19 @@
   "properties": {
     "A": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "B": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "C": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

@@ -81,25 +81,25 @@
     },
     "D": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "X": {
       "val": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Y": {
       "val": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Z": {
       "val": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

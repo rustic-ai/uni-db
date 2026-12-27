@@ -593,6 +593,36 @@ ASSUME { CREATE (:Marker {name: 'm'}) } THEN {
     assert _pairs(result.rows()) == [("A", "B"), ("B", "C")]
 
 
+def test_abduce_names_the_required_properties_of_an_added_edge():
+    """`.property()` declares NOT NULL: the proposal leaves the value open as None."""
+    db = uni_db.Uni.in_memory()
+    (
+        db.schema()
+        .label("D")
+        .property("n", "string")
+        .done()
+        .label("P")
+        .property("n", "string")
+        .done()
+        .edge_type("B", ["D"], ["P"])
+        .property("c", "float64")
+        .property_nullable("note", "string")
+        .done()
+        .apply()
+    )
+    session = db.session()
+    with session.tx() as tx:
+        tx.execute("CREATE (:D {n: 'd1'}), (:P {n: 'p1'})")
+        tx.commit()
+    result = session.locy(
+        "CREATE RULE pair AS MATCH (d:D)-[b:B]->(p:P) YIELD KEY d, KEY p\n"
+        "ABDUCE pair WHERE d.n = 'd1'"
+    )
+    [found] = result.command_results[0].modifications
+    assert found["validated"] is True
+    assert found["modification"]["properties"] == {"c": None}
+
+
 def test_abduce_return_raises_parse_error(social_db_populated):
     """ABDUCE returns candidate modifications, not rows: a RETURN clause is
     refused at parse time with a message that says what to use instead."""

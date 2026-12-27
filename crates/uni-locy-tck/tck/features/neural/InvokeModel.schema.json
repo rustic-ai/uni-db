@@ -12,13 +12,13 @@
   "properties": {
     "Item": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supplier": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

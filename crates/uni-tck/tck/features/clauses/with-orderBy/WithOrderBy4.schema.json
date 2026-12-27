@@ -26,29 +26,29 @@
   "properties": {
     "A": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "num2": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Person": {
       "age": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "T1": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "T2": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

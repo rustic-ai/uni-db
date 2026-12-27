@@ -23,27 +23,27 @@
   "properties": {
     "Part": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "SUPPLIED_BY": {
       "base_reliability": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     },
     "Supplier": {
       "country": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "revenue": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

@@ -15,6 +15,7 @@ pub mod id_reservoir;
 /// Process-wide runtime for work whose runtime-bound state must outlive the
 /// caller's runtime (issue #290).
 pub mod io_runtime;
+pub mod key_index;
 pub mod l0;
 pub mod l0_manager;
 pub mod l0_visibility;

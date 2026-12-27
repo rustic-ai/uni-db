@@ -24,25 +24,25 @@
   "properties": {
     "A": {
       "prop": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "B": {
       "prop": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "C": {
       "prop": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "D": {
       "prop": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

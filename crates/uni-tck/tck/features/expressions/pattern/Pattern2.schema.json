@@ -54,7 +54,7 @@
     },
     "X": {
       "n": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

@@ -21,51 +21,51 @@
   "properties": {
     "A": {
       "bool": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "B": {
       "bool": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "C": {
       "bool": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "D": {
       "bool": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "E": {
       "bool": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

@@ -91,19 +91,19 @@
   "properties": {
     "ACTED_IN": {
       "roles": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "Department": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Movie": {
       "released": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "tagline": {
@@ -111,7 +111,7 @@
         "type": "String"
       },
       "title": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
@@ -121,41 +121,41 @@
         "type": "Int64"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "REVIEWED": {
       "rating": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "summary": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "School": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Student": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Subject": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Teacher": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

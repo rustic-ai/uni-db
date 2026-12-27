@@ -37,7 +37,7 @@
         "type": "Int64"
       },
       "property2": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

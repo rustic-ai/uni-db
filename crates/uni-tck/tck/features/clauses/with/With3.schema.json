@@ -20,13 +20,13 @@
   "properties": {
     "T1": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "T2": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

@@ -328,7 +328,7 @@ flowchart TB
 | Property | Guarantee |
 |----------|-----------|
 | **Atomicity** | Flush is all-or-nothing (manifest written last) |
-| **Consistency** | Schema validated on write, constraints enforced |
+| **Consistency** | Schema validated on write, constraints enforced at the end of each statement |
 | **Isolation** | Snapshot isolation for readers; Serializable Snapshot Isolation (OCC) for read-write transactions by default |
 | **Durability** | WAL ensures writes survive crashes |
 

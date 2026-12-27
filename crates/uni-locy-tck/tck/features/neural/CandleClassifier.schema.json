@@ -9,7 +9,7 @@
   "properties": {
     "Customer": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "score": {

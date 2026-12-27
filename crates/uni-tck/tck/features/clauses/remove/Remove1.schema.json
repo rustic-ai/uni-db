@@ -18,7 +18,7 @@
   "properties": {
     "DoesNotExist": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },

@@ -38,13 +38,13 @@
     },
     "Movie": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Person": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     }

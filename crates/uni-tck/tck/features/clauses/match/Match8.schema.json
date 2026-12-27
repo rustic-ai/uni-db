@@ -28,7 +28,7 @@
   "properties": {
     "ATE": {
       "times": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

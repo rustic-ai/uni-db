@@ -20,17 +20,17 @@
   },
   "properties": {
     "Sensor": {
-      "name": { "nullable": true, "type": "String" },
-      "val": { "nullable": true, "type": "Float64" }
+      "name": { "nullable": false, "type": "String" },
+      "val": { "nullable": false, "type": "Float64" }
     },
     "Node": {
-      "name": { "nullable": true, "type": "String" }
+      "name": { "nullable": false, "type": "String" }
     },
     "Device": {
-      "name": { "nullable": true, "type": "String" }
+      "name": { "nullable": false, "type": "String" }
     },
     "LINK": {
-      "weight": { "nullable": true, "type": "Float64" }
+      "weight": { "nullable": false, "type": "Float64" }
     }
   },
   "schema_version": 1

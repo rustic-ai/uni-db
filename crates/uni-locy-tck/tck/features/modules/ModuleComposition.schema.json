@@ -8,7 +8,7 @@
   },
   "properties": {
     "Company": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     }
   },
   "schema_version": 1

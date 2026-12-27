@@ -434,6 +434,10 @@ Limit to 2-3 labels per vertex to avoid excessive storage duplication.
 - A `NOT NULL` property added to a label or edge type that already has rows applies to **new writes**: existing rows keep reading NULL (they have no value), while every later write is held to it -- a new row without it is refused, and so is an update that leaves an old row without it (supply the value in the same `SET`). It persists across reopen and introspection reports it as not nullable. This applies to the builder, `ALTER ... ADD PROPERTY`, `load_schema`, and `CREATE LABEL` / `CREATE EDGE TYPE` over schemaless data
 - A catalog saved by a release before this rule recorded such a declaration as plain nullable and kept nothing else: those properties are not enforced and cannot be identified. Its first open warns once, listing every nullable property as a candidate; re-apply the schema (builder `apply()` or `load_schema`) to restore enforcement on new writes
 
+### When Constraints Are Checked
+
+At the end of each statement, on the graph it leaves (`NOT NULL`, `EXISTS`, `CHECK`, `UNIQUE`, `NODE KEY`, `ext_id`, declared relationship ends). `CREATE (a)-[r:T]->(b) SET r += $props` and `MATCH (n:L) SET n.k = n.k + 1` on a unique `k` both work. Not at commit: a later statement cannot repair an earlier one, and a refused statement leaves its transaction rollback-only.
+
 ### Naming Conventions
 
 | Element | Convention | Example |

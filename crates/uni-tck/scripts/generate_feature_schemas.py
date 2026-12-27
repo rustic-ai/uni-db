@@ -12,6 +12,11 @@ Schema extraction is intentionally conservative:
 - collect tokens after ':' outside and inside relationship brackets
 - tokens discovered inside [...] are treated as edge types
 - tokens discovered outside [...] are treated as labels
+
+Every property is written as required (`"nullable": false`), the default of a
+declared property. Set `true` by hand for one that a statement of the feature
+leaves out of its data; the sidecar run names it. With every property nullable
+the suite never met a required one.
 """
 
 from __future__ import annotations
@@ -751,7 +756,7 @@ def build_schema(
             properties_obj[lbl] = {
                 pname: {
                     "type": ptype,
-                    "nullable": True,
+                    "nullable": False,
                 }
                 for pname, ptype in sorted(label_props[lbl].items())
             }
@@ -760,7 +765,7 @@ def build_schema(
             properties_obj[et] = {
                 pname: {
                     "type": ptype,
-                    "nullable": True,
+                    "nullable": False,
                 }
                 for pname, ptype in sorted(edge_props[et].items())
             }

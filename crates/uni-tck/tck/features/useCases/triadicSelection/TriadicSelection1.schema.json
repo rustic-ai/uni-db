@@ -31,19 +31,19 @@
   "properties": {
     "A": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "X": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Y": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

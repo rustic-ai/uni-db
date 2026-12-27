@@ -13,6 +13,7 @@ mod differential;
 mod equality;
 mod relabel;
 mod removal;
+mod statement_end;
 mod write_paths;
 
 use anyhow::Result;

@@ -152,6 +152,24 @@ pub trait LocyExecutionContext: DerivedFactSource {
         params: uni_common::Params,
     ) -> Result<usize, LocyError>;
 
+    /// Apply a proposed edit in the state [`Self::fork_l0`] made.
+    ///
+    /// A relationship it creates may lack a value for a required property,
+    /// which is still to be chosen. Returns `false` when the edit
+    /// breaks a constraint, so that no write could make it; the caller then
+    /// discards the state, which may hold part of the edit.
+    ///
+    /// # Errors
+    ///
+    /// When the edit cannot be run.
+    async fn apply_proposal(&self, ast: Query) -> Result<bool, LocyError>;
+
+    /// The properties a new relationship of `edge_type` must be given a value
+    /// for, in name order.
+    ///
+    /// One that has a `DEFAULT` is not among them.
+    fn properties_to_supply(&self, edge_type: &str) -> Vec<String>;
+
     /// Fork the current Locy L0 buffer for hypothetical reasoning.
     ///
     /// Saves the current L0 state and replaces it with a clone.

@@ -10,14 +10,14 @@
   },
   "properties": {
     "Doc": {
-      "name": { "type": "String", "nullable": true },
-      "embedding": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "embedding": { "type": "CypherValue", "nullable": false }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "LINK": {
-      "rel": { "type": "Float64", "nullable": true }
+      "rel": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

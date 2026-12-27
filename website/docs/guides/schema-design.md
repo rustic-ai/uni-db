@@ -749,6 +749,17 @@ path: Cypher `CREATE`, `MERGE` (with `ON CREATE SET` / `ON MATCH SET`), `SET`,
 Because `property()` declares `NOT NULL`, declare an optional edge property with
 `property_nullable()`, or give it a `DEFAULT`.
 
+**Constraints are checked when a statement ends.** What counts is the graph the
+whole statement leaves, not what each clause leaves for the next. So a statement
+may create a relationship and fill in its required properties in a later `SET`,
+move unique values between entities (`MATCH (n:Item) SET n.position = n.position + 1`),
+or connect a node before it gets the label the relationship type asks for. This
+holds for `NOT NULL`, `EXISTS`, `CHECK`, `UNIQUE`, `NODE KEY`, the uniqueness of
+`ext_id` and the declared ends of relationship types. A statement that ends with
+a violation is refused as a whole, and its transaction can only be rolled back.
+Each statement is checked by itself: a transaction cannot leave a violation for
+its next statement to repair.
+
 **Declaring a property that already has schemaless data keeps its values.**
 Properties you write without declaring are stored in an overflow blob (see
 [Schemaless Properties](#schemaless-properties-overflow)). Declaring such a

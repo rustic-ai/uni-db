@@ -83,13 +83,13 @@
     },
     "D": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "WORKED_WITH": {
       "year": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

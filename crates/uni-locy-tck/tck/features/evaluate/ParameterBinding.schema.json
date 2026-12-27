@@ -15,7 +15,7 @@
   "properties": {
     "Episode": {
       "agent_id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "action": {
@@ -29,25 +29,25 @@
     },
     "Score": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "val": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Event": {
       "agent_id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "kind": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "score": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     }

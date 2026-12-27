@@ -20,7 +20,7 @@
   "properties": {
     "Person": {
       "age": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

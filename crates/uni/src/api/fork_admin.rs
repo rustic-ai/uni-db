@@ -721,7 +721,10 @@ impl Uni {
         };
 
         let primary_tx = primary.tx().await?;
-        // An error drops `primary_tx`, which rolls back what it holds.
+        // One operation: two rows may trade a key, or an edge's end be written
+        // after it. An error drops `primary_tx`, which rolls back what it holds.
+        let promoting = primary_tx.view();
+        let scope = promoting.statement_scope(true);
         let report = fork_diff::run_promote(
             fork_name,
             &fork,
@@ -732,6 +735,8 @@ impl Uni {
             baseline.as_ref(),
         )
         .await?;
+        primary_tx.check_writes(&promoting).await?;
+        drop(scope);
         primary_tx.commit().await?;
         Ok(report)
     }

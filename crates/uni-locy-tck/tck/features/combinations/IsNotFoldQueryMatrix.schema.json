@@ -23,55 +23,55 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true },
+      "name": { "type": "String", "nullable": false },
       "risk": { "type": "Float64", "nullable": true },
       "bad": { "type": "Bool", "nullable": true },
       "tier": { "type": "Int64", "nullable": true }
     },
     "Drug": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Disease": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "SE": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Account": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Factor": {
-      "type": { "type": "String", "nullable": true }
+      "type": { "type": "String", "nullable": false }
     },
     "Source": {
-      "type": { "type": "String", "nullable": true }
+      "type": { "type": "String", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "REQ": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "PAY": {
-      "amount": { "type": "Float64", "nullable": true }
+      "amount": { "type": "Float64", "nullable": false }
     },
     "SIG": {
-      "s": { "type": "Float64", "nullable": true }
+      "s": { "type": "Float64", "nullable": false }
     },
     "ADR": {
-      "freq": { "type": "Float64", "nullable": true }
+      "freq": { "type": "Float64", "nullable": false }
     },
     "RISK": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "TRUST": {
-      "level": { "type": "Float64", "nullable": true }
+      "level": { "type": "Float64", "nullable": false }
     },
     "EDGE": {
-      "weight": { "type": "Float64", "nullable": true }
+      "weight": { "type": "Float64", "nullable": false }
     },
     "FLOW": {
-      "amount": { "type": "Float64", "nullable": true }
+      "amount": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1
