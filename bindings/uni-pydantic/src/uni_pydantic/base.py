@@ -14,7 +14,7 @@ from typing import (
     Any,
     ClassVar,
     ForwardRef,
-    TypeVar,
+    Self,
     cast,
     get_args,
     get_origin,
@@ -587,12 +587,6 @@ class SearchScores:
     distance: float | None = None
 
 
-# `from_properties` returns the class it is called on (`Person.from_properties`
-# gives a `Person`), which these typevars express on Python 3.10.
-_NodeSelfT = TypeVar("_NodeSelfT", bound="UniNode")
-_EdgeSelfT = TypeVar("_EdgeSelfT", bound="UniEdge")
-
-
 class UniNode(BaseModel, metaclass=UniModelMeta):
     """
     Base class for graph node models.
@@ -736,13 +730,13 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
 
     @classmethod
     def from_properties(
-        cls: type[_NodeSelfT],
+        cls,
         props: dict[str, Any],
         *,
         vid: int | None = None,
         uid: str | None = None,
         session: UniSession | AsyncUniSession | None = None,
-    ) -> _NodeSelfT:
+    ) -> Self:
         """Create an instance from a property dictionary.
 
         Accepts _id (string->int vid) and _label from uni-db node dicts.
@@ -891,14 +885,14 @@ class UniEdge(BaseModel, metaclass=UniModelMeta):
 
     @classmethod
     def from_properties(
-        cls: type[_EdgeSelfT],
+        cls,
         props: dict[str, Any],
         *,
         eid: int | None = None,
         src_vid: int | None = None,
         dst_vid: int | None = None,
         session: UniSession | AsyncUniSession | None = None,
-    ) -> _EdgeSelfT:
+    ) -> Self:
         """Create an instance from a property dictionary.
 
         Accepts _id, _type, _src, _dst from uni-db edge dicts.

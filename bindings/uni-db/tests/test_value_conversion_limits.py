@@ -79,7 +79,7 @@ def test_nan_is_kept(session):
         assert got != got
 
 
-UTC = dt.timezone.utc
+UTC = dt.UTC
 PLUS_ONE = dt.timezone(dt.timedelta(hours=1))
 
 

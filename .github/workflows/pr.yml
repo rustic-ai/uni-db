@@ -931,7 +931,7 @@ jobs:
 
   # uni-pydantic on Python 3.14 (PEP 649 lazy annotations), against the abi3
   # wheel `python-tests` built — no Rust toolchain, no second compile. The wheel
-  # is cp310-abi3, so it loads on 3.14 unchanged. It is tagged plain
+  # is cp312-abi3, so it loads on 3.14 unchanged. It is tagged plain
   # `linux_x86_64` (no manylinux audit), so this job runs on the same runner
   # label that built it rather than on `ubuntu-latest`.
   #
@@ -942,7 +942,7 @@ jobs:
   # and every later `uv run` passes `--no-sync` so uv does not swap the editable
   # build back in.
   #
-  # mypy runs with `--python-version 3.14`: the project config targets 3.10,
+  # mypy runs with `--python-version 3.14`: the project config targets 3.12,
   # under which the `annotationlib` branch is unreachable and never checked.
   python-pydantic-py314:
     if: github.repository == 'rustic-ai/uni-db'

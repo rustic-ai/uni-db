@@ -5,8 +5,8 @@
 //!
 //! The conversion of a value is [`uni_plugin_pyo3::temporal`]'s, which Python
 //! plugins use too. The types for what Python's own cannot hold are written in
-//! Python, in `uni_db/_temporal.py`: with the stable ABI of Python 3.10, a
-//! native class cannot extend `datetime` or `timedelta`.
+//! Python, in `uni_db/_temporal.py`, where they extend `datetime`, `time` and
+//! `timedelta`.
 
 // Rust guideline compliant
 

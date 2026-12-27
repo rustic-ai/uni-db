@@ -208,7 +208,7 @@ regex = "1.12"
 regex-syntax = "0.8"
 regex-automata = "0.4"
 metrics = "0.24"
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 rustyline = "18"
 colored = "3"

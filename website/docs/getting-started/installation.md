@@ -8,7 +8,7 @@ This guide covers all methods for installing Uni.
 |-----------|-------------|
 | **OS** | Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64). Prebuilt wheels: CPU wheels for all four; CUDA wheels for Linux x86_64 only; Metal wheels for Apple Silicon only |
 | **Rust** (library and CLI) | 1.97 or newer (the workspace `rust-version`) |
-| **Python** (bindings) | 3.10 or newer |
+| **Python** (bindings) | 3.12 or newer |
 | **Memory** | 4 GB RAM minimum, 16 GB recommended for large graphs |
 | **Disk** | SSD recommended for optimal performance |
 

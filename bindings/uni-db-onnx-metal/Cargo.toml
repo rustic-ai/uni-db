@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 path = "../uni-db/src/lib.rs"
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 # Slim variant + Apple acceleration. Opts out of uni-db's
 # default-everything to exclude candle. xervo 0.9.0's

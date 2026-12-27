@@ -73,7 +73,7 @@ except ImportError:  # pragma: no cover - uni_db is a hard dependency
     _DbNode = None
 
 
-def _cypher_node_target(
+def _cypher_node_target[NodeT: UniNode](
     value: Any,
     result_type: type[NodeT],
     node_models: dict[str, type[UniNode]],

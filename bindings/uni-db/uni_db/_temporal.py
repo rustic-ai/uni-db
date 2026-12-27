@@ -591,7 +591,7 @@ def _checked_nanosecond(value: int) -> int:
 
 def _cut(text: str) -> tuple[str, int]:
     """ISO 8601 text to the microsecond, and the nanoseconds past it."""
-    # Python reads a "Z" from version 3.11 on.
+    # Python reads a "Z", but not a "z".
     if text[-1:] in ("Z", "z"):
         text = f"{text[:-1]}+00:00"
     found = _FINER.search(text)

@@ -177,7 +177,7 @@ async def test_dates_and_durations_cross_into_plugins_exactly():
         return by + at
 
     await sess.finalize_plugin("ai.example.times", version="0.1.0")
-    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.timezone.utc, nanosecond=5)
+    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.UTC, nanosecond=5)
     for by in (datetime.timedelta(hours=23), uni_db.Duration(hours=24, nanoseconds=1)):
         rows = await sess.query("RETURN later($at, $by) AS v", {"at": at, "by": by})
         assert rows[0]["v"] == at + by

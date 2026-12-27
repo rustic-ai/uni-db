@@ -11,9 +11,7 @@ from dataclasses import field as dataclass_field
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     Literal,
-    TypeVar,
     cast,
     get_args,
     overload,
@@ -26,9 +24,6 @@ from ._identifiers import validate_identifier
 if TYPE_CHECKING:
     from .base import UniEdge, UniNode
 
-T = TypeVar("T")
-NodeT = TypeVar("NodeT", bound="UniNode")
-EdgeT = TypeVar("EdgeT", bound="UniEdge")
 
 # Valid index types
 IndexType = Literal[
@@ -245,7 +240,7 @@ class RelationshipConfig:
     cascade_delete: bool = False
 
 
-class RelationshipDescriptor(Generic[NodeT]):
+class RelationshipDescriptor[NodeT: "UniNode"]:
     """
     Descriptor for relationship fields that enables lazy loading.
 

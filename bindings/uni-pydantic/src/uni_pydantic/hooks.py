@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, TypeVar
 if TYPE_CHECKING:
     from .base import UniEdge, UniNode
 
-T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., Any])
 
 
@@ -47,7 +46,7 @@ def _mark_hook(attr: str) -> Callable[[F], F]:
     return decorator
 
 
-def before_create(func: F) -> F:
+def before_create[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called before the entity is created in the database.
 
@@ -66,7 +65,7 @@ def before_create(func: F) -> F:
     return _mark_hook(_BEFORE_CREATE)(func)
 
 
-def after_create(func: F) -> F:
+def after_create[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called after the entity is created in the database.
 
@@ -84,7 +83,7 @@ def after_create(func: F) -> F:
     return _mark_hook(_AFTER_CREATE)(func)
 
 
-def before_update(func: F) -> F:
+def before_update[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called before the entity is updated in the database.
 
@@ -105,7 +104,7 @@ def before_update(func: F) -> F:
     return _mark_hook(_BEFORE_UPDATE)(func)
 
 
-def after_update(func: F) -> F:
+def after_update[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called after the entity is updated in the database.
 
@@ -122,7 +121,7 @@ def after_update(func: F) -> F:
     return _mark_hook(_AFTER_UPDATE)(func)
 
 
-def before_delete(func: F) -> F:
+def before_delete[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called before the entity is deleted from the database.
 
@@ -141,7 +140,7 @@ def before_delete(func: F) -> F:
     return _mark_hook(_BEFORE_DELETE)(func)
 
 
-def after_delete(func: F) -> F:
+def after_delete[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called after the entity is deleted from the database.
 
@@ -159,7 +158,7 @@ def after_delete(func: F) -> F:
     return _mark_hook(_AFTER_DELETE)(func)
 
 
-def before_load(func: F) -> F:
+def before_load[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called before the entity is loaded from the database.
 
@@ -183,7 +182,7 @@ def before_load(func: F) -> F:
     return _mark_hook(_BEFORE_LOAD)(func)
 
 
-def after_load(func: F) -> F:
+def after_load[F: Callable[..., Any]](func: F) -> F:
     """
     Mark a method to be called after the entity is loaded from the database.
 

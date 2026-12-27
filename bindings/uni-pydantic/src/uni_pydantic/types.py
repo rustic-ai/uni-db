@@ -11,8 +11,6 @@ from typing import (
     Annotated,
     Any,
     ForwardRef,
-    Generic,
-    TypeVar,
     Union,
     get_args,
     get_origin,
@@ -59,7 +57,6 @@ except ImportError:
     _PySparseVector = None
 
 # Type variable for vector dimensions
-N = TypeVar("N", bound=int)
 
 
 class VectorMeta(type):
@@ -86,7 +83,7 @@ class VectorMeta(type):
         return new_cls
 
 
-class Vector(Generic[N], metaclass=VectorMeta):
+class Vector[N: int](metaclass=VectorMeta):
     """
     A vector type with fixed dimensions for embeddings.
 
@@ -211,7 +208,7 @@ class SparseVectorMeta(type):
         return new_cls
 
 
-class SparseVector(Generic[N], metaclass=SparseVectorMeta):
+class SparseVector[N: int](metaclass=SparseVectorMeta):
     """
     A learned-sparse (SPLADE / BGE-M3) vector over a fixed-size vocabulary.
 
@@ -447,7 +444,7 @@ def is_optional(type_hint: Any) -> tuple[bool, Any]:
         if len(non_none_args) == 1 and type(None) in args:
             return True, non_none_args[0]
 
-    # Python 3.10+ uses types.UnionType for X | Y syntax
+    # `X | Y` is a types.UnionType
     if isinstance(type_hint, types.UnionType):
         args = get_args(type_hint)
         non_none_args = [arg for arg in args if arg is not type(None)]

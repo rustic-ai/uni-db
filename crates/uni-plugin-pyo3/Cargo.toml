@@ -20,10 +20,9 @@ uni-common = { workspace = true, optional = true }
 uni-algo = { workspace = true, optional = true }
 # `ffi` enables `arrow_array::ffi` / `arrow_schema::ffi` — the C Data
 # Interface types we use to bridge to PyArrow via the Arrow PyCapsule
-# protocol. pyo3-arrow is NOT a dep: its 0.15.x line needs buffer-protocol
-# fns that pyo3 0.27 only exposes under `Py_3_11` / `not(Py_LIMITED_API)`,
-# which is incompatible with our workspace `abi3-py310` pin. The PyCapsule
-# bridge in `arrow_bridge.rs` is feature-flag-free and small (~200 lines).
+# protocol. pyo3-arrow is NOT a dep: the PyCapsule bridge in
+# `arrow_bridge.rs` is small (~200 lines) and leaves the pyo3 and arrow
+# versions to us.
 arrow = { workspace = true, features = ["ffi"] }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true, features = ["ffi"] }
@@ -49,7 +48,7 @@ semver = "1"
 # embedder is the host process. `auto-initialize` causes pyo3 to call
 # `Py_Initialize` on first `Python::attach`, which is required for
 # `cargo test -p uni-plugin-pyo3` to link.
-pyo3 = { version = "0.29", optional = true, features = ["abi3-py310", "auto-initialize"] }
+pyo3 = { version = "0.29", optional = true, features = ["abi3-py312", "auto-initialize"] }
 
 [features]
 default = []

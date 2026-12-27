@@ -16,7 +16,7 @@ import pytest
 import uni_db
 
 OLD = "1600-01-01T00:00:00Z"
-OLD_PY = dt.datetime(1600, 1, 1, tzinfo=dt.timezone.utc)
+OLD_PY = dt.datetime(1600, 1, 1, tzinfo=dt.UTC)
 
 
 @pytest.fixture

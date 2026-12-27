@@ -12,7 +12,7 @@ import uni_db
 
 from uni_pydantic import UniNode, UniSession
 
-UTC = dt.timezone.utc
+UTC = dt.UTC
 
 
 class Event(UniNode):

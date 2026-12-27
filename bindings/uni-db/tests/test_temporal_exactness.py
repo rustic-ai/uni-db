@@ -24,7 +24,7 @@ from uni_db import (
     ZoneOffset,
 )
 
-UTC = dt.timezone.utc
+UTC = dt.UTC
 
 
 @pytest.fixture(scope="module")

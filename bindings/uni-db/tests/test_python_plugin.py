@@ -291,7 +291,7 @@ def test_dates_and_durations_cross_into_plugins_exactly():
     db = uni_db.Uni.in_memory()
     sess = db.session()
     sess.load_python_plugin(PY_TEMPORAL_SRC, "ai.example.times")
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=utc, nanosecond=5)
     # A day in hours, and a nanosecond: neither argument loses anything.
     by = uni_db.Duration(hours=24, nanoseconds=1)
@@ -346,7 +346,7 @@ def test_a_plugin_reads_stored_dates(declared, flushed):
             .apply()
         )
     sess = db.session()
-    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.timezone.utc, nanosecond=5)
+    at = uni_db.DateTime(2024, 5, 6, 12, tzinfo=datetime.UTC, nanosecond=5)
     tx = sess.tx()
     tx.execute("CREATE (:E {at: $at, day: $day})", {"at": at, "day": at.date()})
     tx.commit()

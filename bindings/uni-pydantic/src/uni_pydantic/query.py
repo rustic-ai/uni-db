@@ -14,7 +14,6 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     Literal,
     TypeVar,
     cast,
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from .session import UniSession
 
 NodeT = TypeVar("NodeT", bound=UniNode)
-T = TypeVar("T")
 
 
 def _node_return_clause(var: str, *, distinct: bool = False) -> str:
@@ -347,7 +345,7 @@ class FilterExpr:
             return f"{prop} {self.op.value} ${param_name}", {param_name: self.value}
 
 
-class PropertyProxy(Generic[T]):
+class PropertyProxy[T]:
     """
     Proxy for model properties that enables filter expressions.
 
@@ -423,7 +421,7 @@ class PropertyProxy(Generic[T]):
         return self._expr(FilterOp.CONTAINS, substring)
 
 
-class ModelProxy(Generic[NodeT]):
+class ModelProxy[NodeT: UniNode]:
     """
     Proxy for model classes that provides property proxies.
 
@@ -615,7 +613,7 @@ def _same_node_model(node: type[Any], model: type[Any]) -> bool:
     return label is not None and label == node.__label__
 
 
-class _QueryBuilderBase(Generic[NodeT]):
+class _QueryBuilderBase[NodeT: UniNode]:
     """Shared state, cloning, and Cypher-building logic for query builders.
 
     Both ``QueryBuilder`` (sync) and ``AsyncQueryBuilder`` (async) inherit

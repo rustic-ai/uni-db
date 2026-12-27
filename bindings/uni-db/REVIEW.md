@@ -199,8 +199,8 @@ session.query(Person).filter(Person.email.is_not_null())
 
 **Build System**
 - Maturin 1.0-2.0 for Python wheel compilation
-- PyO3 v0.24 with `abi3-py310` for backward compatibility
-- Targets Python 3.10+
+- PyO3 v0.24 with `abi3-py312` for backward compatibility
+- Targets Python 3.12+
 
 #### Issues to Fix ⚠️
 
@@ -764,7 +764,7 @@ From `CLAUDE.md`:
 | **Embedded Mode** | ✅ Yes | ❌ No (server only) | ❌ No (server only) |
 | **Query Language** | OpenCypher | Cypher | AQL |
 | **License** | Apache 2.0 | GPL (Community) | Apache 2.0 |
-| **Python Version** | 3.10+ | 3.7+ | 3.8+ |
+| **Python Version** | 3.12+ | 3.7+ | 3.8+ |
 | **Build System** | Maturin (Rust) | Pure Python | Pure Python |
 | **Transactions** | ✅ Yes | ✅ Yes | ✅ Yes |
 | **Schema Management** | ✅ Builder API | ✅ Declarative | ✅ Declarative |

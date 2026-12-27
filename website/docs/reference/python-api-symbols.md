@@ -18,9 +18,9 @@ Functions and constants importable from `uni_db` itself.
 
 | Signature | Description |
 |---|---|
-| `transact_with_retry(session: Session, fn: Callable[[Transaction], _T], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> _T` | — |
+| `transact_with_retry(session: Session, fn: Callable[[Transaction], T], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> T` | — |
 | `execute_with_retry(session: Session, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
-| `async async_transact_with_retry(session: AsyncSession, fn: Callable[[AsyncTransaction], Awaitable[_T]], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> _T` | — |
+| `async async_transact_with_retry(session: AsyncSession, fn: Callable[[AsyncTransaction], Awaitable[T]], *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> T` | — |
 | `async async_execute_with_retry(session: AsyncSession, cypher: str, params: dict[str, Any] | None=None, *, max_attempts: int=5, base_backoff: float=0.0002, max_backoff: float=0.05, jitter: float=0.5) -> ExecuteResult` | — |
 | `probe() -> dict[str, Any]` | Report the installed wheel variant and its host runtime checks. |
 | `recommend() -> str` | Name the published uni-db wheel best suited to this host. |

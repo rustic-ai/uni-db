@@ -7,7 +7,7 @@ You have a chain of services exposed to the internet, some with known vulnerabil
 ## Prerequisites
 
 - [Uni installed](installation.md) (CLI and Python package)
-- Python 3.10+
+- Python 3.12+
 - Terminal access
 
 ---

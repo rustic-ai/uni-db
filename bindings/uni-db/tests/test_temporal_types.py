@@ -26,7 +26,7 @@ from uni_db import (
     ZoneOffset,
 )
 
-UTC = dt.timezone.utc
+UTC = dt.UTC
 PARIS = ZoneInfo("Europe/Paris")
 DAY = 86_400 * 10**9
 

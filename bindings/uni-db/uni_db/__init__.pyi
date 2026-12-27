@@ -12,11 +12,9 @@ from __future__ import annotations
 import builtins  # qualify annotations where methods shadow builtins (e.g. Value.bool)
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, datetime, time, timedelta, tzinfo
-from typing import Any, ClassVar, Literal, NamedTuple, TypeVar, final, overload
+from typing import Any, ClassVar, Literal, NamedTuple, Self, final, overload
 
-from typing_extensions import Self, deprecated
-
-_T = TypeVar("_T")
+from typing_extensions import deprecated
 
 # `datetime.date` and `datetime.time`, for a class whose methods have the names.
 _Date = date
@@ -221,15 +219,15 @@ class UniLockTimeoutError(UniError):
 # Conflict-retry helpers (mirror Rust's Session::transact_with_retry).
 RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...]
 
-def transact_with_retry(
+def transact_with_retry[T](
     session: Session,
-    fn: Callable[[Transaction], _T],
+    fn: Callable[[Transaction], T],
     *,
     max_attempts: int = 5,
     base_backoff: float = 0.0002,
     max_backoff: float = 0.05,
     jitter: float = 0.5,
-) -> _T: ...
+) -> T: ...
 def execute_with_retry(
     session: Session,
     cypher: str,
@@ -240,15 +238,15 @@ def execute_with_retry(
     max_backoff: float = 0.05,
     jitter: float = 0.5,
 ) -> ExecuteResult: ...
-async def async_transact_with_retry(
+async def async_transact_with_retry[T](
     session: AsyncSession,
-    fn: Callable[[AsyncTransaction], Awaitable[_T]],
+    fn: Callable[[AsyncTransaction], Awaitable[T]],
     *,
     max_attempts: int = 5,
     base_backoff: float = 0.0002,
     max_backoff: float = 0.05,
     jitter: float = 0.5,
-) -> _T: ...
+) -> T: ...
 async def async_execute_with_retry(
     session: AsyncSession,
     cypher: str,
