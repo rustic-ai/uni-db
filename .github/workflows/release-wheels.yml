@@ -595,38 +595,14 @@ jobs:
           name: wheels-${{ matrix.variant }}-linux-x86_64
           path: dist
 
-  build-sdist:
-    if: github.repository == 'rustic-ai/uni-db'
-    name: Build ${{ matrix.variant }} source distribution
-    needs: [validate]
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [uni-db, uni-db-onnx, uni-db-cuda, uni-db-metal, uni-db-onnx-cuda, uni-db-onnx-metal]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Bootstrap variant Python sources
-        if: matrix.variant != 'uni-db'
-        shell: bash
-        run: ./scripts/bootstrap-wheel-variants.sh
-
-      - name: Build sdist
-        uses: PyO3/maturin-action@v1
-        with:
-          command: sdist
-          args: --out dist -m bindings/${{ matrix.variant }}/Cargo.toml
-
-      - name: Upload sdist
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-${{ matrix.variant }}-sdist
-          path: dist
+  # No source distributions. maturin does not pack what they need here: the
+  # variants' shared `../uni-db/src` and the workspace's `[patch]` crates under
+  # `compat/`. Cargo cannot load the ones published for 6.0.0, and
+  # maturin >= 1.17 refuses to build such a package.
 
   publish-testpypi:
     name: Publish uni-db wheels to TestPyPI
-    needs: [validate, build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows, build-sdist]
+    needs: [validate, build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows]
     runs-on: ubuntu-latest
     environment: testpypi
     if: github.repository == 'rustic-ai/uni-db' && needs.validate.outputs.publish_target == 'testpypi'
@@ -653,7 +629,7 @@ jobs:
 
   publish-pypi:
     name: Publish uni-db wheels to PyPI
-    needs: [validate, build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows, build-sdist]
+    needs: [validate, build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows]
     runs-on: ubuntu-latest
     environment: pypi
     if: github.repository == 'rustic-ai/uni-db' && needs.validate.outputs.publish_target == 'pypi'
@@ -678,7 +654,7 @@ jobs:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: uv publish --check-url https://pypi.org/simple/ dist/*
 
-  # Attach the built wheels (+ sdists) to the GitHub Release as assets. This is
+  # Attach the built wheels to the GitHub Release as assets. This is
   # an install channel that is NOT subject to PyPI's 100 MB per-file limit
   # (release assets allow up to 2 GB/file), so it works even before/without the
   # PyPI file-size-limit increases. Users install via:
@@ -686,7 +662,7 @@ jobs:
   # `release.yml` owns release creation + notes; this job only uploads assets.
   attach-to-release:
     name: Attach wheels to GitHub Release
-    needs: [build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows, build-sdist]
+    needs: [build-linux, build-cuda-linux, build-cuda-toolkit-linux, build-macos, build-metal, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -694,7 +670,7 @@ jobs:
     # release.yml creates the GitHub Release). Skipped for workflow_dispatch.
     if: github.repository == 'rustic-ai/uni-db' && github.event_name == 'push'
     steps:
-      - name: Download all wheels and sdists
+      - name: Download all wheels
         uses: actions/download-artifact@v4
         with:
           pattern: wheels-uni-db-*
