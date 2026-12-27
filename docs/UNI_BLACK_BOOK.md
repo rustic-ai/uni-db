@@ -2753,8 +2753,8 @@ Two refinements to this sequence:
   observe post-pin writes, and uncontended commits never pay for the clone.
 - **`flush_to_l1` is a synchronization barrier.** Fork setup, shutdown and test
   fixtures rely on it meaning *all writes are now durably in Lance*. With async
-  flush on it first drains in-flight streams, bounded by `flush_drain_timeout`
-  (default 900s). **A drain that does not finish is an error**, never a silent
+  flush on it first waits for the streams begun before it, bounded by
+  `flush_drain_timeout` (default 900s). **A drain that does not finish is an error**, never a silent
   partial flush.
 
   This was a live defect: the drain was previously bounded by
@@ -2765,6 +2765,18 @@ Two refinements to this sequence:
   `BuildOutcome::NotAttempted`, which maps to `Online`. The observable effect was
   an ANN index that was never built while queries silently fell back to an exact
   scan of the unflushed L0. See `docs/perf/ann-2026-08-25.md`.
+- **Two waits for background flushes, neither prolonged by steady writes.** Up to
+  7.0.0 every waiter waited for the pending count to reach zero, which a writer
+  that always has a next flush pending never lets it do: a fork took its whole
+  10 s allowance, and a flush, a declaration or a snapshot failed at
+  `flush_drain_timeout`. `FlushCoordinator::drain_issued` waits for the flushes
+  whose rotation came before the call, which is what a barrier needs
+  (`flush_to_l1`, the fork point, the label backfill). `drain` waits for none in
+  flight and returns a `RotationHold`: while it lives, `flush_after_commit` and
+  `check_flush_in_background` start no flush, and commits go on into the current
+  L0. `Writer::lock_without_flushes` keeps the hold until it has `flush_lock`
+  (declarations, snapshot create, delete and restore), and `drop_fork` until the
+  fork's coordinator is shut down. Guard: `bugs::barriers_under_steady_writes`.
 
 ### BulkWriter Path
 

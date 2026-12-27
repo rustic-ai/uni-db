@@ -21,6 +21,11 @@ Changes since [7.0.0](RELEASE_NOTES_7.0.0.md).
   `UNIQUE`, `NODE KEY` and `ext_id`, on nodes and relationships, and rows promoted from a fork.
 - **The labels a relationship type asks for may be set after the relationship is created**, or removed in the
   statement that deletes it.
+- **Flushes, schema changes, snapshots and forks finish while another task keeps writing.** They waited for a
+  moment with no background flush running, which steady writes may never leave. Creating a fork then took 10
+  seconds, and `flush()`, a schema change, or creating, deleting or restoring a snapshot failed after
+  `flush_drain_timeout` (15 minutes by default). They now wait only for the flushes that started before them, or
+  hold new ones back for a moment; commits go on meanwhile.
 
 ## Changed
 

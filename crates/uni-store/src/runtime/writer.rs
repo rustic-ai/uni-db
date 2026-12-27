@@ -3116,8 +3116,11 @@ impl Writer {
                 // flush would hit the same stall with no timeout and hang holding
                 // `flush_lock`, cascading into a full runtime park. A stalled
                 // async flush is instead bounded by `flush_stream_timeout`, which
-                // frees its permit for the retry.
-                if coord.pending_flush_count() < self.config.max_pending_flushes {
+                // frees its permit for the retry. A caller waiting for the
+                // pending flushes to end holds new ones back (`RotationHold`).
+                if !coord.rotations_held()
+                    && coord.pending_flush_count() < self.config.max_pending_flushes
+                {
                     match coord.try_acquire_permit() {
                         Some(permit) => {
                             match self.flush_l0_rotate().await {
@@ -3186,7 +3189,8 @@ impl Writer {
                         }
                     }
                 } else {
-                    // Pipeline full — possibly a stalled flush occupying a slot.
+                    // Held back, or pipeline full — possibly a stalled flush
+                    // occupying a slot.
                     // Skip and retry on a later commit rather than blocking on an
                     // inline flush that could hit the same stall (issue #132).
                     metrics::counter!("uni_flush_trigger_skipped_total").increment(1);
@@ -5506,8 +5510,8 @@ impl Writer {
     /// that (a loaded machine, a slow disk, a debug build) failed a user
     /// commit with `CommitTimeout` although no other commit was running.
     ///
-    /// Does not wait for the flush to land. When the pipeline is full the
-    /// flush is skipped; the next tick retries it. Without async flush this
+    /// Does not wait for the flush to land. When the pipeline is full, or new
+    /// flushes are held back, the flush is skipped; the next tick retries it. Without async flush this
     /// is [`Self::check_flush`].
     ///
     /// # Errors
@@ -5524,7 +5528,8 @@ impl Writer {
         if !self.should_flush() {
             return Ok(());
         }
-        if coord.pending_flush_count() >= self.config.max_pending_flushes {
+        if coord.rotations_held() || coord.pending_flush_count() >= self.config.max_pending_flushes
+        {
             metrics::counter!("uni_flush_trigger_skipped_total").increment(1);
             return Ok(());
         }
@@ -6457,28 +6462,34 @@ impl Writer {
     ///
     /// Fails if pending flushes stall past `flush_drain_timeout`.
     pub async fn declaration_lock(&self) -> Result<DeclarationLock> {
+        Ok(DeclarationLock {
+            _guard: self.lock_without_flushes().await?,
+        })
+    }
+
+    /// Take `flush_lock` with no async flush in flight.
+    ///
+    /// New background flushes are held back while the pending ones end, so this
+    /// returns under steady writes too.
+    async fn lock_without_flushes(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let Some(coord) = self.flush_coordinator.as_ref() else {
+            return Ok(self.flush_lock.clone().lock_owned().await);
+        };
         loop {
-            if let Some(coord) = self.flush_coordinator.as_ref() {
-                coord
-                    .drain(self.config.flush_drain_timeout)
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "cannot start a schema declaration: pending flushes did not \
-                             drain: {e} (waited {:?})",
-                            self.config.flush_drain_timeout
-                        )
-                    })?;
-            }
+            let _hold = coord
+                .drain(self.config.flush_drain_timeout)
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "pending flushes did not drain: {e} (waited {:?})",
+                        self.config.flush_drain_timeout
+                    )
+                })?;
             let guard = self.flush_lock.clone().lock_owned().await;
-            // A commit may have rotated an async flush between the drain and
-            // the lock; none can while the lock is held.
-            if self
-                .flush_coordinator
-                .as_ref()
-                .is_none_or(|c| c.pending_flush_count() == 0)
-            {
-                return Ok(DeclarationLock { _guard: guard });
+            // A rotation that had passed its check before the hold may have
+            // come between the drain and the lock; none can while it is held.
+            if coord.pending_flush_count() == 0 {
+                return Ok(guard);
             }
         }
     }
@@ -6523,7 +6534,7 @@ impl Writer {
         drop(self.flush_lock.lock().await);
         if let Some(coord) = self.flush_coordinator.as_ref() {
             coord
-                .drain(self.config.flush_drain_timeout)
+                .drain_issued(self.config.flush_drain_timeout)
                 .await
                 .map_err(|e| {
                     anyhow!(
@@ -6558,13 +6569,15 @@ impl Writer {
         // durably in Lance". Without the drain, an async stream from
         // a recent commit might still be writing to Lance when
         // `flush_to_l1` returns, leaving a window where forks branch
-        // off pre-write Lance state and lose data.
+        // off pre-write Lance state and lose data. Only the flushes begun
+        // before this call matter: under steady writes there is always a later
+        // one.
         if let Some(coord) = self.flush_coordinator.as_ref() {
             // Propagated, not discarded. A drain that does not finish means the
             // barrier this function documents has not been established, and
             // returning Ok would hand the caller a guarantee it does not have.
             coord
-                .drain(self.config.flush_drain_timeout)
+                .drain_issued(self.config.flush_drain_timeout)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -6620,23 +6633,6 @@ impl Writer {
         Ok(())
     }
 
-    /// Drain in-flight async flushes, so that the caller can take `flush_lock`
-    /// knowing no flush is still writing.
-    async fn drain_async_flushes(&self) -> Result<()> {
-        if let Some(coord) = self.flush_coordinator.as_ref() {
-            coord
-                .drain(self.config.flush_drain_timeout)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "in-flight flushes did not drain: {e} (waited {:?})",
-                        self.config.flush_drain_timeout
-                    )
-                })?;
-        }
-        Ok(())
-    }
-
     /// Sync primary catalog files (relative to `catalog/`) on a local store,
     /// on the blocking pool.
     async fn fsync_catalog(&self, files: Vec<String>) -> Result<()> {
@@ -6667,14 +6663,13 @@ impl Writer {
         if self.fork_id.is_some() {
             return self.flush_to_l1(name).await;
         }
-        self.drain_async_flushes().await?;
         // Index builds first, compaction second, flush lock last: a build
         // takes neither of the others, and compaction never takes
         // `flush_lock`, so this order cannot deadlock. Builds are paused so
         // the catalog and the artifacts recorded below agree.
         let _builds = self.storage.pause_index_builds().await;
         let _paused = self.storage.pause_compaction().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        let _flush_lock_guard = self.lock_without_flushes().await?;
         let snapshot_id = self.flush_inline_under_lock(name).await?;
         self.ensure_no_failed_flush()?;
         let point =
@@ -6752,7 +6747,6 @@ impl Writer {
     /// dropped. The caller has the turn of a restore.
     async fn hold_store(&self) -> Result<StoreHeld> {
         let in_progress = RestoreInProgress::set(&self.restore_in_progress);
-        self.drain_async_flushes().await?;
         // Same order as `create_snapshot`. Pausing index builds waits for a
         // build under way to record its outcome, so none straddles the
         // replacement.
@@ -7307,8 +7301,7 @@ impl Writer {
             anyhow::bail!("delete_snapshot refused: a snapshot restore is in progress");
         }
         let sm = self.storage.snapshot_manager();
-        self.drain_async_flushes().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        let _flush_lock_guard = self.lock_without_flushes().await?;
 
         if let Some(intent) = sm.load_restore_intent().await? {
             anyhow::bail!(
@@ -7436,10 +7429,12 @@ impl Writer {
         parent_branches: &BTreeMap<String, String>,
     ) -> Result<ForkPoint> {
         if let Some(coord) = self.flush_coordinator.as_ref() {
-            // Only shortens the hold on `flush_lock` below. Under steady writes
-            // new flushes keep arriving and this can give up; the flush under
-            // the lock still waits for every earlier stream's turn.
-            if let Err(e) = coord.drain(self.config.drop_fork_drain_timeout).await {
+            // Only shortens the hold on `flush_lock` below: the flush under the
+            // lock waits for every earlier stream's turn itself.
+            if let Err(e) = coord
+                .drain_issued(self.config.drop_fork_drain_timeout)
+                .await
+            {
                 debug!("fork point: {e}; waiting for the flushes under the lock");
             }
         }

@@ -170,15 +170,14 @@ impl Uni {
             if let Some(writer) = inner.writer.as_ref()
                 && let Some(coord) = writer.flush_coordinator()
             {
-                if coord
+                // The hold keeps new flushes back until the coordinator is
+                // shut down.
+                let _hold = coord
                     .drain(self.inner.config.drop_fork_drain_timeout)
                     .await
-                    .is_err()
-                {
-                    return Err(UniError::PendingFlushTimeout {
+                    .map_err(|_| UniError::PendingFlushTimeout {
                         name: name.to_string(),
-                    });
-                }
+                    })?;
                 // Drop submit_tx + await finalizer task exit so
                 // Arc<storage> (+ Arc<ForkScope>) drops on this writer.
                 coord.shutdown().await;

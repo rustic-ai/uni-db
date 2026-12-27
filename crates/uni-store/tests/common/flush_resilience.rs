@@ -177,6 +177,43 @@ async fn failed_rotate_does_not_wedge_flush_finalizer() -> Result<()> {
     Ok(())
 }
 
+/// While a caller of `drain` keeps its hold, a due flush does not start; the
+/// next commit after it starts one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_holds_new_flushes_back_until_dropped() -> Result<()> {
+    let config = UniConfig {
+        async_flush_enabled: true,
+        auto_flush_threshold: 1,
+        auto_flush_min_mutations: 1,
+        ..Default::default()
+    };
+    let (writer, _dir) = make_writer_with_config(config).await?;
+    let coord = writer.flush_coordinator().expect("async flush").clone();
+    let commit = async |i: i64| -> Result<bool> {
+        let tx = writer.create_transaction_l0();
+        let vid = writer.next_vid().await?;
+        writer
+            .insert_vertex_with_labels(vid, counter_props(i), &["Counter".to_string()], Some(&tx))
+            .await?;
+        writer.commit_transaction_l0(tx).await?;
+        Ok(coord.pending_flush_count() > 0
+            || writer.l0_manager.get_current().read().mutation_count == 0)
+    };
+
+    let hold = coord.drain(Duration::from_secs(60)).await.expect("idle");
+    assert!(!commit(0).await?, "a flush started although held back");
+    writer.check_flush_in_background().await?;
+    assert_eq!(coord.pending_flush_count(), 0, "the timer's flush too");
+    drop(hold);
+    assert!(commit(1).await?, "no flush after the hold ended");
+    coord
+        .drain_issued(Duration::from_secs(60))
+        .await
+        .expect("ends");
+    assert_eq!(coord.pending_flush_count(), 0);
+    Ok(())
+}
+
 // ── Bug #4 — non-transactional delete lost across L0 rotation ────────────────
 
 /// Regression for Bug #4: a non-transactional `delete_vertex` must not be lost

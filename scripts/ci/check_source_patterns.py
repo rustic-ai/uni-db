@@ -2043,10 +2043,6 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a load already durable, whose trigger registry cannot be read: logged, and "
         "CDC still gets it",
     ),
-    ("crates/uni/src/api/fork_admin.rs", "drop_fork"): (
-        1,
-        "any drain failure refuses the drop with PendingFlushTimeout",
-    ),
     ("crates/uni/src/api/mod.rs", "track_task_with_scratch_claim"): (
         1,
         "waits for a task's end; the task reports its own errors",
@@ -2085,7 +2081,7 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         2,
         "re-reads the object after a lost swap; unreadable, the swap stays lost",
     ),
-    ("crates/uni-store/src/runtime/flush_coordinator.rs", "drain"): (
+    ("crates/uni-store/src/runtime/flush_coordinator.rs", "wait_for_flushes"): (
         1,
         "a bounded wait; the count is read again after it",
     ),
