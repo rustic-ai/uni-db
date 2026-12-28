@@ -20,6 +20,12 @@ because the machine it came from turns out to matter more than it looks.
 
 ## Reading these safely
 
+**`iai-baseline.json` is waiting for a new measurement.** `perf-gate` and
+`perf-qualify.yml` moved from GitHub's `ubuntu-xlarge` to the self-hosted
+`linux-xlarge` pool after the baseline was taken, and 7.0.0 made two reads
+39-49% and one 65% cheaper. Until it is measured again the gate fails, and it
+is not among the jobs a release needs.
+
 **Regenerated 2026-09-17, and two targets were demoted.** The metric changed
 definition: `hot_paths_iai.rs` bounded its measured region with Callgrind's
 `--toggle-collect` entry point, whose collection state is per-thread, so work

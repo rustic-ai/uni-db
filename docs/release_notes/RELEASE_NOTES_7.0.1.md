@@ -1,4 +1,4 @@
-# uni-db — unreleased
+# uni-db 7.0.1
 
 Changes since [7.0.0](RELEASE_NOTES_7.0.0.md).
 
@@ -33,3 +33,6 @@ Changes since [7.0.0](RELEASE_NOTES_7.0.0.md).
   had written up to the failure stayed.
 - **A Locy program refused by a constraint leaves its transaction rollback-only**, as a refused Cypher statement
   does. Before, the transaction could sometimes go on.
+- **Some writes cost a little more, others much less.** In local runs, creating relationships took about 5%
+  longer than in 7.0.0, and setting a property on many nodes in one statement 2–3% longer. Setting a property
+  on nodes that have a unique key was more than ten times faster, and `MERGE` on them more than three times.
