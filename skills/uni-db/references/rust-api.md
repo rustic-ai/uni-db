@@ -1,6 +1,6 @@
 # Uni Rust API Reference
 
-**Crate:** `uni-db` | **Target:** current 7.0.0 source; selected API signatures below
+**Crate:** `uni-db` | **Target:** current 7.0.1 source; selected API signatures below
 
 ---
 

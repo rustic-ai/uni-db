@@ -8,8 +8,8 @@ name: Perf Qualify (cross-runner iai)
 # **across** runners, which has never been measured — and Phase 7's gate
 # threshold has to come from that figure, not this one.
 #
-# Each matrix shard is a fresh VM, so N shards on one label is N runner
-# instantiations. The aggregation job separates cross-runner from within-runner
+# Each matrix shard is a fresh runner, on as many nodes as the pool has (see
+# `runs-on` below). The aggregation job separates cross-runner from within-runner
 # spread, which `iai_cv.py` structurally cannot do (it pools every run into one
 # CV and conflates the two).
 #
@@ -57,14 +57,15 @@ jobs:
     # Hardcoded, NOT the `vars.CI_RUNNER_*` indirection the other workflows use,
     # for two reasons that both matter:
     #
-    #   1. ci.yml hardcodes its `perf-gate` to `ubuntu-xlarge`. The measurement has to characterize the hardware the
-    #      gate will actually run on.
-    #   2. Five shards on an identical label give five fresh VMs — variance
-    #      across runner *instantiations*, which is the question being asked.
-    #      Routing through the variable means a self-hosted cutover could land
-    #      every shard on one physical box and silently collapse the measurement
-    #      to zero without changing this file.
-    runs-on: ubuntu-xlarge
+    #   1. ci.yml hardcodes its `perf-gate` to `linux-xlarge`. The measurement
+    #      has to characterize the hardware the gate will actually run on.
+    #   2. A variable could move the measurement to other machines without a
+    #      change to this file.
+    #
+    # The pool has at most four nodes, one runner each, so shards may share one.
+    # "Record the machine" shows which did: shards of one node measure
+    # run-to-run variance only.
+    runs-on: linux-xlarge
     # ~15 min cold bench compile + `runs` x ~2.3 min per Valgrind pass.
     timeout-minutes: 60
     strategy:
@@ -73,6 +74,14 @@ jobs:
         shard: ${{ fromJSON(github.event.inputs.shards || '[1, 2, 3, 4, 5]') }}
     steps:
       - uses: actions/checkout@v4
+
+      # The boot id belongs to the node, not to the runner's container.
+      - name: Record the machine
+        run: |
+          {
+            echo "- shard ${{ matrix.shard }}: node boot $(cat /proc/sys/kernel/random/boot_id),"
+            echo "  $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-), kernel $(uname -r)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -115,7 +124,7 @@ jobs:
     if: always() && github.repository == 'rustic-ai/uni-db'
     name: Cross-runner variance
     needs: measure
-    runs-on: ubuntu-latest
+    runs-on: linux-xlarge
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

@@ -52,8 +52,8 @@ permissions:
 #                                                  static-guards, supply-chain
 # The `cloud` job is deliberately NOT indirected: it is hardcoded to the GitHub-
 # hosted linux-xlarge-32 so its LocalStack S3 tests always run on GitHub infra,
-# even after the self-hosted cutover. `perf-gate` is hardcoded to ubuntu-xlarge,
-# the machines its baseline was measured on. The `gate` job likewise stays pinned to
+# even after the self-hosted cutover. `perf-gate` is hardcoded to the
+# self-hosted linux-xlarge, the machines its baseline has to be measured on. The `gate` job likewise stays pinned to
 # ubuntu-latest: it is the authoritative release check and should run on GitHub's
 # infra regardless of the self-hosted pool's health.
 # Canary order: flip XLARGE first (cheap, no secrets/Docker), then XLARGE32, then XLARGE64.
@@ -981,11 +981,11 @@ jobs:
   perf-gate:
     if: github.repository == 'rustic-ai/uni-db'
     name: Perf Gate (instruction counts)
-    # GitHub-hosted, NOT the CI_RUNNER_* indirection: the committed baseline was
-    # measured on this label (perf-qualify.yml), and unchanged code has read
-    # 25-56% off on another machine. Moving this job means measuring a new
-    # baseline on the new machines first.
-    runs-on: ubuntu-xlarge
+    # The self-hosted linux-xlarge pool, hardcoded rather than through the
+    # CI_RUNNER_* indirection: unchanged code has read 25-56% off on another
+    # machine, so this label must be the one perf-qualify.yml measures the
+    # baseline on. Move both together, and measure a new baseline.
+    runs-on: linux-xlarge
     # 75, against ~27 minutes nominal (see the build and measure steps). The
     # previous 45 was sized for the mean and a slow runner walked through it: a
     # run whose measurement had taken 29 minutes on the commit before took over
@@ -1267,8 +1267,8 @@ jobs:
     if: github.repository == 'rustic-ai/uni-db'
     name: Test
     # `perf-gate` is left out until docs/perf/iai-baseline.json is measured again
-    # for 7.0.0: against the 2026-09-17 baseline it fails on real improvements.
-    # Add it back together with the new baseline.
+    # on the linux-xlarge pool: the 2026-09-17 baseline comes from other machines
+    # and predates real improvements. Add it back together with the new baseline.
     needs:
       [
         tck-full,

@@ -13359,7 +13359,7 @@ Quick reference of all anti-patterns from every chapter:
 
 ---
 
-*The Uni Black Book — Version 7.0.0*
+*The Uni Black Book — Version 7.0.1*
 *Generated from Uni DB codebase analysis*
 
 
