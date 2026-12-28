@@ -21,25 +21,25 @@
   "properties": {
     "CAUSE": {
       "prob": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     },
     "Hub": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Item": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Node": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

@@ -1,5 +1,6 @@
 pub mod btic_cypher_test;
 pub mod locy_abduce_identity;
+pub mod locy_abduce_schema_rules;
 pub mod locy_assume_incremental;
 pub mod locy_assume_module_context;
 pub mod locy_assume_params;

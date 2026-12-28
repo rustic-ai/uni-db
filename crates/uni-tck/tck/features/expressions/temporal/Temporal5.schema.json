@@ -9,7 +9,7 @@
   "properties": {
     "Val": {
       "date": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     }

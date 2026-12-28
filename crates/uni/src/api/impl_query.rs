@@ -3,7 +3,7 @@
 
 use crate::api::PlanVersion;
 use crate::api::hooks::QueryType;
-use crate::api::statement::{StatementRun, TxView, whole};
+use crate::api::statement::{StatementRun, whole};
 use crate::api::statement_hooks::hook_query_type;
 use crate::api::statement_stack::{limits, poll_limits, stack_for};
 use futures::StreamExt;
@@ -881,8 +881,21 @@ impl crate::api::UniInner {
         // fire and only the elapsed-time comparison catches the overrun.
         let query_timeout = run.overrides.timeout_or(&self.config);
 
-        let stream =
-            executor.execute_stream(logical_plan, self.properties.clone(), run.params.clone());
+        let writes = logical_plan.may_write();
+        // Every other plan has written all it writes before its first row. The
+        // branches of a UNION run beside each other, so one may still be
+        // writing when the first row of another is out.
+        let collects = writes && matches!(logical_plan, LogicalPlan::Union { .. });
+        let stream = if collects {
+            let (properties, params) = (self.properties.clone(), run.params.clone());
+            futures::stream::once(async move {
+                executor.execute(logical_plan, &properties, &params).await
+            })
+            .boxed()
+        } else {
+            executor.execute_stream(logical_plan, self.properties.clone(), run.params.clone())
+        };
+        let writer = self.writer.clone().filter(|_| writes);
 
         // Time spent inside the executor, accumulated across polls — not wall
         // clock from cursor creation.
@@ -920,6 +933,7 @@ impl crate::api::UniInner {
             futures::stream::unfold((stream, first), move |(mut inner, first)| {
                 let executed_micros = Arc::clone(&executed_micros);
                 let plugins = plugins.clone();
+                let writer = writer.clone();
                 let spent = Duration::from_micros(executed_micros.load(Ordering::Relaxed));
                 let limits = poll_limits(
                     clock,
@@ -929,9 +943,24 @@ impl crate::api::UniInner {
                     &cancel,
                 );
                 async move {
-                    let _statement = first.as_ref().map(TxView::statement_scope);
+                    let _statement = first
+                        .as_ref()
+                        .map(|tx| tx.statement_scope(writer.is_some()));
                     let started = Instant::now();
-                    let item = Limited::new(plugins.scope(inner.next()), limits).await;
+                    let step = async {
+                        let item = inner.next().await;
+                        // The writes are done: they are checked before a row
+                        // that shows them is handed out.
+                        if let (Some(tx), Some(writer)) = (&first, &writer)
+                            && !matches!(item, Some(Err(_)))
+                            && let Err(e) = writer.check_statement_writes(&tx.l0).await
+                        {
+                            inner = futures::stream::empty().boxed();
+                            return Some(Err(e));
+                        }
+                        item
+                    };
+                    let item = Limited::new(plugins.scope(step), limits).await;
                     let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     executed_micros.fetch_add(spent, Ordering::Relaxed);
                     item.map(|item| (item, (inner, None)))

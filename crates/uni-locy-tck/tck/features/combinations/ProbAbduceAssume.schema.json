@@ -8,10 +8,10 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

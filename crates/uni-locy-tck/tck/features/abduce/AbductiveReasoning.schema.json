@@ -1,6 +1,7 @@
 {
   "edge_types": {
-    "EDGE": { "id": 1, "src_labels": [], "dst_labels": [] }
+    "EDGE": { "id": 1, "src_labels": [], "dst_labels": [] },
+    "LINK": { "id": 2, "src_labels": [], "dst_labels": [] }
   },
   "indexes": [],
   "labels": {
@@ -8,7 +9,10 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
+    },
+    "LINK": {
+      "weight": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

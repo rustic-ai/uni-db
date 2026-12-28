@@ -15,13 +15,13 @@
   "properties": {
     "N": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "R": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

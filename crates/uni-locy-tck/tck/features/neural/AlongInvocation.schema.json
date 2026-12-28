@@ -18,19 +18,19 @@
   "properties": {
     "ASSESSED": {
       "base": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     },
     "Part": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supplier": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

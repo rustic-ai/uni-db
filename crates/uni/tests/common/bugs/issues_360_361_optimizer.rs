@@ -22,6 +22,13 @@ fn quiet_config() -> UniConfig {
 
 /// `n` items with `seq` = a permutation of `0..n` and `name` = `name-{seq}`.
 async fn items(n: i64, hash_index: bool) -> Result<Uni> {
+    let db = empty_items(hash_index).await?;
+    create_items(&db, 0..n, n, "").await?;
+    Ok(db)
+}
+
+/// The schema of [`items`], with no data.
+async fn empty_items(hash_index: bool) -> Result<Uni> {
     let db = Uni::in_memory().config(quiet_config()).build().await?;
     let mut label = db
         .schema()
@@ -41,17 +48,23 @@ async fn items(n: i64, hash_index: bool) -> Result<Uni> {
         .done()
         .apply()
         .await?;
+    Ok(db)
+}
+
+/// Creates the items of `xs` out of `n`, with `more` added to their properties.
+async fn create_items(db: &Uni, xs: std::ops::Range<i64>, n: i64, more: &str) -> Result<()> {
     let tx = db.session().tx().await?;
     // A fixed permutation (multiplier coprime with any power of two).
     tx.execute(&format!(
-        "UNWIND range(0, {last}) AS x \
+        "UNWIND range({first}, {last}) AS x \
          WITH (x * 2654435761) % {n} AS s \
-         CREATE (:Item {{seq: s, name: 'name-' + toString(s)}})",
-        last = n - 1
+         CREATE (:Item {{seq: s, name: 'name-' + toString(s){more}}})",
+        first = xs.start,
+        last = xs.end - 1
     ))
     .await?;
     tx.commit().await?;
-    Ok(db)
+    Ok(())
 }
 
 fn ints(rows: &[uni_db::Row], col: &str) -> Result<Vec<i64>> {
@@ -196,14 +209,14 @@ async fn issue_361_skip_limit_uses_bounded_sort() -> Result<()> {
 /// `n` items like [`items`], each carrying a `pad` string of `width` bytes so
 /// that holding many rows costs real memory.
 async fn padded_items(n: i64, width: usize) -> Result<Uni> {
-    let db = items(n, false).await?;
-    let tx = db.session().tx().await?;
-    tx.execute(&format!(
-        "MATCH (i:Item) SET i.pad = i.name + '{}'",
-        "x".repeat(width)
-    ))
-    .await?;
-    tx.commit().await?;
+    // In parts, so that no statement comes near the statement timeout on a slow
+    // machine.
+    const PART: i64 = 10_000;
+    let db = empty_items(false).await?;
+    let pad = format!(", pad: 'name-' + toString(s) + '{}'", "x".repeat(width));
+    for first in (0..n).step_by(PART as usize) {
+        create_items(&db, first..(first + PART).min(n), n, &pad).await?;
+    }
     db.flush().await?;
     Ok(db)
 }

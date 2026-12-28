@@ -19,7 +19,7 @@
         "type": "Int64"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

@@ -18,37 +18,37 @@
   "properties": {
     "Item": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "val": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     },
     "Tag": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Event": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Episode": {
       "eid": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "importance": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       },
       "age_days": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     }

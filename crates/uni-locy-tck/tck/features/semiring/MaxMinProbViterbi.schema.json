@@ -20,7 +20,7 @@
   "properties": {
     "CAUSE": {
       "prob": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     },
@@ -36,7 +36,7 @@
     },
     "Node": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

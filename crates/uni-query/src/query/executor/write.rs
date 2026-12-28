@@ -16,7 +16,7 @@ use uni_common::DataType;
 use uni_common::UniError;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::name_claims::read_only_name;
-use uni_common::core::names::{self, NameKind};
+use uni_common::core::names::NameKind;
 use uni_common::core::schema::{
     Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, ScalarIndexConfig,
     SchemaDraft, SchemaManager, dry_run_draft, no_widening,
@@ -31,7 +31,7 @@ use uni_cypher::ast::{
 };
 use uni_store::QueryContext;
 use uni_store::backend::types::{FilterExpr, Scalar};
-use uni_store::runtime::l0::StatEntity;
+use uni_store::runtime::l0::{EdgeEnd, StatEntity};
 use uni_store::runtime::l0_visibility;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -2920,14 +2920,6 @@ impl Executor {
 
         let mut out = Vec::new();
         if matches.is_empty() {
-            // No match: create the node, then apply ON CREATE SET. Fold the
-            // ON CREATE SET property assignments into seed props first so a
-            // NOT-NULL property supplied only by ON CREATE SET passes
-            // create-time validation (RC4); the post-create SET below settles
-            // the final values.
-            let seed_props = self
-                .on_create_seed_props(on_create, &row, prop_manager, params, ctx)
-                .await?;
             // Anonymous MERGE still needs a creation identity for dedup and
             // commit guards. Keep its temporary binding out of the result row.
             let mut create_pattern = Cow::Borrowed(path_pattern);
@@ -2951,7 +2943,6 @@ impl Executor {
                 params,
                 ctx,
                 tx_l0_override,
-                Some(&seed_props),
             )
             .await?;
             // Fold the new vertex into the batch snapshot for intra-batch
@@ -3468,9 +3459,6 @@ impl Executor {
                         }
                         None => {
                             let writer: &uni_store::Writer = writer_lock.as_ref();
-                            let seed_props = self
-                                .on_create_seed_props(on_create, &row, prop_manager, params, ctx)
-                                .await?;
                             self.execute_create_pattern(
                                 &path_pattern,
                                 &mut row,
@@ -3479,7 +3467,6 @@ impl Executor {
                                 params,
                                 ctx,
                                 tx_l0_override,
-                                Some(&seed_props),
                             )
                             .await?;
                             if let Some(set) = on_create {
@@ -3546,12 +3533,6 @@ impl Executor {
                     } else {
                         let writer: &uni_store::Writer = writer_lock.as_ref();
                         if !exists {
-                            // Edge absent: create only the edge (endpoints are bound),
-                            // then apply ON CREATE SET — identical to the general
-                            // create branch below.
-                            let seed_props = self
-                                .on_create_seed_props(on_create, &row, prop_manager, params, ctx)
-                                .await?;
                             self.execute_create_pattern(
                                 &path_pattern,
                                 &mut row,
@@ -3560,7 +3541,6 @@ impl Executor {
                                 params,
                                 ctx,
                                 tx_l0_override,
-                                Some(&seed_props),
                             )
                             .await?;
                             if let Some(set) = on_create {
@@ -3644,12 +3624,6 @@ impl Executor {
                         batch.push(m);
                     }
                 } else {
-                    // Fold ON CREATE SET into seed props so a NOT-NULL property
-                    // set only by ON CREATE SET passes create-time validation
-                    // (RC4); the post-create SET below settles the final values.
-                    let seed_props = self
-                        .on_create_seed_props(on_create, &row, prop_manager, params, ctx)
-                        .await?;
                     self.execute_create_pattern(
                         &path_pattern,
                         &mut row,
@@ -3658,7 +3632,6 @@ impl Executor {
                         params,
                         ctx,
                         tx_l0_override,
-                        Some(&seed_props),
                     )
                     .await?;
                     if let Some(set) = on_create {
@@ -3686,53 +3659,6 @@ impl Executor {
         Ok(results)
     }
 
-    /// Pre-evaluate `ON CREATE SET` property assignments into per-variable seeds.
-    ///
-    /// Folds `SET <var>.<prop> = <expr>` items so a NOT-NULL property supplied
-    /// only by `ON CREATE SET` is present when the MERGE node is created and
-    /// passes constraint validation (RC4). The right-hand side is evaluated
-    /// against the current `row`.
-    ///
-    /// Items whose right-hand side references the target variable (e.g.
-    /// `ON CREATE SET n.c = coalesce(n.c, 0) + 1`) are NOT folded: seeding would
-    /// let the post-create SET read the seeded value and apply the assignment
-    /// twice. Such items run only post-create, exactly once (unchanged behavior).
-    ///
-    /// # Errors
-    /// Returns an error if evaluating an assignment's right-hand side fails.
-    pub(crate) async fn on_create_seed_props(
-        &self,
-        on_create: Option<&SetClause>,
-        row: &HashMap<String, Value>,
-        prop_manager: &PropertyManager,
-        params: &uni_common::Params,
-        ctx: Option<&QueryContext>,
-    ) -> Result<HashMap<String, HashMap<String, Value>>> {
-        let mut seed: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        let Some(set) = on_create else {
-            return Ok(seed);
-        };
-        for item in &set.items {
-            if let SetItem::Property { expr, value } = item
-                && let Expr::Property(var_expr, prop_name) = expr
-                && let Expr::Variable(var_name) = &**var_expr
-                // Skip self-referential RHS so the post-create SET (which also
-                // runs) applies it exactly once rather than reading the seed.
-                && !crate::query::df_graph::locy_ast_builder::expr_references_var(
-                    value, var_name,
-                )
-            {
-                let val = self
-                    .evaluate_expr(value, row, prop_manager, params, ctx)
-                    .await?;
-                seed.entry(var_name.clone())
-                    .or_default()
-                    .insert(prop_name.clone(), val);
-            }
-        }
-        Ok(seed)
-    }
-
     /// Execute a CREATE pattern, inserting new vertices and edges into the graph.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn execute_create_pattern(
@@ -3744,11 +3670,6 @@ impl Executor {
         params: &uni_common::Params,
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
-        // Per-variable properties to gap-fill into newly-created nodes before
-        // constraint validation. Used by MERGE to fold `ON CREATE SET` so a
-        // NOT-NULL property supplied only by ON CREATE SET passes create-time
-        // validation (RC4). `None` for plain CREATE.
-        seed_props: Option<&HashMap<String, HashMap<String, Value>>>,
     ) -> Result<()> {
         self.reject_unstored_endpoints(pattern, row)?;
         for path in &pattern.paths {
@@ -3787,21 +3708,6 @@ impl Executor {
                                     }
                                 } else {
                                     return Err(anyhow!("Properties must evaluate to a map"));
-                                }
-                            }
-
-                            // MERGE ON CREATE SET: gap-fill properties supplied
-                            // only by ON CREATE SET so a NOT-NULL property absent
-                            // from the merge key passes create-time validation
-                            // (RC4). `or_insert` keeps the merge-key/pattern props
-                            // authoritative; the post-create SET re-applies the
-                            // real values, so the final state is unchanged.
-                            if let Some(seed) = seed_props
-                                && let Some(var) = &n.variable
-                                && let Some(var_seed) = seed.get(var)
-                            {
-                                for (k, v) in var_seed {
-                                    props.entry(k.clone()).or_insert_with(|| v.clone());
                                 }
                             }
 
@@ -3867,16 +3773,6 @@ impl Executor {
                                         .await?;
                                     if let Value::Map(map) = val {
                                         rel_props.extend(map);
-                                    }
-                                }
-                                // MERGE ON CREATE SET: gap-fill what it supplies,
-                                // as for a node (RC4), so a NOT NULL edge
-                                // property set only there passes validation.
-                                if let Some(var_seed) =
-                                    seed_props.and_then(|seed| seed.get(&rel_var))
-                                {
-                                    for (k, v) in var_seed {
-                                        rel_props.entry(k.clone()).or_insert_with(|| v.clone());
                                     }
                                 }
                                 // Validate/coerce edge properties against the declared
@@ -4858,15 +4754,12 @@ impl Executor {
                     .filter(|l| !labels_to_remove.contains(l))
                     .cloned()
                     .collect();
-                self.check_label_removal_keeps_edges_declared(
-                    vid,
-                    &remaining_labels,
-                    prop_manager,
-                    ctx,
-                )
-                .await?;
+                let ends = self
+                    .ends_losing_their_label(vid, &remaining_labels, prop_manager, ctx)
+                    .await?;
                 let removed = labels_to_remove.len();
                 let target = tx_l0.or(ctx.and_then(|c| c.transaction_l0.as_ref()));
+                writer.check_label_removal(ends, &remaining_labels, target)?;
                 // It gains no label, so there is nothing to hold it to.
                 writer
                     .relabel_vertex(vid, &current_labels, &remaining_labels, target)
@@ -4882,74 +4775,61 @@ impl Executor {
         Ok(())
     }
 
-    /// Refuse a label removal that would leave an edge of `vid` outside its
-    /// edge type's declared endpoint labels.
+    /// The ends of `vid`'s edges that need a label it would not have with only
+    /// `remaining`: those of every edge type that declares labels for that end
+    /// and none of them remains.
     ///
-    /// For every declared edge type whose source (target) labels the node
-    /// would no longer carry, the node must have no outgoing (incoming) edge
-    /// of that type. Edges are read through the same CSR + L0 overlay a
-    /// traversal uses, warmed first as a traversal warms them, so flushed
-    /// edges count as well as edges written earlier in this transaction.
+    /// Edges are read through the same CSR + L0 overlay a traversal uses, warmed
+    /// first as a traversal warms them, so flushed edges count as well as edges
+    /// written earlier in this transaction.
     ///
     /// # Errors
-    /// `EdgeEndpointViolation` naming the first such edge type, by name, that
-    /// the caller may read; `Constraint` naming none where it may read none.
-    async fn check_label_removal_keeps_edges_declared(
+    ///
+    /// Fails when the edges cannot be read.
+    async fn ends_losing_their_label(
         &self,
         vid: Vid,
         remaining: &[String],
         prop_manager: &PropertyManager,
         ctx: Option<&QueryContext>,
-    ) -> Result<()> {
+    ) -> Result<Vec<EdgeEnd>> {
         use uni_store::storage::direction::Direction;
         let schema = self.storage.schema_manager().schema();
         let carries = |allowed: &[String]| remaining.iter().any(|l| allowed.contains(l));
-        let mut probes: Vec<(&String, u32, Direction, &'static str, &Vec<String>)> = Vec::new();
-        for (name, meta) in &schema.edge_types {
-            if !meta.src_labels.is_empty() && !carries(&meta.src_labels) {
-                probes.push((
-                    name,
-                    meta.id,
-                    Direction::Outgoing,
-                    "source",
-                    &meta.src_labels,
-                ));
-            }
-            if !meta.dst_labels.is_empty() && !carries(&meta.dst_labels) {
-                probes.push((
-                    name,
-                    meta.id,
-                    Direction::Incoming,
-                    "target",
-                    &meta.dst_labels,
-                ));
+        let mut probes: Vec<(u32, bool)> = Vec::new();
+        for meta in schema.edge_types.values() {
+            for (allowed, is_source) in [(&meta.src_labels, true), (&meta.dst_labels, false)] {
+                if !allowed.is_empty() && !carries(allowed) {
+                    probes.push((meta.id, is_source));
+                }
             }
         }
+        let mut ends = Vec::new();
         if probes.is_empty() {
-            return Ok(());
+            return Ok(ends);
         }
-        let shown = |name: &str| names::may_show(NameKind::EdgeType, name);
-        probes.sort_by_cached_key(|(name, _, _, endpoint, _)| (!shown(name), *name, *endpoint));
         let graph_ctx = self.probe_context(prop_manager, ctx);
-        for (name, type_id, dir, endpoint, allowed) in probes {
+        for (edge_type, is_source) in probes {
+            let direction = if is_source {
+                Direction::Outgoing
+            } else {
+                Direction::Incoming
+            };
             // Without the warm this read only the in-memory overlay, so an
             // edge already flushed (and folded out of the overlay) was missed
             // and the violating removal went through.
-            graph_ctx.ensure_adjacency_warmed(&[type_id], dir).await?;
-            if !graph_ctx.get_neighbors(vid, type_id, dir).is_empty() {
-                if !shown(name) {
-                    return Err(anyhow::Error::new(uni_common::UniError::Constraint {
-                        message:
-                            "a label cannot be removed: a relationship of the node requires it"
-                                .to_owned(),
-                    }));
-                }
-                return Err(anyhow::Error::new(uni_common::UniError::edge_endpoint(
-                    name, endpoint, remaining, allowed,
-                )));
-            }
+            graph_ctx
+                .ensure_adjacency_warmed(&[edge_type], direction)
+                .await?;
+            let edges = graph_ctx.get_neighbors(vid, edge_type, direction);
+            ends.extend(edges.into_iter().map(|(_, eid)| EdgeEnd {
+                eid,
+                edge_type,
+                vid,
+                is_source,
+            }));
         }
-        Ok(())
+        Ok(ends)
     }
 
     /// Resolve edge type ID for a Value::Edge, handling empty edge_type strings
@@ -5875,17 +5755,8 @@ impl Executor {
         ctx: Option<&QueryContext>,
         tx_l0: Option<&Arc<parking_lot::RwLock<uni_store::runtime::l0::L0Buffer>>>,
     ) -> Result<()> {
-        self.execute_create_pattern(
-            prepared,
-            row,
-            writer,
-            prop_manager,
-            params,
-            ctx,
-            tx_l0,
-            None,
-        )
-        .await?;
+        self.execute_create_pattern(prepared, row, writer, prop_manager, params, ctx, tx_l0)
+            .await?;
         Self::bind_path_variables(prepared, row, temp_vars)
     }
 

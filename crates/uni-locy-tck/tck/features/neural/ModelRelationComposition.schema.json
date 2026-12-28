@@ -26,23 +26,23 @@
   "properties": {
     "Customer": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Requirement": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supply": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "route_days": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

@@ -30,7 +30,7 @@
     },
     "Label1": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

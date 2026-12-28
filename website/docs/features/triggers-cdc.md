@@ -340,9 +340,9 @@ How a declared trigger behaves:
   a Rust `TriggerPlugin` for that.
 - The action runs once per matching event row, with the parameters `$vid`
   (`vid_or_eid`), `$label` and `$event_kind` (the integer kind above).
-- The action's writes go straight to the database's in-memory buffer and
-  WAL, not through a new commit, so they do not fire triggers again. A depth
-  guard (four levels) stops any further nesting.
+- The action is one statement of its own: its writes are stored together or,
+  when it fails, not at all. They do not fire triggers again. A depth guard
+  (four levels) stops any further nesting.
 - A failing action is logged; the commit that fired it has already
   succeeded.
 - Declarations are persisted and reinstalled when the database is reopened.

@@ -17,7 +17,7 @@
         "type": "CypherValue"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "title_emb": {

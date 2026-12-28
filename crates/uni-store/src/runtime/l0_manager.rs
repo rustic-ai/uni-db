@@ -290,7 +290,8 @@ impl L0Chain {
     #[must_use]
     pub fn key_holder(&self, key: &[u8], vid: Vid) -> Option<Vid> {
         self.holder(
-            |l0| l0.constraint_index.get(key).copied().filter(|v| *v != vid),
+            |l0| l0.constraint_index.holders(key).collect(),
+            |v| *v != vid,
             |l0, v| l0.vertex_gave_up_key(key, *v),
         )
     }
@@ -299,28 +300,26 @@ impl L0Chain {
     #[must_use]
     pub fn edge_key_holder(&self, key: &[u8], eid: Eid) -> Option<Eid> {
         self.holder(
-            |l0| {
-                l0.edge_constraint_index
-                    .get(key)
-                    .copied()
-                    .filter(|e| *e != eid)
-            },
+            |l0| l0.edge_constraint_index.holders(key).collect(),
+            |e| *e != eid,
             |l0, e| l0.edge_gave_up_key(key, *e),
         )
     }
 
     fn holder<Id>(
         &self,
-        find: impl Fn(&L0Buffer) -> Option<Id>,
+        find: impl Fn(&L0Buffer) -> Vec<Id>,
+        counts: impl Fn(&Id) -> bool,
         gave_up: impl Fn(&L0Buffer, &Id) -> bool,
     ) -> Option<Id> {
         self.newest_first().enumerate().find_map(|(depth, l0)| {
-            let id = find(&l0.read())?;
-            (!self
-                .newest_first()
-                .take(depth)
-                .any(|newer| gave_up(&newer.read(), &id)))
-            .then_some(id)
+            let ids = find(&l0.read());
+            ids.into_iter().filter(&counts).find(|id| {
+                !self
+                    .newest_first()
+                    .take(depth)
+                    .any(|newer| gave_up(&newer.read(), id))
+            })
         })
     }
 

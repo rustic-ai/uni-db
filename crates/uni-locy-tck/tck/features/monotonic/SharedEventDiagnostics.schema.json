@@ -18,13 +18,13 @@
   "properties": {
     "Facility": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supplier": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

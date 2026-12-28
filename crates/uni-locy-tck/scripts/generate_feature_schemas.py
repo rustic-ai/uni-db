@@ -21,6 +21,11 @@ adjustments:
    touched. Pass `--force` to regenerate everything. This protects the 46
    hand-authored sidecars already in tree from accidental drift.
 
+Every property is written as required (`"nullable": false`), the default of a
+declared property. Set `true` by hand for one that some scenario of the feature
+leaves out of its data; the sidecar run names it. With every property nullable
+the suite never met a required one, and ABDUCE failed on them unnoticed.
+
 Schema extraction is intentionally conservative:
 - parse only Gherkin docstrings (triple-double-quoted), where Cypher queries live
 - collect tokens after ':' outside and inside relationship brackets
@@ -739,13 +744,13 @@ def build_schema(
     for lbl in sorted_labels:
         if lbl in label_props:
             properties_obj[lbl] = {
-                pname: {"type": ptype, "nullable": True}
+                pname: {"type": ptype, "nullable": False}
                 for pname, ptype in sorted(label_props[lbl].items())
             }
     for et in sorted_edge_types:
         if et in edge_props:
             properties_obj[et] = {
-                pname: {"type": ptype, "nullable": True}
+                pname: {"type": ptype, "nullable": False}
                 for pname, ptype in sorted(edge_props[et].items())
             }
 

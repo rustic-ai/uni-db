@@ -25,13 +25,13 @@
     },
     "Duration1": {
       "date": {
-        "nullable": true,
+        "nullable": false,
         "type": "Duration"
       }
     },
     "Duration2": {
       "date": {
-        "nullable": true,
+        "nullable": false,
         "type": "Duration"
       }
     }

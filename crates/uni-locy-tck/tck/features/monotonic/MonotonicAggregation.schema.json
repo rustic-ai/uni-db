@@ -10,16 +10,16 @@
   },
   "properties": {
     "Co": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "EDGE": {
-      "val": { "type": "Int64", "nullable": true }
+      "val": { "type": "Int64", "nullable": false }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "OWNS": {
-      "stake": { "type": "Float64", "nullable": true }
+      "stake": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

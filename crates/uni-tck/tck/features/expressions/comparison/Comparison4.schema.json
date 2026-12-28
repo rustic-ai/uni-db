@@ -21,31 +21,31 @@
   "properties": {
     "A": {
       "prop1": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "prop2": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "B": {
       "prop1": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "prop2": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "C": {
       "prop1": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "prop2": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

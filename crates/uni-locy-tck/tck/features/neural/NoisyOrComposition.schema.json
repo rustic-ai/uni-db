@@ -18,19 +18,19 @@
   "properties": {
     "ASSESSED": {
       "path": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Part": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supplier": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

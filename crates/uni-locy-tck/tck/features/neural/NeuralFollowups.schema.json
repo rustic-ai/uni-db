@@ -22,7 +22,7 @@
     },
     "Item": {
       "idx": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "label": {

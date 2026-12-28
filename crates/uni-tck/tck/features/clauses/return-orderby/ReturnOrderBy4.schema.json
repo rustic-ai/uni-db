@@ -9,11 +9,11 @@
   "properties": {
     "Crew": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "rank": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

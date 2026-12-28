@@ -11,7 +11,7 @@
       "weight": { "type": "Float64", "nullable": true }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true },
+      "name": { "type": "String", "nullable": false },
       "risk": { "type": "Float64", "nullable": true }
     }
   },

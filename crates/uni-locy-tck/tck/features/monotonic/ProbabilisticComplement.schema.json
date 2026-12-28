@@ -11,11 +11,11 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true },
+      "name": { "type": "String", "nullable": false },
       "risk": { "type": "Float64", "nullable": true }
     },
     "Risk": {
-      "score": { "type": "Float64", "nullable": true }
+      "score": { "type": "Float64", "nullable": false }
     },
     "Trust": {
       "score": { "type": "Float64", "nullable": true }

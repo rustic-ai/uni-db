@@ -25,7 +25,7 @@ use parking_lot::RwLock as PlRwLock;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use uni_common::core::snapshot::SnapshotManifest;
 
@@ -136,7 +136,7 @@ pub struct FlushCoordinator {
     submit_tx: parking_lot::Mutex<Option<mpsc::UnboundedSender<FlushSubmit>>>,
     /// Counter exposed for `drop_fork` to wait on. Incremented at rotate,
     /// decremented after finalize.
-    pending_count: Arc<std::sync::atomic::AtomicUsize>,
+    pending_count: Arc<AtomicUsize>,
     /// Flushes whose stream phase failed. Their rotated L0 stays on
     /// `pending_flush` and is never re-flushed inline, so this is
     /// monotonic until a restart replays the WAL.
@@ -149,6 +149,11 @@ pub struct FlushCoordinator {
     /// number. Kept as a `String` rather than the error, because the error is
     /// consumed by `finalize_failure` and this only ever has to be printed.
     last_flush_error: parking_lot::Mutex<Option<String>>,
+    /// How many flushes the finalizer has ended, in rotation order: every
+    /// flush with a lower `seq` has.
+    finalized: Arc<AtomicU64>,
+    /// How many [`RotationHold`]s are alive.
+    rotation_holds: Arc<AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
     max_pending_flushes: usize,
     /// Bound on a stream phase's time *without progress*. A stream that makes
@@ -314,18 +319,20 @@ impl FlushCoordinator {
         let permits = Arc::new(Semaphore::new(max_pending_flushes.max(1)));
         let next_seq = AtomicU64::new(0);
         let (submit_tx, submit_rx) = mpsc::unbounded_channel::<FlushSubmit>();
-        let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pending_count = Arc::new(AtomicUsize::new(0));
         let flush_failures = AtomicU64::new(0);
         let last_flush_error = parking_lot::Mutex::new(None);
         let drain_notify = Arc::new(tokio::sync::Notify::new());
 
         let pending_count_for_task = pending_count.clone();
         let drain_notify_for_task = drain_notify.clone();
+        let finalized = Arc::new(AtomicU64::new(0));
         let handle = tokio::spawn(finalizer_loop(
             submit_rx,
             shared,
             finalize_fn,
             pending_count_for_task,
+            Arc::clone(&finalized),
             drain_notify_for_task,
         ));
 
@@ -334,6 +341,8 @@ impl FlushCoordinator {
             next_seq,
             submit_tx: parking_lot::Mutex::new(Some(submit_tx)),
             pending_count,
+            finalized,
+            rotation_holds: Arc::new(AtomicUsize::new(0)),
             flush_failures,
             last_flush_error,
             drain_notify,
@@ -621,17 +630,72 @@ impl FlushCoordinator {
         FlushTicket::pending(ack_rx)
     }
 
-    /// Wait until pending_count drops to zero. Used by `drop_fork`.
-    /// `stall_timeout` bounds **time without progress**, not total drain time.
+    /// Hold back new background flushes and wait until none is pending.
     ///
+    /// For a caller that needs no flush in flight at all: keep the returned
+    /// [`RotationHold`] until `flush_lock` is taken (or the coordinator is shut
+    /// down). Without the hold, steady writes always have a next flush pending
+    /// and the wait never ends. Commits go on meanwhile; the flush they are due
+    /// is started by a later commit. A caller that needs only the writes made
+    /// so far in storage uses [`Self::drain_issued`].
+    ///
+    /// A rotation already past its check may still be counted afterwards, so a
+    /// caller holding `flush_lock` checks [`Self::pending_flush_count`] again.
+    ///
+    /// `stall_timeout` bounds **time without progress**, not total drain time.
     /// A total deadline cannot tell a large legitimate backlog from a wedged
     /// coordinator, and the two need opposite responses. Ingesting a million
     /// rows queues roughly one flush per `auto_flush_threshold` mutations, so the
     /// backlog scales with the data and no fixed total is correct for every load.
-    /// What distinguishes a wedge is that `pending_flush_count` stops falling.
-    /// The deadline therefore resets on every observed decrease, and only a
-    /// genuine stall returns an error.
-    pub async fn drain(&self, stall_timeout: std::time::Duration) -> Result<(), &'static str> {
+    /// What distinguishes a wedge is that no flush ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no flush ends for `stall_timeout`.
+    pub async fn drain(
+        &self,
+        stall_timeout: std::time::Duration,
+    ) -> Result<RotationHold, &'static str> {
+        let hold = RotationHold::new(&self.rotation_holds);
+        self.wait_for_flushes(stall_timeout, || self.pending_flush_count())
+            .await?;
+        Ok(hold)
+    }
+
+    /// Wait for the flushes whose rotation came before this call.
+    ///
+    /// Enough for a barrier: every row committed before the call is in one of
+    /// them or still in the current L0. Flushes that start later are not waited
+    /// for, so steady writes cannot prolong the wait. `stall_timeout` is as for
+    /// [`Self::drain`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when no flush ends for `stall_timeout`.
+    pub async fn drain_issued(
+        &self,
+        stall_timeout: std::time::Duration,
+    ) -> Result<(), &'static str> {
+        let issued = self.next_seq.load(Ordering::Acquire);
+        self.wait_for_flushes(stall_timeout, || {
+            // Submissions made after a shutdown end without the finalizer: they
+            // lower the pending count alone.
+            if self.pending_flush_count() == 0 {
+                return 0;
+            }
+            let left = issued.saturating_sub(self.finalized.load(Ordering::Acquire));
+            usize::try_from(left).unwrap_or(usize::MAX)
+        })
+        .await
+    }
+
+    /// Wait until `left` is zero, giving up after `stall_timeout` in which it
+    /// did not fall.
+    async fn wait_for_flushes(
+        &self,
+        stall_timeout: std::time::Duration,
+        left: impl Fn() -> usize,
+    ) -> Result<(), &'static str> {
         let mut last = usize::MAX;
         let mut deadline = tokio::time::Instant::now();
         loop {
@@ -640,7 +704,7 @@ impl FlushCoordinator {
             // Registered before the count is read, so a flush that ends
             // between the two still wakes this waiter.
             notified.as_mut().enable();
-            let now = self.pending_flush_count();
+            let now = left();
             if now == 0 {
                 return Ok(());
             }
@@ -654,6 +718,35 @@ impl FlushCoordinator {
             // The outcome is read from the count above, whichever ended it.
             let _ = tokio::time::timeout_at(deadline, notified).await;
         }
+    }
+
+    /// Whether a [`RotationHold`] asks for no new background flush.
+    #[must_use]
+    pub fn rotations_held(&self) -> bool {
+        self.rotation_holds.load(Ordering::Acquire) > 0
+    }
+}
+
+/// Holds back new background flushes until dropped; see
+/// [`FlushCoordinator::drain`].
+#[derive(Debug)]
+#[must_use = "background flushes start again as soon as the hold is dropped"]
+pub struct RotationHold {
+    holds: Arc<AtomicUsize>,
+}
+
+impl RotationHold {
+    fn new(holds: &Arc<AtomicUsize>) -> Self {
+        holds.fetch_add(1, Ordering::AcqRel);
+        Self {
+            holds: Arc::clone(holds),
+        }
+    }
+}
+
+impl Drop for RotationHold {
+    fn drop(&mut self) {
+        self.holds.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -710,7 +803,8 @@ async fn finalizer_loop(
     mut submit_rx: mpsc::UnboundedReceiver<FlushSubmit>,
     shared: SharedFlushCtx,
     finalize_fn: Arc<dyn FinalizeFn>,
-    pending_count: Arc<std::sync::atomic::AtomicUsize>,
+    pending_count: Arc<AtomicUsize>,
+    finalized: Arc<AtomicU64>,
     drain_notify: Arc<tokio::sync::Notify>,
 ) {
     // Reorder-by-seq using a min-heap; finalize strictly in seq order.
@@ -746,9 +840,10 @@ async fn finalizer_loop(
             if let Some(ack) = ack {
                 let _ = ack.send(ack_result);
             }
+            expected += 1;
+            finalized.store(expected, Ordering::Release);
             pending_count.fetch_sub(1, Ordering::AcqRel);
             drain_notify.notify_waiters();
-            expected += 1;
         }
     }
 }

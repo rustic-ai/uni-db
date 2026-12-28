@@ -27,25 +27,25 @@
   "properties": {
     "L": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "L1": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "L2": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "L3": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

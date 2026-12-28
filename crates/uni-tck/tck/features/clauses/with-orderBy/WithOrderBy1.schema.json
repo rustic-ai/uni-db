@@ -183,7 +183,7 @@
     },
     "F": {
       "date": {
-        "nullable": true,
+        "nullable": false,
         "type": "Date"
       }
     }

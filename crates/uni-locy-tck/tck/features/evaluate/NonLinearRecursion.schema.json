@@ -15,7 +15,7 @@
   "properties": {
     "Node": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

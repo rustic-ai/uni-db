@@ -37,23 +37,23 @@
   "properties": {
     "Event": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "Person": {
       "login": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "Year": {
       "year": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     }
