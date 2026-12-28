@@ -214,6 +214,207 @@ async fn a_drain_holds_new_flushes_back_until_dropped() -> Result<()> {
     Ok(())
 }
 
+// ── Waiting for flushes while writes go on ───────────────────────────────────
+//
+// An operation that waits for "no flush pending" never ends under steady writes,
+// which always have a next one pending. Here each flush stops at a gate, so the
+// order of events is set by the test and not by how fast anything runs.
+
+/// How long an event that must come may take. Only a failing test uses it up.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Tells of everything that passes a seam.
+struct Passed(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+impl Passed {
+    /// Waits until the seam has been passed once more.
+    async fn next(&mut self, what: &str) {
+        tokio::time::timeout(PATIENCE, self.0.recv())
+            .await
+            .unwrap_or_else(|_| panic!("never came: {what}"))
+            .expect("the seam is set for the whole test");
+    }
+}
+
+/// Stops each flush after its rotation, before it writes a table. Flushes write
+/// one at a time in rotation order, so one is at the gate and later ones queue.
+/// All pass once the gate is dropped.
+struct Gate {
+    arrived: Passed,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl Gate {
+    fn close() -> Self {
+        let (arrive, arrived) = tokio::sync::mpsc::unbounded_channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        fail::cfg_callback("flush::after-rotate-before-lance", move || {
+            let _ = arrive.send(());
+            let _ = wait.lock().unwrap().recv();
+        })
+        .unwrap();
+        Self {
+            arrived: Passed(arrived),
+            go,
+        }
+    }
+
+    /// Lets the flush at the gate go, and no other.
+    fn let_one_pass(&self) {
+        self.go.send(()).unwrap();
+    }
+}
+
+/// Tells of each rotation from here on.
+fn rotations() -> Passed {
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    fail::cfg_callback("flush::rotate-fail", move || {
+        let _ = tell.send(());
+    })
+    .unwrap();
+    Passed(told)
+}
+
+/// Every commit makes a background flush due, and no wait gives up.
+async fn make_steady_writer() -> Result<(Arc<Writer>, TempDir)> {
+    make_writer_with_config(UniConfig {
+        async_flush_enabled: true,
+        auto_flush_threshold: 1,
+        auto_flush_min_mutations: 1,
+        auto_flush_interval: None,
+        max_pending_flushes: 4,
+        flush_drain_timeout: PATIENCE * 10,
+        drop_fork_drain_timeout: PATIENCE * 10,
+        ..Default::default()
+    })
+    .await
+}
+
+/// Commits one vertex; returns how many background flushes are pending then.
+async fn commit_one(writer: &Arc<Writer>) -> Result<usize> {
+    let tx = writer.create_transaction_l0();
+    let vid = writer.next_vid().await?;
+    writer
+        .insert_vertex_with_labels(vid, counter_props(0), &["Counter".to_string()], Some(&tx))
+        .await?;
+    writer.commit_transaction_l0(tx).await?;
+    Ok(writer
+        .flush_coordinator()
+        .expect("async flush")
+        .pending_flush_count())
+}
+
+/// Waiting for the flushes issued so far does not wait for a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_issued_flushes_ends_with_a_later_one_pending() -> Result<()> {
+    let (writer, _dir) = make_steady_writer().await?;
+    let coord = writer.flush_coordinator().expect("async flush").clone();
+    let mut gate = Gate::close();
+    assert_eq!(commit_one(&writer).await?, 1);
+    gate.arrived.next("the first flush").await;
+
+    let mut wait = std::pin::pin!(coord.drain_issued(PATIENCE * 10));
+    assert!(futures::poll!(wait.as_mut()).is_pending());
+    assert_eq!(commit_one(&writer).await?, 2, "a later flush");
+
+    gate.let_one_pass();
+    tokio::time::timeout(PATIENCE, wait)
+        .await
+        .expect("waited for the later flush")
+        .expect("no stall");
+    assert_eq!(coord.pending_flush_count(), 1, "the later one still is");
+    drop(gate);
+    coord.drain_issued(PATIENCE).await.expect("ends");
+    Ok(())
+}
+
+/// A flush and the capture of a fork point go on once the flushes issued before
+/// them have ended, with a later one pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_goes_on_with_a_later_flush_pending() -> Result<()> {
+    for barrier in ["flush", "fork point"] {
+        let (writer, _dir) = make_steady_writer().await?;
+        let coord = writer.flush_coordinator().expect("async flush").clone();
+        let mut gate = Gate::close();
+        assert_eq!(commit_one(&writer).await?, 1);
+        gate.arrived.next("the first flush").await;
+
+        let nothing = std::collections::BTreeMap::new();
+        let mut run = std::pin::pin!(async {
+            if barrier == "flush" {
+                writer.flush_to_l1(None).await.map(drop)
+            } else {
+                writer
+                    .flush_and_capture_fork_point(&[], &nothing)
+                    .await
+                    .map(drop)
+            }
+        });
+        // Its wait has begun: nothing before it gives way.
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(commit_one(&writer).await?, 2, "{barrier}: a later flush");
+
+        // Past its wait the barrier takes the lock commits need, so no further
+        // flush can begin, and rotates what is left.
+        let mut rotated = rotations();
+        gate.let_one_pass();
+        tokio::select! {
+            ended = &mut run => panic!("{barrier}: ended before the later flush: {ended:?}"),
+            () = rotated.next("the barrier's own rotation") => {}
+        }
+        assert_eq!(coord.pending_flush_count(), 1, "{barrier}");
+        drop(gate);
+        run.await?;
+        fail::remove("flush::rotate-fail");
+        fail::remove("flush::after-rotate-before-lance");
+    }
+    Ok(())
+}
+
+/// What needs no flush in flight holds new ones back while it waits: a schema
+/// change, and making, deleting and restoring a snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_needs_no_flush_in_flight_holds_new_ones_back() -> Result<()> {
+    for operation in ["declare", "create", "delete", "restore"] {
+        let (writer, _dir) = make_steady_writer().await?;
+        let coord = writer.flush_coordinator().expect("async flush").clone();
+        let snapshot = writer.create_snapshot(None).await?;
+        let mut gate = Gate::close();
+        assert_eq!(commit_one(&writer).await?, 1);
+        gate.arrived.next("the first flush").await;
+
+        let run = tokio::spawn({
+            let writer = Arc::clone(&writer);
+            async move {
+                match operation {
+                    "declare" => writer.declaration_lock().await.map(drop),
+                    "create" => writer.create_snapshot(None).await.map(drop),
+                    "delete" => writer.delete_snapshot(&snapshot).await,
+                    _ => writer.restore_snapshot(&snapshot).await,
+                }
+            }
+        });
+        tokio::time::timeout(PATIENCE, async {
+            while !coord.rotations_held() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{operation}: does not hold new flushes back"));
+
+        // It waits for the flush at the gate, so the hold stands for as long as
+        // the gate is closed.
+        assert_eq!(commit_one(&writer).await?, 1, "{operation}: another flush");
+        assert!(!run.is_finished(), "{operation}: did not wait");
+        drop(gate);
+        run.await??;
+        assert!(!coord.rotations_held(), "{operation}: still held");
+        fail::remove("flush::after-rotate-before-lance");
+    }
+    Ok(())
+}
+
 // ── Bug #4 — non-transactional delete lost across L0 rotation ────────────────
 
 /// Regression for Bug #4: a non-transactional `delete_vertex` must not be lost

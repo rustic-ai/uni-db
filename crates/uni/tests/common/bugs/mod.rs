@@ -354,7 +354,3 @@ pub mod properties_named_like_identities;
 // The columns the engine derives (`_gen_..`, `__fde_..`) are written by it
 // alone, and follow the properties they are computed from.
 pub mod engine_columns_are_the_engines;
-
-/// A barrier waits for the flushes begun before it, or holds new ones back, so
-/// it ends under steady writes.
-pub mod barriers_under_steady_writes;

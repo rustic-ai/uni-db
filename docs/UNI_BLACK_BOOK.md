@@ -2776,7 +2776,8 @@ Two refinements to this sequence:
   `check_flush_in_background` start no flush, and commits go on into the current
   L0. `Writer::lock_without_flushes` keeps the hold until it has `flush_lock`
   (declarations, snapshot create, delete and restore), and `drop_fork` until the
-  fork's coordinator is shut down. Guard: `bugs::barriers_under_steady_writes`.
+  fork's coordinator is shut down. Guard: `flush_resilience` in `uni-store`, which
+  stops each flush at a gate and so sets the order of events itself.
 
 ### BulkWriter Path
 
