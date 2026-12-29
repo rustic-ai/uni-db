@@ -87,6 +87,17 @@ evcxr_jupyter --install
 jupyter notebook website/docs/examples/rust/
 ```
 
+The first cell compiles `uni-db` and all it depends on, which takes many minutes. If the kernel dies at the
+start with `dlopen failed`, it did not find Rust's standard library; start Jupyter with its folder named:
+
+```bash
+LD_LIBRARY_PATH="$(rustc --print target-libdir)" jupyter notebook website/docs/examples/rust/
+```
+
+Keep the `:dep uni_notebook` and `extern crate uni_notebook;` lines in notebooks of your own. The kernel
+links every dependency into each cell; this helper loads `uni-db` once for all of them. Without it, a cell
+that uses a database opened in an earlier cell panics with `there is no reactor running`.
+
 `examples/rust/` holds the same five use-case notebooks plus `forks.ipynb`, a fork
 write-audit-publish walkthrough.
 

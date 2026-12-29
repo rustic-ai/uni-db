@@ -46,6 +46,7 @@ def validate_notebook(notebook_path):
     has_dep = False
     has_use = False
     has_await = False
+    has_shared = False
 
     for cell in code_cells:
         source = cell.get("source", "")
@@ -54,6 +55,8 @@ def validate_notebook(notebook_path):
 
         if ":dep " in source:
             has_dep = True
+        if "extern crate uni_notebook;" in source:
+            has_shared = True
         if "use uni_db::" in source:
             has_use = True
         if ".await" in source:
@@ -65,6 +68,11 @@ def validate_notebook(notebook_path):
         print("  WARNING: No 'use uni_db::' statement found")
     if not has_await:
         print("  WARNING: No .await found (the API is async; evcxr runs it at top level)")
+
+    if not has_shared:
+        # Each cell would have a tokio of its own, and a later cell would panic.
+        print("  ERROR: No 'extern crate uni_notebook;' found")
+        return False
 
     print("  OK")
     return True

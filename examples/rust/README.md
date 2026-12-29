@@ -73,6 +73,10 @@ Each notebook demonstrates the core Uni Rust API:
 // notebook's directory: from examples/rust/ it is ../../crates/uni.
 :dep uni-db = { path = "../../crates/uni" }
 :dep tokio = { version = "1", features = ["full"] }
+:dep uni_notebook = { path = "../../examples/rust/uni_notebook" }
+
+// Loads uni-db once for all cells; without it a later cell panics.
+extern crate uni_notebook;
 
 // Imports
 use uni_db::{DataType, Uni, Value};
@@ -126,6 +130,17 @@ evcxr_jupyter --install
 ### Compilation errors in cells
 - Check that the `uni` crate path is correct (relative to notebook location)
 - Ensure all dependencies are specified with `:dep`
+
+### "there is no reactor running"
+The setup cell lacks `:dep uni_notebook` or `extern crate uni_notebook;`. The kernel links every
+dependency into each cell, so each cell gets a `tokio` of its own, and a database opened in one
+cell panics in the next. `uni_notebook/` is `uni-db` as one shared library, which all cells use.
+
+### "dlopen failed" when the kernel starts
+The kernel did not find Rust's standard library. Start Jupyter with its folder named:
+```bash
+LD_LIBRARY_PATH="$(rustc --print target-libdir)" jupyter notebook
+```
 
 ### Slow first cell execution
 The first cell in each notebook compiles the dependencies, which takes time. Subsequent cells are faster.

@@ -53,6 +53,10 @@ def _deps(key: str, idx: int) -> dict[str, Any]:
         ":dep uni-db = { path = \"../../../../crates/uni\" }",
         ":dep uni-locy = { path = \"../../../../crates/uni-locy\" }",
         ":dep tokio = { version = \"1\", features = [\"full\"] }",
+        ":dep uni_notebook = { path = \"../../../../examples/rust/uni_notebook\" }",
+        "",
+        "// Loads uni-db once for all cells; without it a later cell panics.",
+        "extern crate uni_notebook;",
     ])
 
 
